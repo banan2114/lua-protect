@@ -1,0 +1,336 @@
+local ffi = require("ffi")
+local kernel32 = ffi.load("kernel32")
+local user32 = ffi.load("user32")
+local ntdll = ffi.load("ntdll")
+
+ffi.cdef [[
+    typedef void* HANDLE;
+    typedef void* HWND;
+    typedef unsigned long DWORD;
+    typedef int BOOL;
+    typedef long NTSTATUS;
+
+    typedef struct __declspec(align(16)) _CONTEXT64_DEBUG {
+        uint64_t P1Home;
+        uint64_t P2Home;
+        uint64_t P3Home;
+        uint64_t P4Home;
+        uint64_t P5Home;
+        uint64_t P6Home;
+
+        uint32_t ContextFlags;
+        uint32_t MxCsr;
+
+        uint16_t SegCs;
+        uint16_t SegDs;
+        uint16_t SegEs;
+        uint16_t SegFs;
+        uint16_t SegGs;
+        uint16_t SegSs;
+
+        uint32_t EFlags;
+
+        uint64_t Dr0;
+        uint64_t Dr1;
+        uint64_t Dr2;
+        uint64_t Dr3;
+        uint64_t Dr6;
+        uint64_t Dr7;
+
+        uint8_t Reserved[1112];
+    } CONTEXT64_DEBUG;
+
+    typedef struct _PROCESSENTRY32 {
+        DWORD   dwSize;
+        DWORD   cntUsage;
+        DWORD   th32ProcessID;
+        uintptr_t th32DefaultHeapID;
+        DWORD   th32ModuleID;
+        DWORD   cntThreads;
+        DWORD   th32ParentProcessID;
+        long    pcPriClassBase;
+        DWORD   dwFlags;
+        char    szExeFile[260];
+    } PROCESSENTRY32;
+
+
+    HANDLE GetCurrentProcess(void);
+    HANDLE GetCurrentThread(void);
+    BOOL IsDebuggerPresent(void);
+    BOOL CheckRemoteDebuggerPresent(HANDLE hProcess, BOOL* pbDebuggerPresent);
+    uint32_t GetLastError(void);
+    BOOL GetThreadContext(HANDLE hThread, CONTEXT64_DEBUG* lpContext);
+    BOOL CloseHandle(HANDLE hObject);
+
+    HANDLE CreateToolhelp32Snapshot(DWORD dwFlags, DWORD th32ProcessID);
+    BOOL Process32First(HANDLE hSnapshot, PROCESSENTRY32* lppe);
+    BOOL Process32Next(HANDLE hSnapshot, PROCESSENTRY32* lppe);
+
+    HWND FindWindowA(const char* lpClassName, const char* lpWindowName);
+
+    void RtlCaptureContext(void* ContextRecord);
+
+    NTSTATUS NtSetInformationThread(HANDLE hThread, DWORD ThreadInformationClass, void* ThreadInformation, DWORD ThreadInformationLength);
+]]
+
+local TH32CS_SNAPPROCESS = 0x00000002
+local INVALID_HANDLE_VALUE = ffi.cast("HANDLE", ffi.cast("intptr_t", -1))
+
+local config = {
+    process_blacklist = {
+        -- HTTP/Network Debuggers & Proxies
+        ["httpdebugger"] = true,
+        ["http debugger"] = true,
+        ["httpdebug"] = true,
+        ["wireshark"] = true,
+        ["fiddler"] = true,
+        ["charlesproxy"] = true,
+        ["charles.exe"] = true,
+        ["httptoolkit"] = true,
+        ["burpsuite"] = true,
+        ["mitmproxy"] = true,
+        ["owasp"] = true,
+        ["zap.exe"] = true,
+        ["proxifier"] = true,
+        ["wshark"] = true,
+        ["npcap"] = true,
+        ["tcpview"] = true,
+
+        -- Memory Editors, Trainers & Tools
+        ["cheatengine"] = true,
+        ["cheat engine"] = true,
+        ["cheat_engine"] = true,
+        ["cheat-engine"] = true,
+        ["artmoney"] = true,
+        ["wemod"] = true,
+        ["engineowning"] = true,
+        ["crysearch"] = true,
+        ["cheat table"] = true,
+        ["memedit"] = true,
+
+        -- Debuggers & Disassemblers
+        ["x64dbg"] = true,
+        ["x32dbg"] = true,
+        ["ollydbg"] = true,
+        ["windbg"] = true,
+        ["immunitydebugger"] = true,
+        ["ghidra"] = true,
+        ["ida64"] = true,
+        ["idat64"] = true,
+        ["idaq"] = true,
+        ["idat"] = true,
+        ["gdb.exe"] = true,
+        ["cutter.exe"] = true,
+        ["radare2"] = true,
+
+        -- Process & Memory Analysis Tools
+        ["processhacker"] = true,
+        ["systeminformer"] = true,
+        ["procexp"] = true, -- Process Explorer
+        ["procmon"] = true, -- Process Monitor
+        ["scylla"] = true,
+        ["reclass"] = true,
+        ["peview"] = true,
+        ["pestudio"] = true,
+        ["detectiteasy"] = true,
+        ["apimonitor"] = true, -- API Monitor
+        ["winobj"] = true,
+
+        -- .NET / Java Decompilers & Analysis
+        ["dnspy"] = true,
+        ["ilspy"] = true,
+        ["dotpeek"] = true,
+        ["de4dot"] = true,
+
+        -- Injectors, Dumpers & Anti-Anti-Debug
+        ["extremeinjector"] = true,
+        ["extreme injector"] = true,
+        ["ksdumper"] = true,
+        ["megadumper"] = true,
+        ["scyllahide"] = true,
+        ["titanhide"] = true,
+        ["hyperhide"] = true,
+        ["strongodbg"] = true
+    },
+
+    window_class_blacklist = {
+        "OLLYDBG",        -- OllyDbg
+        "TForm",          -- Cheat Engine
+        "Window",         -- x64dbg / x32dbg
+        "Qt5QWindowIcon", -- IDA Pro / x64dbg / Charles
+        "ProcessHacker",  -- Process Hacker
+        "PhTreeNew"
+    },
+
+    window_name_blacklist = {
+        "Cheat Engine",
+        "x64dbg",
+        "x32dbg",
+        "Scylla",
+        "Process Hacker",
+        "System Informer"
+    }
+}
+
+local antidebug = {}
+
+assert(ffi.sizeof("CONTEXT64_DEBUG") == 1232)
+assert(ffi.alignof("CONTEXT64_DEBUG") == 16)
+assert(ffi.offsetof("CONTEXT64_DEBUG", "ContextFlags") == 0x30)
+assert(ffi.offsetof("CONTEXT64_DEBUG", "Dr0") == 0x48)
+assert(ffi.offsetof("CONTEXT64_DEBUG", "Dr3") == 0x60)
+
+local CONTEXT_DEBUG_REGISTERS_AMD64 = 0x00100010
+
+local function hex64(value)
+    local storage = ffi.new("uint64_t[1]", value)
+    local parts = ffi.cast("uint32_t*", storage)
+
+    return string.format(
+        "%08X%08X",
+        tonumber(parts[1]),
+        tonumber(parts[0])
+    )
+end
+
+function antidebug.is_debugger_present()
+    if ffi.C.IsDebuggerPresent() ~= 0 then
+        return true, "Hardware/Software debugger detected via IsDebuggerPresent"
+    end
+
+    local is_remote = ffi.new("int[1]")
+    if ffi.C.CheckRemoteDebuggerPresent(ffi.C.GetCurrentProcess(), is_remote) ~= 0 then
+        if is_remote[0] ~= 0 then
+            return true, "Active debugger session detected via CheckRemoteDebuggerPresent"
+        end
+    end
+
+    return false
+end
+
+function antidebug.scan_windows()
+    local api = user32 or ffi.C
+
+    for _, class_name in ipairs(config.window_class_blacklist) do
+        if api.FindWindowA(class_name, nil) ~= nil then
+            return true, "Blacklisted window class detected: " .. class_name
+        end
+    end
+
+    for _, window_name in ipairs(config.window_name_blacklist) do
+        if api.FindWindowA(nil, window_name) ~= nil then
+            return true, "Blacklisted window title detected: " .. window_name
+        end
+    end
+
+    return false
+end
+
+function antidebug.process_check()
+    local snapshot = ffi.C.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if snapshot == INVALID_HANDLE_VALUE then
+        return false
+    end
+
+    local entry = ffi.new("PROCESSENTRY32")
+    entry.dwSize = ffi.sizeof("PROCESSENTRY32")
+
+    if ffi.C.Process32First(snapshot, entry) ~= 0 then
+        repeat
+            local exe_name = ffi.string(entry.szExeFile):lower()
+            local found = false
+
+            for blacklisted, _ in pairs(config.process_blacklist) do
+                if exe_name:find(blacklisted) then
+                    found = true
+                    break
+                end
+            end
+
+            if found then
+                ffi.C.CloseHandle(snapshot)
+                return true, string.format("Blacklisted process detected: %s", exe_name)
+            end
+        until ffi.C.Process32Next(snapshot, entry) == 0
+    end
+
+    ffi.C.CloseHandle(snapshot)
+    return false
+end
+
+function antidebug.hide_current_thread()
+    if not ntdll then
+        return false, "Failed to load ntdll.dll"
+    end
+
+    local hThread = ffi.C.GetCurrentThread()
+    local ThreadHideFromDebugger = 0x11
+
+    local status = ntdll.NtSetInformationThread(hThread, ThreadHideFromDebugger, nil, 0)
+
+    if status == 0 then
+        return true, "Thread successfully hidden from debuggers"
+    end
+
+    return false, string.format("Failed to hide thread, NTSTATUS: 0x%X", status)
+end
+
+function antidebug.check_hardware_breakpoints()
+    if ffi.os ~= "Windows" or ffi.arch ~= "x64" then
+        return false, string.format(
+            "Unsupported platform: %s/%s; this CONTEXT layout is x64 only",
+            ffi.os,
+            ffi.arch
+        )
+    end
+
+    local context = ffi.new("CONTEXT64_DEBUG[1]")
+    context[0].ContextFlags = CONTEXT_DEBUG_REGISTERS_AMD64
+
+    local thread = kernel32.GetCurrentThread()
+    local ok = kernel32.GetThreadContext(thread, context)
+
+    if ok == 0 then
+        local error_code = tonumber(kernel32.GetLastError())
+
+        return false, string.format(
+            "GetThreadContext failed, GetLastError=%d",
+            error_code
+        )
+    end
+
+    local ctx = context[0]
+
+    if ctx.Dr0 ~= 0 or
+        ctx.Dr1 ~= 0 or
+        ctx.Dr2 ~= 0 or
+        ctx.Dr3 ~= 0 then
+        return true, string.format(
+            "Hardware breakpoint registers: " ..
+            "DR0=0x%s DR1=0x%s DR2=0x%s DR3=0x%s DR7=0x%s",
+            hex64(ctx.Dr0),
+            hex64(ctx.Dr1),
+            hex64(ctx.Dr2),
+            hex64(ctx.Dr3),
+            hex64(ctx.Dr7)
+        )
+    end
+
+    return false, "No hardware breakpoint addresses"
+end
+
+function antidebug.check()
+    local detected, reason = antidebug.is_debugger_present()
+    if detected then
+        return true, reason
+    end
+
+    detected, reason = antidebug.check_hardware_breakpoints()
+    if detected then
+        return true, reason
+    end
+
+    return false, "Environment check passed"
+end
+
+return antidebug

@@ -31,6 +31,38 @@ local _protected = (function()
     }
 end)()
 
+--[[
+local funcs_to_check = {
+    -- lua C API
+    { name = "luaL_newstate",              fn = _protected.luaL_newstate },
+    { name = "luaL_loadstring",            fn = _protected.luaL_loadstring },
+    { name = "lua_pcall",                  fn = _protected.lua_pcall },
+    { name = "lua_tolstring",              fn = _protected.lua_tolstring },
+    { name = "lua_rawget",                 fn = _protected.lua_rawget },
+    { name = "lua_rawset",                 fn = _protected.lua_rawset },
+    { name = "lua_pushcclosure",           fn = _protected.lua_pushcclosure },
+
+    -- kernel32 (приоритет: хукается в первую очередь)
+    { name = "IsDebuggerPresent",          fn = _protected.IsDebuggerPresent },
+    { name = "CheckRemoteDebuggerPresent", fn = _protected.CheckRemoteDebuggerPresent },
+    { name = "GetThreadContext",           fn = _protected.GetThreadContext },
+    { name = "VirtualProtect",             fn = _protected.VirtualProtect },
+    { name = "GetProcAddress",             fn = _protected.GetProcAddress },
+    { name = "LoadLibraryA",               fn = _protected.LoadLibraryA },
+    { name = "DbgBreakPoint",              fn = _protected.DbgBreakPoint },
+    { name = "CreateToolhelp32Snapshot",   fn = _protected.CreateToolhelp32Snapshot },
+    { name = "Process32First",             fn = _protected.Process32First },
+    { name = "Process32Next",              fn = _protected.Process32Next },
+    { name = "FindWindowA",                fn = _protected.FindWindowA },
+    { name = "CloseHandle",                fn = _protected.CloseHandle },
+
+    -- ntdll (самые важные)
+    { name = "NtQueryInformationProcess",  fn = _protected.NtQueryInformationProcess },
+    { name = "NtSetInformationThread",     fn = _protected.NtSetInformationThread },
+    { name = "RtlCaptureContext",          fn = _protected.RtlCaptureContext },
+}
+]]
+
 lua.get_cfunc_ptr = function(fn)
     local ptr = ffi.cast("void*", ffi.cast("void(__cdecl*)()", fn))
     return ptr
@@ -170,6 +202,11 @@ lua.is_hooked = function(ptr)
     end
 
     return false, "Function is clean"
+end
+
+-- check C functions
+lua.check = function()
+
 end
 
 return lua

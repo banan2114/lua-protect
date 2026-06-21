@@ -1,4 +1,5 @@
 local ffi = require 'ffi';
+local debug = require("debug")
 
 local function get_func_address(fn)
     local void = ffi.cast('void(__thiscall*)()', fn);
@@ -280,4 +281,8 @@ local function protect()
     return trigger;
 end;
 
-return protect
+return {
+    check = protect,
+    is_hooked = is_function_hooked,
+    C_signature = 'function anonymous(...)'
+}

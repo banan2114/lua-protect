@@ -7,16 +7,18 @@ ffi.cdef [[
     void Sleep(DWORD ms);
 ]]
 
-local ok, msg = antidebug.hide_current_thread()
-print(ok)
-print(msg)
-
 local dummy = 0
 
 while true do
     dummy = dummy + 1
 
-    print(dummy)
+    local result, msg = antidebug.check_nt_info()
+    if result then
+        print(msg)
+        break
+    end
+
+    -- print(dummy)
 
     ffi.C.Sleep(1000)
 end

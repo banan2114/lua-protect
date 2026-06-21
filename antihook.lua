@@ -47,6 +47,102 @@ local function get_function_signature(fn)
     return signature;
 end;
 
+local function builtin_check()
+    local builtins = {
+        "xpcall",
+        "loadfile",
+        "load",
+        "loadstring",
+        "dofile",
+        "gcinfo",
+        "collectgarbage",
+        "newproxy",
+        "print",
+        "assert",
+        "require",
+        "module",
+        "type",
+        "next",
+        "pairs",
+        "ipairs",
+        "getmetatable",
+        "setmetatable",
+        "getfenv",
+        "setfenv",
+        "rawget",
+        "rawset",
+        "rawequal",
+        "unpack",
+        "select",
+        "tonumber",
+        "tostring",
+        "error",
+        "pcall",
+    }
+
+    local lua_func = {
+        ["require"] = true,
+        ["module"]  = true,
+    }
+
+    local known_upvalues = {
+        ["newproxy"] = "table",
+        ["pairs"]    = "function",
+        ["ipairs"]   = "function",
+        ["print"]    = "string",
+        ["type"]     = "string",
+    }
+
+    local env = getfenv(0)
+
+    for _, name in ipairs(builtins) do
+        local fn = env[name]
+
+        if fn == nil then
+            return true, string.format("%s: missing from env", name)
+        end
+
+        if type(fn) ~= "function" then
+            return true, string.format("%s: not a function (got %s)", name, type(fn))
+        end
+
+        local info = debug.getinfo(fn, "S")
+        if info.what ~= "C" then
+            return true, string.format("%s: not a C function (what=%s)", name, info.what)
+        end
+
+        local upval_name, upval_val = debug.getupvalue(fn, 1)
+
+        if upval_name ~= nil then
+            local expected = known_upvalues[name]
+            if expected == nil then
+                return true, string.format("%s: unexpected upvalue '%s' (%s)", name, upval_name, type(upval_val))
+            end
+            if type(upval_val) ~= expected then
+                return true, string.format("%s: upvalue type mismatch (got %s, expected %s)", name, type(upval_val), expected)
+            end
+        end
+
+        if debug.getmetatable(fn) ~= nil then
+            return true, string.format("%s: has metatable", name)
+        end
+
+        local ok = pcall(setfenv, fn, {})
+        if ok and not lua_func[name] then
+            return true, string.format("%s: setfenv success (Lua wrapper detected)", name)
+        end
+
+        pcall(setfenv, fn, env)
+
+        local str = tostring(fn)
+        if not str:find("builtin") and not lua_func[name] then
+            return true, string.format("%s: not a builtin (tostring=%s)", name, str)
+        end
+    end
+
+    return false
+end
+
 -- Improve function
 ---@param fn function
 ---@param args table
@@ -61,7 +157,7 @@ local function is_function_hooked(fn, args, is_lua, signature)
     local defined_in_c = debug.getinfo(fn).lastlinedefined == -1;
     local can_get_address, address = pcall(get_func_address, fn);
     local has_meta = debug.getmetatable(fn);
-    local can_set_fenv, setfenv_result = pcall(setfenv, fn, _G); -- rewrite _G with better logic
+    local can_set_fenv, setfenv_result = pcall(setfenv, fn, _G);
     local by_hook_check = check_by_hook(fn, args, 'lclclc');
     local can_get_index, index_msg = pcall(function() return fn.__index; end);
     local can_rawset = pcall(rawset, fn, 'PISKI', 'POPKI');
@@ -151,6 +247,11 @@ local function is_function_hooked(fn, args, is_lua, signature)
 end;
 
 local function protect()
+    local flag, msg = builtin_check();
+    if flag then
+        return true, msg;
+    end;
+
     local trigger = false;
     local C_signature = 'function anonymous(...)';
 

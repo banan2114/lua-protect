@@ -70,7 +70,19 @@ ffi.cdef [[
 
     void RtlCaptureContext(void* ContextRecord);
 
-    NTSTATUS NtSetInformationThread(HANDLE hThread, DWORD ThreadInformationClass, void* ThreadInformation, DWORD ThreadInformationLength);
+    NTSTATUS NtSetInformationThread(
+        HANDLE hThread,
+        DWORD ThreadInformationClass,
+        void* ThreadInformation,
+        DWORD ThreadInformationLength
+    );
+    NTSTATUS NtQueryInformationProcess(
+        HANDLE ProcessHandle,
+        DWORD ProcessInformationClass,
+        void* ProcessInformation,
+        DWORD ProcessInformationLength,
+        DWORD* ReturnLength
+    );
 ]]
 
 local TH32CS_SNAPPROCESS = 0x00000002
@@ -208,6 +220,34 @@ function antidebug.is_debugger_present()
     return false
 end
 
+function antidebug.check_nt_info()
+    local current_process = ffi.cast("HANDLE", -1)
+    local status
+
+    -- ProcessDebugPort (7)
+    local debug_port = ffi.new("uintptr_t[1]")
+    status = ntdll.NtQueryInformationProcess(current_process, 7, debug_port, ffi.sizeof("uintptr_t"), nil)
+    if status == 0 and debug_port[0] ~= 0 then
+        return true, "Debugger detected via ProcessDebugPort (Class 7)"
+    end
+
+    -- ProcessDebugObjectHandle (30)
+    local debug_object = ffi.new("HANDLE[1]")
+    status = ntdll.NtQueryInformationProcess(current_process, 30, debug_object, ffi.sizeof("HANDLE"), nil)
+    if status == 0 and debug_object[0] ~= nil and ffi.cast("uintptr_t", debug_object[0]) ~= 0 then
+        return true, "Debugger detected via ProcessDebugObjectHandle (Class 30)"
+    end
+
+    -- ProcessDebugFlags (31)
+    local debug_flags = ffi.new("uint32_t[1]")
+    status = ntdll.NtQueryInformationProcess(current_process, 31, debug_flags, 4, nil)
+    if status == 0 and debug_flags[0] == 0 then
+        return true, "Debugger detected via ProcessDebugFlags (Class 31)"
+    end
+
+    return false
+end
+
 function antidebug.scan_windows()
     local api = user32 or ffi.C
 
@@ -320,15 +360,24 @@ function antidebug.check_hardware_breakpoints()
 end
 
 function antidebug.check()
-    local detected, reason = antidebug.is_debugger_present()
-    if detected then
-        return true, reason
+    local detected, reason
+
+    detected, reason = antidebug.is_debugger_present()
+    if detected then return true, reason end
+
+    if antidebug.check_nt_info then
+        detected, reason = antidebug.check_nt_info()
+        if detected then return true, reason end
     end
 
     detected, reason = antidebug.check_hardware_breakpoints()
-    if detected then
-        return true, reason
-    end
+    if detected then return true, reason end
+
+    detected, reason = antidebug.scan_windows()
+    if detected then return true, reason end
+
+    detected, reason = antidebug.process_check()
+    if detected then return true, reason end
 
     return false, "Environment check passed"
 end

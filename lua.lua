@@ -17,6 +17,25 @@ ffi.cdef [[
     unsigned long long strtoull(const char *str, char **endptr, int base);
 ]]
 
+local _protected = (function()
+    local ffi = require("ffi")
+
+    return {
+        luaL_newstate   = ffi.C.luaL_newstate,
+        luaL_openlibs   = ffi.C.luaL_openlibs,
+        lua_close       = ffi.C.lua_close,
+        lua_pcall       = ffi.C.lua_pcall,
+        luaL_loadstring = ffi.C.luaL_loadstring,
+        lua_tolstring   = ffi.C.lua_tolstring,
+        strtoull        = ffi.C.strtoull,
+    }
+end)()
+
+lua.get_cfunc_ptr = function(fn)
+    local ptr = ffi.cast("void*", ffi.cast("void(__cdecl*)()", fn))
+    return ptr
+end
+
 lua.get_state = function()
     local thread = coroutine.running()
     if thread == nil then
@@ -29,7 +48,7 @@ lua.get_state = function()
         return nil, "Critical failure: failed to get thread address"
     end
 
-    local addr_uint64 = ffi.C.strtoull(hex_addr, nil, 16)
+    local addr_uint64 = _protected.strtoull(hex_addr, nil, 16)
 
     return ffi.cast("lua_State*", addr_uint64)
 end
@@ -40,7 +59,7 @@ lua.clean_env = function()
         return false, "Critical: failed to get lua_State"
     end
 
-    ffi.C.luaL_openlibs(L)
+    _protected.luaL_openlibs(L)
 
     return true
 end
@@ -48,31 +67,31 @@ end
 ---@param code string
 ---@return boolean success, string result
 lua.execute = function(code)
-    local L = ffi.C.luaL_newstate()
+    local L = _protected.luaL_newstate()
     if L == nil then
         return false, "Critical: failed to init lua_State"
     end
 
-    ffi.C.luaL_openlibs(L)
+    _protected.luaL_openlibs(L)
 
-    local load_status = ffi.C.luaL_loadstring(L, code)
+    local load_status = _protected.luaL_loadstring(L, code)
     if load_status ~= 0 then
-        local err_msg = ffi.string(ffi.C.lua_tolstring(L, -1, nil))
-        ffi.C.lua_close(L)
+        local err_msg = ffi.string(_protected.lua_tolstring(L, -1, nil))
+        _protected.lua_close(L)
         return false, "Compilation error: " .. err_msg
     end
 
-    local call_status = ffi.C.lua_pcall(L, 0, 1, 0)
+    local call_status = _protected.lua_pcall(L, 0, 1, 0)
     if call_status ~= 0 then
-        local err_msg = ffi.string(ffi.C.lua_tolstring(L, -1, nil))
-        ffi.C.lua_close(L)
+        local err_msg = ffi.string(_protected.lua_tolstring(L, -1, nil))
+        _protected.lua_close(L)
         return false, "Code execution error: " .. err_msg
     end
 
-    local raw_result = ffi.C.lua_tolstring(L, -1, nil)
+    local raw_result = _protected.lua_tolstring(L, -1, nil)
     local result = raw_result ~= nil and ffi.string(raw_result) or "No return value"
 
-    ffi.C.lua_close(L)
+    _protected.lua_close(L)
 
     return true, result
 end
@@ -118,6 +137,36 @@ lua.is_hooked = function(ptr)
     -- 7. x64 Trampoline via R11
     if b0 == 0x49 and b1 == 0xBB then
         return true, "x64 trampoline via R11 (MOV R11) detected!"
+    end
+
+    -- 8. Multi-byte NOP sled (0F 1F ...)
+    if b0 == 0x0F and b1 == 0x1F then
+        return true, "Multi-byte NOP sled detected (0F 1F) — possible soft hook padding"
+    end
+
+    -- 9. Single-byte NOP chain
+    if b0 == 0x90 then
+        local nop_count = 1
+        for i = 1, 7 do
+            if bytes[i] == 0x90 then
+                nop_count = nop_count + 1
+            else
+                break
+            end
+        end
+        if nop_count >= 3 then
+            return true, string.format("NOP sled (%d bytes) at function prologue", nop_count)
+        end
+    end
+
+    -- 10. INT 1 (single-step trap, silent breakpoint)
+    if b0 == 0xF1 then
+        return true, "INT 1 (single-step trap) detected"
+    end
+
+    -- 11. HLT instruction
+    if b0 == 0xF4 then
+        return true, "HLT instruction in user-mode function — anomaly"
     end
 
     return false, "Function is clean"

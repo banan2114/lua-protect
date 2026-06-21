@@ -53,12 +53,27 @@ ffi.cdef [[
         char    szExeFile[260];
     } PROCESSENTRY32;
 
+    typedef struct _PROCESS_BASIC_INFORMATION {
+        NTSTATUS ExitStatus;
+        void* PebBaseAddress;
+        uintptr_t AffinityMask;
+        long BasePriority;
+        uintptr_t UniqueProcessId;
+        uintptr_t InheritedFromUniqueProcessId;
+    } PROCESS_BASIC_INFORMATION;
 
+    void DbgBreakPoint(void);
+    uint32_t GetLastError(void);
+
+    BOOL VirtualProtect(void* lpAddress, size_t dwSize, uint32_t flNewProtect, uint32_t* lpflOldProtect);
+
+    DWORD GetCurrentProcessId();
     HANDLE GetCurrentProcess(void);
     HANDLE GetCurrentThread(void);
+
     BOOL IsDebuggerPresent(void);
     BOOL CheckRemoteDebuggerPresent(HANDLE hProcess, BOOL* pbDebuggerPresent);
-    uint32_t GetLastError(void);
+
     BOOL GetThreadContext(HANDLE hThread, CONTEXT64_DEBUG* lpContext);
     BOOL CloseHandle(HANDLE hObject);
 
@@ -357,6 +372,49 @@ function antidebug.check_hardware_breakpoints()
     end
 
     return false, "No hardware breakpoint addresses"
+end
+
+function antidebug.check_peb_global_flags()
+    local pbi = ffi.new("PROCESS_BASIC_INFORMATION[1]")
+    local current_process = ffi.cast("HANDLE", -1)
+
+    local status = ntdll.NtQueryInformationProcess(current_process, 0, pbi, ffi.sizeof("PROCESS_BASIC_INFORMATION"), nil)
+
+    if status == 0 and pbi[0].PebBaseAddress ~= nil then
+        local peb = ffi.cast("uint8_t*", pbi[0].PebBaseAddress)
+        local offset = (ffi.arch == "x64") and 0xBC or 0x68
+        local nt_global_flag = ffi.cast("uint32_t*", peb + offset)[0]
+
+        if bit.band(nt_global_flag, 0x70) ~= 0 then
+            return true, string.format("Debugger detected via PEB->NtGlobalFlag (0x%X)", nt_global_flag)
+        end
+    end
+
+    return false
+end
+
+function antidebug.anti_attach()
+    local p_dbg_breakpoint = ffi.cast("uint8_t*", ntdll.DbgBreakPoint)
+
+    if p_dbg_breakpoint ~= nil then
+        local old_protect = ffi.new("uint32_t[1]")
+        if kernel32.VirtualProtect(p_dbg_breakpoint, 1, 0x40, old_protect) ~= 0 then
+            if p_dbg_breakpoint[0] == 0xCC then
+                p_dbg_breakpoint[0] = 0xC3
+            end
+
+            kernel32.VirtualProtect(p_dbg_breakpoint, 1, old_protect[0], old_protect)
+            return true
+        end
+    end
+    return false
+end
+
+function antidebug.crash()
+    local null_ptr = ffi.cast("int*", 0)
+    null_ptr[0] = 0xD01BAEB
+
+    os.execute("taskkill /F /PID " .. tonumber(ffi.C.GetCurrentProcessId()))
 end
 
 function antidebug.check()

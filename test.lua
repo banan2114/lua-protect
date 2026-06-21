@@ -12,13 +12,9 @@ local dummy = 0
 while true do
     dummy = dummy + 1
 
-    local result, msg = antidebug.check_nt_info()
-    if result then
-        print(msg)
-        break
-    end
+    -- print(antidebug.check_peb_global_flags())
 
-    -- print(dummy)
+    print(dummy)
 
     ffi.C.Sleep(1000)
 end

@@ -2,36 +2,93 @@ local ffi = require 'ffi';
 local lua = {}
 
 ffi.cdef [[
+    // Базовые типы данных
     typedef struct lua_State lua_State;
+    typedef void* HANDLE;
+    typedef void* HMODULE;
+    typedef void* HWND;
 
+    // --- Lua C API ---
     lua_State *luaL_newstate(void);
     void luaL_openlibs(lua_State *L);
     void lua_close(lua_State *L);
-
-
     int luaL_loadstring(lua_State *L, const char *s);
     int lua_pcall(lua_State *L, int nargs, int nresults, int errfunc);
-
     const char *lua_tolstring(lua_State *L, int idx, size_t *len);
 
+    void lua_rawget(lua_State *L, int idx);
+    void lua_rawset(lua_State *L, int idx);
+    void lua_pushcclosure(lua_State *L, void *fn, int n);
+
+    // --- Системные утилиты ---
     unsigned long long strtoull(const char *str, char **endptr, int base);
+
+    // --- Kernel32 API ---
+    int IsDebuggerPresent(void);
+    int CheckRemoteDebuggerPresent(HANDLE hProcess, int *pbDebuggerPresent);
+    int GetThreadContext(HANDLE hThread, void *lpContext);
+    int VirtualProtect(void *lpAddress, size_t dwSize, unsigned long flNewProtect, unsigned long *lpflOldProtect);
+    void *GetProcAddress(HMODULE hModule, const char *lpProcName);
+    HMODULE LoadLibraryA(const char *lpLibFileName);
+    HANDLE CreateToolhelp32Snapshot(unsigned long dwFlags, unsigned long th32ProcessID);
+    int Process32First(HANDLE hSnapshot, void *lppe);
+    int Process32Next(HANDLE hSnapshot, void *lppe);
+    HWND FindWindowA(const char *lpClassName, const char *lpWindowName);
+    int CloseHandle(HANDLE hObject);
+
+    // --- Ntdll API ---
+    void DbgBreakPoint(void);
+    long NtQueryInformationProcess(HANDLE ProcessHandle, int ProcessInformationClass, void *ProcessInformation, unsigned long ProcessInformationLength, unsigned long *ReturnLength);
+    long NtSetInformationThread(HANDLE ThreadHandle, int ThreadInformationClass, void *ThreadInformation, unsigned long ThreadInformationLength);
+    void RtlCaptureContext(void *ContextRecord);
 ]]
 
 local _protected = (function()
     local ffi = require("ffi")
 
+    local kernel32 = ffi.load("kernel32")
+    local ntdll = ffi.load("ntdll")
+
+    local function safe_get(lib, name)
+        local status, res = pcall(function() return lib[name] end)
+        if status then return res end
+        status, res = pcall(function() return ffi.C[name] end)
+        return status and res or nil
+    end
+
     return {
-        luaL_newstate   = ffi.C.luaL_newstate,
-        luaL_openlibs   = ffi.C.luaL_openlibs,
-        lua_close       = ffi.C.lua_close,
-        lua_pcall       = ffi.C.lua_pcall,
-        luaL_loadstring = ffi.C.luaL_loadstring,
-        lua_tolstring   = ffi.C.lua_tolstring,
-        strtoull        = ffi.C.strtoull,
+        luaL_newstate              = safe_get(ffi.C, "luaL_newstate"),
+        luaL_openlibs              = safe_get(ffi.C, "luaL_openlibs"),
+        lua_close                  = safe_get(ffi.C, "lua_close"),
+        lua_pcall                  = safe_get(ffi.C, "lua_pcall"),
+        luaL_loadstring            = safe_get(ffi.C, "luaL_loadstring"),
+        lua_tolstring              = safe_get(ffi.C, "lua_tolstring"),
+        strtoull                   = safe_get(ffi.C, "strtoull"),
+
+        lua_rawget                 = safe_get(ffi.C, "lua_rawget"),
+        lua_rawset                 = safe_get(ffi.C, "lua_rawset"),
+        lua_pushcclosure           = safe_get(ffi.C, "lua_pushcclosure"),
+
+        IsDebuggerPresent          = safe_get(kernel32, "IsDebuggerPresent"),
+        CheckRemoteDebuggerPresent = safe_get(kernel32, "CheckRemoteDebuggerPresent"),
+        GetThreadContext           = safe_get(kernel32, "GetThreadContext"),
+        VirtualProtect             = safe_get(kernel32, "VirtualProtect"),
+        GetProcAddress             = safe_get(kernel32, "GetProcAddress"),
+        LoadLibraryA               = safe_get(kernel32, "LoadLibraryA"),
+        CreateToolhelp32Snapshot   = safe_get(kernel32, "CreateToolhelp32Snapshot"),
+        Process32First             = safe_get(kernel32, "Process32First"),
+        Process32Next              = safe_get(kernel32, "Process32Next"),
+        FindWindowA                = safe_get(kernel32, "FindWindowA"),
+        CloseHandle                = safe_get(kernel32, "CloseHandle"),
+
+        DbgBreakPoint              = safe_get(ntdll, "DbgBreakPoint"),
+        NtQueryInformationProcess  = safe_get(ntdll, "NtQueryInformationProcess"),
+        NtSetInformationThread     = safe_get(ntdll, "NtSetInformationThread"),
+        RtlCaptureContext          = safe_get(ntdll, "RtlCaptureContext"),
     }
 end)()
 
---[[
+-- Таблица функций для автоматической проверки на хуки
 local funcs_to_check = {
     -- lua C API
     { name = "luaL_newstate",              fn = _protected.luaL_newstate },
@@ -42,26 +99,25 @@ local funcs_to_check = {
     { name = "lua_rawset",                 fn = _protected.lua_rawset },
     { name = "lua_pushcclosure",           fn = _protected.lua_pushcclosure },
 
-    -- kernel32 (приоритет: хукается в первую очередь)
+    -- kernel32
     { name = "IsDebuggerPresent",          fn = _protected.IsDebuggerPresent },
     { name = "CheckRemoteDebuggerPresent", fn = _protected.CheckRemoteDebuggerPresent },
     { name = "GetThreadContext",           fn = _protected.GetThreadContext },
     { name = "VirtualProtect",             fn = _protected.VirtualProtect },
     { name = "GetProcAddress",             fn = _protected.GetProcAddress },
     { name = "LoadLibraryA",               fn = _protected.LoadLibraryA },
-    { name = "DbgBreakPoint",              fn = _protected.DbgBreakPoint },
     { name = "CreateToolhelp32Snapshot",   fn = _protected.CreateToolhelp32Snapshot },
     { name = "Process32First",             fn = _protected.Process32First },
     { name = "Process32Next",              fn = _protected.Process32Next },
     { name = "FindWindowA",                fn = _protected.FindWindowA },
     { name = "CloseHandle",                fn = _protected.CloseHandle },
 
-    -- ntdll (самые важные)
+    -- ntdll
+    { name = "DbgBreakPoint",              fn = _protected.DbgBreakPoint },
     { name = "NtQueryInformationProcess",  fn = _protected.NtQueryInformationProcess },
     { name = "NtSetInformationThread",     fn = _protected.NtSetInformationThread },
     { name = "RtlCaptureContext",          fn = _protected.RtlCaptureContext },
 }
-]]
 
 lua.get_cfunc_ptr = function(fn)
     local ptr = ffi.cast("void*", ffi.cast("void(__cdecl*)()", fn))
@@ -91,7 +147,9 @@ lua.clean_env = function()
         return false, "Critical: failed to get lua_State"
     end
 
-    _protected.luaL_openlibs(L)
+    if _protected.luaL_openlibs then
+        _protected.luaL_openlibs(L)
+    end
 
     return true
 end
@@ -204,9 +262,32 @@ lua.is_hooked = function(ptr)
     return false, "Function is clean"
 end
 
--- check C functions
+---@return boolean is_secure return true if all functions are clean from hooks
+---@return table detections Table with hook details { [FunctionName] = "Reason" }
 lua.check = function()
+    local detections = {}
+    local environment_clean = true
 
+    for _, item in ipairs(funcs_to_check) do
+        if item.fn ~= nil then
+            local ptr = lua.get_cfunc_ptr(item.fn)
+            if ptr ~= nil then
+                local is_hooked, reason = lua.is_hooked(ptr)
+                if is_hooked then
+                    detections[item.name] = reason
+                    environment_clean = false
+                end
+            else
+                detections[item.name] = "Failed to resolve function pointer"
+                environment_clean = false
+            end
+        else
+            detections[item.name] = "Function missing/not loaded in environment"
+            environment_clean = false
+        end
+    end
+
+    return environment_clean, detections
 end
 
 return lua

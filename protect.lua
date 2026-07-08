@@ -34,18 +34,13 @@ function protection.run()
     end
 
     if config.anti_attach then
-        antidebug.anti_attach()
-        print("[PROTECTION] anti_attach: applied")
-    end
-
-    -- local hooked, hook_reason = lua.check()
-    -- if hooked then
-    --     triggered, trigger_reason = true, hook_reason
-    -- end
-
-    if config.anti_attach then
         local ok = antidebug.anti_attach()
         print(string.format("[PROTECTION] anti_attach: %s", tostring(ok)))
+    end
+
+    local hooked, hook_reason = lua.check()
+    if hooked then
+        triggered, trigger_reason = true, hook_reason
     end
 
     local hooked, hook_reason = run_step("antihook.check", function()

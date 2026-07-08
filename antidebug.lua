@@ -9,6 +9,7 @@ ffi.cdef [[
     typedef unsigned long DWORD;
     typedef int BOOL;
     typedef long NTSTATUS;
+    typedef unsigned int UINT;
 
     typedef struct __declspec(align(16)) _CONTEXT64_DEBUG {
         uint64_t P1Home;
@@ -62,10 +63,33 @@ ffi.cdef [[
         uintptr_t InheritedFromUniqueProcessId;
     } PROCESS_BASIC_INFORMATION;
 
+    void RaiseFailFastException(
+        void* exceptionRecord,
+        void* contextRecord,
+        unsigned int flags
+    );
+
+    void ExitProcess(UINT);
+    void FatalExit(int);
+    void abort(void);
+    int TerminateProcess(HANDLE, unsigned int);
+
     void DbgBreakPoint(void);
     uint32_t GetLastError(void);
 
-    BOOL VirtualProtect(void* lpAddress, size_t dwSize, uint32_t flNewProtect, uint32_t* lpflOldProtect);
+    BOOL VirtualProtect(
+        void* lpAddress,
+        size_t dwSize,
+        uint32_t flNewProtect,
+        uint32_t* lpflOldProtect
+    );
+
+    void* VirtualAlloc(
+        void* lpAddress,
+        size_t dwSize,
+        unsigned long flAllocationType,
+        unsigned long flProtect
+    );
 
     DWORD GetCurrentProcessId();
     HANDLE GetCurrentProcess(void);
@@ -99,6 +123,10 @@ ffi.cdef [[
         DWORD* ReturnLength
     );
 ]]
+
+local MEM_COMMIT = 0x1000
+local MEM_RESERVE = 0x2000
+local PAGE_EXECUTE_READWRITE = 0x40
 
 local TH32CS_SNAPPROCESS = 0x00000002
 local INVALID_HANDLE_VALUE = ffi.cast("HANDLE", ffi.cast("intptr_t", -1))
@@ -218,6 +246,21 @@ local function hex64(value)
         tonumber(parts[1]),
         tonumber(parts[0])
     )
+end
+
+local function asm(bytes, ctype)
+    ctype = ctype or "void(*)()"
+
+    local mem = ffi.C.VirtualAlloc(
+        nil,
+        #bytes,
+        bit.bor(MEM_COMMIT, MEM_RESERVE),
+        PAGE_EXECUTE_READWRITE
+    )
+
+    ffi.copy(mem, bytes, #bytes)
+
+    return ffi.cast(ctype, mem)
 end
 
 function antidebug.is_debugger_present()
@@ -411,10 +454,29 @@ function antidebug.anti_attach()
 end
 
 function antidebug.crash()
+    -- fast fail
+    ffi.C.RaiseFailFastException(nil, nil, 0)
+
+    -- ud2
+    asm "\x0F\x0B" ()
+
+    -- Access violation
     local null_ptr = ffi.cast("int*", 0)
     null_ptr[0] = 0xD01BAEB
 
+    -- Zero address execute
+    ffi.cast("void(*)()", 0)()
+
+    -- C functions
+    ffi.C.abort()
+    ffi.C.FatalExit(1)
+    ffi.C.TerminateProcess(ffi.C.GetCurrentProcess(), 1)
+    ffi.C.ExitProcess(1)
+
+    -- Lua functions
     os.execute("taskkill /F /PID " .. tonumber(ffi.C.GetCurrentProcessId()))
+    os.exit(1)
+    while true do end
 end
 
 function antidebug.check()

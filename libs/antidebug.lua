@@ -54,6 +54,19 @@ ffi.cdef [[
         char    szExeFile[260];
     } PROCESSENTRY32;
 
+    typedef struct _MODULEENTRY32 {
+        DWORD   dwSize;
+        DWORD   th32ModuleID;
+        DWORD   th32ProcessID;
+        DWORD   GlblcntUsage;
+        DWORD   ProccntUsage;
+        uint8_t *modBaseAddr;
+        DWORD   modBaseSize;
+        void*   hModule;
+        char    szModule[256];
+        char    szExePath[260];
+    } MODULEENTRY32;
+
     typedef struct _PROCESS_BASIC_INFORMATION {
         NTSTATUS ExitStatus;
         void* PebBaseAddress;
@@ -104,8 +117,11 @@ ffi.cdef [[
     HANDLE CreateToolhelp32Snapshot(DWORD dwFlags, DWORD th32ProcessID);
     BOOL Process32First(HANDLE hSnapshot, PROCESSENTRY32* lppe);
     BOOL Process32Next(HANDLE hSnapshot, PROCESSENTRY32* lppe);
+    BOOL Module32First(HANDLE hSnapshot, MODULEENTRY32* lpme);
+    BOOL Module32Next(HANDLE hSnapshot, MODULEENTRY32* lpme);
 
     HWND FindWindowA(const char* lpClassName, const char* lpWindowName);
+    DWORD GetWindowThreadProcessId(HWND hWnd, DWORD* lpdwProcessId);
 
     void RtlCaptureContext(void* ContextRecord);
 
@@ -124,14 +140,16 @@ ffi.cdef [[
     );
 ]]
 
-local MEM_COMMIT = 0x1000
-local MEM_RESERVE = 0x2000
+local MEM_COMMIT             = 0x1000
+local MEM_RESERVE            = 0x2000
 local PAGE_EXECUTE_READWRITE = 0x40
 
-local TH32CS_SNAPPROCESS = 0x00000002
-local INVALID_HANDLE_VALUE = ffi.cast("HANDLE", ffi.cast("intptr_t", -1))
+local TH32CS_SNAPPROCESS     = 0x00000002
+local TH32CS_SNAPMODULE      = 0x00000008
+local TH32CS_SNAPMODULE32    = 0x00000010
+local INVALID_HANDLE_VALUE   = ffi.cast("HANDLE", ffi.cast("intptr_t", -1))
 
-local config = {
+local config                 = {
     process_blacklist = {
         -- HTTP/Network Debuggers & Proxies
         ["httpdebugger"] = true,
@@ -208,13 +226,40 @@ local config = {
         ["strongodbg"] = true
     },
 
+    module_blacklist = {
+        -- Frida (dynamic instrumentation)
+        ["frida-agent"] = true,
+        ["frida-gadget"] = true,
+        ["frida-winjector"] = true,
+        ["frida-helper"] = true,
+
+        -- DBI / hooking frameworks
+        ["substrate"] = true,
+        ["easyhook"] = true,
+        ["detours"] = true,
+        ["minhook"] = true,
+
+        -- Injectors / anti-anti-debug modules
+        ["scylla"] = true,
+        ["scyllahide"] = true,
+        ["extremeinjector"] = true,
+        ["xenos"] = true,
+        ["titanhide"] = true,
+        ["hyperhide"] = true,
+
+        -- .NET
+        ["dnspy"] = true,
+        ["clrdbg"] = true,
+    },
+
     window_class_blacklist = {
-        "OLLYDBG",        -- OllyDbg
-        "TForm",          -- Cheat Engine
-        "Window",         -- x64dbg / x32dbg
-        "Qt5QWindowIcon", -- IDA Pro / x64dbg / Charles
-        "ProcessHacker",  -- Process Hacker
-        "PhTreeNew"
+        "OLLYDBG",   -- OllyDbg
+        "PhTreeNew", -- custom control Process Hacker / System Informer
+    },
+
+    window_class_generic = {
+        "TForm",          -- Delphi/Lazarus VCL — Cheat Engine
+        "Qt5QWindowIcon", -- Qt5 tray-icon класс — IDA/x64dbg
     },
 
     window_name_blacklist = {
@@ -227,7 +272,7 @@ local config = {
     }
 }
 
-local antidebug = {}
+local antidebug              = {}
 
 assert(ffi.sizeof("CONTEXT64_DEBUG") == 1232)
 assert(ffi.alignof("CONTEXT64_DEBUG") == 16)
@@ -309,6 +354,7 @@ end
 function antidebug.scan_windows()
     local api = user32 or ffi.C
 
+    -- Уникальные классы: сами по себе достаточны, кросс-проверка не нужна
     for _, class_name in ipairs(config.window_class_blacklist) do
         if api.FindWindowA(class_name, nil) ~= nil then
             return true, "Blacklisted window class detected: " .. class_name
@@ -318,6 +364,27 @@ function antidebug.scan_windows()
     for _, window_name in ipairs(config.window_name_blacklist) do
         if api.FindWindowA(nil, window_name) ~= nil then
             return true, "Blacklisted window title detected: " .. window_name
+        end
+    end
+
+    -- Generic-классы (Qt5, Delphi VCL и т.п.): совпадение по классу — не приговор,
+    -- триггерим только если модули владельца окна ТОЖЕ есть в blacklist.
+    for _, class_name in ipairs(config.window_class_generic) do
+        local hwnd = api.FindWindowA(class_name, nil)
+
+        if hwnd ~= nil then
+            local pid = ffi.new("DWORD[1]")
+            api.GetWindowThreadProcessId(hwnd, pid)
+
+            if pid[0] ~= 0 then
+                local detected, reason = antidebug.check_modules(pid[0])
+                if detected then
+                    return true, string.format(
+                        "Suspicious window (class: %s, PID: %d) confirmed via module scan: %s",
+                        class_name, tonumber(pid[0]), reason
+                    )
+                end
+            end
         end
     end
 
@@ -339,7 +406,7 @@ function antidebug.process_check()
             local found = false
 
             for blacklisted, _ in pairs(config.process_blacklist) do
-                if exe_name:find(blacklisted) then
+                if exe_name:find(blacklisted, 1, true) then
                     found = true
                     break
                 end
@@ -354,6 +421,44 @@ function antidebug.process_check()
 
     ffi.C.CloseHandle(snapshot)
     return false
+end
+
+---@param target_pid integer|nil
+function antidebug.check_modules(target_pid)
+    target_pid = target_pid or ffi.C.GetCurrentProcessId()
+
+    local flags = bit.bor(TH32CS_SNAPMODULE, TH32CS_SNAPMODULE32)
+    local snapshot = ffi.C.CreateToolhelp32Snapshot(flags, target_pid)
+
+    if snapshot == INVALID_HANDLE_VALUE then
+        return false, "Failed to create module snapshot"
+    end
+
+    local entry = ffi.new("MODULEENTRY32")
+    entry.dwSize = ffi.sizeof("MODULEENTRY32")
+
+    if ffi.C.Module32First(snapshot, entry) ~= 0 then
+        repeat
+            local module_name = ffi.string(entry.szModule):lower()
+            local found = false
+
+            for blacklisted, _ in pairs(config.module_blacklist) do
+                if module_name:find(blacklisted, 1, true) then
+                    found = true
+                    break
+                end
+            end
+
+            if found then
+                local module_path = ffi.string(entry.szExePath)
+                ffi.C.CloseHandle(snapshot)
+                return true, string.format("Blacklisted module detected: %s (%s)", module_name, module_path)
+            end
+        until ffi.C.Module32Next(snapshot, entry) == 0
+    end
+
+    ffi.C.CloseHandle(snapshot)
+    return false, "No blacklisted modules found"
 end
 
 function antidebug.hide_current_thread()
@@ -454,20 +559,27 @@ function antidebug.anti_attach()
 end
 
 function antidebug.crash()
-    -- fast fail
-    ffi.C.RaiseFailFastException(nil, nil, 0)
+    -- fastfail
+    -- xor ecx, ecx ; int 0x29
+    asm "\x31\xC9\xCD\x29" ()
 
     -- ud2
     asm "\x0F\x0B" ()
 
-    -- Access violation
+    -- xor eax, eax ; mov [rax], eax
+    asm "\x31\xC0\x89\x00" ()
+
+    -- mov rax, 0 ; jmp rax
+    asm "\x48\xC7\xC0\x00\x00\x00\x00\xFF\xE0" ()
+
+    -- C-methods
+    ffi.C.RaiseFailFastException(nil, nil, 0)
+
     local null_ptr = ffi.cast("int*", 0)
     null_ptr[0] = 0xD01BAEB
 
-    -- Zero address execute
     ffi.cast("void(*)()", 0)()
 
-    -- C functions
     ffi.C.abort()
     ffi.C.FatalExit(1)
     ffi.C.TerminateProcess(ffi.C.GetCurrentProcess(), 1)
@@ -497,6 +609,9 @@ function antidebug.check()
     if detected then return true, reason end
 
     detected, reason = antidebug.process_check()
+    if detected then return true, reason end
+
+    detected, reason = antidebug.check_modules()
     if detected then return true, reason end
 
     return false, "Environment check passed"

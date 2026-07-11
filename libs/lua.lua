@@ -2,7 +2,7 @@ local ffi = require 'ffi';
 local lua = {}
 
 ffi.cdef [[
-    // Базовые типы данных
+    // --- Basic types ---
     typedef struct lua_State lua_State;
     typedef void* HANDLE;
     typedef void* HMODULE;
@@ -20,7 +20,7 @@ ffi.cdef [[
     void lua_rawset(lua_State *L, int idx);
     void lua_pushcclosure(lua_State *L, void *fn, int n);
 
-    // --- Системные утилиты ---
+    // --- System utils ---
     unsigned long long strtoull(const char *str, char **endptr, int base);
 
     // --- Kernel32 API ---
@@ -88,9 +88,9 @@ local _protected = (function()
     }
 end)()
 
--- Таблица функций для автоматической проверки на хуки
 local funcs_to_check = {
     -- lua C API
+    { name = "luaL_openlibs",              fn = _protected.luaL_openlibs },
     { name = "luaL_newstate",              fn = _protected.luaL_newstate },
     { name = "luaL_loadstring",            fn = _protected.luaL_loadstring },
     { name = "lua_pcall",                  fn = _protected.lua_pcall },
@@ -110,13 +110,80 @@ local funcs_to_check = {
     { name = "Process32First",             fn = _protected.Process32First },
     { name = "Process32Next",              fn = _protected.Process32Next },
     { name = "FindWindowA",                fn = _protected.FindWindowA },
-    { name = "CloseHandle",                fn = _protected.CloseHandle },
+    -- { name = "CloseHandle",                fn = _protected.CloseHandle }, jit trampoline
 
     -- ntdll
-    { name = "DbgBreakPoint",              fn = _protected.DbgBreakPoint },
+    -- { name = "DbgBreakPoint",              fn = _protected.DbgBreakPoint }, int3; ret - detect
     { name = "NtQueryInformationProcess",  fn = _protected.NtQueryInformationProcess },
     { name = "NtSetInformationThread",     fn = _protected.NtSetInformationThread },
     { name = "RtlCaptureContext",          fn = _protected.RtlCaptureContext },
+}
+
+local hook_patterns = {
+    exact = {
+        { { 0xE9 },             "Inline JMP" },
+        { { 0xEB },             "Short JMP" },
+        { { 0xE8 },             "Relative CALL" },
+        { { 0xCC },             "INT3 breakpoint" },
+        { { 0xF1 },             "ICEBP" },
+        { { 0xF4 },             "HLT" },
+        { { 0x68 },             "PUSH/RET hook" },
+        { { 0xC3 },             "Unexpected RET" },
+        { { 0xC2 },             "Unexpected RET imm16" },
+
+        { { 0x0F, 0x0B },       "UD2" },
+        { { 0x0F, 0x1F },       "Multi-byte NOP sled" },
+
+        { { 0xFF, 0x25 },       "RIP-relative JMP" },
+        { { 0xFF, 0x15 },       "RIP-relative CALL" },
+
+        { { 0xFF, 0xE0 },       "JMP RAX" },
+        { { 0xFF, 0xE1 },       "JMP RCX" },
+        { { 0xFF, 0xE2 },       "JMP RDX" },
+        { { 0xFF, 0xE3 },       "JMP RBX" },
+        { { 0xFF, 0xE6 },       "JMP RSI" },
+        { { 0xFF, 0xE7 },       "JMP RDI" },
+
+        { { 0xFF, 0xD0 },       "CALL RAX" },
+        { { 0xFF, 0xD1 },       "CALL RCX" },
+        { { 0xFF, 0xD2 },       "CALL RDX" },
+
+        { { 0x48, 0x8D, 0x05 }, "LEA RIP stub" },
+    },
+
+    ranges = {
+        {
+            prefix = { 0x48 },
+            index = 1,
+            first = 0xB8,
+            last = 0xBF,
+            name = "MOV R64, imm64 trampoline"
+        },
+
+        {
+            prefix = { 0x49 },
+            index = 1,
+            first = 0xB8,
+            last = 0xBF,
+            name = "MOV R8-R15, imm64 trampoline"
+        },
+
+        {
+            prefix = { 0x41, 0xFF },
+            index = 2,
+            first = 0xE0,
+            last = 0xE7,
+            name = "JMP R8-R15"
+        },
+
+        {
+            prefix = { 0x41, 0xFF },
+            index = 2,
+            first = 0xD0,
+            last = 0xD7,
+            name = "CALL R8-R15"
+        }
+    }
 }
 
 lua.get_cfunc_ptr = function(fn)
@@ -189,84 +256,71 @@ end
 ---@param ptr ffi.cdata* Unmanaged pointer to the native function
 ---@return boolean is_hooked, string reason
 lua.is_hooked = function(ptr)
+    if ptr == nil then
+        return true, "NULL pointer"
+    end
+
     local bytes = ffi.cast("uint8_t*", ptr)
 
-    local b0 = bytes[0]
-    local b1 = bytes[1]
+    for _, pattern in ipairs(hook_patterns.exact) do
+        local sig = pattern[1]
+        local ok = true
 
-    -- 1. Standard JMP Hooks
-    if b0 == 0xE9 or b0 == 0xEB then
-        return true, string.format("Inline hook (JMP) detected! First byte: 0x%02X", b0)
-    end
-
-    -- 2. Relative CALL Hooks
-    if b0 == 0xE8 then
-        return true, "Relative CALL hook detected! First byte: 0xE8"
-    end
-
-    -- 3. Software Breakpoint
-    if b0 == 0xCC then
-        return true, "Debugger breakpoint (INT 3) detected!"
-    end
-
-    -- 4. x86 PUSH/RET Hook
-    if b0 == 0x68 then
-        return true, "x86 PUSH/RET stealth hook detected!"
-    end
-
-    -- 5. Indirect JMP/CALL
-    if b0 == 0xFF and (b1 == 0x25 or b1 == 0x15) then
-        return true, "Indirect jump/call (x64 JMP/CALL) detected!"
-    end
-
-    -- 6. x64 Trampoline via RAX
-    if b0 == 0x48 and b1 == 0xB8 then
-        return true, "x64 trampoline via RAX (MOV RAX) detected!"
-    end
-
-    -- 7. x64 Trampoline via R11
-    if b0 == 0x49 and b1 == 0xBB then
-        return true, "x64 trampoline via R11 (MOV R11) detected!"
-    end
-
-    -- 8. Multi-byte NOP sled (0F 1F ...)
-    if b0 == 0x0F and b1 == 0x1F then
-        return true, "Multi-byte NOP sled detected (0F 1F) — possible soft hook padding"
-    end
-
-    -- 9. Single-byte NOP chain
-    if b0 == 0x90 then
-        local nop_count = 1
-        for i = 1, 7 do
-            if bytes[i] == 0x90 then
-                nop_count = nop_count + 1
-            else
+        for i = 1, #sig do
+            if bytes[i - 1] ~= sig[i] then
+                ok = false
                 break
             end
         end
-        if nop_count >= 3 then
-            return true, string.format("NOP sled (%d bytes) at function prologue", nop_count)
+
+        if ok then
+            return true, pattern[2]
         end
     end
 
-    -- 10. INT 1 (single-step trap, silent breakpoint)
-    if b0 == 0xF1 then
-        return true, "INT 1 (single-step trap) detected"
+    for _, pattern in ipairs(hook_patterns.ranges) do
+        local ok = true
+
+        for i = 1, #pattern.prefix do
+            if bytes[i - 1] ~= pattern.prefix[i] then
+                ok = false
+                break
+            end
+        end
+
+        if ok then
+            local b = bytes[pattern.index]
+
+            if b >= pattern.first and b <= pattern.last then
+                return true, pattern.name
+            end
+        end
     end
 
-    -- 11. HLT instruction
-    if b0 == 0xF4 then
-        return true, "HLT instruction in user-mode function — anomaly"
+    if bytes[0] == 0x90 then
+        local count = 1
+
+        for i = 1, 15 do
+            if bytes[i] ~= 0x90 then
+                break
+            end
+
+            count = count + 1
+        end
+
+        if count >= 4 then
+            return true, ("NOP sled (%d bytes)"):format(count)
+        end
     end
 
     return false, "Function is clean"
 end
 
----@return boolean is_secure return true if all functions are clean from hooks
+---@return boolean is_hooked return true if hook founded
 ---@return table detections Table with hook details { [FunctionName] = "Reason" }
 lua.check = function()
     local detections = {}
-    local environment_clean = true
+    local flag = false
 
     for _, item in ipairs(funcs_to_check) do
         if item.fn ~= nil then
@@ -275,19 +329,24 @@ lua.check = function()
                 local is_hooked, reason = lua.is_hooked(ptr)
                 if is_hooked then
                     detections[item.name] = reason
-                    environment_clean = false
+                    flag = true
                 end
             else
                 detections[item.name] = "Failed to resolve function pointer"
-                environment_clean = false
+                flag = true
             end
         else
             detections[item.name] = "Function missing/not loaded in environment"
-            environment_clean = false
+            flag = true
         end
     end
 
-    return environment_clean, detections
+    local lines = {}
+    for name, reason in pairs(detections) do
+        table.insert(lines, string.format("\t%s: %s", name, reason))
+    end
+
+    return flag, ("\n" .. table.concat(lines, "\n"))
 end
 
 return lua

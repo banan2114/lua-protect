@@ -1,6 +1,12 @@
 local ffi = require 'ffi';
 local debug = require("debug")
 
+local dbg_map = {
+    ['call'] = 'c',
+    ['line'] = 'l',
+    ['return'] = 'r',
+};
+
 local function get_func_address(fn)
     local void = ffi.cast('void(__thiscall*)()', fn);
     local id = ffi.cast('unsigned long*', void)[0];
@@ -10,16 +16,13 @@ end;
 
 local function check_by_hook(fn, args, signature)
     local exec = {};
-    local abbs = {
-        ['call'] = 'c',
-        ['line'] = 'l',
-        ['return'] = 'r',
-    };
 
     debug.sethook(function(event)
-        table.insert(exec, abbs[event]);
+        table.insert(exec, dbg_map[event]);
     end, 'clr');
+
     fn(unpack(args));
+
     debug.sethook();
 
     return signature == table.concat(exec);
@@ -259,6 +262,7 @@ local function protect()
     local lambda = function() end;
 
     local checks = {
+        { is_function_hooked(debug.getmetatable, { {} }, false, C_signature) },
         { is_function_hooked(debug.getinfo, { 0 }, false, C_signature) },
         { is_function_hooked(loadstring, { 'a=0' }, false, C_signature) },
         { is_function_hooked(type, { 1 }, false, C_signature) },

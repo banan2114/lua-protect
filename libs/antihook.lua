@@ -1,5 +1,9 @@
 local ffi = require 'ffi';
-local debug = require("debug")
+local debug = require 'debug'
+local util = require 'jit.util'
+
+local C_signature = 'function anonymous(...)';
+local hook_signature = 'lclclc'
 
 local dbg_map = {
     ['call'] = 'c',
@@ -147,6 +151,37 @@ local function builtin_check()
     return false
 end
 
+local function other_check()
+    local function make()
+        return function()
+            return 5
+        end
+    end
+
+    local a = make()
+    local b = make()
+
+    if string.dump(a) ~= string.dump(b) then
+        return true, 'closure string.dump error'
+    end
+
+    local ai, bi = debug.getinfo(a), debug.getinfo(b)
+
+    if ai.linedefined ~= bi.linedefined then
+        return true, 'closure linedefined error'
+    end
+
+    if ai.nups ~= bi.nups then
+        return true, 'closure nups error'
+    end
+
+    if get_function_signature(a) ~= get_function_signature(b) then
+        return true, 'closure signature error'
+    end
+
+    return false
+end
+
 -- Improve function
 ---@param fn function
 ---@param args table
@@ -162,89 +197,98 @@ local function is_function_hooked(fn, args, is_lua, signature)
     local can_get_address, address = pcall(get_func_address, fn);
     local has_meta = debug.getmetatable(fn);
     local can_set_fenv, setfenv_result = pcall(setfenv, fn, _G);
-    local by_hook_check = check_by_hook(fn, args, 'lclclc');
+    local by_hook_check = check_by_hook(fn, args, hook_signature);
     local can_get_index, index_msg = pcall(function() return fn.__index; end);
     local can_rawset = pcall(rawset, fn, 'PISKI', 'POPKI');
     local can_rawget = pcall(rawget, fn, 'PISKI', 'POPKI');
     local can_rawlen, msg = pcall(function() local a = #fn; end);
+    local info = util.funcinfo(fn)
+
+    if not info then
+        return true, 'funcinfo'
+    end
+
+    if not is_lua and (not info.ffid or info.ffid == 0) then
+        return true, 'funcinfo ffid'
+    end
 
     if can_rawlen then
-        return true, 'rawlen error';
+        return true, 'rawlen';
     end;
 
     if tostring(getmetatable(fn)) ~= 'nil' then
-        return true, 'tostring getmetatable error';
+        return true, 'tostring getmetatable';
     end;
 
     if getmetatable(fn) ~= nil then
-        return true, 'type getmetatable error';
+        return true, 'type getmetatable';
     end;
 
     if can_rawget then
-        return true, 'rawget error';
+        return true, 'rawget';
     end;
 
     if can_rawset then
-        return true, 'rawset error';
+        return true, 'rawset';
     end;
 
     if can_get_index then
-        return true, 'variable error';
+        return true, 'variable';
     elseif index_msg:find(" attempt to index upvalue 'fn' %(a function value%)") == nil then
-        return true, 'invalid variable error';
+        return true, 'invalid variable';
     end;
 
     if not (is_lua or by_hook_check) then
-        return true, 'debug.sethook error';
+        return true, 'debug.sethook';
     end;
 
     if not can_set_fenv then
         if setfenv_result:find('table') then
-            return true, 'setfenv error';
+            return true, 'setfenv';
         end;
         if is_lua then
-            return true, 'setfenv error';
+            return true, 'setfenv';
         end;
     end;
 
     if dump_result:find('table') then
-        return true, 'string.dump error';
+        return true, 'string.dump';
     end;
 
     if has_meta then
-        return true, 'metatable error';
+        return true, 'metatable';
     end;
 
     if not can_get_address then
-        return true, 'address error';
-    end;
+        return true, 'address';
+    end
 
     if defined_in_c == is_lua then
-        return true, 'definition error';
+        return true, 'definition';
     end;
 
     if type({}) == 'function' then
-        return true, 'table error';
+        return true, 'table';
     end;
 
     if signature and signature ~= get_function_signature(fn) then
-        return true, 'signature error';
+        return true, 'signature';
     end;
 
     if not is_actual_function then
-        return true, 'type error';
+        return true, 'type';
     end;
 
     if is_c_function and is_lua then
-        return true, 'debug.getinfo error';
+        return true, 'debug.getinfo';
     end;
 
     if can_be_dumped ~= is_lua then
-        return true, 'string.dump error';
+        return true, 'string.dump';
     end;
 
     if is_lua == is_builtin_function then
-        return true, 'tostring error';
+        return true, 'tostring';
     end;
 
     return false;
@@ -256,25 +300,37 @@ local function protect()
         return true, msg;
     end;
 
-    local trigger = false;
-    local C_signature = 'function anonymous(...)';
+    local flag, msg = other_check();
+    if flag then
+        return true, msg;
+    end
 
+    local trigger = false;
     local lambda = function() end;
 
     local checks = {
-        { is_function_hooked(debug.getmetatable, { {} }, false, C_signature) },
-        { is_function_hooked(debug.getinfo, { 0 }, false, C_signature) },
-        { is_function_hooked(loadstring, { 'a=0' }, false, C_signature) },
-        { is_function_hooked(type, { 1 }, false, C_signature) },
-        { is_function_hooked(ffi.cast, { 'int', 1 }, false, C_signature) },
-        { is_function_hooked(setfenv, { lambda, {} }, false, C_signature) },
-        { is_function_hooked(lambda, { nil }, true) },
-        { is_function_hooked(tostring, { 1 }, false, C_signature) }
+        { lambda,             { nil },        true },
+
+        { debug.getmetatable, { {} },         false, C_signature },
+        { debug.getinfo,      { 0 },          false, C_signature },
+
+        { ffi.cast,           { 'int', 1 },   false, C_signature },
+        { ffi.cdef,           { '' },         false, C_signature },
+
+        { setfenv,            { lambda, {} }, false, C_signature },
+        { tostring,           { 1 },          false, C_signature },
+        { loadstring,         { 'a=0' },      false, C_signature },
+        { type,               { 1 },          false, C_signature },
     };
 
-    for check_id, check in ipairs(checks) do
-        local result, error = check[1], check[2];
-        if (result) then
+    for check_id, args in ipairs(checks) do
+        local s, result, error = pcall(is_function_hooked, unpack(args));
+        if not s then
+            result = true
+            error = result
+        end
+
+        if result then
             print(string.format('failed #%d (reason: %s)', check_id, error));
             trigger = true;
         else
@@ -285,8 +341,10 @@ local function protect()
     return trigger;
 end;
 
+print(protect())
+
 return {
     check = protect,
     is_hooked = is_function_hooked,
-    C_signature = 'function anonymous(...)'
+    C_signature = C_signature
 }

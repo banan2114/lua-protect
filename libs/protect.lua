@@ -48,17 +48,13 @@ end
 
 pipeline.add("lua.check", function() return lua.check() end)
 pipeline.add("antihook.check", function() return antihook.check() end)
-pipeline.add("antidebug.is_debugger_present", function() return antidebug.is_debugger_present() end)
-pipeline.add("antidebug.check_nt_info", function() return antidebug.check_nt_info() end)
-pipeline.add("antidebug.check_hardware_breakpoints", function() return antidebug.check_hardware_breakpoints() end)
-pipeline.add("antidebug.check_peb_global_flags", function() return antidebug.check_peb_global_flags() end)
-pipeline.add("antidebug.scan_windows", function() return antidebug.scan_windows() end)
-pipeline.add("antidebug.process_check", function() return antidebug.process_check() end)
+pipeline.add("antidebug.check", function() return antidebug.check() end)
 
 protection.pipeline = pipeline
 
 local function handle_trigger(tag, reason)
     print(string.format("[%s] THREAT DETECTED: %s", tag, tostring(reason)))
+
     if config.crash_on_detect then
         antidebug.crash()
     end

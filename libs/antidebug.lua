@@ -522,6 +522,26 @@ function antidebug.check_hardware_breakpoints()
     return false, "No hardware breakpoint addresses"
 end
 
+function antidebug.check_dr7()
+    if ffi.os ~= "Windows" or ffi.arch ~= "x64" then
+        return false, "Unsupported platform"
+    end
+
+    local context = ffi.new("CONTEXT64_DEBUG[1]")
+    context[0].ContextFlags = CONTEXT_DEBUG_REGISTERS_AMD64
+    local thread = kernel32.GetCurrentThread()
+    if kernel32.GetThreadContext(thread, context) == 0 then
+        return false, "GetThreadContext failed"
+    end
+
+    local dr7 = context[0].Dr7
+    local break_bits = bit.band(dr7, 0x000000FF)
+    if break_bits ~= 0 then
+        return true, string.format("DR7 has breakpoints enabled: 0x%X", dr7)
+    end
+    return false, "No breakpoints enabled in DR7"
+end
+
 function antidebug.check_peb_global_flags()
     local pbi = ffi.new("PROCESS_BASIC_INFORMATION[1]")
     local current_process = ffi.cast("HANDLE", -1)
@@ -538,6 +558,22 @@ function antidebug.check_peb_global_flags()
         end
     end
 
+    return false
+end
+
+function antidebug.check_peb_beingdebugged()
+    local pbi = ffi.new("PROCESS_BASIC_INFORMATION[1]")
+    local current_process = ffi.cast("HANDLE", -1)
+    local status = ntdll.NtQueryInformationProcess(
+        current_process, 0, pbi, ffi.sizeof("PROCESS_BASIC_INFORMATION"), nil
+    )
+    if status == 0 and pbi[0].PebBaseAddress ~= nil then
+        local peb = ffi.cast("uint8_t*", pbi[0].PebBaseAddress)
+        local being_debugged = peb[0x02] -- BYTE
+        if being_debugged ~= 0 then
+            return true, "PEB.BeingDebugged is set"
+        end
+    end
     return false
 end
 
@@ -592,27 +628,25 @@ function antidebug.crash()
 end
 
 function antidebug.check()
-    local detected, reason
+    local fns = {
+        antidebug.is_debugger_present,
+        antidebug.check_nt_info,
+        antidebug.check_hardware_breakpoints,
+        antidebug.check_dr7,
+        antidebug.check_peb_global_flags,
+        antidebug.check_peb_beingdebugged,
+        antidebug.scan_windows,
+        antidebug.process_check,
+        antidebug.check_modules,
+    }
 
-    detected, reason = antidebug.is_debugger_present()
-    if detected then return true, reason end
+    for _, fn in ipairs(fns) do
+        local detected, reason = fn()
 
-    if antidebug.check_nt_info then
-        detected, reason = antidebug.check_nt_info()
-        if detected then return true, reason end
+        if detected then
+            return true, reason
+        end
     end
-
-    detected, reason = antidebug.check_hardware_breakpoints()
-    if detected then return true, reason end
-
-    detected, reason = antidebug.scan_windows()
-    if detected then return true, reason end
-
-    detected, reason = antidebug.process_check()
-    if detected then return true, reason end
-
-    detected, reason = antidebug.check_modules()
-    if detected then return true, reason end
 
     return false, "Environment check passed"
 end

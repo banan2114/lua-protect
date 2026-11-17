@@ -32,6 +32,8 @@ jobs:
         shell: pwsh
         run: choco install luajit --no-progress -y
 
-      - name: Run smoke tests
+      - name: Run test suites
         shell: bash
-        run: luajit tests/smoke.lua
+        run: |
+          luajit tests/smoke.lua
+          luajit tests/luavm.lua

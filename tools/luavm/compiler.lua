@@ -1,0 +1,497 @@
+-- Lua 5.1 subset parser and compiler for the custom VM.
+-- The parser emits a compact AST; code generation uses stack bytecode and
+-- cell-based locals/upvalues so nested closures share captured variables.
+local M = {}
+
+local function syntax(token, message)
+    error(string.format("luavm:%d:%d: %s", token.line, token.col, message), 0)
+end
+
+local function lex(source)
+    local out, i, line, col, n = {}, 1, 1, 1, #source
+    local function advance(k)
+        local s = source:sub(i, i + k - 1)
+        for j = 1, #s do
+            if s:sub(j, j) == "\n" then line, col = line + 1, 1 else col = col + 1 end
+        end
+        i = i + k
+        return s
+    end
+    local function add(kind, value, l, c) out[#out + 1] = { kind = kind, value = value, line = l, col = c } end
+    local function long_open(at)
+        local eq = source:match("^%[(=*)%[", at)
+        return eq and ("[" .. eq .. "["), eq
+    end
+    while i <= n do
+        local c = source:sub(i, i)
+        if c:match("%s") then
+            advance(1)
+        elseif source:sub(i, i + 1) == "--" then
+            advance(2)
+            local opener, eq = long_open(i)
+            if opener then
+                advance(#opener)
+                local closer = "]" .. eq .. "]"
+                local at = source:find(closer, i, true)
+                if not at then error("luavm: unfinished long comment", 0) end
+                advance(at - i + #closer)
+            else
+                local eol = source:find("\n", i, true)
+                advance(eol and (eol - i) or (n - i + 1))
+            end
+        elseif c == "'" or c == '"' then
+            local l, cc, quote = line, col, c
+            advance(1)
+            local buf = {}
+            while i <= n and source:sub(i, i) ~= quote do
+                local ch = source:sub(i, i)
+                if ch == "\n" or ch == "\r" then syntax({ line = l, col = cc }, "newline in quoted string") end
+                if ch ~= "\\" then buf[#buf + 1] = ch; advance(1)
+                else
+                    advance(1)
+                    if i > n then syntax({ line = l, col = cc }, "unfinished escape") end
+                    local esc = source:sub(i, i)
+                    local map = { a="\a", b="\b", f="\f", n="\n", r="\r", t="\t", v="\v", ["\\"]="\\", ["\""]="\"", ["'"]="'" }
+                    if map[esc] then buf[#buf + 1] = map[esc]; advance(1)
+                    elseif esc:match("%d") then
+                        local digits = source:sub(i):match("^(%d%d?%d?)")
+                        local value = tonumber(digits)
+                        if value > 255 then syntax({ line=l, col=cc }, "decimal escape out of range") end
+                        buf[#buf + 1] = string.char(value); advance(#digits)
+                    elseif esc == "\n" then buf[#buf + 1] = "\n"; advance(1)
+                    else buf[#buf + 1] = esc; advance(1) end
+                end
+            end
+            if source:sub(i, i) ~= quote then syntax({ line=l, col=cc }, "unfinished string") end
+            advance(1); add("string", table.concat(buf), l, cc)
+        elseif c == "[" and long_open(i) then
+            local l, cc = line, col
+            local opener, eq = long_open(i)
+            advance(#opener)
+            local closer = "]" .. eq .. "]"
+            local at = source:find(closer, i, true)
+            if not at then syntax({ line=l, col=cc }, "unfinished long string") end
+            local value = source:sub(i, at - 1)
+            if value:sub(1,1) == "\n" then value = value:sub(2) end
+            advance(at - i + #closer)
+            add("string", value, l, cc)
+        elseif c:match("[%a_]") then
+            local l, cc = line, col
+            local word = source:sub(i):match("^([%a_][%w_]*)")
+            advance(#word)
+            if word == "nil" or word == "true" or word == "false" then add("literal", word, l, cc)
+            elseif word == "and" or word == "or" or word == "not" then add("op", word, l, cc)
+            elseif ({ ["local"]=1, ["function"]=1, ["if"]=1, ["then"]=1, ["elseif"]=1, ["else"]=1, ["end"]=1, ["while"]=1, ["do"]=1, ["break"]=1, ["return"]=1, ["for"]=1, ["in"]=1, ["repeat"]=1, ["until"]=1 })[word] then add("kw", word, l, cc)
+            else add("name", word, l, cc) end
+        elseif c:match("%d") or (c == "." and source:sub(i+1,i+1):match("%d")) then
+            local l, cc = line, col
+            local rem = source:sub(i)
+            local num = rem:match("^(0[xX][%da-fA-F]+)") or rem:match("^(%d+%.?%d*[eE][%+%-]?%d+)") or rem:match("^(%.%d+[eE][%+%-]?%d+)") or rem:match("^(%d+%.?%d*)") or rem:match("^(%.%d+)")
+            if not num then syntax({line=l,col=cc}, "invalid number") end
+            advance(#num); add("number", tonumber(num), l, cc)
+        else
+            local l, cc = line, col
+            local three, two = source:sub(i,i+2), source:sub(i,i+1)
+            if three == "..." then advance(3); add("punct", three, l, cc)
+            elseif two == "==" or two == "~=" or two == "<=" or two == ">=" or two == ".." then advance(2); add("op", two, l, cc)
+            elseif c:match("[%(%)%{%}%[%],;.=+%-%*/%%%^#<>:]") then
+                advance(1)
+                local kind = c:match("[%(%)%{%}%[%],;.:]") and "punct" or "op"
+                add(kind, c, l, cc)
+            else syntax({line=l,col=cc}, "unsupported character " .. string.format("%q", c)) end
+        end
+    end
+    out[#out+1] = { kind="eof", value="<eof>", line=line, col=col }
+    return out
+end
+
+local prec = { ["or"]=1, ["and"]=2, ["=="]=3, ["~="]=3, ["<"]=3, [">"]=3, ["<="]=3, [">="]=3, [".."] = 4, ["+"]=5, ["-"]=5, ["*"]=6, ["/"]=6, ["%"] = 6, ["^"]=8 }
+
+local function parse(source)
+    local ts, p = lex(source), 1
+    local function peek(k) return ts[p+(k or 0)] end
+    local function take() local t=ts[p]; p=p+1; return t end
+    local function accept(v) if peek().value==v then return take() end end
+    local function expect(v) local t=take(); if t.value~=v then syntax(t,"expected '"..v.."', got '"..tostring(t.value).."'") end; return t end
+    local expr, block, statement
+
+    local function function_body(tok, method)
+        expect("(")
+        local params, vararg = {}, false
+        if peek().value ~= ")" then
+            repeat
+                if accept("...") then vararg=true; break end
+                local n=take(); if n.kind~="name" then syntax(n,"expected parameter name") end
+                params[#params+1]=n.value
+            until not accept(",")
+        end
+        expect(")")
+        if method then table.insert(params,1,"self") end
+        local body=block({ ["end"]=true })
+        expect("end")
+        return { tag="Function", params=params, vararg=vararg, body=body, line=tok.line }
+    end
+
+    local function args()
+        expect("(")
+        local xs={}
+        if peek().value~=")" then repeat xs[#xs+1]=expr(1) until not accept(",") end
+        expect(")")
+        return xs
+    end
+
+    local table_constructor
+    local function call_arguments()
+        if peek().value=="(" then return args() end
+        if peek().kind=="string" then local t=take(); return {{tag="Literal",value=t.value,line=t.line}} end
+        if peek().value=="{" then local t=take(); return {table_constructor(t)} end
+        syntax(peek(),"expected function arguments")
+    end
+
+    table_constructor=function(tok)
+        local fields, array_index = {}, 0
+        while peek().value~="}" do
+            if accept("[") then
+                local key=expr(1); expect("]"); expect("=")
+                fields[#fields+1]={ key=key, value=expr(1) }
+            elseif peek().kind=="name" and peek(1).value=="=" then
+                local key=take(); take()
+                fields[#fields+1]={ key={tag="Literal",value=key.value,line=key.line}, value=expr(1) }
+            else
+                array_index=array_index+1
+                fields[#fields+1]={ key={tag="Literal",value=array_index,line=tok.line}, value=expr(1), array=true }
+            end
+            if not accept(",") and not accept(";") then break end
+            if peek().value=="}" then break end
+        end
+        expect("}")
+        return {tag="Table",fields=fields,line=tok.line}
+    end
+
+    local function primary()
+        local t=take()
+        local node
+        if t.kind=="number" or t.kind=="string" then node={tag="Literal",value=t.value,line=t.line}
+        elseif t.kind=="literal" then node={tag="Literal",value=(t.value=="nil" and nil or t.value=="true"),is_nil=t.value=="nil",line=t.line}
+        elseif t.kind=="name" then node={tag="Var",name=t.value,line=t.line}
+        elseif t.value=="..." then node={tag="Vararg",line=t.line}
+        elseif t.value=="(" then local inner=expr(1); expect(")"); node={tag="Paren",x=inner,line=t.line}
+        elseif t.value=="{" then node=table_constructor(t)
+        elseif t.value=="function" then node=function_body(t,false)
+        elseif t.value=="-" or t.value=="not" or t.value=="#" then node={tag="Unary",op=t.value,x=expr(t.value=="not" and 3 or 7),line=t.line}
+        else syntax(t,"expected expression") end
+
+        while true do
+            if accept("[") then local key=expr(1); expect("]"); node={tag="Index",base=node,key=key,line=t.line}
+            elseif accept(".") then local key=take(); if key.kind~="name" then syntax(key,"expected field name") end; node={tag="Index",base=node,key={tag="Literal",value=key.value,line=key.line},line=t.line}
+            elseif accept(":") then
+                local m=take(); if m.kind~="name" then syntax(m,"expected method name") end
+                local fn={tag="Index",base=node,key={tag="Literal",value=m.value,line=m.line},line=m.line}
+                node={tag="Call",fn=fn,args=call_arguments(),self=node,line=t.line}
+            elseif peek().value=="(" or peek().kind=="string" or peek().value=="{" then node={tag="Call",fn=node,args=call_arguments(),line=t.line}
+            else break end
+        end
+        return node
+    end
+
+    expr=function(minp)
+        local left=primary()
+        while true do
+            local op=peek().value; local level=prec[op]
+            if not level or level<minp then break end
+            take()
+            local right=expr(level+((op=="^" or op=="..") and 0 or 1))
+            left={tag="Binary",op=op,left=left,right=right,line=left.line}
+        end
+        return left
+    end
+
+    local function exprlist()
+        local xs={expr(1)}
+        while accept(",") do xs[#xs+1]=expr(1) end
+        return xs
+    end
+
+    block=function(ends)
+        local xs={}
+        while peek().kind~="eof" and not ends[peek().value] do
+            xs[#xs+1]=statement()
+            accept(";")
+        end
+        return xs
+    end
+
+    statement=function()
+        local t=peek()
+        if accept(";") then return {tag="Empty",line=t.line}
+        elseif accept("local") then
+            if accept("function") then
+                local name=take(); if name.kind~="name" then syntax(name,"expected local function name") end
+                return {tag="LocalFunction",name=name.value,fn=function_body(name,false),line=t.line}
+            end
+            local names={}
+            repeat local n=take(); if n.kind~="name" then syntax(n,"expected local name") end; names[#names+1]=n.value until not accept(",")
+            local values=accept("=") and exprlist() or {}
+            return {tag="Local",names=names,values=values,line=t.line}
+        elseif accept("function") then
+            local n=take(); if n.kind~="name" then syntax(n,"expected function name") end
+            local target={tag="Var",name=n.value,line=n.line}
+            while accept(".") do local k=take(); if k.kind~="name" then syntax(k,"expected field name") end; target={tag="Index",base=target,key={tag="Literal",value=k.value,line=k.line},line=k.line} end
+            local method=false
+            if accept(":") then local k=take(); if k.kind~="name" then syntax(k,"expected method name") end; target={tag="Index",base=target,key={tag="Literal",value=k.value,line=k.line},line=k.line}; method=true end
+            local fn=function_body(t,method)
+            return {tag="Assign",targets={target},values={fn},line=t.line}
+        elseif accept("if") then
+            local branches={}
+            local cond=expr(1); expect("then"); branches[#branches+1]={cond=cond,body=block({["elseif"]=true, ["else"]=true,["end"]=true})}
+            while accept("elseif") do cond=expr(1); expect("then"); branches[#branches+1]={cond=cond,body=block({["elseif"]=true,["else"]=true,["end"]=true})} end
+            local other={}; if accept("else") then other=block({["end"]=true}) end
+            expect("end"); return {tag="If",branches=branches,other=other,line=t.line}
+        elseif accept("while") then
+            local cond=expr(1); expect("do"); local body=block({["end"]=true}); expect("end"); return {tag="While",cond=cond,body=body,line=t.line}
+        elseif accept("repeat") then
+            local body=block({["until"]=true}); expect("until"); return {tag="Repeat",body=body,cond=expr(1),line=t.line}
+        elseif accept("do") then local body=block({["end"]=true}); expect("end"); return {tag="Do",body=body,line=t.line}
+        elseif accept("for") then
+            local n=take(); if n.kind~="name" then syntax(n,"expected for variable") end
+            if accept("=") then
+                local init=expr(1); expect(","); local limit=expr(1); local step=accept(",") and expr(1) or {tag="Literal",value=1,line=t.line}
+                expect("do"); local body=block({["end"]=true}); expect("end")
+                return {tag="ForNum",name=n.value,init=init,limit=limit,step=step,body=body,line=t.line}
+            end
+            local names={n.value}; while accept(",") do local x=take(); if x.kind~="name" then syntax(x,"expected loop variable") end; names[#names+1]=x.value end
+            expect("in"); local values=exprlist(); expect("do"); local body=block({["end"]=true}); expect("end")
+            return {tag="ForIn",names=names,values=values,body=body,line=t.line}
+        elseif accept("break") then return {tag="Break",line=t.line}
+        elseif accept("return") then
+            local values={}
+            if not ({["end"]=1,["else"]=1,["elseif"]=1,["until"]=1,[";"]=1,["<eof>"]=1})[peek().value] then values=exprlist() end
+            accept(";"); return {tag="Return",values=values,line=t.line}
+        end
+
+        local first=expr(1)
+        if peek().value=="=" or peek().value=="," then
+            local targets={first}; while accept(",") do targets[#targets+1]=expr(1) end
+            expect("="); local values=exprlist()
+            for _,target in ipairs(targets) do if target.tag~="Var" and target.tag~="Index" then syntax(t,"assignment target is not a variable") end end
+            return {tag="Assign",targets=targets,values=values,line=t.line}
+        end
+        if first.tag~="Call" then syntax(t,"only function calls may be used as statements") end
+        return {tag="CallStmt",call=first,line=t.line}
+    end
+
+    local body=block({})
+    if peek().kind~="eof" then syntax(peek(),"unexpected token") end
+    return body
+end
+
+local function compile_ast(body)
+    local protos, loops={},{}
+    local emit_expr, emit_block, compile_function
+    local function new_proto()
+        local p={code={},lines={},upvalues={},upvalue_map={},params={},local_names={},vararg=false,vararg_slot=nil}
+        protos[#protos+1]=p; p.id=#protos
+        return p
+    end
+    local root=new_proto()
+    local function emit(ctx,op,...)
+        local ins={op,...}; local p=ctx.proto
+        p.code[#p.code+1]=ins; p.lines[#p.lines+1]=ctx.line or 1
+        return #p.code
+    end
+    local function scope_push(ctx) ctx.scopes[#ctx.scopes+1]={} end
+    local function scope_pop(ctx) ctx.scopes[#ctx.scopes]=nil end
+    local function define(ctx,name)
+        ctx.next_slot=ctx.next_slot+1; ctx.scopes[#ctx.scopes][name]=ctx.next_slot; ctx.proto.local_names[ctx.next_slot]=name
+        return ctx.next_slot
+    end
+    local function local_slot(ctx,name)
+        for i=#ctx.scopes,1,-1 do local s=ctx.scopes[i][name]; if s then return s end end
+    end
+    local function capture(ctx,name)
+        if not ctx.parent then return nil end
+        local parent_local=local_slot(ctx.parent,name)
+        local desc
+        if parent_local then desc={kind="local",index=parent_local,name=name}
+        else
+            local up=capture(ctx.parent,name)
+            if not up then return nil end
+            desc={kind="upvalue",index=up,name=name}
+        end
+        local key=desc.kind..":"..desc.index
+        if ctx.proto.upvalue_map[key] then return ctx.proto.upvalue_map[key] end
+        local i=#ctx.proto.upvalues+1; ctx.proto.upvalues[i]=desc; ctx.proto.upvalue_map[key]=i
+        return i
+    end
+    local function ref_var(ctx,name,line)
+        local l=local_slot(ctx,name)
+        if l then return "local",l end
+        local u=capture(ctx,name)
+        if u then return "upvalue",u end
+        return "global",name
+    end
+    local function emit_get(ctx,name,line)
+        local kind,i=ref_var(ctx,name,line)
+        if kind=="local" then emit(ctx,"GETL",i)
+        elseif kind=="upvalue" then emit(ctx,"GETU",i)
+        else emit(ctx,"GETG",i) end
+    end
+    local function emit_ref(ctx,node)
+        if node.tag=="Var" then
+            local kind,i=ref_var(ctx,node.name,node.line)
+            if kind=="local" then emit(ctx,"REFL",i) elseif kind=="upvalue" then emit(ctx,"REFU",i) else emit(ctx,"REFG",i) end
+        else emit_expr(ctx,node.base,false); emit_expr(ctx,node.key,false); emit(ctx,"REFT") end
+    end
+    local function emit_values(ctx,values,multi_last)
+        if #values==0 then return 0 end
+        for i,x in ipairs(values) do emit_expr(ctx,x,multi_last and i==#values) end
+        return #values
+    end
+    local function max_line(value,seen)
+        if type(value)~="table" or seen[value] then return 0 end
+        seen[value]=true
+        local result=value.line or 0
+        for key,child in pairs(value) do if key~="line" then result=math.max(result,max_line(child,seen)) end end
+        return result
+    end
+    compile_function=function(fn,parent)
+        local p=new_proto()
+        p.linedefined=fn.line or 0; p.lastlinedefined=max_line(fn.body,{})
+        p.params={}; p.vararg=fn.vararg
+        local ctx={proto=p,parent=parent,scopes={},next_slot=0,line=fn.line,loops={}}
+        scope_push(ctx)
+        for _,name in ipairs(fn.params) do p.params[#p.params+1]=define(ctx,name) end
+        p.vararg_slot=nil
+        if fn.vararg then p.vararg_slot=define(ctx,"...") end
+        emit_block(ctx,fn.body)
+        emit(ctx,"RETURN",0)
+        p.slots=ctx.next_slot
+        return p.id
+    end
+
+    emit_expr=function(ctx,node,multi)
+        ctx.line=node.line or ctx.line
+        local tag=node.tag
+        if tag=="Literal" then
+            if node.is_nil then emit(ctx,"NIL") else emit(ctx,"CONST",node.value) end
+        elseif tag=="Var" then emit_get(ctx,node.name,node.line)
+        elseif tag=="Vararg" then if not ctx.proto.vararg then error("luavm:"..node.line..": '...' outside a vararg function",0) end; emit(ctx,multi and "VARARGM" or "VARARG1")
+        elseif tag=="Unary" then emit_expr(ctx,node.x,false); emit(ctx,node.op=="-" and "NEG" or node.op=="not" and "NOT" or "LEN")
+        elseif tag=="Binary" then
+            emit_expr(ctx,node.left,false)
+            if node.op=="and" then local j=emit(ctx,"JMPF_KEEP",0); emit_expr(ctx,node.right,false); ctx.proto.code[j][2]=#ctx.proto.code+1
+            elseif node.op=="or" then local j=emit(ctx,"JMPTRUE_KEEP",0); emit_expr(ctx,node.right,false); ctx.proto.code[j][2]=#ctx.proto.code+1
+            else
+                emit_expr(ctx,node.right,false)
+                local map={ ["+"]="ADD",["-"]="SUB",["*"]="MUL",["/"]="DIV",["%"]="MOD",["^"]="POW",[".."]="CONCAT",["=="]="EQ",["~="]="NE",["<"]="LT",[">"]="GT",["<="]="LE",[">="]="GE" }
+                emit(ctx,map[node.op])
+            end
+        elseif tag=="Paren" then emit_expr(ctx,node.x,false)
+        elseif tag=="Index" then emit_expr(ctx,node.base,false); emit_expr(ctx,node.key,false); emit(ctx,"GETTABLE")
+        elseif tag=="Table" then
+            emit(ctx,"NEWTABLE")
+            for i,field in ipairs(node.fields) do
+                emit_expr(ctx,field.key,false)
+                local expand=field.array and i==#node.fields
+                emit_expr(ctx,field.value,expand)
+                emit(ctx,expand and "SETLISTM_KEEP" or "SETTABLE_KEEP")
+            end
+        elseif tag=="Function" then local id=compile_function(node,ctx); emit(ctx,"CLOSURE",id)
+        elseif tag=="Call" then
+            if node.self then
+                emit_expr(ctx,node.self,false); emit(ctx,"DUP"); emit_expr(ctx,node.fn.key,false); emit(ctx,"GETTABLE"); emit(ctx,"SWAP")
+                for i,arg in ipairs(node.args) do emit_expr(ctx,arg,i==#node.args) end
+                emit(ctx,multi and "CALLM" or "CALL1",#node.args+1)
+            else
+                emit_expr(ctx,node.fn,false)
+                for i,arg in ipairs(node.args) do emit_expr(ctx,arg,i==#node.args) end
+                emit(ctx,multi and "CALLM" or "CALL1",#node.args)
+            end
+        else error("internal compiler error: expression "..tostring(tag),0) end
+    end
+
+    emit_block=function(ctx,body,new_scope)
+        if new_scope then scope_push(ctx) end
+        for _,s in ipairs(body) do
+            ctx.line=s.line or ctx.line
+            local tag=s.tag
+            if tag=="Empty" then
+            elseif tag=="Local" then
+                local n=#s.names
+                if #s.values>0 then emit_values(ctx,s.values,true) end
+                local slots={}
+                for _,name in ipairs(s.names) do slots[#slots+1]=define(ctx,name) end
+                emit(ctx,"INITLOCALS",slots,#s.values)
+            elseif tag=="LocalFunction" then
+                local slot=define(ctx,s.name)
+                -- bind before compiling body so recursion captures the local cell
+                local id=compile_function(s.fn,ctx); emit(ctx,"CLOSURE",id); emit(ctx,"SETL",slot)
+            elseif tag=="Assign" then
+                for _,target in ipairs(s.targets) do emit_ref(ctx,target) end
+                emit_values(ctx,s.values,true)
+                emit(ctx,"ASSIGN",#s.targets,#s.values)
+            elseif tag=="CallStmt" then emit_expr(ctx,s.call,true); emit(ctx,"POP")
+            elseif tag=="Return" then
+                emit_values(ctx,s.values,true); emit(ctx,"RETURN",#s.values)
+            elseif tag=="If" then
+                local exits={}
+                for _,branch in ipairs(s.branches) do
+                    emit_expr(ctx,branch.cond,false); local skip=emit(ctx,"JMPF",0)
+                    emit_block(ctx,branch.body,true); exits[#exits+1]=emit(ctx,"JMP",0)
+                    ctx.proto.code[skip][2]=#ctx.proto.code+1
+                end
+                if #s.other>0 then emit_block(ctx,s.other,true) end
+                for _,j in ipairs(exits) do ctx.proto.code[j][2]=#ctx.proto.code+1 end
+            elseif tag=="Do" then emit_block(ctx,s.body,true)
+            elseif tag=="While" then
+                local start=#ctx.proto.code+1; emit_expr(ctx,s.cond,false); local exit=emit(ctx,"JMPF",0)
+                local loop={breaks={}}; ctx.loops[#ctx.loops+1]=loop
+                emit_block(ctx,s.body,true); emit(ctx,"JMP",start)
+                local finish=#ctx.proto.code+1; ctx.proto.code[exit][2]=finish
+                ctx.loops[#ctx.loops]=nil; for _,j in ipairs(loop.breaks) do ctx.proto.code[j][2]=finish end
+            elseif tag=="Repeat" then
+                local start=#ctx.proto.code+1; scope_push(ctx)
+                local loop={breaks={}}; ctx.loops[#ctx.loops+1]=loop
+                emit_block(ctx,s.body,false); emit_expr(ctx,s.cond,false); local back=emit(ctx,"JMPF",start)
+                local finish=#ctx.proto.code+1; ctx.proto.code[back][2]=start; ctx.loops[#ctx.loops]=nil
+                for _,j in ipairs(loop.breaks) do ctx.proto.code[j][2]=finish end
+                scope_pop(ctx)
+            elseif tag=="ForNum" then
+                scope_push(ctx)
+                emit_expr(ctx,s.init,false); emit_expr(ctx,s.limit,false); emit_expr(ctx,s.step,false)
+                local var=define(ctx,s.name); local lim=define(ctx,"(limit)"); local step=define(ctx,"(step)"); emit(ctx,"FORINIT",var,lim,step)
+                local start=#ctx.proto.code+1; local test=emit(ctx,"FORTEST",var,lim,step,0)
+                local loop={breaks={}}; ctx.loops[#ctx.loops+1]=loop
+                emit_block(ctx,s.body,true); emit(ctx,"FORINC",var,step); emit(ctx,"JMP",start)
+                local finish=#ctx.proto.code+1; ctx.proto.code[test][5]=finish; ctx.loops[#ctx.loops]=nil
+                for _,j in ipairs(loop.breaks) do ctx.proto.code[j][2]=finish end; scope_pop(ctx)
+            elseif tag=="ForIn" then
+                scope_push(ctx)
+                emit_values(ctx,s.values,true)
+                local f,st,ctrl=define(ctx,"(iter-fn)"),define(ctx,"(iter-state)"),define(ctx,"(iter-control)")
+                emit(ctx,"INITLOCALS",{f,st,ctrl},#s.values)
+                local vars={}; for _,name in ipairs(s.names) do vars[#vars+1]=define(ctx,name) end
+                local start=#ctx.proto.code+1; local iter=emit(ctx,"ITERN",#vars,f,st,ctrl,0,vars)
+                local loop={breaks={}}; ctx.loops[#ctx.loops+1]=loop
+                emit_block(ctx,s.body,true); emit(ctx,"JMP",start)
+                local finish=#ctx.proto.code+1; ctx.proto.code[iter][6]=finish; ctx.loops[#ctx.loops]=nil
+                for _,j in ipairs(loop.breaks) do ctx.proto.code[j][2]=finish end; scope_pop(ctx)
+            elseif tag=="Break" then
+                if #ctx.loops==0 then error("luavm:"..s.line..": break outside loop",0) end
+                ctx.loops[#ctx.loops].breaks[#ctx.loops[#ctx.loops].breaks+1]=emit(ctx,"JMP",0)
+            else error("internal compiler error: statement "..tostring(tag),0) end
+        end
+        if new_scope then scope_pop(ctx) end
+    end
+
+    local rootctx={proto=root,parent=nil,scopes={},next_slot=0,line=1,loops={}}
+    scope_push(rootctx); emit_block(rootctx,body,false); emit(rootctx,"RETURN",0); root.slots=rootctx.next_slot
+    return {protos=protos,entry=1}
+end
+
+function M.compile(source)
+    if type(source)~="string" then error("source must be a string",2) end
+    return compile_ast(parse(source))
+end
+
+return M

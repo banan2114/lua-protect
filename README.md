@@ -22,7 +22,8 @@
 | `main.lua` | Точка входа: `protect.run()` → payload |
 | `dummy.lua` | Демо-payload: периодический watchdog через `protect.loop()` |
 | `dev/hook.lua` | **Внутренний** dev-инструмент для ручной проверки детекторов (НЕ для релиза) |
-| `tests/smoke.lua` | Smoke-тесты (Windows не требуется) |
+| `tests/smoke.lua` | Smoke-тесты защиты (Windows не требуется) |
+| `tools/luavm.lua`, `tools/luavm/compiler.lua` | Отдельный экспериментальный source-to-bytecode Lua-виртуализатор (см. [`tools/luavm/README.md`](tools/luavm/README.md)) |
 
 ## Использование
 
@@ -109,7 +110,7 @@ Watchdog в цикле — `protect.loop()` (однократный проход
 ### Тесты и CI
 
 ```sh
-make test          # luajit tests/smoke.lua
+make test          # tests/smoke.lua + tests/luavm.lua
 make lint          # luacheck . (нужен установленный luacheck)
 ```
 

@@ -25,3 +25,21 @@
 
 # Lua
 - Improve hook detection (follow addresses)
+
+# VM virtualizer (experimental, separate from protection runtime)
+- ~~Source-to-custom-bytecode VM~~ — сделано: `tools/luavm.lua` +
+  `tools/luavm/compiler.lua`; standalone Lua 5.1-compatible runner.
+- ~~Tables and indexed assignment~~ — конструкторы, чтение/запись `t[k]` и `t.x`.
+- ~~Functions/closures~~ — named/anonymous functions, recursion, shared upvalues,
+  method declarations/calls.
+- ~~Control flow~~ — numeric/generic `for`, `repeat/until`, existing if/while/do/break.
+- ~~Varargs and multiple returns~~ — including nil slots and tail-expression expansion.
+- ~~Differential tests~~ — curated LuaJIT-vs-VM corpus in `tests/luavm.lua`.
+- ~~VM hardening/encoding~~ — randomized numeric opcode mapping, packed byte stream,
+  lazy string-constant decoding, source-line mapping, decode cache and optional
+  instruction budget.
+- ~~Runtime edge handling~~ — `load`/`loadstring`/`loadfile` dynamically compile
+  back into the VM; VM-aware `getfenv`/`setfenv`, selected debug inspection APIs,
+  coroutine frame stacks; ordinary FFI CData pass-through smoke coverage.
+- Expand differential/fuzz corpus and debug-hook mapping for Lua 5.1 edge semantics;
+  remaining limitations are listed in `tools/luavm/README.md`.

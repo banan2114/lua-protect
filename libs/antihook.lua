@@ -3,33 +3,47 @@ local debug = require 'debug'
 local util = require 'jit.util'
 
 local C_signature = 'function anonymous(...)';
-local hook_signature = 'lclclc'
 
-local dbg_map = {
-    ['call'] = 'c',
-    ['line'] = 'l',
-    ['return'] = 'r',
-};
+-- Логи скрыты по умолчанию (защита не должна выдавать себя print'ом).
+-- Включается через antihook.set_verbose(true) или protection.configure{verbose=true}.
+local verbose = false
+local function set_verbose(value)
+    verbose = not not value
+end
+local function log(fmt, ...)
+    if verbose then
+        print(string.format("[ANTIHOOK] " .. fmt, ...))
+    end
+end
 
-local function get_func_address(fn)
-    local void = ffi.cast('void(__thiscall*)()', fn);
-    local id = ffi.cast('unsigned long*', void)[0];
+---@return boolean|nil looks_native  true: C-функция (не было return-события);
+---                  false: замечена lua-рамка — функция является обёрткой;
+---                  nil: вызов не удался (inconclusive).
+---
+--- C-функции в LuaJIT не генерируют события debug hook 'return'; Lua — генерируют.
+--- Сравнение с жёсткой последовательностью l/c-событий не используется: их число
+--- зависит от раскладки исходника вызывающей функции и версии JIT.
+local function check_by_hook(fn, args)
+    local saw_return = false;
 
-    return id;
-end;
-
-local function check_by_hook(fn, args, signature)
-    local exec = {};
-
+    -- pcall(fn, ...) без анонимной lua-обёртки: лишний Lua-фрейм исказил бы
+    -- захват. Ошибка fn превращается в "inconclusive", а не в ложный детект.
+    -- Хук снимается всегда. Маска 'r' — единственное, что здесь значимо.
     debug.sethook(function(event)
-        table.insert(exec, dbg_map[event]);
-    end, 'clr');
+        if event == 'return' then
+            saw_return = true
+        end
+    end, 'r');
 
-    fn(unpack(args));
+    local ok, err = pcall(fn, unpack(args));
 
     debug.sethook();
 
-    return signature == table.concat(exec);
+    if not ok then
+        return nil, err
+    end
+
+    return not saw_return;
 end;
 
 local function get_function_signature(fn)
@@ -42,9 +56,12 @@ local function get_function_signature(fn)
     local name = info.name or 'anonymous';
 
     local params = {};
-    for i = 1, info.nparams do
-        table.insert(params, 'arg' .. i);
-    end;
+    -- info.nparams существует только в LuaJIT; nparams == nil → "не знаем".
+    if info.nparams then
+        for i = 1, info.nparams do
+            table.insert(params, 'arg' .. i);
+        end;
+    end
 
     if info.isvararg then
         table.insert(params, '...');
@@ -136,14 +153,17 @@ local function builtin_check()
         end
 
         local ok = pcall(setfenv, fn, {})
+        if ok then
+            -- Окружение уже заменено — восстановим его, чтобы не ломать
+            -- проверяемую функцию как побочный эффект проверки.
+            pcall(setfenv, fn, env)
+        end
         if ok and not lua_func[name] then
             return true, string.format("%s: setfenv success (Lua wrapper detected)", name)
         end
 
-        pcall(setfenv, fn, env)
-
         local str = tostring(fn)
-        if not str:find("builtin") and not lua_func[name] then
+        if not str:find("builtin", 1, true) and not lua_func[name] then
             return true, string.format("%s: not a builtin (tostring=%s)", name, str)
         end
     end
@@ -184,99 +204,65 @@ end
 
 -- Improve function
 ---@param fn function
----@param args table
+---@param args table|nil
 ---@param is_lua boolean
 ---@param signature? string
----@return boolean, string?
+---@return boolean detected, string? reason
 local function is_function_hooked(fn, args, is_lua, signature)
-    local can_be_dumped, dump_result = pcall(string.dump, fn);
-    local is_c_function = debug.getinfo(fn, 'S').what == 'C';
-    local is_builtin_function = tostring(fn):find('builtin') ~= nil;
-    local is_actual_function = type(fn) == 'function';
-    local defined_in_c = debug.getinfo(fn).lastlinedefined == -1;
-    local can_get_address, address = pcall(get_func_address, fn);
-    local has_meta = debug.getmetatable(fn);
-    local can_set_fenv, setfenv_result = pcall(setfenv, fn, _G);
-    local by_hook_check = check_by_hook(fn, args, hook_signature);
-    local can_get_index, index_msg = pcall(function() return fn.__index; end);
-    local can_rawset = pcall(rawset, fn, 'PISKI', 'POPKI');
-    local can_rawget = pcall(rawget, fn, 'PISKI', 'POPKI');
-    local can_rawlen, msg = pcall(function() local a = #fn; end);
-    local info = util.funcinfo(fn)
+    args = args or {};
 
-    if not info then
-        return true, 'funcinfo'
+    if type(fn) ~= 'function' then
+        return true, 'type';
     end
 
-    if not is_lua and (not info.ffid or info.ffid == 0) then
-        return true, 'funcinfo ffid'
+    -- Дешёвые и безопасные проверки (без мутаций и без исполнения кода fn).
+    if debug.getmetatable(fn) ~= nil then
+        return true, 'metatable';
+    end;
+
+    local can_be_dumped = pcall(string.dump, fn);
+    local info = debug.getinfo(fn);
+    local is_c_function = info.what == 'C';
+    local is_builtin_function = tostring(fn):find('builtin', 1, true) ~= nil;
+    local defined_in_c = info.lastlinedefined == -1;
+    local can_rawlen = pcall(function() return #fn end);
+    local by_hook_check, by_hook_err = check_by_hook(fn, args);
+    local can_get_index, index_msg = pcall(function() return fn.__index; end);
+    -- jit.util может отсутствовать/ошибиться на нестандартных сборках — это
+    -- inconclusive, а не детект.
+    local uinfo_ok, util_info = pcall(util.funcinfo, fn);
+
+    if uinfo_ok and not is_lua then
+        if not util_info or not util_info.ffid or util_info.ffid == 0 then
+            return true, 'funcinfo ffid';
+        end
     end
 
     if can_rawlen then
         return true, 'rawlen';
     end;
 
-    if tostring(getmetatable(fn)) ~= 'nil' then
-        return true, 'tostring getmetatable';
-    end;
-
-    if getmetatable(fn) ~= nil then
-        return true, 'type getmetatable';
-    end;
-
-    if can_rawget then
-        return true, 'rawget';
-    end;
-
-    if can_rawset then
-        return true, 'rawset';
-    end;
-
     if can_get_index then
         return true, 'variable';
-    elseif index_msg:find(" attempt to index upvalue 'fn' %(a function value%)") == nil then
+    elseif index_msg and not (index_msg:find('attempt to index') and index_msg:find('function value')) then
+        -- Отличаем «ожидаемую» ошибку индексации функции от любой другой
+        -- (имя локала больше не участвует в матче).
         return true, 'invalid variable';
     end;
 
-    if not (is_lua or by_hook_check) then
+    if by_hook_check == nil then
+        -- sethook-проверка не смогла выполниться — inconclusive, пропускаем.
+        log('sethook check inconclusive for %s: %s', tostring(fn), tostring(by_hook_err));
+    elseif not (is_lua or by_hook_check) then
         return true, 'debug.sethook';
     end;
-
-    if not can_set_fenv then
-        if setfenv_result:find('table') then
-            return true, 'setfenv';
-        end;
-        if is_lua then
-            return true, 'setfenv';
-        end;
-    end;
-
-    if dump_result:find('table') then
-        return true, 'string.dump';
-    end;
-
-    if has_meta then
-        return true, 'metatable';
-    end;
-
-    if not can_get_address then
-        return true, 'address';
-    end
 
     if defined_in_c == is_lua then
         return true, 'definition';
     end;
 
-    if type({}) == 'function' then
-        return true, 'table';
-    end;
-
     if signature and signature ~= get_function_signature(fn) then
         return true, 'signature';
-    end;
-
-    if not is_actual_function then
-        return true, 'type';
     end;
 
     if is_c_function and is_lua then
@@ -297,15 +283,16 @@ end;
 local function protect()
     local flag, msg = builtin_check();
     if flag then
-        return true, msg;
+        return true, 'builtin: ' .. tostring(msg);
     end;
 
     local flag, msg = other_check();
     if flag then
-        return true, msg;
+        return true, 'other: ' .. tostring(msg);
     end
 
     local trigger = false;
+    local failed = {};
     local lambda = function() end;
 
     local checks = {
@@ -324,27 +311,30 @@ local function protect()
     };
 
     for check_id, args in ipairs(checks) do
-        local s, result, error = pcall(is_function_hooked, unpack(args));
+        -- При сбое pcall возвращает (false, err_msg): забираем сообщение в err.
+        local s, result, err = pcall(is_function_hooked, unpack(args));
         if not s then
+            err = result
             result = true
-            error = result
         end
 
         if result then
-            print(string.format('failed #%d (reason: %s)', check_id, error));
+            table.insert(failed, string.format('#%d (reason: %s)', check_id, tostring(err)));
             trigger = true;
         else
-            print(string.format('success %d', check_id));
+            log('success %d', check_id);
         end;
     end;
 
-    return trigger;
+    if trigger then
+        return true, table.concat(failed, ', ');
+    end
+    return false;
 end;
-
-print(protect())
 
 return {
     check = protect,
     is_hooked = is_function_hooked,
-    C_signature = C_signature
+    C_signature = C_signature,
+    set_verbose = set_verbose,
 }

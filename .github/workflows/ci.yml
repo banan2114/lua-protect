@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  smoke:
+    name: Smoke tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install LuaJIT (Ubuntu)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y luajit
+          luajit -v
+
+      # NB: ставим LuaJIT через Chocolatey. Если пакет переедет, замените на
+      # сборку из исходников (msvc/batch) или закэшированный tools/luajit.
+      - name: Install LuaJIT (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: choco install luajit --no-progress -y
+
+      - name: Run smoke tests
+        shell: bash
+        run: luajit tests/smoke.lua

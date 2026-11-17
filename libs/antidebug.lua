@@ -1,7 +1,50 @@
 local ffi = require("ffi")
-local kernel32 = ffi.load("kernel32")
-local user32 = ffi.load("user32")
-local ntdll = ffi.load("ntdll")
+
+-- Модуль — только Windows x64. Загружаем библиотеки лениво и под pcall, чтобы
+-- модуль можно было require в CI/Linux для smoke-тестов (все проверки при
+-- этом честно отвечают "unsupported platform", а не падают на require).
+local IS_WINDOWS = (ffi.os == "Windows") and (ffi.arch == "x64")
+
+local function try_load(name)
+    local ok, lib = pcall(ffi.load, name)
+    if ok then return lib end
+    return nil
+end
+
+local kernel32 = IS_WINDOWS and try_load("kernel32") or nil
+local user32   = IS_WINDOWS and try_load("user32") or nil
+local ntdll    = IS_WINDOWS and try_load("ntdll") or nil
+
+local LIBS_OK = kernel32 ~= nil and user32 ~= nil and ntdll ~= nil
+
+local function unsupported()
+    return false, string.format("unsupported platform: %s/%s (requires Windows x64)", ffi.os, ffi.arch)
+end
+
+-- Ищет entry как "слово" внутри name — совпадение засчитывается,
+-- только если символы вокруг матча не буквенно-цифровые. Так "winobj" не будет
+-- детектиться на "winobject.exe", а "gdb.exe" — на "xgdb.exe".
+-- Компромисс осознанный: лучше редкий false negative, чем краш на легитимном хосте.
+local function boundary_match(name, entry)
+    local init = 1
+
+    while true do
+        local s, e = name:find(entry, init, true)
+        if not s then
+            return false
+        end
+
+        local before_ok = (s == 1) or not name:sub(s - 1, s - 1):match("%w")
+        local after = (e < #name) and name:sub(e + 1, e + 1) or ""
+        local after_ok = (after == "") or not after:match("%w")
+
+        if before_ok and after_ok then
+            return true
+        end
+
+        init = s + 1
+    end
+end
 
 ffi.cdef [[
     typedef void* HANDLE;
@@ -138,15 +181,76 @@ ffi.cdef [[
         DWORD ProcessInformationLength,
         DWORD* ReturnLength
     );
+
+    NTSTATUS NtQuerySystemInformation(
+        DWORD SystemInformationClass,
+        void* SystemInformation,
+        DWORD SystemInformationLength,
+        DWORD* ReturnLength
+    );
+
+    typedef struct _THREADENTRY32 {
+        DWORD   dwSize;
+        DWORD   cntUsage;
+        DWORD   th32ThreadID;
+        DWORD   th32OwnerProcessID;
+        long    tpBasePri;
+        long    tpDeltaPri;
+        DWORD   dwFlags;
+    } THREADENTRY32;
+
+    /* x64 layout (Win10+ PartitionId lives inside __alignment1). */
+    typedef struct _MEMORY_BASIC_INFORMATION {
+        void*       BaseAddress;       // 0
+        void*       AllocationBase;    // 8
+        uint32_t    AllocationProtect; // 16
+        uint32_t    __alignment1;      // 20
+        uint64_t    RegionSize;        // 24
+        uint32_t    State;             // 32
+        uint32_t    Protect;           // 36
+        uint32_t    Type;              // 40
+        uint32_t    __alignment2;      // 44
+    } MEMORY_BASIC_INFORMATION;
+
+    /* Partial (prefix-only) exception structs: only ExceptionCode is read. */
+    typedef struct _EXCEPTION_RECORD_MIN {
+        uint32_t ExceptionCode;
+        uint32_t ExceptionFlags;
+        void*    ExceptionRecord;
+        void*    ExceptionAddress;
+        uint32_t NumberParameters;
+    } EXCEPTION_RECORD_MIN;
+
+    typedef struct _EXCEPTION_POINTERS_MIN {
+        EXCEPTION_RECORD_MIN* ExceptionRecord;
+        void*                 ContextRecord;
+    } EXCEPTION_POINTERS_MIN;
+
+    size_t VirtualQuery(void* lpAddress, MEMORY_BASIC_INFORMATION* lpBuffer, size_t dwLength);
+    DWORD  GetCurrentThreadId(void);
+    HANDLE OpenThread(DWORD dwDesiredAccess, BOOL bInheritHandle, DWORD dwThreadId);
+    DWORD  SuspendThread(HANDLE hThread);
+    DWORD  ResumeThread(HANDLE hThread);
+    BOOL   Thread32First(HANDLE hSnapshot, THREADENTRY32* lpte);
+    BOOL   Thread32Next(HANDLE hSnapshot, THREADENTRY32* lpte);
+
+    void*    AddVectoredExceptionHandler(uint32_t First, void* Handler);
+    uint32_t RemoveVectoredExceptionHandler(void* Handle);
+    void     RaiseException(uint32_t dwExceptionCode, uint32_t dwExceptionFlags, uint32_t nNumberOfArguments, void* lpArguments);
 ]]
 
 local MEM_COMMIT             = 0x1000
 local MEM_RESERVE            = 0x2000
+local MEM_PRIVATE            = 0x20000
 local PAGE_EXECUTE_READWRITE = 0x40
+local PAGE_EXECUTE_WRITECOPY = 0x80
 
 local TH32CS_SNAPPROCESS     = 0x00000002
 local TH32CS_SNAPMODULE      = 0x00000008
 local TH32CS_SNAPMODULE32    = 0x00000010
+local TH32CS_SNAPTHREAD      = 0x00000004
+local THREAD_SUSPEND_RESUME  = 0x0002
+local THREAD_GET_CONTEXT     = 0x0008
 local INVALID_HANDLE_VALUE   = ffi.cast("HANDLE", ffi.cast("intptr_t", -1))
 
 local config                 = {
@@ -274,14 +378,32 @@ local config                 = {
 
 local antidebug              = {}
 
-assert(ffi.sizeof("CONTEXT64_DEBUG") == 1232)
-assert(ffi.alignof("CONTEXT64_DEBUG") == 16)
-assert(ffi.offsetof("CONTEXT64_DEBUG", "ContextFlags") == 0x30)
-assert(ffi.offsetof("CONTEXT64_DEBUG", "Dr0") == 0x48)
-assert(ffi.offsetof("CONTEXT64_DEBUG", "Dr3") == 0x60)
+-- Логи модуля скрыты по умолчанию. Включаются через antidebug.set_verbose(true).
+local verbose = false
+local function vlog(fmt, ...)
+    if verbose then
+        print(string.format("[ANTIDEBUG] " .. fmt, ...))
+    end
+end
+
+-- Ассерты структуры CONTEXT выполняются только на целевой платформе: на прочих
+-- они бессмысленны, а на целевой — защита от сломанной FFI-раскладки.
+if IS_WINDOWS then
+    assert(ffi.sizeof("CONTEXT64_DEBUG") == 1232)
+    assert(ffi.alignof("CONTEXT64_DEBUG") == 16)
+    assert(ffi.offsetof("CONTEXT64_DEBUG", "ContextFlags") == 0x30)
+    assert(ffi.offsetof("CONTEXT64_DEBUG", "Dr0") == 0x48)
+    assert(ffi.offsetof("CONTEXT64_DEBUG", "Dr3") == 0x60)
+    assert(ffi.sizeof("MEMORY_BASIC_INFORMATION") == 48)
+    assert(ffi.offsetof("MEMORY_BASIC_INFORMATION", "RegionSize") == 24)
+    assert(ffi.offsetof("MEMORY_BASIC_INFORMATION", "Protect") == 36)
+    assert(ffi.sizeof("THREADENTRY32") == 28)
+end
 
 local CONTEXT_DEBUG_REGISTERS_AMD64 = 0x00100010
 
+-- Конвертация uint64 в "%08X%08X". Корректна на little-endian (целевой
+-- Windows x64): первая половина — старшие 32 бита.
 local function hex64(value)
     local storage = ffi.new("uint64_t[1]", value)
     local parts = ffi.cast("uint32_t*", storage)
@@ -293,15 +415,27 @@ local function hex64(value)
     )
 end
 
+--- Собрать RWX-страницу с машинным кодом.
+--- @return ffi.cdata*|nil  nil, если VirtualAlloc не выделил память
+--- (например, процесс под ACG/CIG) — вызывающий код обязан это обработать.
 local function asm(bytes, ctype)
     ctype = ctype or "void(*)()"
 
-    local mem = ffi.C.VirtualAlloc(
+    if kernel32 == nil then
+        return nil
+    end
+
+    local mem = kernel32.VirtualAlloc(
         nil,
         #bytes,
         bit.bor(MEM_COMMIT, MEM_RESERVE),
         PAGE_EXECUTE_READWRITE
     )
+
+    -- В LuaJIT NULL-указатель == nil.
+    if mem == nil then
+        return nil
+    end
 
     ffi.copy(mem, bytes, #bytes)
 
@@ -309,6 +443,10 @@ local function asm(bytes, ctype)
 end
 
 function antidebug.is_debugger_present()
+    if not LIBS_OK then
+        return unsupported()
+    end
+
     if ffi.C.IsDebuggerPresent() ~= 0 then
         return true, "Hardware/Software debugger detected via IsDebuggerPresent"
     end
@@ -324,6 +462,10 @@ function antidebug.is_debugger_present()
 end
 
 function antidebug.check_nt_info()
+    if not LIBS_OK then
+        return unsupported()
+    end
+
     local current_process = ffi.cast("HANDLE", -1)
     local status
 
@@ -335,9 +477,10 @@ function antidebug.check_nt_info()
     end
 
     -- ProcessDebugObjectHandle (30)
+    -- cdata-указатели не бывают falsy в смысле "не cdata", поэтому сравниваем по значению.
     local debug_object = ffi.new("HANDLE[1]")
     status = ntdll.NtQueryInformationProcess(current_process, 30, debug_object, ffi.sizeof("HANDLE"), nil)
-    if status == 0 and debug_object[0] ~= nil and ffi.cast("uintptr_t", debug_object[0]) ~= 0 then
+    if status == 0 and ffi.cast("uintptr_t", debug_object[0]) ~= 0 then
         return true, "Debugger detected via ProcessDebugObjectHandle (Class 30)"
     end
 
@@ -352,9 +495,14 @@ function antidebug.check_nt_info()
 end
 
 function antidebug.scan_windows()
-    local api = user32 or ffi.C
+    if not LIBS_OK then
+        return unsupported()
+    end
 
-    -- Уникальные классы: сами по себе достаточны, кросс-проверка не нужна
+    local api = user32
+
+    -- Уникальные классы: сами по себе достаточны, кросс-проверка не нужна.
+    -- В LuaJIT NULL cdata == nil, поэтому сравнение корректно.
     for _, class_name in ipairs(config.window_class_blacklist) do
         if api.FindWindowA(class_name, nil) ~= nil then
             return true, "Blacklisted window class detected: " .. class_name
@@ -367,8 +515,11 @@ function antidebug.scan_windows()
         end
     end
 
-    -- Generic-классы (Qt5, Delphi VCL и т.п.): совпадение по классу — не приговор,
-    -- триггерим только если модули владельца окна ТОЖЕ есть в blacklist.
+    -- Generic-классы (Qt5, Delphi VCL и т.п.): совпадение по классу — не
+    -- приговор. Триггерим, только если процесс-владелец окна ЕСТЬ в
+    -- process_blacklist. Имя процесса берём через Toolhelp-снапшот
+    -- (process_name_by_pid): это заметно надёжнее снапшота модулей ЧУЖОГО
+    -- процесса, который часто падает (штраф по доступу/WOW64).
     for _, class_name in ipairs(config.window_class_generic) do
         local hwnd = api.FindWindowA(class_name, nil)
 
@@ -377,12 +528,22 @@ function antidebug.scan_windows()
             api.GetWindowThreadProcessId(hwnd, pid)
 
             if pid[0] ~= 0 then
-                local detected, reason = antidebug.check_modules(pid[0])
-                if detected then
-                    return true, string.format(
-                        "Suspicious window (class: %s, PID: %d) confirmed via module scan: %s",
-                        class_name, tonumber(pid[0]), reason
-                    )
+                local owner = antidebug.process_name_by_pid(pid[0])
+
+                if owner == nil then
+                    vlog("scan_windows: cannot resolve owner process for window (class: %s, PID: %d)",
+                        class_name, tonumber(pid[0]))
+                else
+                    local owner_l = owner:lower()
+
+                    for blacklisted, _ in pairs(config.process_blacklist) do
+                        if boundary_match(owner_l, blacklisted) then
+                            return true, string.format(
+                                "Suspicious window (class: %s, PID: %d) owned by blacklisted process: %s",
+                                class_name, tonumber(pid[0]), owner
+                            )
+                        end
+                    end
                 end
             end
         end
@@ -392,9 +553,13 @@ function antidebug.scan_windows()
 end
 
 function antidebug.process_check()
+    if not LIBS_OK then
+        return unsupported()
+    end
+
     local snapshot = ffi.C.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
     if snapshot == INVALID_HANDLE_VALUE then
-        return false
+        return false, "Failed to create process snapshot"
     end
 
     local entry = ffi.new("PROCESSENTRY32")
@@ -406,7 +571,7 @@ function antidebug.process_check()
             local found = false
 
             for blacklisted, _ in pairs(config.process_blacklist) do
-                if exe_name:find(blacklisted, 1, true) then
+                if boundary_match(exe_name, blacklisted) then
                     found = true
                     break
                 end
@@ -420,11 +585,15 @@ function antidebug.process_check()
     end
 
     ffi.C.CloseHandle(snapshot)
-    return false
+    return false, "No blacklisted processes found"
 end
 
 ---@param target_pid integer|nil
 function antidebug.check_modules(target_pid)
+    if not LIBS_OK then
+        return unsupported()
+    end
+
     target_pid = target_pid or ffi.C.GetCurrentProcessId()
 
     local flags = bit.bor(TH32CS_SNAPMODULE, TH32CS_SNAPMODULE32)
@@ -443,7 +612,7 @@ function antidebug.check_modules(target_pid)
             local found = false
 
             for blacklisted, _ in pairs(config.module_blacklist) do
-                if module_name:find(blacklisted, 1, true) then
+                if boundary_match(module_name, blacklisted) then
                     found = true
                     break
                 end
@@ -461,9 +630,41 @@ function antidebug.check_modules(target_pid)
     return false, "No blacklisted modules found"
 end
 
+--- Имя exe-файла процесса по PID через Toolhelp-снапшот.
+--- Работает для чужого процесса и не требует прав на чтение его памяти
+--- (в отличие от снапшота модулей). Возвращает nil, если процесс не найден.
+---@param target_pid integer
+---@return string|nil exe_name
+function antidebug.process_name_by_pid(target_pid)
+    if not LIBS_OK then
+        return nil
+    end
+
+    local snapshot = ffi.C.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if snapshot == INVALID_HANDLE_VALUE then
+        return nil
+    end
+
+    local entry = ffi.new("PROCESSENTRY32")
+    entry.dwSize = ffi.sizeof("PROCESSENTRY32")
+
+    local found = nil
+
+    if ffi.C.Process32First(snapshot, entry) ~= 0 then
+        repeat
+            if tonumber(entry.th32ProcessID) == tonumber(target_pid) then
+                found = ffi.string(entry.szExeFile)
+            end
+        until found ~= nil or ffi.C.Process32Next(snapshot, entry) == 0
+    end
+
+    ffi.C.CloseHandle(snapshot)
+    return found
+end
+
 function antidebug.hide_current_thread()
-    if not ntdll then
-        return false, "Failed to load ntdll.dll"
+    if not LIBS_OK then
+        return unsupported()
     end
 
     local hThread = ffi.C.GetCurrentThread()
@@ -478,13 +679,41 @@ function antidebug.hide_current_thread()
     return false, string.format("Failed to hide thread, NTSTATUS: 0x%X", status)
 end
 
-function antidebug.check_hardware_breakpoints()
-    if ffi.os ~= "Windows" or ffi.arch ~= "x64" then
-        return false, string.format(
-            "Unsupported platform: %s/%s; this CONTEXT layout is x64 only",
-            ffi.os,
-            ffi.arch
+-- Общая логика проверки аппаратных брейкпоинтов в CONTEXT (текущий поток или
+-- чужой-собственный через SuspendThread). prefix — человекочитаемое имя
+-- источника контекста для reason.
+-- Возвращает (true, reason) при детекте, иначе (false, nil).
+local function breakpoints_in_context(ctx, prefix)
+    prefix = prefix or ""
+
+    if ctx.Dr0 ~= 0 or
+        ctx.Dr1 ~= 0 or
+        ctx.Dr2 ~= 0 or
+        ctx.Dr3 ~= 0 then
+        return true, prefix .. string.format(
+            "DR0=0x%s DR1=0x%s DR2=0x%s DR3=0x%s DR7=0x%s",
+            hex64(ctx.Dr0),
+            hex64(ctx.Dr1),
+            hex64(ctx.Dr2),
+            hex64(ctx.Dr3),
+            hex64(ctx.Dr7)
         )
+    end
+
+    -- Младший байт DR7: биты L0..L3/G0..G3 (local/global enable) — активный
+    -- аппаратный брейкпоинт, даже если сам DR-адрес уже "очищен".
+    -- Младшие 32 бита берём кастом напрямую как uint32 — без плавающей точки.
+    local break_bits = bit.band(tonumber(ffi.cast("uint32_t", ctx.Dr7)), 0x000000FF)
+    if break_bits ~= 0 then
+        return true, prefix .. string.format("DR7 has breakpoints enabled: 0x%X", ctx.Dr7)
+    end
+
+    return false, nil
+end
+
+function antidebug.check_hardware_breakpoints()
+    if not LIBS_OK then
+        return unsupported()
     end
 
     local context = ffi.new("CONTEXT64_DEBUG[1]")
@@ -496,53 +725,26 @@ function antidebug.check_hardware_breakpoints()
     if ok == 0 then
         local error_code = tonumber(kernel32.GetLastError())
 
+        -- Неудача контекста — это inconclusive, а НЕ "чисто" и не детект.
         return false, string.format(
-            "GetThreadContext failed, GetLastError=%d",
+            "inconclusive: GetThreadContext failed, GetLastError=%d",
             error_code
         )
     end
 
-    local ctx = context[0]
-
-    if ctx.Dr0 ~= 0 or
-        ctx.Dr1 ~= 0 or
-        ctx.Dr2 ~= 0 or
-        ctx.Dr3 ~= 0 then
-        return true, string.format(
-            "Hardware breakpoint registers: " ..
-            "DR0=0x%s DR1=0x%s DR2=0x%s DR3=0x%s DR7=0x%s",
-            hex64(ctx.Dr0),
-            hex64(ctx.Dr1),
-            hex64(ctx.Dr2),
-            hex64(ctx.Dr3),
-            hex64(ctx.Dr7)
-        )
+    local detected, reason = breakpoints_in_context(context[0], "Hardware breakpoint registers: ")
+    if detected then
+        return true, reason
     end
 
-    return false, "No hardware breakpoint addresses"
-end
-
-function antidebug.check_dr7()
-    if ffi.os ~= "Windows" or ffi.arch ~= "x64" then
-        return false, "Unsupported platform"
-    end
-
-    local context = ffi.new("CONTEXT64_DEBUG[1]")
-    context[0].ContextFlags = CONTEXT_DEBUG_REGISTERS_AMD64
-    local thread = kernel32.GetCurrentThread()
-    if kernel32.GetThreadContext(thread, context) == 0 then
-        return false, "GetThreadContext failed"
-    end
-
-    local dr7 = context[0].Dr7
-    local break_bits = bit.band(dr7, 0x000000FF)
-    if break_bits ~= 0 then
-        return true, string.format("DR7 has breakpoints enabled: 0x%X", dr7)
-    end
-    return false, "No breakpoints enabled in DR7"
+    return false, "No hardware breakpoints"
 end
 
 function antidebug.check_peb_global_flags()
+    if not LIBS_OK then
+        return unsupported()
+    end
+
     local pbi = ffi.new("PROCESS_BASIC_INFORMATION[1]")
     local current_process = ffi.cast("HANDLE", -1)
 
@@ -562,6 +764,10 @@ function antidebug.check_peb_global_flags()
 end
 
 function antidebug.check_peb_beingdebugged()
+    if not LIBS_OK then
+        return unsupported()
+    end
+
     local pbi = ffi.new("PROCESS_BASIC_INFORMATION[1]")
     local current_process = ffi.cast("HANDLE", -1)
     local status = ntdll.NtQueryInformationProcess(
@@ -577,64 +783,366 @@ function antidebug.check_peb_beingdebugged()
     return false
 end
 
-function antidebug.anti_attach()
-    local p_dbg_breakpoint = ffi.cast("uint8_t*", ntdll.DbgBreakPoint)
-
-    if p_dbg_breakpoint ~= nil then
-        local old_protect = ffi.new("uint32_t[1]")
-        if kernel32.VirtualProtect(p_dbg_breakpoint, 1, 0x40, old_protect) ~= 0 then
-            if p_dbg_breakpoint[0] == 0xCC then
-                p_dbg_breakpoint[0] = 0xC3
-            end
-
-            kernel32.VirtualProtect(p_dbg_breakpoint, 1, old_protect[0], old_protect)
-            return true
-        end
+--- Ядерный отладчик: NtQuerySystemInformation(SystemKernelDebuggerInformation=35).
+--- В отличие от PEB/DR — виден даже при активном анти-анти-дебаге в user-mode.
+function antidebug.check_kernel_debugger()
+    if not LIBS_OK then
+        return unsupported()
     end
+
+    local SYSTEM_KERNEL_DEBUGGER_INFORMATION = 35
+
+    -- SYSTEM_KERNEL_DEBUGGER_INFORMATION { BOOLEAN KernelDebuggerEnabled; BOOLEAN KernelDebuggerNotPresent; }
+    local info = ffi.new("uint8_t[2]")
+    local status = ntdll.NtQuerySystemInformation(SYSTEM_KERNEL_DEBUGGER_INFORMATION, info, 2, nil)
+
+    if status ~= 0 then
+        -- Inconclusive, не "чисто" и не детект.
+        return false, string.format("inconclusive: NtQuerySystemInformation(35) failed, NTSTATUS=0x%X", status)
+    end
+
+    if info[0] ~= 0 then
+        return true, "Kernel debugger detected via SystemKernelDebuggerInformation"
+    end
+
     return false
 end
 
+--- KUSER_SHARED_DATA (маппинг 0x00007FFE0000 на x86, 0xFFFFF78000000000 на x64).
+--- NtGlobalFlag: те же биты 0x70, что и в PEB, но читается из общей страницы —
+--- у неё иная поверхность подделки, чем у PEB.
+function antidebug.check_kuser_shared_data()
+    if not LIBS_OK then
+        return unsupported()
+    end
+
+    -- Литералы точны как double: у x64-адреса младшие 40 бит нулевые.
+    local base = (ffi.arch == "x64")
+        and ffi.cast("const uint8_t*", 0xFFFFF78000000000)
+        or ffi.cast("const uint8_t*", 0x7FFE0000)
+    local offset = (ffi.arch == "x64") and 0xBC or 0x68
+    local nt_global_flag = ffi.cast("const uint32_t*", base + offset)[0]
+
+    if bit.band(nt_global_flag, 0x70) ~= 0 then
+        return true, string.format("Debugger detected via KUSER_SHARED_DATA->NtGlobalFlag (0x%X)", nt_global_flag)
+    end
+
+    return false
+end
+
+--- Все СОБСТВЕННЫЕ потоки процесса (кроме текущего): SuspendThread +
+--- GetThreadContext(CONTEXT_DEBUG_REGISTERS) + ResumeThread. Ловит аппаратные
+--- брейкпоинты, которые отладчик поставил на ЧУЖОЙ поток (текущая-поток-проверка
+--- их не видит). Текущий поток не трогаем: SuspendThread себя + контекст = дедлок.
+--- Ошибки OpenThread/SuspendThread/GetThreadContext одного потока не валят всю
+--- проверку — поток помечается skipped; если не удалось проверить НИ ОДНОГО —
+--- inconclusive (не детект).
+function antidebug.check_thread_contexts()
+    if not LIBS_OK then
+        return unsupported()
+    end
+
+    local snapshot = ffi.C.CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0)
+    if snapshot == INVALID_HANDLE_VALUE then
+        return false, "inconclusive: failed to create thread snapshot"
+    end
+
+    local entry = ffi.new("THREADENTRY32")
+    entry.dwSize = ffi.sizeof("THREADENTRY32")
+
+    local current_pid = ffi.C.GetCurrentProcessId()
+    local current_tid = kernel32.GetCurrentThreadId()
+    local checked, skipped, failure = 0, 0, nil
+
+    local walked = 0
+
+    if ffi.C.Thread32First(snapshot, entry) ~= 0 then
+        repeat
+            walked = walked + 1
+
+            if walked > 4096 then
+                skipped = skipped + 1
+                break
+            end
+
+            if entry.th32OwnerProcessID == current_pid and entry.th32ThreadID ~= current_tid then
+                local tid = tonumber(entry.th32ThreadID)
+                local handle = kernel32.OpenThread(
+                    bit.bor(THREAD_SUSPEND_RESUME, THREAD_GET_CONTEXT),
+                    0,
+                    entry.th32ThreadID
+                )
+
+                if handle == nil then
+                    skipped = skipped + 1
+                else
+                    local suspended = kernel32.SuspendThread(handle)
+
+                    if tonumber(suspended) == 0xFFFFFFFF then
+                        skipped = skipped + 1
+                    else
+                        local context = ffi.new("CONTEXT64_DEBUG[1]")
+                        context[0].ContextFlags = CONTEXT_DEBUG_REGISTERS_AMD64
+
+                        if kernel32.GetThreadContext(handle, context) ~= 0 then
+                            checked = checked + 1
+
+                            local detected, why = breakpoints_in_context(
+                                context[0],
+                                string.format("hardware breakpoint in thread %d: ", tid)
+                            )
+
+                            if detected then
+                                failure = why
+                            end
+                        else
+                            skipped = skipped + 1
+                        end
+
+                        kernel32.ResumeThread(handle)
+                    end
+
+                    kernel32.CloseHandle(handle)
+                end
+            end
+        until ffi.C.Thread32Next(snapshot, entry) == 0 or failure ~= nil
+    end
+
+    ffi.C.CloseHandle(snapshot)
+
+    if failure then
+        return true, failure
+    end
+
+    if checked == 0 then
+        return false, "inconclusive: no other threads could be inspected"
+    end
+
+    return false, string.format("No hardware breakpoints in %d threads (%d skipped)", checked, skipped)
+end
+
+--- VirtualQuery-проход по адресному пространству: приватные (MEM_PRIVATE)
+--- committed-регионы с PAGE_EXECUTE_READWRITE / PAGE_EXECUTE_WRITECOPY.
+---
+--- На штатной сборке LuaJIT x64 (LUAJIT_SECURITY_MCODE=1, по умолчанию)
+--- mcode-страницы в "квiescence" — PAGE_EXECUTE_READ, на время генерации —
+--- PAGE_READWRITE; RWX не бывает никогда, находка нетипична.
+---
+--- ЛОЖНЫЕ СРАБАТЫВАНИЯ возможны на сборках -DLUAJIT_SECURITY_MCODE=0 и на
+--- хостах с другими JIT-движками (V8 и т.п.) — там проверку надо отключать:
+--- protect.configure{ rwx_check = false }.
+function antidebug.scan_rwx_memory()
+    if not LIBS_OK then
+        return unsupported()
+    end
+
+    local info = ffi.new("MEMORY_BASIC_INFORMATION[1]")
+    local info_size = ffi.sizeof("MEMORY_BASIC_INFORMATION")
+    local info_size_num = tonumber(info_size)
+    local max_addr = 0x7FFFFFFFFFFF
+
+    local addr = 0
+    local walked = 0
+    local total = 0
+    local sample = {}
+
+    while walked < 100000 do
+        walked = walked + 1
+
+        local ret = kernel32.VirtualQuery(ffi.cast("void*", addr), info, info_size)
+
+        if tonumber(ret) ~= info_size_num then
+            break
+        end
+
+        local region = tonumber(info[0].RegionSize)
+
+        if region == nil or region == 0 then
+            break
+        end
+
+        if info[0].State == MEM_COMMIT then
+            local prot = bit.band(tonumber(info[0].Protect), 0xFF) -- без PAGE_GUARD/NOCACHE
+            local is_rwx = (prot == PAGE_EXECUTE_READWRITE or prot == PAGE_EXECUTE_WRITECOPY)
+
+            if is_rwx and info[0].Type == MEM_PRIVATE then
+                total = total + 1
+
+                if #sample < 4 then
+                    sample[#sample + 1] = string.format("0x%012X (%d KB)", addr, math.floor(region / 1024))
+                end
+            end
+        end
+
+        addr = addr + region
+
+        if addr > max_addr then
+            break
+        end
+    end
+
+    if total > 0 then
+        local more = (total > #sample) and string.format(", … +%d more", total - #sample) or ""
+        return true, string.format("Private RWX memory regions (%d): %s%s", total, table.concat(sample, ", "), more)
+    end
+
+    return false, string.format("No private RWX regions (%d regions walked)", walked)
+end
+
+-- Пользовательский код исключения для VEH-пробы. Не пересекается со стандартными.
+local VEH_PROBE_CODE = 0xE0000001
+
+--- VEH-ловушка: vectored handler с First=1 на пользовательский код исключения +
+--- RaiseException с ним же. Если отладчик глотает исключения первого шанса и НЕ
+--- передаёт их процессу, обработчик не вызывается → детект.
+--- Отладчики, передающие неизвестные исключения приложению (по умолчанию),
+--- триггер НЕ вызывают — это проверка на «тихие» анти-анти-дебаги, не на любой
+--- отладчик подряд. Как продолжение: при RaiseException с flags=0 выполнение
+--- после обработчика продолжается, поэтому CONTINUE_EXECUTION безопасен.
+--- ЭКСПЕРИМЕНТАЛЬНО: ни на одном реальном Windows не проверялось.
+function antidebug.veh_trap()
+    if not LIBS_OK then
+        return unsupported()
+    end
+
+    local fired = ffi.new("uint32_t[1]", 0)
+    local probe_code = VEH_PROBE_CODE
+
+    local handler = ffi.cast("long(*)(void*)", function(ep)
+        if ep == nil then
+            return 0 -- EXCEPTION_CONTINUE_SEARCH
+        end
+
+        local info = ffi.cast("EXCEPTION_POINTERS_MIN*", ep)
+
+        if info.ExceptionRecord ~= nil and info.ExceptionRecord.ExceptionCode == probe_code then
+            fired[0] = 1
+            return -1 -- EXCEPTION_CONTINUE_EXECUTION
+        end
+
+        return 0 -- EXCEPTION_CONTINUE_SEARCH
+    end)
+
+    local handle = kernel32.AddVectoredExceptionHandler(1, handler)
+
+    if handle == nil then
+        return false, "inconclusive: AddVectoredExceptionHandler failed"
+    end
+
+    kernel32.RaiseException(probe_code, 0, 0, nil)
+    kernel32.RemoveVectoredExceptionHandler(handle)
+
+    if fired[0] == 1 then
+        return false, "VEH probe passed (handler was called)"
+    end
+
+    return true, "VEH probe: exception swallowed before vectored handler (debugger intercepting first-chance exceptions)"
+end
+
+function antidebug.anti_attach()
+    if not LIBS_OK then
+        return unsupported()
+    end
+
+    local p_dbg_breakpoint = ffi.cast("uint8_t*", ntdll.DbgBreakPoint)
+    if p_dbg_breakpoint == nil then
+        return false, "DbgBreakPoint is not resolved"
+    end
+
+    local old_protect = ffi.new("uint32_t[1]")
+    if kernel32.VirtualProtect(p_dbg_breakpoint, 1, 0x40, old_protect) == 0 then
+        return false, "VirtualProtect failed to unprotect DbgBreakPoint page"
+    end
+
+    local byte = p_dbg_breakpoint[0]
+    local outcome
+
+    if byte == 0xCC then
+        -- int 3 → ret
+        p_dbg_breakpoint[0] = 0xC3
+        outcome = "patched DbgBreakPoint (0xCC -> 0xC3)"
+    elseif byte == 0xC3 then
+        outcome = "DbgBreakPoint already neutralized (0xC3)"
+    else
+        -- Неожиданное содержимое (например, уже перехватано E9/FF25) — не
+        -- трогаем чужой байт и честно сообщаем об этом.
+        outcome = nil
+    end
+
+    local restored = kernel32.VirtualProtect(p_dbg_breakpoint, 1, old_protect[0], old_protect)
+
+    if restored == 0 then
+        return false, "VirtualProtect failed to restore original page protection of DbgBreakPoint"
+    end
+
+    if outcome == nil then
+        return false, string.format("DbgBreakPoint starts with unexpected byte 0x%02X (not patched)", byte)
+    end
+
+    return true, outcome
+end
+
+-- Завершает процесс. Достижимо в обычном случае только через один из способов
+-- ниже; каждый вызов под pcall, чтобы ни один не срывавал всю цепочку.
+-- Если ничего не сработало — выбрасывает Lua-ошибку (громкий отказ, а не
+-- тихий возврат в защищённый код).
 function antidebug.crash()
-    -- fastfail
-    -- xor ecx, ecx ; int 0x29
-    asm "\x31\xC9\xCD\x29" ()
+    local function call_shellcode(bytes)
+        local fn = asm(bytes)   -- может быть nil под ACG/CIG
+        if fn ~= nil then
+            pcall(fn)
+        end
+    end
 
-    -- ud2
-    asm "\x0F\x0B" ()
+    -- 1) fastfail: xor ecx, ecx ; int 0x29
+    call_shellcode("\x31\xC9\xCD\x29")
 
-    -- xor eax, eax ; mov [rax], eax
-    asm "\x31\xC0\x89\x00" ()
+    -- 2) ud2
+    call_shellcode("\x0F\x0B")
 
-    -- mov rax, 0 ; jmp rax
-    asm "\x48\xC7\xC0\x00\x00\x00\x00\xFF\xE0" ()
+    -- 3) xor eax, eax ; mov [rax], eax
+    call_shellcode("\x31\xC0\x89\x00")
 
-    -- C-methods
-    ffi.C.RaiseFailFastException(nil, nil, 0)
+    -- 4) mov rax, 0 ; jmp rax
+    call_shellcode("\x48\xC7\xC0\x00\x00\x00\x00\xFF\xE0")
 
-    local null_ptr = ffi.cast("int*", 0)
-    null_ptr[0] = 0xD01BAEB
+    -- 5) C API
+    pcall(function() ffi.C.RaiseFailFastException(nil, nil, 0) end)
 
-    ffi.cast("void(*)()", 0)()
+    pcall(function()
+        local null_ptr = ffi.cast("int*", 0)
+        null_ptr[0] = 0xD01BAEB
+    end)
 
-    ffi.C.abort()
-    ffi.C.FatalExit(1)
-    ffi.C.TerminateProcess(ffi.C.GetCurrentProcess(), 1)
-    ffi.C.ExitProcess(1)
+    pcall(function() ffi.cast("void(*)()", 0)() end)
+    pcall(function() ffi.C.abort() end)
+    pcall(function() ffi.C.FatalExit(1) end)
+    pcall(function() ffi.C.TerminateProcess(ffi.C.GetCurrentProcess(), 1) end)
+    pcall(function() ffi.C.ExitProcess(1) end)
 
-    -- Lua functions
-    os.execute("taskkill /F /PID " .. tonumber(ffi.C.GetCurrentProcessId()))
-    os.exit(1)
-    while true do end
+    -- 6) Lua
+    if os and os.exit then
+        pcall(os.exit, 1)
+    end
+
+    -- 7) Последний рубеж: ничего не сработало — громко падаем
+    error("antidebug.crash(): all termination methods failed", 0)
 end
 
 function antidebug.check()
+    if not LIBS_OK then
+        return unsupported()
+    end
+
     local fns = {
         antidebug.is_debugger_present,
         antidebug.check_nt_info,
-        antidebug.check_hardware_breakpoints,
-        antidebug.check_dr7,
+        antidebug.check_kernel_debugger,    -- ядерный отладчик (35)
+        antidebug.check_hardware_breakpoints,  -- включает DR7-проверку (текущий поток)
+        antidebug.check_thread_contexts,    -- DR во всех собственных потоках (suspend)
         antidebug.check_peb_global_flags,
         antidebug.check_peb_beingdebugged,
+        antidebug.check_kuser_shared_data,  -- тот же 0x70, но через shared page
         antidebug.scan_windows,
         antidebug.process_check,
         antidebug.check_modules,
@@ -649,6 +1157,21 @@ function antidebug.check()
     end
 
     return false, "Environment check passed"
+end
+
+antidebug.set_verbose = function(value)
+    verbose = not not value
+end
+
+-- Экспортировано для тестируемости (матчер подстрок по "словам").
+antidebug.boundary_match = boundary_match
+
+-- Обратная совместимость: check_dr7 влит в check_hardware_breakpoints.
+antidebug.check_dr7 = antidebug.check_hardware_breakpoints
+
+-- true, если модуль реально может работать (Windows x64 + загруженные библиотеки).
+antidebug.is_supported = function()
+    return LIBS_OK
 end
 
 return antidebug

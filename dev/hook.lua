@@ -1,3 +1,16 @@
+-- =============================================================================
+-- ВНУТРЕННИЙ dev-инструмент для ручной проверки срабатывания детекторов.
+-- НЕ входит в боевой пайплайн защиты и НЕ должен попадать в релиз.
+--
+-- ВНИМАНИЕ: патчит чужой исполняемый код через VirtualProtect -> RWX.
+-- Подобные шаблоны детектируются AV/EDR. Использовать только в изолированной
+-- тестовой среде.
+--
+-- Известные ограничения:
+--   * BUF_SIZE=16 байт копируются безусловно — у функции короче 16 байт чтение
+--     может выйти на границу страницы;
+--   * ошибка второго VirtualProtect (возврат старой защиты) молча игнорируется.
+-- =============================================================================
 local ffi = require('ffi')
 
 ffi.cdef [[
@@ -43,8 +56,15 @@ function hook:_apply_patch(bytes_table)
         end
     end
 
-    set_memory_protection(self.ptr, BUF_SIZE, old_prot)
+    local patched = true
+    if set_memory_protection(self.ptr, BUF_SIZE, old_prot) == nil then
+        patched = false
+    end
     self.is_hooked = true
+    if not patched then
+        -- патч применён, но старая защита страницы не восстановлена
+        return true, "patched, but failed to restore original page protection"
+    end
     return true
 end
 
@@ -80,7 +100,9 @@ function hook:restore()
 
     ffi.copy(self.ptr, self.original_bytes, BUF_SIZE)
 
-    set_memory_protection(self.ptr, BUF_SIZE, old_prot)
+    if set_memory_protection(self.ptr, BUF_SIZE, old_prot) == nil then
+        return false, "VirtualProtect failed to restore original protection"
+    end
     self.is_hooked = false
     return true
 end

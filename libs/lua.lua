@@ -20,9 +20,6 @@ ffi.cdef [[
     void lua_rawset(lua_State *L, int idx);
     void lua_pushcclosure(lua_State *L, void *fn, int n);
 
-    // --- System utils ---
-    unsigned long long strtoull(const char *str, char **endptr, int base);
-
     // --- Kernel32 API ---
     int IsDebuggerPresent(void);
     int CheckRemoteDebuggerPresent(HANDLE hProcess, int *pbDebuggerPresent);
@@ -43,13 +40,24 @@ ffi.cdef [[
     void RtlCaptureContext(void *ContextRecord);
 ]]
 
-local _protected = (function()
-    local ffi = require("ffi")
+-- Лениво загружаем системные библиотеки: модуль должен загружаться и вне
+-- Windows (smoke-тесты, CI). Все реальные обращения к функциям всё равно
+-- проходят через safe_get и возвращают nil, которого check() и требует.
+local function try_load(name)
+    local ok, lib = pcall(ffi.load, name)
+    if ok then return lib end
+    return nil
+end
 
-    local kernel32 = ffi.load("kernel32")
-    local ntdll = ffi.load("ntdll")
+local _protected = (function()
+    local kernel32 = try_load("kernel32")
+    local ntdll = try_load("ntdll")
 
     local function safe_get(lib, name)
+        if lib == nil then
+            local status, res = pcall(function() return ffi.C[name] end)
+            return status and res or nil
+        end
         local status, res = pcall(function() return lib[name] end)
         if status then return res end
         status, res = pcall(function() return ffi.C[name] end)
@@ -63,7 +71,6 @@ local _protected = (function()
         lua_pcall                  = safe_get(ffi.C, "lua_pcall"),
         luaL_loadstring            = safe_get(ffi.C, "luaL_loadstring"),
         lua_tolstring              = safe_get(ffi.C, "lua_tolstring"),
-        strtoull                   = safe_get(ffi.C, "strtoull"),
 
         lua_rawget                 = safe_get(ffi.C, "lua_rawget"),
         lua_rawset                 = safe_get(ffi.C, "lua_rawset"),
@@ -99,24 +106,24 @@ local funcs_to_check = {
     { name = "lua_rawset",                 fn = _protected.lua_rawset },
     { name = "lua_pushcclosure",           fn = _protected.lua_pushcclosure },
 
-    -- kernel32
-    { name = "IsDebuggerPresent",          fn = _protected.IsDebuggerPresent },
-    { name = "CheckRemoteDebuggerPresent", fn = _protected.CheckRemoteDebuggerPresent },
-    { name = "GetThreadContext",           fn = _protected.GetThreadContext },
-    { name = "VirtualProtect",             fn = _protected.VirtualProtect },
-    { name = "GetProcAddress",             fn = _protected.GetProcAddress },
-    { name = "LoadLibraryA",               fn = _protected.LoadLibraryA },
-    { name = "CreateToolhelp32Snapshot",   fn = _protected.CreateToolhelp32Snapshot },
-    { name = "Process32First",             fn = _protected.Process32First },
-    { name = "Process32Next",              fn = _protected.Process32Next },
-    { name = "FindWindowA",                fn = _protected.FindWindowA },
-    -- { name = "CloseHandle",                fn = _protected.CloseHandle }, jit trampoline
+    -- kernel32 (только Windows: на прочих ОС символов нет, и это НЕ детект)
+    { name = "IsDebuggerPresent",          fn = _protected.IsDebuggerPresent,          windows = true },
+    { name = "CheckRemoteDebuggerPresent", fn = _protected.CheckRemoteDebuggerPresent, windows = true },
+    { name = "GetThreadContext",           fn = _protected.GetThreadContext,           windows = true },
+    { name = "VirtualProtect",             fn = _protected.VirtualProtect,             windows = true },
+    { name = "GetProcAddress",             fn = _protected.GetProcAddress,             windows = true },
+    { name = "LoadLibraryA",               fn = _protected.LoadLibraryA,               windows = true },
+    { name = "CreateToolhelp32Snapshot",   fn = _protected.CreateToolhelp32Snapshot,   windows = true },
+    { name = "Process32First",             fn = _protected.Process32First,             windows = true },
+    { name = "Process32Next",              fn = _protected.Process32Next,              windows = true },
+    { name = "FindWindowA",                fn = _protected.FindWindowA,                windows = true },
+    -- { name = "CloseHandle",                fn = _protected.CloseHandle,               windows = true }, jit trampoline
 
-    -- ntdll
-    -- { name = "DbgBreakPoint",              fn = _protected.DbgBreakPoint }, int3; ret - detect
-    { name = "NtQueryInformationProcess",  fn = _protected.NtQueryInformationProcess },
-    { name = "NtSetInformationThread",     fn = _protected.NtSetInformationThread },
-    { name = "RtlCaptureContext",          fn = _protected.RtlCaptureContext },
+    -- ntdll (только Windows)
+    -- { name = "DbgBreakPoint",              fn = _protected.DbgBreakPoint,             windows = true }, int3; ret - detect
+    { name = "NtQueryInformationProcess",  fn = _protected.NtQueryInformationProcess,  windows = true },
+    { name = "NtSetInformationThread",     fn = _protected.NtSetInformationThread,     windows = true },
+    { name = "RtlCaptureContext",          fn = _protected.RtlCaptureContext,          windows = true },
 }
 
 local hook_patterns = {
@@ -186,72 +193,38 @@ local hook_patterns = {
     }
 }
 
+-- Логи модуля скрыты по умолчанию. Включаются через lua.set_verbose(true).
+local verbose = false
+local function set_verbose(value)
+    verbose = not not value
+end
+
+-- Строгость разрешения символов. При true (по умолчанию, fail-closed) любой
+-- непрочитанный символ — детект. При false символы, которые хост не
+-- экспортирует, пропускаются с verbose-логом (для хостов со static-сборкой Lua).
+lua.strict = true
+
+local function vlog(fmt, ...)
+    if verbose then
+        print(string.format("[LUA] " .. fmt, ...))
+    end
+end
+
+---@param fn function Lua/C функция
+---@return ffi.cdata* ptr  Указатель на машинный код функции
+---NB: для cdata нативных функций это реальный адрес кода.
+---Для обычных Lua-замыканий — свежий FFI-трамплин LuaJIT, байты которого
+---не являются кодом функции, поэтому lua.is_hooked
+---осмыслен только для cdata-указателей из _protected.*.
 lua.get_cfunc_ptr = function(fn)
     local ptr = ffi.cast("void*", ffi.cast("void(__cdecl*)()", fn))
     return ptr
 end
 
-lua.get_state = function()
-    local thread = coroutine.running()
-    if thread == nil then
-        thread = coroutine.create(function() end)
-    end
-
-    local thread_str = tostring(thread)
-    local hex_addr = thread_str:match("0x%x+")
-    if not hex_addr then
-        return nil, "Critical failure: failed to get thread address"
-    end
-
-    local addr_uint64 = _protected.strtoull(hex_addr, nil, 16)
-
-    return ffi.cast("lua_State*", addr_uint64)
-end
-
-lua.clean_env = function()
-    local L = lua.get_state()
-    if L == nil then
-        return false, "Critical: failed to get lua_State"
-    end
-
-    if _protected.luaL_openlibs then
-        _protected.luaL_openlibs(L)
-    end
-
-    return true
-end
-
----@param code string
----@return boolean success, string result
-lua.execute = function(code)
-    local L = _protected.luaL_newstate()
-    if L == nil then
-        return false, "Critical: failed to init lua_State"
-    end
-
-    _protected.luaL_openlibs(L)
-
-    local load_status = _protected.luaL_loadstring(L, code)
-    if load_status ~= 0 then
-        local err_msg = ffi.string(_protected.lua_tolstring(L, -1, nil))
-        _protected.lua_close(L)
-        return false, "Compilation error: " .. err_msg
-    end
-
-    local call_status = _protected.lua_pcall(L, 0, 1, 0)
-    if call_status ~= 0 then
-        local err_msg = ffi.string(_protected.lua_tolstring(L, -1, nil))
-        _protected.lua_close(L)
-        return false, "Code execution error: " .. err_msg
-    end
-
-    local raw_result = _protected.lua_tolstring(L, -1, nil)
-    local result = raw_result ~= nil and ffi.string(raw_result) or "No return value"
-
-    _protected.lua_close(L)
-
-    return true, result
-end
+-- Канарские символы: если хост не экспортирует вообще ни одного из них,
+-- окружение просто не публикует Lua C API (static build), и байт-скан
+-- бессмысленен — пропускаем его вместо массового ложного детекта.
+local LUA_API_CANARIES = { "luaL_newstate", "luaL_openlibs", "lua_pcall" }
 
 ---@param ptr ffi.cdata* Unmanaged pointer to the native function
 ---@return boolean is_hooked, string reason
@@ -317,13 +290,32 @@ lua.is_hooked = function(ptr)
 end
 
 ---@return boolean is_hooked return true if hook founded
----@return table detections Table with hook details { [FunctionName] = "Reason" }
+---@return string|nil details  При is_hooked == true — список срабатываний через "\n", иначе причина skip'а
 lua.check = function()
+    -- Если хост не экспортирует ни одного символа Lua C API — окружение его
+    -- просто не публикует (static build), и байт-скан бессмысленен.
+    local canaries_resolved = 0
+    for _, name in ipairs(LUA_API_CANARIES) do
+        if _protected[name] ~= nil then
+            canaries_resolved = canaries_resolved + 1
+        end
+    end
+    if canaries_resolved == 0 then
+        vlog("lua C API symbols not exported by host (static build); byte-scan skipped")
+        return false, "Lua C API symbols not exported by host (static build); byte-scan skipped"
+    end
+
     local detections = {}
     local flag = false
 
+    -- Windows API есть только на Windows; на прочих ОС пропускаем эти
+    -- символы целиком — их отсутствие не говорит о подмене.
+    local on_windows = (ffi.os == "Windows")
+
     for _, item in ipairs(funcs_to_check) do
-        if item.fn ~= nil then
+        if item.windows and not on_windows then
+            vlog("skipping %s (non-Windows platform)", item.name)
+        elseif item.fn ~= nil then
             local ptr = lua.get_cfunc_ptr(item.fn)
             if ptr ~= nil then
                 local is_hooked, reason = lua.is_hooked(ptr)
@@ -331,14 +323,22 @@ lua.check = function()
                     detections[item.name] = reason
                     flag = true
                 end
-            else
+            elseif lua.strict then
                 detections[item.name] = "Failed to resolve function pointer"
                 flag = true
+            else
+                vlog("failed to resolve %s (skipped, strict=false)", item.name)
             end
-        else
+        elseif lua.strict then
             detections[item.name] = "Function missing/not loaded in environment"
             flag = true
+        else
+            vlog("%s missing/not loaded in environment (skipped, strict=false)", item.name)
         end
+    end
+
+    if not flag then
+        return false, "No hooked functions detected"
     end
 
     local lines = {}
@@ -346,7 +346,9 @@ lua.check = function()
         table.insert(lines, string.format("\t%s: %s", name, reason))
     end
 
-    return flag, ("\n" .. table.concat(lines, "\n"))
+    return true, "\n" .. table.concat(lines, "\n")
 end
+
+lua.set_verbose = set_verbose
 
 return lua

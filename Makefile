@@ -7,9 +7,10 @@ LUACHECK ?= luacheck
 
 .PHONY: test lint check
 
-test: ## Прогнать smoke- и VM-тесты
+test: ## Прогнать smoke-, VM- и обфускатор-тесты
 	$(LUAJIT) tests/smoke.lua
 	$(LUAJIT) tests/luavm.lua
+	$(LUAJIT) tests/luaobfuscator.lua
 
 lint: ## Статический анализ (требуется luacheck)
 	$(LUACHECK) .

@@ -1,0 +1,67 @@
+# Lua obfuscator for LuaJIT
+
+`tools/luaobfuscator.lua` is a token-aware source transformer. It strips comments
+and redundant whitespace while keeping token boundaries intact. Its CLI enables
+scope-aware local/parameter renaming, per-literal ChaCha20 string encryption,
+and input-dependent arithmetic/control-flow junk by default.
+
+```sh
+luajit tools/luaobfuscator.lua input.lua -o output.lua \
+  --seed 12345 --junk 12 --flow
+```
+
+Options:
+
+- `--seed N` makes generated key material, nonces, junk, and VM opcode mapping
+  reproducible. The deterministic key also incorporates the generated source,
+  but a fixed seed is still not a secret. Without it, encryption gets a fresh
+  256-bit key and per-literal nonces from the OS CSPRNG.
+- `--junk N` inserts `N` decoy blocks (`0`–`100`; default `8`). They run a small
+  local state machine whose branch path depends on the chunk's first argument;
+  generated values never escape the junk scope.
+- `--no-rename-locals` disables lexical renaming (enabled by default in the CLI).
+  The renamer resolves local declarations, parameters, loop variables, shadowing,
+  and upvalue references; it leaves globals, labels, table keys, field names, and
+  implicit `self` in colon-method declarations unchanged. Debug APIs such as
+  `debug.getlocal` report renamed identifiers.
+  `--flow` already removes source-level locals into VM slots, so this pass is
+  skipped there.
+- `--no-encrypt-strings` disables encryption. By default, both quoted and
+  long-bracket string literals are encrypted; the generated script decrypts each
+  distinct value once at startup and caches it, using a per-literal nonce.
+- `--flow` compiles the source to the custom bytecode VM instead of leaving it as
+  ordinary Lua source. Opcode IDs are seed-shuffled, and control flow runs through
+  the VM dispatcher. This mode accepts only the documented VM subset in
+  [`luavm/README.md`](luavm/README.md); unsupported syntax is rejected with a
+  location rather than silently passed through. VM local/upvalue names are stripped
+  by default; use `--debug-symbols` only when debug name reporting is needed.
+- `--no-dynamic-compiler` (with `--flow`) omits the embedded dynamic compiler and
+  VM loader assembler. Direct VM-global calls to `load`, `loadstring`, and
+  `loadfile` then return `nil, "dynamic compilation disabled"`; access to host
+  loaders through `_G`/`rawget` is not virtualized. Dynamic compilation is enabled
+  by default.
+- `--max-steps N` passes an instruction budget to the VM and is meaningful only
+  with `--flow`.
+
+Without `--flow`, the minifier accepts LuaJIT source tokens, including its
+bitwise operators. The optional renamer only changes statically resolved locals;
+globals and dynamically accessed names are preserved. If the renamer encounters
+syntax it cannot safely parse, it stops with a location; use
+`--no-rename-locals` for source that needs only token-aware minification.
+
+## Security limits
+
+The string cipher avoids readable plaintext literals in the static output, but
+the decoder and key are part of that output. An analyst who controls the client
+can extract the key, instrument the decoder, or dump decrypted strings at
+runtime. ChaCha20 here is not authenticated encryption, so tampering with the
+ciphertext is not detected. Deterministic `--seed` mode also reproduces the key
+and nonces. This is obfuscation, not secret storage, cryptographic protection of
+a client-side secret, or a sandbox. Junk blocks add analysis noise only; they
+are not a security boundary.
+
+Tests:
+
+```sh
+luajit tests/luaobfuscator.lua
+```

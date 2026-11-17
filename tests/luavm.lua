@@ -108,7 +108,7 @@ test("coroutine frames and yields stay isolated from the caller VM frame", funct
         local trace = debug.traceback(co, "paused", 0)
         local ok2, b = coroutine.resume(co, 7)
         return ok1, a, ok2, b, info.what, local_name, local_value, trace
-    ]], { seed = 26 })
+    ]], { seed = 26, debug_symbols = true })
     assert(first_ok and first == 5 and second_ok and second == 9 and what == "Lua" and line == "start" and local_value == 4,
         "coroutine VM frame mismatch")
     assert(trace:find("paused", 1, true) and trace:find("test.lua:", 1, true), "thread traceback should contain message and suspended VM source frame")
@@ -133,7 +133,7 @@ test("debug inspection maps virtual functions, upvalues and locals", function()
         end
         local got, n, v = inspect(4)
         return upvalue, f(2), got, info.what, info.linedefined, n, v
-    ]], { seed = 25 })
+    ]], { seed = 25, debug_symbols = true })
     assert(a == 3 and b == 12 and got == 9 and what == "Lua" and line > 0 and local_name == "arg" and local_value == 4,
         "debug API did not map virtual state")
 end)
@@ -250,6 +250,46 @@ test("opcode shuffle and string constants vary by seed and decode at runtime", f
     assert(not x:find("private%-string%-marker"), "string constant leaked as plaintext")
     assert(assert(loadstring(x))() == "private-string-marker")
     assert(assert(loadstring(y))() == "private-string-marker")
+end)
+
+test("bytecode streams are encoded per proto and decoded lazily at runtime", function()
+    local program = vm.compile("local function nested() return 42 end; return nested()")
+    local raw_code = string.format("%q", program.protos[1].code)
+    local output = vm.emit(program, "encoded.lua", { seed = 41 })
+    assert(not output:find(raw_code, 1, true), "plain instruction stream appears in generated source")
+    assert(assert(loadstring(output))() == 42, "encoded bytecode did not execute correctly")
+end)
+
+test("dynamic VM chunks strip debug names by default", function()
+    local name, value = run([[local factory=assert(loadstring("local dynamicSecret=23; return function() return dynamicSecret end")); local f=factory(); return debug.getupvalue(f,1)]], { seed = 51 })
+    assert(name == "(stripped)" and value == 23, "dynamic proto exposed source upvalue name or changed value")
+end)
+
+test("release output strips source local and upvalue names by default", function()
+    local program = vm.compile([[local licenseSecret="hidden"; local function calculatePremiumFee(customerAmount) local internalMultiplier=37; return customerAmount*internalMultiplier..licenseSecret end; return calculatePremiumFee(2)]])
+    local stripped = vm.emit(program, "release.lua", { seed = 52 })
+    for _, name in ipairs({ "licenseSecret", "calculatePremiumFee", "customerAmount", "internalMultiplier" }) do
+        assert(not stripped:find(name, 1, true), "release output leaked debug name: " .. name)
+    end
+    assert(assert(loadstring(stripped))() == "74hidden", "stripped symbol metadata changed execution")
+
+    local with_symbols = vm.emit(program, "debug.lua", { seed = 52, debug_symbols = true })
+    assert(with_symbols:find("licenseSecret", 1, true), "debug-symbol opt-in did not preserve names")
+end)
+
+test("optional omission of embedded dynamic compiler", function()
+    local program = vm.compile("return 19")
+    local full = vm.emit(program, "dynamic.lua", { seed = 53 })
+    local compact = vm.emit(program, "static.lua", { seed = 53, dynamic_compiler = false })
+    assert(#compact < #full, "disabling the dynamic compiler did not reduce output")
+    assert(not compact:find("@embedded-luavm-compiler", 1, true), "embedded compiler loader remains in output")
+    assert(not compact:find("__append_program", 1, true), "dynamic proto assembler remains in output")
+    assert(assert(loadstring(compact))() == 19, "static-only VM output failed")
+
+    local disabled_loader = vm.emit(vm.compile("return loadstring('return 1')"), "no-load.lua", { seed = 54, dynamic_compiler = false })
+    local fn, message = assert(loadstring(disabled_loader))()
+    assert(fn == nil and tostring(message):find("dynamic compilation disabled", 1, true),
+        "disabled loader should fail explicitly")
 end)
 
 test("instruction budget and source-mapped runtime errors", function()

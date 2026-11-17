@@ -1,0 +1,222 @@
+local obfuscator = require("tools.luaobfuscator")
+local total, failed = 0, 0
+
+local function test(name, fn)
+    total = total + 1
+    local ok, err = pcall(fn)
+    if ok then print("ok   - " .. name)
+    else failed = failed + 1; print("FAIL - " .. name .. ": " .. tostring(err)) end
+end
+
+local function evaluate(source)
+    local chunk, err = loadstring(source, "@obfuscated.lua")
+    assert(chunk, err)
+    return chunk()
+end
+
+local function same_results(a, b)
+    assert(a.n == b.n, "result count changed")
+    for i = 1, a.n do assert(a[i] == b[i], "result " .. i .. " changed") end
+end
+
+local function pack(...) return { n = select("#", ...), ... } end
+
+local function upvalue(fn, wanted)
+    for i = 1, 100 do
+        local name, value = debug.getupvalue(fn, i)
+        if not name then break end
+        if name == wanted then return value end
+    end
+    error("missing internal upvalue " .. wanted)
+end
+
+test("ChaCha20 block matches the RFC test vector", function()
+    local encoded_call = upvalue(obfuscator.obfuscate, "encoded_call")
+    local encrypt_bytes = upvalue(encoded_call, "encrypt_bytes")
+    local block = upvalue(encrypt_bytes, "chacha_block")
+    local function u32(a, b, c, d) return a + b * 256 + c * 65536 + d * 16777216 end
+    local key = {}
+    for i = 0, 7 do key[i + 1] = u32(i * 4, i * 4 + 1, i * 4 + 2, i * 4 + 3) end
+    local bytes, hex = block(key, { 0x09000000, 0x4a000000, 0 }, 1, require("bit")), {}
+    for i = 1, #bytes do hex[i] = string.format("%02x", bytes[i]) end
+    assert(table.concat(hex) == "10f1e7e4d13b5915500fdd1fa32071c4c7d1f4c733c068030422aa9ac3d46c4e" ..
+        "d2826446079faa0914c2d705d98b02a2b5129cd1de164eb9cbd083e8a2503c4e", "ChaCha20 test vector mismatch")
+end)
+
+test("renames locals, parameters, captures, loop variables and shadows safely", function()
+    local source = [=[
+        local original = 10
+        local function fact(n) if n <= 1 then return 1 end; return n * fact(n - 1) end
+        local object = { count = 99 }
+        local function make(start, ...)
+            local current = start
+            return function(delta)
+                current = current + delta
+                return current, object.count
+            end
+        end
+        local step = make(4, "unused")
+        local total = 0
+        for i = 1, 2 do local value, field = step(i); total = total + value + field end
+        for key, value in pairs({ alpha = 1, beta = 2 }) do total = total + value end
+        do local original = original + 1; total = total + original end
+        repeat local previous = total; total = total - 1 until previous == total + 1
+        function object:add(value) local result = self.count + value; return result end
+        return total, object:add(original), fact(5)
+    ]=]
+    local output = obfuscator.obfuscate(source, { rename_locals = true, encrypt_strings = true, seed = 76, junk_count = 2 })
+    same_results(pack(evaluate(source)), pack(evaluate(output)))
+    assert(not output:find("original", 1, true) and not output:find("current", 1, true) and not output:find("delta", 1, true),
+        "local identifiers were not renamed")
+    assert(output:find(".count", 1, true), "table field name was incorrectly renamed")
+end)
+
+test("renames locals without touching LuaJIT continue statements or labels", function()
+    local source = [[
+        local sum=0
+        for i=1,5 do if i%2==0 then continue end; sum=sum+i end
+        ::done::
+        return sum
+    ]]
+    local output = obfuscator.obfuscate(source, { rename_locals = true, seed = 75 })
+    assert(evaluate(output) == evaluate(source), "LuaJIT control extension changed")
+    assert(not output:find("local sum", 1, true), "local name was not rewritten")
+    assert(output:find("::done::", 1, true), "label was modified")
+
+    local continue_source = "local continue=0; for i=1,4 do if i%2==0 then continue end; continue=continue+i end; return continue"
+    local continue_output = obfuscator.obfuscate(continue_source, { rename_locals = true, seed = 74 })
+    assert(evaluate(continue_output) == evaluate(continue_source), "continue keyword/local-name collision changed behavior")
+end)
+
+test("minifies comments and whitespace without changing execution", function()
+    local source = [==[
+        -- line comment with fake " string and [[ bracket
+        local x = 7 -- trailing comment
+        --[=[ long comment containing end, ]], and -- tokens ]=]
+        local text = [=[long string
+kept as-is]=]
+        return x + 3, text
+    ]==]
+    local output = obfuscator.obfuscate(source)
+    local original = pack(evaluate(source))
+    local compact = pack(evaluate(output))
+    same_results(original, compact)
+    assert(not output:find("line comment", 1, true) and not output:find("trailing comment", 1, true), "comments were not stripped")
+end)
+
+test("encrypts escaped strings without changing their byte values", function()
+    local source = [=[
+        return 'plain text', 'line\nnext', "zero\000tail", "\255", "\x41", "a\z   b"
+    ]=]
+    local output = obfuscator.obfuscate(source, { encrypt_strings = true, seed = 77 })
+    local original, encrypted = pack(evaluate(source)), pack(evaluate(output))
+    same_results(original, encrypted)
+    assert(not output:find("plain text", 1, true), "plaintext literal leaked")
+end)
+
+test("encrypts long strings across ChaCha blocks and varies by seed", function()
+    local long = string.rep("0123456789abcdef", 12)
+    local source = "return 'secret-marker', [==[long-bracket-secret]==], [==[" .. long .. "]==], [[]]"
+    local first = obfuscator.obfuscate(source, { encrypt_strings = true, seed = 91 })
+    local repeat_first = obfuscator.obfuscate(source, { encrypt_strings = true, seed = 91 })
+    local second = obfuscator.obfuscate(source, { encrypt_strings = true, seed = 92 })
+    same_results(pack(evaluate(source)), pack(evaluate(first)))
+    same_results(pack(evaluate(source)), pack(evaluate(second)))
+    assert(first == repeat_first, "fixed seed should reproduce output")
+    assert(first ~= second, "different seeds should produce different encodings")
+    assert(not first:find("secret%-marker") and not first:find("long%-bracket%-secret") and not first:find(long, 1, true),
+        "plaintext literal leaked")
+end)
+
+test("decrypts each distinct literal once and reuses its cached value", function()
+    local source = "local s='same'; for i=1,5 do s=s..'same' end; return s, 'other'"
+    local output = obfuscator.obfuscate(source, { encrypt_strings = true, seed = 78 })
+    local decoder = assert(output:match("local function (__obf_decode_[%w_]+)"))
+    local _, count = output:gsub(decoder .. "%(%{", "")
+    assert(count == 2, "expected one decryption per distinct string, got " .. count)
+    assert(evaluate(output) == "samesamesamesamesamesame", "cached string result changed")
+end)
+
+test("unseeded encryption gets fresh ciphertext each build", function()
+    local source = "return 'randomized'"
+    local first = obfuscator.obfuscate(source, { encrypt_strings = true, junk_count = 0 })
+    local second = obfuscator.obfuscate(source, { encrypt_strings = true, junk_count = 0 })
+    assert(first ~= second, "unseeded builds unexpectedly reused key material")
+end)
+
+test("fixed-seed key material is bound to the generated source", function()
+    local a = obfuscator.obfuscate("return 'alpha'", { encrypt_strings = true, seed = 79, junk_count = 0 })
+    local b = obfuscator.obfuscate("return 'bravo'", { encrypt_strings = true, seed = 79, junk_count = 0 })
+    local key_a = assert(a:match("__obf_key_[%w_]+={(.-)}"))
+    local key_b = assert(b:match("__obf_key_[%w_]+={(.-)}"))
+    assert(key_a ~= key_b, "different sources reused the same deterministic key")
+end)
+
+test("injects configurable input-dependent junk blocks without changing results", function()
+    local source = "local flag=...; if flag then return 'yes' else return 'no' end"
+    local output = obfuscator.obfuscate(source, { seed = 93, junk_count = 12, encrypt_strings = true })
+    assert(select(2, output:gsub("do local __obf_flow_", "")) == 12, "wrong number of junk blocks")
+    local original, transformed = assert(loadstring(source)), assert(loadstring(output))
+    assert(original() == transformed(), "junk blocks changed behavior without chunk arguments")
+    for _, arg in ipairs({ false, true, 0, "input", {} }) do
+        assert(original(arg) == transformed(arg), "junk blocks changed behavior for a chunk argument")
+    end
+end)
+
+test("VM flow mode virtualizes control flow for the supported subset", function()
+    local source = "local function f(n) if n>3 then return 'large' end return 'small' end; return f(5), 6*7"
+    local output = obfuscator.obfuscate(source, {
+        flow = true, encrypt_strings = true, junk_count = 2, seed = 94,
+        name = "flow-test.lua",
+    })
+    local original, transformed = pack(evaluate(source)), pack(evaluate(output))
+    same_results(original, transformed)
+end)
+
+test("flow mode forwards release metadata and no-dynamic-compiler options", function()
+    local output = obfuscator.obfuscate("local privateName=6; return privateName*7", {
+        flow = true, dynamic_compiler = false, debug_symbols = false, seed = 95, junk_count = 0,
+    })
+    assert(not output:find("__append_program", 1, true), "flow wrapper retained dynamic compiler machinery")
+    assert(evaluate(output) == 42, "static-only flow output changed behavior")
+end)
+
+test("token boundaries survive minification", function()
+    local source = "return 1 .. 2, 3 - -4, ..."
+    local output = obfuscator.obfuscate(source)
+    local fn, err = loadstring(output)
+    assert(fn, err)
+    local original = assert(loadstring("return 1 .. 2, 3 - -4, ..."))
+    local a, b = fn(19), original(19)
+    assert(a == "12" and b == "12")
+    local _, _, extra = fn(19)
+    assert(extra == 19, "vararg token was changed")
+end)
+
+test("decimal and hexadecimal exponent tokens stay intact", function()
+    local source = "return 1e3, 0x1p2, 0x1.fp2, .5, 1 .. 2"
+    same_results(pack(evaluate(source)), pack(evaluate(obfuscator.obfuscate(source))))
+end)
+
+test("LuaJIT bitwise operators remain distinct tokens", function()
+    local source = "return 5<<1, 7&3, 4|1, 7~3"
+    same_results(pack(evaluate(source)), pack(evaluate(obfuscator.obfuscate(source))))
+end)
+
+test("long strings and shebang input remain valid", function()
+    local source = "#!/usr/bin/env luajit\nreturn [==[a -- b\n c]==]"
+    local output = obfuscator.obfuscate(source)
+    assert(evaluate(source) == evaluate(output), "long-string value changed")
+end)
+
+test("escaped CRLF continuation in short strings is preserved", function()
+    local source = "return \"a" .. string.char(92, 13, 10) .. "b\""
+    local original = evaluate(source)
+    assert(original == "a\nb", "LuaJIT test input did not produce normalized newline")
+    assert(evaluate(obfuscator.obfuscate(source)) == original, "minification changed CRLF string continuation")
+    assert(evaluate(obfuscator.obfuscate(source, { encrypt_strings = true, seed = 95 })) == original,
+        "encryption changed CRLF string continuation")
+end)
+
+print(string.format("\n%d/%d obfuscator tests passed", total - failed, total))
+if failed > 0 then os.exit(1) end

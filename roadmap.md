@@ -43,3 +43,11 @@
   coroutine frame stacks; ordinary FFI CData pass-through smoke coverage.
 - Expand differential/fuzz corpus and debug-hook mapping for Lua 5.1 edge semantics;
   remaining limitations are listed in `tools/luavm/README.md`.
+
+# Lua source obfuscator
+- ~~Lexical transformation~~ — `tools/luaobfuscator.lua` strips comments,
+  encrypts quoted/long strings with ChaCha20 plus runtime decode, renames resolved
+  locals/parameters, injects bounded input-dependent junk, and can delegate to the
+  shuffled custom VM with `--flow`.
+- General source-level control-flow flattening remains open; `--flow` is constrained
+  to the documented VM subset. Globals and reflection-dependent identifiers remain unchanged.

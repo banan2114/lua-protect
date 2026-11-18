@@ -102,8 +102,108 @@ local function emit(program, source_name, options)
             for _,v in ipairs(value) do put_u(out,v) end
         else error("unexpected VM operand "..type(value)) end
     end
+    local function shuffled_proto(proto, proto_id)
+        local code, lines = proto.code, proto.lines
+        local n = #code
+        if n < 2 or options.shuffle_blocks == false then return proto end
+
+        local leaders = { [1] = true }
+        local function add_target(target)
+            if type(target) ~= "number" or target < 1 or target > n + 1 then
+                error("invalid VM branch target " .. tostring(target))
+            end
+            if target <= n then leaders[target] = true end
+        end
+        for pc, ins in ipairs(code) do
+            local op = ins[1]
+            if op == "JMP" or op == "JMPF" or op == "JMPF_KEEP" or op == "JMPTRUE_KEEP" then
+                add_target(ins[2]); if pc < n then leaders[pc + 1] = true end
+            elseif op == "FORTEST" then
+                add_target(ins[5]); if pc < n then leaders[pc + 1] = true end
+            elseif op == "ITERN" then
+                add_target(ins[6]); if pc < n then leaders[pc + 1] = true end
+            elseif op == "RETURN" and pc < n then
+                leaders[pc + 1] = true
+            end
+        end
+
+        local starts = {}
+        for pc in pairs(leaders) do starts[#starts + 1] = pc end
+        table.sort(starts)
+        local blocks = {}
+        for i, start in ipairs(starts) do
+            local finish = (starts[i + 1] or (n + 1)) - 1
+            blocks[#blocks + 1] = { first = start, last = finish }
+        end
+
+        local state = (seed + proto_id * 104729) % 2147483647
+        if state == 0 then state = 1 end
+        local function random(limit)
+            state = (state * 48271) % 2147483647
+            return state % limit + 1
+        end
+        local order = {}
+        for i, block in ipairs(blocks) do order[i] = block end
+        -- The entry block is fixed at the first position; all other blocks move.
+        for i = #order, 3, -1 do
+            local j = random(i - 1) + 1
+            order[i], order[j] = order[j], order[i]
+        end
+
+        local new_pc, needs_fallthrough_jump, cursor = {}, {}, 1
+        for i, block in ipairs(order) do
+            for pc = block.first, block.last do
+                new_pc[pc] = cursor
+                cursor = cursor + 1
+            end
+            local op = code[block.last][1]
+            local has_fallthrough = op ~= "JMP" and op ~= "RETURN"
+            local successor = block.last + 1
+            local next_block = order[i + 1]
+            local must_jump = has_fallthrough and successor <= n and
+                (not next_block or next_block.first ~= successor)
+            needs_fallthrough_jump[block] = must_jump
+            if must_jump then cursor = cursor + 1 end
+        end
+
+        local function remap(target)
+            if target == n + 1 then return cursor end
+            local mapped = new_pc[target]
+            if not mapped then error("invalid VM branch target " .. tostring(target)) end
+            return mapped
+        end
+        local shuffled, shuffled_lines = {}, {}
+        local function append(ins, line)
+            shuffled[#shuffled + 1] = ins
+            shuffled_lines[#shuffled] = line or 0
+        end
+        for _, block in ipairs(order) do
+            for pc = block.first, block.last do
+                local old, ins = code[pc], {}
+                for j, value in ipairs(old) do ins[j] = value end
+                local op = ins[1]
+                if op == "JMP" or op == "JMPF" or op == "JMPF_KEEP" or op == "JMPTRUE_KEEP" then
+                    ins[2] = remap(ins[2])
+                elseif op == "FORTEST" then
+                    ins[5] = remap(ins[5])
+                elseif op == "ITERN" then
+                    ins[6] = remap(ins[6])
+                end
+                append(ins, lines and lines[pc])
+            end
+            if needs_fallthrough_jump[block] then
+                append({ "JMP", remap(block.last + 1) }, lines and lines[block.last])
+            end
+        end
+        local copy = {}
+        for key, value in pairs(proto) do copy[key] = value end
+        copy.code, copy.lines = shuffled, shuffled_lines
+        return copy
+    end
+
     local prototypes={}
-    for pi,proto in ipairs(program.protos) do
+    for pi,original_proto in ipairs(program.protos) do
+        local proto = shuffled_proto(original_proto, pi)
         local chunks,offsets={},{}
         for pc,ins in ipairs(proto.code) do
             offsets[pc]=1
@@ -142,7 +242,7 @@ local function emit(program, source_name, options)
     end
     local const_src=serialize(encoded)
     local proto_src=serialize(prototypes)
-    local opcode_src=serialize(opid)
+    local opcode_src=dynamic_compiler and serialize(opid) or nil
     local compiler_src=embedded_compiler_source
     if dynamic_compiler and not compiler_src then error("cannot locate tools/luavm/compiler.lua for standalone dynamic compilation") end
     local max_steps=tonumber(options.max_steps) or 0
@@ -156,7 +256,8 @@ local function emit(program, source_name, options)
     dispatch[#dispatch+1]="else error('invalid VM opcode ' .. tostring(op)) end"
     local runtime=table.concat({
         "-- Generated by lua-protect custom VM; source: ",quote(source_name),"\n",
-        "local __protos=",proto_src,"\nlocal __constants=",const_src,"\nlocal __opcodes=",opcode_src,"\n",
+        "local __protos=",proto_src,"\nlocal __constants=",const_src,"\n",
+        dynamic_compiler and ("local __opcodes="..opcode_src.."\n") or "",
         dynamic_compiler and ("local __compiler_source="..quote(compiler_src).."\n") or "",
         "local __max_steps=",tostring(math.floor(max_steps)),"\nlocal __seed=",tostring(seed),"\nlocal __debug_symbols=",tostring(debug_symbols),"\n",
         "local __unpack=unpack\nlocal function __pack(...) return {n=select('#',...),...} end\n",
@@ -185,7 +286,7 @@ local function emit(program, source_name, options)
         " if __proto.varslot>0 then __locals[__proto.varslot].v=__varargs end\n",
         " local function push(v) __top=__top+1; __stack[__top]=v end\n",
         " local function pop() local v=__stack[__top]; __stack[__top]=nil; __top=__top-1; return v end\n",
-        " local function values(n) local x={n=n}; for i=n,1,-1 do x[i]=pop() end; if n>0 and type(x[n])=='table' and x[n].tag==__multi_tag then local m=x[n]; x[n]=nil; x.n=n-1+m.n; for j=1,m.n do x[n-1+j]=m.v[j] end end; return x end\n",
+        " local function values(n) local x={n=n}; for i=n,1,-1 do x[i]=pop() end; if n>0 and type(x[n])=='table' and rawget(x[n],'tag')==__multi_tag then local m=x[n]; x[n]=nil; x.n=n-1+m.n; for j=1,m.n do x[n-1+j]=m.v[j] end end; return x end\n",
         " local function assign_ref(r,v) if r.k==1 then r.c.v=v elseif r.k==2 then r.e[r.n]=v else r.t[r.n]=v end end\n",
         " local function __assign(nt,ne) local vs=values(ne); local refs={}; for i=nt,1,-1 do refs[i]=pop() end; for i=1,nt do assign_ref(refs[i],vs[i]) end end\n",
         " local function __initlocals(slots,ne) local vs=values(ne); for i=1,#slots do __locals[slots[i]].v=vs[i] end end\n",
@@ -222,10 +323,11 @@ M.emit=emit
 if ... == "tools.luavm" then return M end
 
 local function usage()
-    io.stderr:write("Usage: luajit tools/luavm.lua <input.lua> [-o output.lua] [--seed N] [--max-steps N] [--debug-symbols] [--no-dynamic-compiler]\n")
+    io.stderr:write("Usage: luajit tools/luavm.lua <input.lua> [-o output.lua] [--seed N] [--max-steps N] [--debug-symbols] [--no-dynamic-compiler] [--no-shuffle-blocks]\n")
 end
 local input,output,seed,max_steps
 local debug_symbols,dynamic_compiler=false,true
+local shuffle_blocks=true
 local i=1
 while i<=#arg do
     local a=arg[i]
@@ -234,6 +336,7 @@ while i<=#arg do
         if a=="-o" then output=arg[i] elseif a=="--seed" then seed=tonumber(arg[i]); if not seed then usage(); os.exit(2) end else max_steps=tonumber(arg[i]); if not max_steps then usage(); os.exit(2) end end
     elseif a=="--debug-symbols" then debug_symbols=true
     elseif a=="--no-dynamic-compiler" then dynamic_compiler=false
+    elseif a=="--no-shuffle-blocks" then shuffle_blocks=false
     elseif a=="-h" or a=="--help" then usage(); os.exit(0)
     elseif not input then input=a else usage(); os.exit(2) end
     i=i+1
@@ -242,6 +345,6 @@ if not input then usage(); os.exit(2) end
 local f,err=io.open(input,"rb"); if not f then io.stderr:write(tostring(err),"\n"); os.exit(1) end
 local source=f:read("*a"); f:close()
 local ok,program=pcall(compiler.compile,source); if not ok then io.stderr:write(tostring(program),"\n"); os.exit(1) end
-local generated_ok,generated=pcall(emit,program,input:gsub("\\","/"),{seed=seed,max_steps=max_steps,debug_symbols=debug_symbols,dynamic_compiler=dynamic_compiler})
+local generated_ok,generated=pcall(emit,program,input:gsub("\\","/"),{seed=seed,max_steps=max_steps,debug_symbols=debug_symbols,dynamic_compiler=dynamic_compiler,shuffle_blocks=shuffle_blocks})
 if not generated_ok then io.stderr:write(tostring(generated),"\n"); os.exit(1) end
 if output then local out,e=io.open(output,"wb"); if not out then io.stderr:write(tostring(e),"\n"); os.exit(1) end; out:write(generated); out:close() else io.write(generated) end

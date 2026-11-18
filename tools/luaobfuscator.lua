@@ -353,28 +353,51 @@ local function junk_blocks(count, seed, used)
     local out, state = {}, seed % 65521
     local function random(limit)
         state = (state * 25173 + 13849) % 65521
-        return state % limit
+        return state % limit + 1
     end
-    for i = 1, count do
-        local stem = "__obf_flow_" .. string.format("%x", seed) .. "_" .. i
-        local value_name = fresh_name(stem, used)
-        local gate_name = fresh_name(stem .. "_gate", used)
-        local function_name = fresh_name(stem .. "_fn", used)
+    local alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    local function opaque_name()
+        local chars = { "_" }
+        for j = 1, 10 do
+            local at = random(#alphabet)
+            chars[#chars + 1] = alphabet:sub(at, at)
+        end
+        return fresh_name(table.concat(chars), used)
+    end
+    for _ = 1, count do
+        local x, gate, fn, index = opaque_name(), opaque_name(), opaque_name(), opaque_name()
         local a, b, c = random(997) + 3, random(991) + 5, random(983) + 7
         local m, n = random(89) + 7, random(83) + 9
-        out[#out + 1] = string.format(
-            "do local %s=(%d*%d+%d)%%65521+1;local %s=...;for k=1,4 do if %s then " ..
-            "if %s%%2==0 then %s=(%s*3+1)%%65521 else %s=(%s-%s%%2)/2 end " ..
-            "else if %s%%2==0 then %s=(%s+%d)%%65521 else %s=(%s*7+3)%%65521 end end end;" ..
-            "if %s and %s%%3==1 then local function %s(q) local r=0;for j=1,5 do " ..
-            "if (q+j)%%2==0 then r=(r+q*j+%d)%%65521 else r=(r-q+%d)%%65521 end end;return r end;%s=%s(%s) " ..
-            "elseif not %s and %s%%%d==%d then %s=(%s*%d+%d)%%65521 end end;\n",
-            value_name, a, b, c, gate_name, gate_name,
-            value_name, value_name, value_name, value_name, value_name, value_name,
-            value_name, value_name, value_name, m, value_name, value_name,
-            gate_name, value_name, function_name, random(97) + 3, random(89) + 5,
-            value_name, function_name, value_name,
-            gate_name, value_name, m, random(m), value_name, value_name, random(97) + 3, random(89) + 5)
+        local variant = random(3)
+        if variant == 1 then
+            out[#out + 1] = string.format(
+                "do local %s=(%d+%d)*%d%%%d;local %s=...;for %s=1,%d do " ..
+                "if %s then %s=(%s*%d+%d)%%%d else %s=(%s+%d)%%%d end end;" ..
+                "if %s and %s%%%d==%d then %s=(%s*%d+%d)%%%d end end;\n",
+                x, a, b, c, 65521, gate, index, random(5) + 2,
+                gate, x, x, random(17) + 2, random(97) + 3, 65521,
+                x, x, random(127) + 3, 65521,
+                gate, x, m, random(m) - 1, x, x, random(13) + 2, random(89) + 5, 65521)
+        elseif variant == 2 then
+            out[#out + 1] = string.format(
+                "do local %s=(%d*%d+%d)%%%d;local %s=...;local %s=%d;repeat " ..
+                "%s=(%s*%d+%d)%%%d;%s=%s-1 until %s==0;if %s and %s%%%d~=%d then " ..
+                "local function %s(%s)return (%s*%d+%d)%%%d end;%s=%s(%s) end end;\n",
+                x, a, b, c, 65521, gate, index, random(4) + 2,
+                x, x, random(19) + 2, random(101) + 3, 65521,
+                index, index, index,
+                gate, x, m, random(m) - 1,
+                fn, index, index, random(23) + 2, random(109) + 7, 65521, x, fn, x)
+        else
+            out[#out + 1] = string.format(
+                "do local %s=(%d-%d)*%d%%%d;local %s=...;for %s=%d,%d do " ..
+                "%s=(%s+%s*%d+%d)%%%d;if %s and %s==%d then %s=(%s-%d)%%%d end end;" ..
+                "if not %s and %s%%%d==%d then %s=(%s*%d+%d)%%%d end end;\n",
+                x, a, b, c, 65521, gate, index, random(2), random(4) + 4,
+                x, x, index, random(17) + 2, random(97) + 3, 65521,
+                gate, index, random(4), x, x, random(131) + 5, 65521,
+                gate, x, n, random(n) - 1, x, x, random(17) + 2, random(89) + 3, 65521)
+        end
     end
     return table.concat(out)
 end
@@ -395,6 +418,55 @@ local function needs_space(previous, current)
     return false
 end
 
+local function mutate_numeric_tokens(tokens, seed)
+    local state = math.floor(seed) % 2147483647
+    if state == 0 then state = 1 end
+    local function random(limit)
+        state = (state * 48271) % 2147483647
+        return state % limit + 1
+    end
+    local max_exact = 9007199254740991
+
+    for i, token in ipairs(tokens) do
+        if token.kind == "number" then
+            local raw = token.raw
+            local next_token = tokens[i + 1]
+            local has_ffi_suffix = next_token and next_token.kind == "word" and
+                next_token.raw:match("^[uU]?[lL][lL]$")
+            local is_integer_spelling = raw:match("^%d+$") or raw:match("^0[xX]%x+$")
+            local value = is_integer_spelling and tonumber(raw) or nil
+            if value and not has_ffi_suffix and value == math.floor(value) and value >= 0 and
+                value <= math.floor((max_exact - 512) / 9) then
+                local n = string.format("%.0f", value)
+                local scale, offset = random(8) + 1, random(53)
+                local salt, shape = random(83) + 6, random(3)
+                if shape == 1 then
+                    token.replacement = string.format("(((%s+%d)*%d-%d)/%d)", n, offset, scale,
+                        offset * scale, scale)
+                elseif shape == 2 then
+                    token.replacement = string.format("(((%s*%d+%d)-%d)/%d)", n, scale, salt,
+                        salt, scale)
+                else
+                    token.replacement = string.format("(((%s-%d)*%d+%d)/%d)", n, offset, scale,
+                        offset * scale, scale)
+                end
+            end
+        end
+    end
+end
+
+local function tokens_to_source(tokens)
+    local out, previous = {}, nil
+    for _, token in ipairs(tokens) do
+        local text = token.replacement or token.raw
+        local current = { raw = text, kind = token.kind }
+        if previous and needs_space(previous, current) then out[#out + 1] = " " end
+        out[#out + 1] = text
+        previous = current
+    end
+    return table.concat(out)
+end
+
 function M.obfuscate(source, options)
     assert(type(source) == "string", "source must be a string")
     options = options or {}
@@ -405,6 +477,13 @@ function M.obfuscate(source, options)
     seed = math.floor(math.abs(seed)) % 2147483647
     if seed == 0 then seed = 1 end
 
+    local mangle_numbers = options.mangle_numbers ~= false
+    if options.flow and mangle_numbers then
+        local source_tokens = lex(source)
+        mutate_numeric_tokens(source_tokens, seed)
+        source = tokens_to_source(source_tokens)
+    end
+
     if options.flow then
         local vm = require("tools.luavm")
         local program = vm.compile(source)
@@ -413,6 +492,7 @@ function M.obfuscate(source, options)
             max_steps = options.max_steps,
             debug_symbols = options.debug_symbols,
             dynamic_compiler = options.dynamic_compiler,
+            shuffle_blocks = options.shuffle_blocks,
         })
     end
 
@@ -420,6 +500,7 @@ function M.obfuscate(source, options)
     if options.rename_locals and not options.flow then
         require("tools.luaobfuscator.rename").rename(tokens, seed)
     end
+    if mangle_numbers and not options.flow then mutate_numeric_tokens(tokens, seed) end
     local used, values, ids = {}, {}, {}
     local encrypt_strings = options.encrypt_strings or options.encode_strings
     for _, token in ipairs(tokens) do
@@ -490,7 +571,7 @@ function M.obfuscate(source, options)
     if names then out[#out + 1] = table.concat(cache_init) end
 
     for _, token in ipairs(tokens) do
-        local text = token.cache_id and (names.cache .. "[" .. token.cache_id .. "]") or token.raw
+        local text = token.cache_id and ("(" .. names.cache .. "[" .. token.cache_id .. "])") or token.replacement or token.raw
         local current = { raw = text, kind = token.kind }
         if previous and needs_space(previous, current) then out[#out + 1] = " " end
         out[#out + 1] = text
@@ -504,9 +585,9 @@ M.lex = lex
 if ... ~= "tools.luaobfuscator" then
     local input, output, flow, seed, max_steps
     local encrypt_strings, junk_count, rename_locals = true, 8, true
-    local debug_symbols, dynamic_compiler = false, true
+    local debug_symbols, dynamic_compiler, mangle_numbers, shuffle_blocks = false, true, true, true
     local function usage()
-        io.stderr:write("Usage: luajit tools/luaobfuscator.lua <input.lua> [-o output.lua] [--seed N] [--junk N] [--flow] [--max-steps N] [--debug-symbols] [--no-dynamic-compiler] [--no-encrypt-strings] [--no-rename-locals]\n")
+        io.stderr:write("Usage: luajit tools/luaobfuscator.lua <input.lua> [-o output.lua] [--seed N] [--junk N] [--flow] [--max-steps N] [--debug-symbols] [--no-dynamic-compiler] [--no-shuffle-blocks] [--no-mangle-numbers] [--no-encrypt-strings] [--no-rename-locals]\n")
     end
     local i = 1
     while i <= #arg do
@@ -521,6 +602,9 @@ if ... ~= "tools.luaobfuscator" then
         elseif a == "--flow" then flow = true
         elseif a == "--debug-symbols" then debug_symbols = true
         elseif a == "--no-dynamic-compiler" then dynamic_compiler = false
+        elseif a == "--no-shuffle-blocks" then shuffle_blocks = false
+        elseif a == "--no-mangle-numbers" then mangle_numbers = false
+        elseif a == "--mangle-numbers" then mangle_numbers = true
         elseif a == "--no-encrypt-strings" then encrypt_strings = false
         elseif a == "--encrypt-strings" or a == "--encode-strings" then encrypt_strings = true
         elseif a == "--no-rename-locals" then rename_locals = false
@@ -545,6 +629,8 @@ if ... ~= "tools.luaobfuscator" then
         max_steps = max_steps,
         debug_symbols = debug_symbols,
         dynamic_compiler = dynamic_compiler,
+        mangle_numbers = mangle_numbers,
+        shuffle_blocks = shuffle_blocks,
         name = "@" .. input,
     })
     if not ok then io.stderr:write(tostring(result) .. "\n"); os.exit(1) end

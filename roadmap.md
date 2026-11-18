@@ -49,5 +49,8 @@
   encrypts quoted/long strings with ChaCha20 plus runtime decode, renames resolved
   locals/parameters, injects bounded input-dependent junk, and can delegate to the
   shuffled custom VM with `--flow`.
-- General source-level control-flow flattening remains open; `--flow` is constrained
-  to the documented VM subset. Globals and reflection-dependent identifiers remain unchanged.
+- VM static bytecode now seed-shuffles basic-block layout and remaps branches; this
+  is not general source-level control-flow flattening. Dynamic VM chunks still keep
+  compiler block order. Broader source-level flattening remains open, and `--flow`
+  is constrained to the documented VM subset. Globals and reflection-dependent
+  identifiers remain unchanged.

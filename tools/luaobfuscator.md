@@ -30,11 +30,16 @@ Options:
   long-bracket string literals are encrypted; the generated script decrypts each
   distinct value once at startup and caches it, using a per-literal nonce.
 - `--flow` compiles the source to the custom bytecode VM instead of leaving it as
-  ordinary Lua source. Opcode IDs are seed-shuffled, and control flow runs through
-  the VM dispatcher. This mode accepts only the documented VM subset in
-  [`luavm/README.md`](luavm/README.md); unsupported syntax is rejected with a
-  location rather than silently passed through. VM local/upvalue names are stripped
-  by default; use `--debug-symbols` only when debug name reporting is needed.
+  ordinary Lua source. Opcode IDs are seed-shuffled, static basic blocks are
+  reordered per proto with branch targets remapped, and control flow runs through
+  the VM dispatcher. `--no-shuffle-blocks` disables basic-block reordering. This
+  mode accepts only the documented VM subset in [`luavm/README.md`](luavm/README.md);
+  unsupported syntax is rejected with a location rather than silently passed
+  through. VM local/upvalue names are stripped by default; use `--debug-symbols`
+  only when debug name reporting is needed.
+- Safe integer literals are rewritten to seed-dependent equivalent arithmetic
+  expressions by default; `--no-mangle-numbers` disables this pass. This is a
+  syntax-level mask, not a rewrite of arbitrary expressions or a security boundary.
 - `--no-dynamic-compiler` (with `--flow`) omits the embedded dynamic compiler and
   VM loader assembler. Direct VM-global calls to `load`, `loadstring`, and
   `loadfile` then return `nil, "dynamic compilation disabled"`; access to host

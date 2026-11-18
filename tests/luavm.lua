@@ -66,6 +66,11 @@ test("tables, indexed assignment, functions, methods and shared upvalues", funct
     assert(result == 50, "table/closure result mismatch: " .. tostring(result))
 end)
 
+test("internal multiple-return checks do not probe user table metatables", function()
+    local value = run([[local object=setmetatable({answer=42},{__index=function(self,key) if key=="tag" then error("VM probed internal tag on user table") end end}); local function read(value) return value.answer end; return read(object)]], { seed = 52 })
+    assert(value == 42, "VM's internal multi-return check triggered user __index")
+end)
+
 test("Lua call sugar for string/table arguments and methods", function()
     local text, value = run([[
         local function identity(x) return x end
@@ -260,6 +265,37 @@ test("bytecode streams are encoded per proto and decoded lazily at runtime", fun
     assert(assert(loadstring(output))() == 42, "encoded bytecode did not execute correctly")
 end)
 
+test("basic blocks are seed-shuffled with remapped branches and fallthroughs", function()
+    local source = [[
+        local total=0
+        for i=1,5 do
+            if i%2==0 then total=total+10 else total=total+i end
+        end
+        local items={2,3,4}
+        for k,v in ipairs(items) do
+            if k==3 then break end
+            total=total+v
+        end
+        local n=0
+        repeat n=n+1; total=total-1 until n==2
+        return (total>0 and total or 0), total, n
+    ]]
+    local original=pack(assert(loadstring(source))())
+    local program=vm.compile(source)
+    local first
+    for seed=1,32 do
+        local output=vm.emit(program,"shuffled.lua",{seed=seed,dynamic_compiler=false})
+        local actual=pack(assert(loadstring(output))())
+        assert(actual.n==original.n,"shuffled block return count changed at seed "..seed)
+        for i=1,original.n do
+            assert(actual[i]==original[i],"shuffled block result changed at seed "..seed..", slot "..i)
+        end
+        if seed==7 then first=output end
+    end
+    local ordered=vm.emit(program,"shuffled.lua",{seed=7,dynamic_compiler=false,shuffle_blocks=false})
+    assert(first~=ordered,"shuffle_blocks=false did not select the original linear layout")
+end)
+
 test("dynamic VM chunks strip debug names by default", function()
     local name, value = run([[local factory=assert(loadstring("local dynamicSecret=23; return function() return dynamicSecret end")); local f=factory(); return debug.getupvalue(f,1)]], { seed = 51 })
     assert(name == "(stripped)" and value == 23, "dynamic proto exposed source upvalue name or changed value")
@@ -284,6 +320,7 @@ test("optional omission of embedded dynamic compiler", function()
     assert(#compact < #full, "disabling the dynamic compiler did not reduce output")
     assert(not compact:find("@embedded-luavm-compiler", 1, true), "embedded compiler loader remains in output")
     assert(not compact:find("__append_program", 1, true), "dynamic proto assembler remains in output")
+    assert(not compact:find("local __opcodes=", 1, true), "static-only VM leaks the opcode-name mapping")
     assert(assert(loadstring(compact))() == 19, "static-only VM output failed")
 
     local disabled_loader = vm.emit(vm.compile("return loadstring('return 1')"), "no-load.lua", { seed = 54, dynamic_compiler = false })

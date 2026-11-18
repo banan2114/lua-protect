@@ -114,6 +114,15 @@ test("encrypts escaped strings without changing their byte values", function()
     assert(not output:find("plain text", 1, true), "plaintext literal leaked")
 end)
 
+test("encrypted string replacement preserves Lua call-sugar syntax", function()
+    local source = 'local function identity(value) return value end; return identity "sugar-argument"'
+    local output = obfuscator.obfuscate(source, { encrypt_strings = true, seed = 76, junk_count = 0 })
+    local fn, err = loadstring(output)
+    assert(fn, err)
+    assert(fn() == "sugar-argument", "encrypted call-sugar argument changed")
+    assert(not output:find("sugar%-argument"), "call-sugar string leaked as plaintext")
+end)
+
 test("encrypts long strings across ChaCha blocks and varies by seed", function()
     local long = string.rep("0123456789abcdef", 12)
     local source = "return 'secret-marker', [==[long-bracket-secret]==], [==[" .. long .. "]==], [[]]"
@@ -154,8 +163,11 @@ end)
 
 test("injects configurable input-dependent junk blocks without changing results", function()
     local source = "local flag=...; if flag then return 'yes' else return 'no' end"
-    local output = obfuscator.obfuscate(source, { seed = 93, junk_count = 12, encrypt_strings = true })
-    assert(select(2, output:gsub("do local __obf_flow_", "")) == 12, "wrong number of junk blocks")
+    local options = { seed = 93, junk_count = 12, encrypt_strings = true }
+    local output = obfuscator.obfuscate(source, options)
+    local without_junk = obfuscator.obfuscate(source, { seed = 93, junk_count = 0, encrypt_strings = true })
+    assert(#output > #without_junk, "junk blocks were not added")
+    assert(not output:find("__obf_flow_", 1, true), "junk identifiers expose a recognizable fixed marker")
     local original, transformed = assert(loadstring(source)), assert(loadstring(output))
     assert(original() == transformed(), "junk blocks changed behavior without chunk arguments")
     for _, arg in ipairs({ false, true, 0, "input", {} }) do
@@ -195,7 +207,32 @@ end)
 
 test("decimal and hexadecimal exponent tokens stay intact", function()
     local source = "return 1e3, 0x1p2, 0x1.fp2, .5, 1 .. 2"
-    same_results(pack(evaluate(source)), pack(evaluate(obfuscator.obfuscate(source))))
+    local output = obfuscator.obfuscate(source)
+    same_results(pack(evaluate(source)), pack(evaluate(output)))
+    assert(output:find("1e3", 1, true) and output:find("0x1p2", 1, true) and output:find("0x1.fp2", 1, true),
+        "non-integer numeric spellings should remain unchanged")
+end)
+
+test("arithmetically masks safe integer literals and preserves boundary values", function()
+    local source = "return 0,1,7,255,65535,-42,900719925474000,1e3,0x1p2"
+    local options = { seed = 31415, junk_count = 0, encrypt_strings = false }
+    local output = obfuscator.obfuscate(source, options)
+    same_results(pack(evaluate(source)), pack(evaluate(output)))
+    assert(output:find("/", 1, true), "integer literals were not rewritten into arithmetic")
+    local repeat_output = obfuscator.obfuscate(source, options)
+    assert(output == repeat_output, "numeric masking should be deterministic for a fixed seed")
+    local untouched = obfuscator.obfuscate(source, {
+        seed = 31415, junk_count = 0, encrypt_strings = false, mangle_numbers = false,
+    })
+    assert(not untouched:find("/", 1, true), "mangle_numbers=false did not disable numeric rewrites")
+end)
+
+test("numeric masking works before VM compilation", function()
+    local source = "local n=19; return n*3+2, -7"
+    local options = { flow = true, dynamic_compiler = false, seed = 31416, junk_count = 0 }
+    same_results(pack(evaluate(source)), pack(evaluate(obfuscator.obfuscate(source, options))))
+    options.mangle_numbers = false
+    same_results(pack(evaluate(source)), pack(evaluate(obfuscator.obfuscate(source, options))))
 end)
 
 test("LuaJIT bitwise operators remain distinct tokens", function()

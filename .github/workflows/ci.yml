@@ -38,3 +38,4 @@ jobs:
           luajit tests/smoke.lua
           luajit tests/luavm.lua
           luajit tests/luaobfuscator.lua
+          luajit tests/luaprotect.lua

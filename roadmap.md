@@ -44,6 +44,57 @@
 - Expand differential/fuzz corpus and debug-hook mapping for Lua 5.1 edge semantics;
   remaining limitations are listed in `tools/luavm/README.md`.
 
+# Release hardening (2026-11)
+- ~~No eager plaintext string cache~~ — `string_mode = "lazy"` (default):
+  decrypt once on first use, memoize; `inline` decrypts per use, `cache`
+  keeps the old eager startup decode.
+- ~~No fixed generator signatures~~ — random helper identifiers (no `__obf_`
+  prefix), randomized VM error prefix, embedded compiler chunk name; generator
+  banner removed.
+- ~~Opaque payload~~ — constants, prototypes, opcode map and the embedded
+  compiler are packed into one literal (varint + stream scramble + base32 with a
+  per-seed alphabet + digest). Release text has no proto tables and no compiler
+  source; a modified literal fails with `damaged payload`.
+- ~~Runtime polymorphism~~ — VM runtime and embedded compiler are renamed by the
+  scope-aware pass before release (`rename_runtime`, default on), with a
+  verify-before-embed step for the compiler.
+- ~~Adaptive dynamic compiler~~ — embedded only when the input mentions
+  `load`/`loadstring`/`loadfile`, so most builds stay small and carry no
+  readable compiler source.
+- ~~One-shot builder~~ — `tools/luaprotect.lua`: presets `fast/balanced/max`,
+  VM `auto|on|off`, automatic source-level fallback for unsupported syntax,
+  `loadstring` validation of the artifact, reproducible `--seed`.
+- ~~Tests/CI~~ — `tests/luaprotect.lua` added to `make test` and CI.
+- ~~Schema aliases~~ — prototype field names are randomized per build and the
+  dynamic-code append factory lives inside the payload, so the release does not
+  describe the prototype schema at all.
+- ~~Hidden interpreter~~ — the VM itself ships as its own packed payload; the
+  artifact is a ~1.5 KB loader plus two opaque literals. `--no-hide-runtime`
+  keeps a readable VM for hosts without `loadstring`.
+- ~~Build-specific instruction format~~ — operand tags, stream-key multipliers
+  and opcode numbering come from the build RNG, so a decoder written for one
+  release does not read another.
+- ~~Compression~~ — both payloads run through LZSS before scrambling and base32;
+  text (the runtime) shrinks to ~30%, so artifacts got roughly twice smaller.
+- ~~Cross-bound integrity~~ — the program key is derived from the runtime blob
+  digest and both digests are keyed, so patching one blob and disabling the
+  loader check yields garbage instead of a working script.
+- ~~Control-flow flattening~~ — every proto stores its instructions in a
+  seed-dependent Fisher–Yates order, branch targets are rewritten into storage
+  tokens, and the runtime follows a per-proto `next` table instead of falling
+  through linearly; offsets, line numbers and error lines follow the tokens too.
+- ~~In-memory hygiene~~ — string constants stay masked in the decoded payload and
+  are revealed one at a time on first use; the encoded payload blob is dropped
+  from the runtime locals after unpacking.
+- ~~Opt-in anti-instrumentation~~ — `--anti-debug` refuses to start when
+  `debug.gethook()` reports an installed hook. Off by default: some sandboxes
+  and profilers install hooks, and that would turn into false positives.
+- Open: strip source line mapping in release builds, source-level control-flow
+  flattening for the fallback path, hook detection that survives hooks being
+  cleared right after startup, and polymorphism of the handler closures.
+  Payload encryption is deliberately not sold as a crypto boundary: the keys
+  ship inside the file.
+
 # Lua source obfuscator
 - ~~Lexical transformation~~ — `tools/luaobfuscator.lua` strips comments,
   encrypts quoted/long strings with ChaCha20 plus runtime decode, renames resolved

@@ -28,7 +28,7 @@
 | `tools/luaprotect.lua` | **Release-сборка скрипта**: пресеты, VM + авто-fallback, шифрование строк, обфускация (см. ниже) |
 | `tools/lexer.lua`, `tools/chacha.lua` | Общий token-aware лексер и ChaCha20-примитивы для инструментов |
 | `examples/protected-app/` | Демо-набор для внешней проверки: приложение, 4 защищённые сборки и `check.lua` на 18 проверок (см. [`examples/protected-app/README.md`](examples/protected-app/README.md)) |
-| `tests/luaobfuscator.lua`, `tests/luavm.lua`, `tests/luaprotect.lua` | Тесты обфускатора, VM и release-сборки |
+| `tests/luaobfuscator.lua`, `tests/luavm.lua`, `tests/luaprotect.lua` | Тесты обфускатора, VM и release-сборки (всего 131 проверка, `make test`) |
 
 ## Защита Lua-скриптов (release-сборка)
 
@@ -38,9 +38,21 @@
 исполняется штатным `loadfile`/`require`/`dofile`.
 
 ```sh
+# самый короткий путь: VM + inline-строки + anti-debug
 luajit tools/luaprotect.lua game/script.lua -o dist/script.lua --preset max
-luajit dist/script.lua     # обычный запуск
+
+# если движок сам ставит debug.sethook и сборка отказывается стартовать:
+luajit tools/luaprotect.lua game/script.lua -o dist/script.lua --preset balanced
+
+# если хост не даёт loadstring/load (скрытый рантайм не распакуется):
+luajit tools/luaprotect.lua game/script.lua -o dist/script.lua --preset max --no-hide-runtime
+
+luajit dist/script.lua     # обычный запуск, аргументы и окружение те же
 ```
+
+Готовый пример такой сборки с автотестом — [`examples/protected-app/`](examples/protected-app/README.md):
+четыре варианта защиты и `check.lua` на 18 проверок одной командой, без тулчейна
+на стороне получателя.
 
 Что применяется к коду:
 
@@ -260,16 +272,19 @@ Watchdog в цикле — `protect.loop()` (однократный проход
 - Если экспортирует частично — отсутствие остальных трактуется как детект
   (fail-closed). Отключить: `require("libs.lua").strict = false`.
 
-### Тесты и CI
+### Тесты
 
 ```sh
-make test          # smoke + VM + obfuscator suites
+make test          # smoke + VM + obfuscator + release-builder, ~6 секунд
 make lint          # luacheck . (нужен установленный luacheck)
+make check         # test + lint
 ```
 
-Windows для smoke-тестов не требуется: Windows-only части загейчены по `ffi.os`.
-CI (`.github/workflows/ci.yml`) гоняет smoke на `ubuntu-latest` и `windows-latest`
-(на Windows — через Chocolatey-пакет `luajit`; если пакет переедет, замените шаг установки).
+Все наборы — обычные Lua-скрипты под LuaJIT, без зависимостей и сети:
+`tests/smoke.lua` (37), `tests/luavm.lua` (56), `tests/luaobfuscator.lua` (23),
+`tests/luaprotect.lua` (15). Windows не требуется: Windows-only части загейчены
+по `ffi.os`. GitHub Actions из репозитория убран — запускайте `make test` локально
+(или в своём раннере с LuaJIT 2.1).
 
 ### API: `protection.pipeline`
 

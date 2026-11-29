@@ -8,6 +8,9 @@ local function syntax(token, message)
 end
 
 local function lex(source)
+    -- Editors on Windows happily prepend a UTF-8 BOM; Lua itself never accepts
+    -- it, so drop it instead of failing with "unsupported character".
+    if source:sub(1, 3) == "\239\187\191" then source = source:sub(4) end
     local out, i, line, col, n = {}, 1, 1, 1, #source
     local function advance(k)
         local s = source:sub(i, i + k - 1)
@@ -54,11 +57,26 @@ local function lex(source)
                     local map = { a="\a", b="\b", f="\f", n="\n", r="\r", t="\t", v="\v", ["\\"]="\\", ["\""]="\"", ["'"]="'" }
                     if map[esc] then buf[#buf + 1] = map[esc]; advance(1)
                     elseif esc:match("%d") then
-                        local digits = source:sub(i):match("^(%d%d?%d?)")
+                        local digits = source:match("^(%d%d?%d?)", i)
                         local value = tonumber(digits)
                         if value > 255 then syntax({ line=l, col=cc }, "decimal escape out of range") end
                         buf[#buf + 1] = string.char(value); advance(#digits)
-                    elseif esc == "\n" then buf[#buf + 1] = "\n"; advance(1)
+                    elseif esc == "x" and source:sub(i + 1, i + 2):match("^%x%x$") then
+                        -- LuaJIT (and Lua 5.2+) hex escape; \xNN is one byte, not "xNN".
+                        buf[#buf + 1] = string.char(tonumber(source:sub(i + 1, i + 2), 16)); advance(3)
+                    elseif esc == "z" then
+                        -- Skip the following whitespace, newlines included.
+                        advance(1)
+                        while i <= n and source:sub(i, i):match("%s") do advance(1) end
+                    elseif esc == "\n" or esc == "\r" then
+                        -- Escaped line break: \r\n, \n\r and a lone \r all mean one \n.
+                        local follow = source:sub(i + 1, i + 1)
+                        if (esc == "\r" and follow == "\n") or (esc == "\n" and follow == "\r") then
+                            advance(2)
+                        else
+                            advance(1)
+                        end
+                        buf[#buf + 1] = "\n"
                     else buf[#buf + 1] = esc; advance(1) end
                 end
             end
@@ -72,12 +90,14 @@ local function lex(source)
             local at = source:find(closer, i, true)
             if not at then syntax({ line=l, col=cc }, "unfinished long string") end
             local value = source:sub(i, at - 1)
+            -- Lua folds every newline form (\r\n, \n\r, \r) to \n in long strings.
+            value = value:gsub("\r\n", "\n"):gsub("\n\r", "\n"):gsub("\r", "\n")
             if value:sub(1,1) == "\n" then value = value:sub(2) end
             advance(at - i + #closer)
             add("string", value, l, cc)
         elseif c:match("[%a_]") then
             local l, cc = line, col
-            local word = source:sub(i):match("^([%a_][%w_]*)")
+            local word = source:match("^([%a_][%w_]*)", i)
             advance(#word)
             if word == "nil" or word == "true" or word == "false" then add("literal", word, l, cc)
             elseif word == "and" or word == "or" or word == "not" then add("op", word, l, cc)
@@ -85,8 +105,11 @@ local function lex(source)
             else add("name", word, l, cc) end
         elseif c:match("%d") or (c == "." and source:sub(i+1,i+1):match("%d")) then
             local l, cc = line, col
-            local rem = source:sub(i)
-            local num = rem:match("^(0[xX][%da-fA-F]+)") or rem:match("^(%d+%.?%d*[eE][%+%-]?%d+)") or rem:match("^(%.%d+[eE][%+%-]?%d+)") or rem:match("^(%d+%.?%d*)") or rem:match("^(%.%d+)")
+            local num = source:match("^(0[xX][%da-fA-F]+)", i)
+                or source:match("^(%d+%.?%d*[eE][%+%-]?%d+)", i)
+                or source:match("^(%.%d+[eE][%+%-]?%d+)", i)
+                or source:match("^(%d+%.?%d*)", i)
+                or source:match("^(%.%d+)", i)
             if not num then syntax({line=l,col=cc}, "invalid number") end
             advance(#num); add("number", tonumber(num), l, cc)
         else

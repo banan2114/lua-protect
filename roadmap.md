@@ -83,17 +83,71 @@
   seed-dependent Fisher–Yates order, branch targets are rewritten into storage
   tokens, and the runtime follows a per-proto `next` table instead of falling
   through linearly; offsets, line numbers and error lines follow the tokens too.
+- ~~Lazy decoding window~~ — instructions are decoded on demand with a 64-entry
+  window per proto and eviction; the packed instruction stream is replaced by a
+  decoded buffer and the packed copy is dropped, so a memory dump yields a
+  window instead of a whole proto.
+- ~~Per-proto opcode shift and slot dispatch~~ — stored opcode bytes are shifted
+  per proto, and dispatch switches on a slot index built at load time from the
+  payload, so the release text carries no numeric opcodes at all.
 - ~~In-memory hygiene~~ — string constants stay masked in the decoded payload and
   are revealed one at a time on first use; the encoded payload blob is dropped
   from the runtime locals after unpacking.
 - ~~Opt-in anti-instrumentation~~ — `--anti-debug` refuses to start when
-  `debug.gethook()` reports an installed hook. Off by default: some sandboxes
-  and profilers install hooks, and that would turn into false positives.
-- Open: strip source line mapping in release builds, source-level control-flow
-  flattening for the fallback path, hook detection that survives hooks being
-  cleared right after startup, and polymorphism of the handler closures.
-  Payload encryption is deliberately not sold as a crypto boundary: the keys
-  ship inside the file.
+  `debug.gethook()` reports an installed hook, and also when `loadstring`/`load`
+  are Lua wrappers rather than C functions; the check is repeated on every proto
+  entry and every 8192 instructions. Off by default: some sandboxes and
+  profilers install hooks or wrap loaders themselves, and that would turn into
+  false positives.
+- ~~Line mapping~~ — `line_numbers = "proto"` by default: every instruction of a
+  proto points at the proto's declaration line, so errors still name the
+  function but the per-line layout of the source is gone. `exact`/`none` opt out.
+- ~~Loader-side instrumentation check~~ — the loader refuses to hand the decoded
+  runtime to a hooked or wrapped `loadstring` before the call, not after.
+- Open: source-level control-flow flattening for the fallback path, hook
+  detection that survives hooks being cleared right after startup. Payload
+  encryption is deliberately not sold as a crypto boundary: the keys ship
+  inside the file, and a hostile host can always run our decoder for us.
+
+## Backlog (not done yet, highest value first)
+
+### Priority 2 — makes unpacking less useful
+
+- ~~Shard the program payload~~ — the payload is cut into chained frames:
+  `key[i] = H(plaintext[i-1])`, each frame LZSS-packed and stream-scrambled on
+  its own, so unpacking is sequential and a partial extraction is useless.
+  `--payload-frames N` (default 4) tunes the split.
+- ~~Mask numeric constants~~ — numbers are written as masked decimal text with
+  the same per-index mask as strings instead of a plain varint.
+- ~~Handler polymorphism~~ — every instruction has several equivalent bodies
+  (operand order, split locals, alternative formulations) and the body is picked
+  per build, so handler text is not a stable signature.
+- ~~Dead opcodes~~ — the slot table carries ~22% decoys whose bodies are copies
+  of random live handlers; their ids take part in the per-proto shift and the
+  slot map, but no instruction stream encodes them.
+- ~~Run the loader itself through the obfuscator~~ — the loader no longer reads
+  as code: its statements are emitted as a shuffled state machine (`while true do
+  if <secret number> ...`) with unreachable decoy branches, branch order and
+  state numbers are drawn per build, locals are renamed, and every integer
+  literal (keys, sizes, digests) is rewritten as arithmetic. Its short literals
+  are encrypted by the same ChaCha pass as the rest of the artifact. Cost: about
+  +1.7 KB and ~0.8 ms of startup; `--plain-loader` keeps the linear form for
+  debugging the builder itself. Not covered: general source-level
+  control-flow flattening of the runtime source (it is already hidden inside the
+  payload, see below).
+- [ ] Split `__F_offsets` + code into per-instruction records so a dump cannot
+  reconstruct even the current proto by concatenation.
+
+### Priority 3 — bigger projects
+
+- [ ] Matryoshka bootstrap: a ~1 KB seed loader decodes layer 1 (itself VM
+  code), which decodes layer 2; each layer exists only while it runs.
+- [ ] Periodic self-hash of the decoded runtime checked in slices, so a patched
+  handler is caught mid-run instead of never.
+- [ ] Optional external key (license file / server nonce) as the only route to
+  real secrecy: `key = f(secret, runtime_digest)`, documented as opt-in.
+- [ ] Probe the host for foreign readers of the runtime (hook on `string.dump`
+  and `debug.getupvalue` installed by the artifact itself, restored right away).
 
 # Lua source obfuscator
 - ~~Lexical transformation~~ — `tools/luaobfuscator.lua` strips comments,

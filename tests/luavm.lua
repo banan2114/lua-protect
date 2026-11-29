@@ -265,14 +265,52 @@ test("bytecode streams are encoded per proto and decoded lazily at runtime", fun
     assert(assert(loadstring(output))() == 42, "encoded bytecode did not execute correctly")
 end)
 
+test("loader ships as a shuffled state machine with mangled constants", function()
+    local program = vm.compile("return 1")
+    local plain = vm.emit(program, "test.lua", { seed = 12, obfuscate_loader = false, rename_runtime = false })
+    local raw = vm.emit(program, "test.lua", { seed = 12, rename_runtime = false })
+    assert(not plain:find("while true do", 1, true), "plain loader should stay linear")
+    assert(raw:find("while true do", 1, true), "loader was not flattened")
+    local branches, junk = 0, 0
+    for _ in raw:gmatch("elseif __s==") do branches = branches + 1 end
+    for _ in raw:gmatch("then __t=nil") do junk = junk + 1 end
+    assert(branches >= 6, "flattened loader has too few branches: " .. branches)
+    assert(junk >= 3, "flattened loader has no decoy states: " .. junk)
+    local function head(source) return (source:gsub('"[^"]*"', '""')) end
+    local plain_head, raw_head = head(plain), head(raw)
+    local checked = 0
+    for number in plain_head:gmatch("%d%d%d%d%d+") do
+        checked = checked + 1
+        -- mangling keeps the digits inside an arithmetic expression, so the
+        -- claim is narrower and honest: no constant is assigned as a bare literal
+        assert(not raw_head:find("=" .. number, 1, true), "loader constant leaked: " .. number)
+    end
+    assert(checked >= 2, "plain loader lost its integer constants")
+end)
+
+test("loader obfuscation keeps behaviour and reproduces from the seed", function()
+    local src = "local t = 0 for i = 1, 25 do t = t + i end return t"
+    assert(run(src, { seed = 31 }) == 325, "polished loader changed the result")
+    assert(run(src, { seed = 31, obfuscate_loader = false }) == 325, "plain loader changed the result")
+    local program = vm.compile(src)
+    local a = vm.emit(program, "test.lua", { seed = 31 })
+    local b = vm.emit(program, "test.lua", { seed = 31 })
+    local c = vm.emit(program, "test.lua", { seed = 32 })
+    assert(a == b, "loader build is not reproducible")
+    assert(a ~= c, "seed does not reach the loader")
+end)
+
 test("program tables travel as one opaque payload literal", function()
     local output = vm.emit(vm.compile([[local a="s1"; for i=1,3 do a=a..i end; return a]]), "payload.lua", { seed = 72 })
     assert(not output:find("local __protos", 1, true), "readable proto table in release")
     assert(not output:find("__compiler_source", 1, true), "embedded compiler source in release")
     assert(not output:find("__constants", 1, true), "readable constant pool in release")
-    local literal = output:match('(%b"")')
+    local literal
+    for candidate in output:gmatch('"([^"]*)"') do
+        if not literal or #candidate > #literal then literal = candidate end
+    end
     assert(literal and #literal > 64, "packed payload literal is missing")
-    local body = literal:sub(2, -2)
+    local body = literal
     assert(not body:find("\\", 1, true), "payload literal needs quoting escapes")
     assert(body:find("^[%w]+$"), "payload literal is not a single opaque token")
     assert(assert(loadstring(output))() == "s1123", "packed payload changed execution")
@@ -451,9 +489,28 @@ test("instruction budget and source-mapped runtime errors", function()
     local ok, err = pcall(assert(loadstring(infinite)))
     assert(not ok and tostring(err):find("instruction limit exceeded", 1, true), "step budget should stop infinite loop")
     local bad_source = "local function bad()\n  local y = 2\n  return y.nope\nend\nreturn bad()"
-    local bad = vm.emit(vm.compile(bad_source), "mapped.lua", { seed = 4 })
+    local bad = vm.emit(vm.compile(bad_source), "mapped.lua", { seed = 4, line_numbers = "exact" })
     local ok2, err2 = pcall(assert(loadstring(bad)))
     assert(not ok2 and tostring(err2):find("mapped.lua:3:", 1, true), "runtime error should name source line: " .. tostring(err2))
+end)
+
+test("release builds do not reveal per-line structure", function()
+    local source = "local function bad()\n  local y = 2\n  local z = y + 1\n  return z.nope\nend\nreturn bad()"
+    local coarse = vm.emit(vm.compile(source), "coarse.lua", { seed = 61 })
+    local ok, err = pcall(assert(loadstring(coarse)))
+    assert(not ok and tostring(err):find("coarse.lua:1:", 1, true),
+        "default builds should report the enclosing function line, got: " .. tostring(err))
+    assert(not tostring(err):find("coarse.lua:4:", 1, true), "exact line leaked into a default build")
+
+    local none = vm.emit(vm.compile(source), "none.lua", { seed = 62, line_numbers = "none" })
+    local ok2, err2 = pcall(assert(loadstring(none)))
+    assert(not ok2 and tostring(err2):find("none.lua:0:", 1, true),
+        "line_numbers='none' should report line 0: " .. tostring(err2))
+
+    local exact = vm.emit(vm.compile(source), "exact.lua", { seed = 63, line_numbers = "exact" })
+    local ok3, err3 = pcall(assert(loadstring(exact)))
+    assert(not ok3 and tostring(err3):find("exact.lua:4:", 1, true),
+        "line_numbers='exact' should keep the real line: " .. tostring(err3))
 end)
 
 test("dynamically compiled chunks share the VM instruction budget", function()
@@ -535,6 +592,198 @@ test("anti-debug builds refuse to run under an installed hook", function()
     debug.sethook()
     assert(not ok and tostring(err):find("instrumentation detected", 1, true),
         "installed hook should be refused: " .. tostring(err))
+end)
+
+test("instruction decoding is lazy and evicted, not cached whole", function()
+    local body = {}
+    for i = 1, 200 do body[i] = ("x = x + %d"):format(i) end
+    local source = "local x = 0\n" .. table.concat(body, "\n") .. "\nreturn x"
+    local output = vm.emit(vm.compile(source), "lazy.lua", { seed = 504 })
+    local loader = assert(loadstring(output, "@lazy"))
+    local seen, fns = {}, {}
+    debug.sethook(function()
+        local info = debug.getinfo(2, "f")
+        if info and info.func and not seen[info.func] then seen[info.func] = true; fns[#fns + 1] = info.func end
+    end, "c")
+    local result = loader()
+    debug.sethook()
+    assert(result == 20100, "lazy decoding changed execution: " .. tostring(result))
+
+    -- Count the largest table whose entries look like decoded instructions
+    -- (a pair of opcode number and operand table). Eager decoding would keep
+    -- all ~200 instructions of the proto alive at once.
+    local largest, visited = 0, {}
+    local function visit(v, depth)
+        if v == nil or depth > 6 or visited[v] then return end
+        visited[v] = true
+        local kind = type(v)
+        if kind == "function" then
+            local i = 1
+            while true do
+                local name, value = debug.getupvalue(v, i)
+                if not name then break end
+                visit(value, depth + 1); i = i + 1
+            end
+        elseif kind == "table" then
+            local entries = 0
+            for _, value in pairs(v) do
+                entries = entries + 1
+                if type(value) == "table" and type(value[1]) == "number" and type(value[2]) == "table" then
+                    if entries > largest then largest = entries end
+                end
+                visit(value, depth + 1)
+            end
+        end
+    end
+    for _, fn in ipairs(fns) do visit(fn, 0) end
+    assert(largest > 0, "no decoded instruction records found in memory")
+    assert(largest <= 80, "instruction cache keeps " .. largest .. " decoded records, expected a bounded window")
+end)
+
+test("dispatch does not spell out opcode numbers", function()
+    local output = vm.emit(vm.compile("local a=1 local b=2 return a+b"), "dispatch.lua",
+        { seed = 505, hide_runtime = false, rename_runtime = false })
+    assert(not output:find("op == %d"), "dispatch still compares against literal opcode numbers")
+    assert(output:find("__sp == 1", 1, true), "dispatch lost its slot switch")
+    assert(assert(loadstring(output))() == 3, "slot dispatch changed execution")
+end)
+
+test("anti-debug builds reject Lua wrappers around the host loader", function()
+    local output = vm.emit(vm.compile("return 6*7"), "wrapped.lua", { seed = 506, anti_debug = true })
+    local real = loadstring
+    _G.loadstring = function(...) return real(...) end
+    local ok, err = pcall(assert(loadstring(output, "@wrapped")))
+    _G.loadstring = real
+    assert(not ok and tostring(err):find("instrumentation detected", 1, true),
+        "a Lua-level loadstring wrapper should be refused: " .. tostring(err))
+end)
+
+test("payload ships as chained frames", function()
+    local source = "local t={} for i=1,200 do t[i]=i*i end return t[200]"
+    local visible = vm.emit(vm.compile(source), "frames.lua",
+        { seed = 71, hide_runtime = false, rename_runtime = false })
+    assert(visible:find("__unframe", 1, true), "runtime lost the frame unpacker")
+    assert(visible:find("prev=__dig(plain,__dig_key+i)", 1, true), "frames are not chained")
+    assert(assert(loadstring(visible))() == 40000, "framed payload changed execution")
+
+    local single = vm.emit(vm.compile(source), "one.lua", { seed = 72, payload_frames = 1 })
+    local many = vm.emit(vm.compile(source), "many.lua", { seed = 72, payload_frames = 8 })
+    assert(assert(loadstring(single))() == 40000, "single-frame build failed")
+    assert(assert(loadstring(many))() == 40000, "eight-frame build failed")
+end)
+
+test("the loader refuses to hand the runtime to an instrumented loadstring", function()
+    local output = vm.emit(vm.compile("return 11"), "guard.lua", { seed = 73, anti_debug = true })
+    local real = loadstring
+    -- The attacker hooks loadstring and then runs the artifact, so load the
+    -- chunk first and only then install the wrapper.
+    local chunk = assert(real(output, "@guard"))
+    local captured = {}
+    _G.loadstring = function(s, name, ...)
+        if type(s) == "string" and #s > 2000 then captured[#captured + 1] = s end
+        return real(s, name, ...)
+    end
+    local ok, err = pcall(chunk)
+    _G.loadstring = real
+    assert(not ok and tostring(err):find("instrumentation detected", 1, true),
+        "instrumented loader should be refused: " .. tostring(err))
+    assert(#captured == 0, "the decoded runtime was handed over before the check: " .. #captured .. " chunk(s)")
+end)
+
+local function dispatch_bodies(seed)
+    local output = vm.emit(vm.compile("return 1"), "slots.lua",
+        { seed = seed, hide_runtime = false, rename_runtime = false })
+    local bodies = {}
+    for body in output:gmatch("__sp == %d+ then ([^\n]*)") do bodies[#bodies + 1] = body end
+    return bodies
+end
+
+test("decoy instructions share bodies with live ones", function()
+    local bodies = dispatch_bodies(801)
+    assert(#bodies > 0, "dispatch chain not found")
+    local seen, distinct = {}, 0
+    for _, body in ipairs(bodies) do
+        if not seen[body] then seen[body] = true; distinct = distinct + 1 end
+    end
+    assert(distinct < #bodies,
+        "no decoy slots: every one of the " .. #bodies .. " handlers has a unique body")
+    assert(#bodies >= 55, "expected decoys on top of the real instruction set, got " .. #bodies .. " slots")
+end)
+
+test("handler bodies are rebuilt per build", function()
+    local first, second = dispatch_bodies(802), dispatch_bodies(803)
+    assert(#first == #second, "slot count should not depend on the seed")
+    local differing = 0
+    for i = 1, #first do if first[i] ~= second[i] then differing = differing + 1 end end
+    assert(differing > #first / 2,
+        "handler bodies barely changed between seeds: " .. differing .. "/" .. #first)
+end)
+
+
+-- --- source text quirks, error reporting and run-loop hardening -------------
+
+local function plain_value(source)
+    local chunk, err = loadstring(source, "@plain")
+    assert(chunk, err)
+    return chunk()
+end
+
+test("source text quirks (BOM, hex escapes, \z, CRLF) match plain Lua", function()
+    local cases = {
+        { "\239\187\191return 7", 7, "byte order mark" },
+        { [[return #"a\x41b"]], 3, "hex escape" },
+        { [[return ("\xff"):byte(1)]], 255, "high byte escape" },
+        { [[return #("ab\z
+    cd")]], 4, "\z escape" },
+        { [[return #"a\]] .. "\r\n" .. [["]], 2, "escaped CRLF pair" },
+        { [[return #"a\]] .. "\r" .. [["]], 2, "escaped bare CR" },
+        { "return #[[a" .. "\r\n" .. "b]]", 3, "CRLF inside a long string" },
+        { "return #[[a\rb]]", 3, "CRLF normalisation inside a long string" },
+    }
+    for _, case in ipairs(cases) do
+        local source, expected, label = case[1], case[2], case[3]
+        assert(plain_value(source) == expected, label .. ": plain Lua disagrees with the expectation")
+        local got = run(source, { seed = 900 })
+        assert(got == expected, label .. ": virtualizer returned " .. tostring(got) .. ", expected " .. tostring(expected))
+    end
+end)
+
+test("error() reports the original position exactly once", function()
+    local output = vm.emit(vm.compile('error("boom")'), "clean.lua", { seed = 901, line_numbers = "exact" })
+    local ok, err = pcall(assert(loadstring(output)))
+    assert(not ok and type(err) == "string", "expected a string error, got " .. type(err))
+    assert(err == "clean.lua:1: boom", "unexpected message shape: " .. tostring(err))
+end)
+
+test("error() keeps non-string values as objects", function()
+    local output = vm.emit(vm.compile("local t = { code = 7 }; error(t)"), "object.lua", { seed = 902 })
+    local ok, err = pcall(assert(loadstring(output)))
+    assert(not ok and type(err) == "table" and err.code == 7,
+        "error objects must pass through untouched, got " .. type(err))
+end)
+
+test("index errors do not expose internal host variable names", function()
+    local output = vm.emit(vm.compile("local x = nil; return x.y"), "nil.lua", { seed = 903 })
+    local ok, err = pcall(assert(loadstring(output)))
+    assert(not ok and type(err) == "string", "expected a runtime error")
+    assert(err:find("attempt to index", 1, true), "error lost its cause: " .. err)
+    assert(not err:find("local '", 1, true), "internal local name leaked into the message: " .. err)
+end)
+
+test("a wrapped pcall cannot intercept error handling in guarded builds", function()
+    local output = vm.emit(vm.compile("return 11"), "hooked.lua", { seed = 904, anti_debug = true })
+    local chunk = assert(loadstring(output, "@hooked"))
+    local real = pcall
+    local leaked = false
+    _G.pcall = function(f, ...)
+        if type(f) == "string" and #f > 2000 then leaked = true end
+        return real(f, ...)
+    end
+    local ok, err = real(chunk)
+    _G.pcall = real
+    assert(not ok and tostring(err):find("instrumentation detected", 1, true),
+        "a Lua pcall wrapper should be refused: " .. tostring(err))
+    assert(not leaked, "the decoded runtime reached the attacker's pcall")
 end)
 
 print(string.format("\n%d/%d VM tests passed", total - failed, total))

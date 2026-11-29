@@ -2,6 +2,7 @@
 -- encrypted strings, junk blocks, and optional VM-based flow virtualization.
 local M = {}
 local lexer  = require("tools.lexer")
+local numbers = require("tools.luaobfuscator.numbers")
 local chacha = require("tools.chacha")
 
 local lex, to_source = lexer.lex, lexer.to_source
@@ -46,7 +47,8 @@ local function decode_quoted(raw, token)
                 i = i + 1
                 while i < last and raw:sub(i, i):match("%s") do i = i + 1 end
             elseif esc == "\n" or esc == "\r" then
-                if esc == "\r" and raw:sub(i + 1, i + 1) == "\n" then i = i + 1 end
+                local follow = raw:sub(i + 1, i + 1)
+                if (esc == "\r" and follow == "\n") or (esc == "\n" and follow == "\r") then i = i + 1 end
                 out[#out + 1] = "\n"
                 i = i + 1
             else
@@ -62,7 +64,8 @@ end
 local function decode_long(raw)
     local eq = raw:match("^%[(=*)%[")
     local value = raw:sub(#eq + 3, #raw - #eq - 2)
-    value = value:gsub("\r\n", "\n"):gsub("\r", "\n")
+    -- Lua folds \r\n, \n\r and a lone \r to \n inside long strings.
+    value = value:gsub("\r\n", "\n"):gsub("\n\r", "\n"):gsub("\r", "\n")
     if value:sub(1, 1) == "\n" then value = value:sub(2) end
     return value
 end
@@ -190,44 +193,6 @@ local function junk_blocks(count, seed, used)
 end
 
 
-local function mutate_numeric_tokens(tokens, seed)
-    local state = math.floor(seed) % 2147483647
-    if state == 0 then state = 1 end
-    local function random(limit)
-        state = (state * 48271) % 2147483647
-        return state % limit + 1
-    end
-    local max_exact = 9007199254740991
-
-    for i, token in ipairs(tokens) do
-        if token.kind == "number" then
-            local raw = token.raw
-            local next_token = tokens[i + 1]
-            local has_ffi_suffix = next_token and next_token.kind == "word" and
-                next_token.raw:match("^[uU]?[lL][lL]$")
-            local is_integer_spelling = raw:match("^%d+$") or raw:match("^0[xX]%x+$")
-            local value = is_integer_spelling and tonumber(raw) or nil
-            if value and not has_ffi_suffix and value == math.floor(value) and value >= 0 and
-                value <= math.floor((max_exact - 512) / 9) then
-                local n = string.format("%.0f", value)
-                local scale, offset = random(8) + 1, random(53)
-                local salt, shape = random(83) + 6, random(3)
-                if shape == 1 then
-                    token.replacement = string.format("(((%s+%d)*%d-%d)/%d)", n, offset, scale,
-                        offset * scale, scale)
-                elseif shape == 2 then
-                    token.replacement = string.format("(((%s*%d+%d)-%d)/%d)", n, scale, salt,
-                        salt, scale)
-                else
-                    token.replacement = string.format("(((%s-%d)*%d+%d)/%d)", n, offset, scale,
-                        offset * scale, scale)
-                end
-            end
-        end
-    end
-end
-
-
 function M.obfuscate(source, options)
     assert(type(source) == "string", "source must be a string")
     options = options or {}
@@ -241,7 +206,7 @@ function M.obfuscate(source, options)
     local mangle_numbers = options.mangle_numbers ~= false
     if options.flow and mangle_numbers then
         local source_tokens = lex(source)
-        mutate_numeric_tokens(source_tokens, seed)
+        numbers.mutate(source_tokens, seed)
         source = to_source(source_tokens)
     end
 
@@ -256,6 +221,9 @@ function M.obfuscate(source, options)
             shuffle_blocks = options.shuffle_blocks,
             hide_runtime = options.hide_runtime,
             anti_debug = options.anti_debug,
+            line_numbers = options.line_numbers,
+            payload_frames = options.payload_frames,
+            obfuscate_loader = options.obfuscate_loader,
         })
     end
 
@@ -263,7 +231,7 @@ function M.obfuscate(source, options)
     if options.rename_locals and not options.flow then
         require("tools.luaobfuscator.rename").rename(tokens, seed)
     end
-    if mangle_numbers and not options.flow then mutate_numeric_tokens(tokens, seed) end
+    if mangle_numbers and not options.flow then numbers.mutate(tokens, seed) end
     local used, values, ids = {}, {}, {}
     local encrypt_strings = options.encrypt_strings or options.encode_strings
     local string_mode = options.string_mode

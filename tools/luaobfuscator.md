@@ -3,7 +3,8 @@
 `tools/luaobfuscator.lua` is a token-aware source transformer. It strips comments
 and redundant whitespace while keeping token boundaries intact. Its CLI enables
 scope-aware local/parameter renaming, per-literal ChaCha20 string encryption,
-and input-dependent arithmetic/control-flow junk by default.
+and input-dependent arithmetic/control-flow junk by default. For a complete
+release build (VM + fallback + validation) use `tools/luaprotect.lua` instead.
 
 ```sh
 luajit tools/luaobfuscator.lua input.lua -o output.lua \
@@ -27,8 +28,21 @@ Options:
   `--flow` already removes source-level locals into VM slots, so this pass is
   skipped there.
 - `--no-encrypt-strings` disables encryption. By default, both quoted and
-  long-bracket string literals are encrypted; the generated script decrypts each
-  distinct value once at startup and caches it, using a per-literal nonce.
+  long-bracket string literals are encrypted with ChaCha20 and a per-literal
+  nonce.
+- `--string-mode lazy|inline|cache` (default `lazy`). `lazy` decrypts each
+  literal on first use and memoizes it: no startup pass over every string and
+  almost no overhead after the first use. `inline` decrypts at every use site
+  and keeps no plaintext cache at all — the strongest static resistance, but
+  costly in string-heavy loops. `cache` decrypts every literal at startup and
+  keeps the plaintext cache (old behavior; fastest, largest exposure window).
+  The library-level option is `string_mode`. In `--flow` builds, literals
+  larger than `max_encrypt_bytes` (default 4096) stay unencrypted; they are
+  generic runtime payload such as the embedded compiler, and escaping them
+  costs four bytes per input byte.
+- Generated helper identifiers are random per build and carry no fixed prefix
+  (`__obf_*` used to be a free signature). Fixed-seed builds are reproducible;
+  unseeded ones use fresh names, key and nonces.
 - `--flow` compiles the source to the custom bytecode VM instead of leaving it as
   ordinary Lua source. Opcode IDs are seed-shuffled, static basic blocks are
   reordered per proto with branch targets remapped, and control flow runs through
@@ -58,12 +72,14 @@ syntax it cannot safely parse, it stops with a location; use
 
 The string cipher avoids readable plaintext literals in the static output, but
 the decoder and key are part of that output. An analyst who controls the client
-can extract the key, instrument the decoder, or dump decrypted strings at
-runtime. ChaCha20 here is not authenticated encryption, so tampering with the
-ciphertext is not detected. Deterministic `--seed` mode also reproduces the key
-and nonces. This is obfuscation, not secret storage, cryptographic protection of
-a client-side secret, or a sandbox. Junk blocks add analysis noise only; they
-are not a security boundary.
+can extract the key, reimplement the decoder, hook `string.char`, or dump
+decrypted strings at runtime. `inline` mode removes the single-startup-cache
+shortcut and raises the cost; it does not make strings secret. ChaCha20 here is
+not authenticated encryption, so tampering with the ciphertext is not detected.
+Deterministic `--seed` mode also reproduces the key and nonces. This is
+obfuscation, not secret storage, cryptographic protection of a client-side
+secret, or a sandbox. Junk blocks add analysis noise only; they are not a
+security boundary.
 
 Tests:
 

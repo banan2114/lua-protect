@@ -1,0 +1,310 @@
+-- lua-protect release builder.
+-- One entry point for protecting a Lua script: optional VM virtualization with
+-- an automatic fallback to source-level obfuscation, encrypted strings,
+-- renamed locals, constant mangling and junk blocks.
+--
+-- API:
+--   local protect = require("tools.luaprotect")
+--   local output, info = protect.protect(source, options)
+--
+-- CLI:
+--   luajit tools/luaprotect.lua input.lua -o output.lua --preset balanced
+local M = {}
+
+local obfuscator = require("tools.luaobfuscator")
+local lexer = require("tools.lexer")
+
+M._VERSION = "0.1.0"
+
+-- Presets are starting points; explicit options always win.
+--   fast     - source level only, cached strings: fastest runtime
+--   balanced - VM when possible, lazy string decoding (recommended)
+--   max      - VM + inline string decoding: slowest hot loops, no cache
+local PRESETS = {
+    fast = {
+        vm = "off",
+        junk_count = 0,
+        string_mode = "cache",
+        mangle_numbers = false,
+    },
+    balanced = {
+        vm = "auto",
+        junk_count = 8,
+        string_mode = "lazy",
+        mangle_numbers = true,
+        hide_runtime = true,
+    },
+    max = {
+        vm = "auto",
+        junk_count = 24,
+        string_mode = "inline",
+        mangle_numbers = true,
+        debug_symbols = false,
+        shuffle_blocks = true,
+        hide_runtime = true,
+        anti_debug = true,
+    },
+}
+
+function M.preset(name)
+    local preset = PRESETS[name]
+    if not preset then
+        error(string.format("unknown preset %q (expected fast, balanced or max)", tostring(name)), 2)
+    end
+    local copy = {}
+    for key, value in pairs(preset) do copy[key] = value end
+    return copy
+end
+
+local VERSIONS = { auto = true, on = true, off = true }
+
+local function resolve_options(options)
+    options = options or {}
+    local resolved = M.preset(options.preset or "balanced")
+    for key, value in pairs(options) do
+        if key ~= "preset" then resolved[key] = value end
+    end
+    if not VERSIONS[resolved.vm or "auto"] then
+        error("vm must be 'auto', 'on' or 'off'", 2)
+    end
+    if resolved.string_mode ~= nil and resolved.string_mode ~= "inline"
+        and resolved.string_mode ~= "cache" and resolved.string_mode ~= "cached"
+        and resolved.string_mode ~= "lazy" then
+        error("string_mode must be 'lazy', 'inline' or 'cache'", 2)
+    end
+    if resolved.encrypt_strings == nil then resolved.encrypt_strings = true end
+    if resolved.rename_locals == nil then resolved.rename_locals = true end
+    resolved.vm = resolved.vm or "auto"
+    resolved.name = resolved.name or resolved.source_name or "=(protected)"
+    return resolved
+end
+
+--- Compile-check the generated chunk. Never execute it: protected scripts may
+--- have side effects, and the point is only to guarantee a loadable artifact.
+---@param source string
+---@return boolean ok
+---@return string|nil err
+function M.validate(source)
+    local fn, err = loadstring(source, "@protected")
+    if fn then return true end
+    return false, tostring(err)
+end
+
+-- The embedded dynamic compiler exists only to virtualize runtime `load` /
+-- `loadstring` / `loadfile` calls. Embedding it costs size and exposes ~20 KB
+-- of readable tooling source, so it is included only when the input actually
+-- mentions those globals. Explicit `dynamic_compiler = true|false` overrides it.
+local DYNAMIC_LOADERS = { load = true, loadstring = true, loadfile = true }
+
+local function mentions_dynamic_loading(source)
+    for _, token in ipairs(lexer.lex(source)) do
+        if token.kind == "word" and DYNAMIC_LOADERS[token.raw] then return true end
+    end
+    return false
+end
+
+local function obfuscate_options(resolved, flow, dynamic_compiler, string_mode)
+    local options = {
+        encrypt_strings = resolved.encrypt_strings,
+        string_mode = string_mode or resolved.string_mode,
+        rename_locals = resolved.rename_locals,
+        junk_count = resolved.junk_count,
+        mangle_numbers = resolved.mangle_numbers,
+        flow = flow,
+        seed = resolved.seed,
+        max_steps = resolved.max_steps,
+        debug_symbols = resolved.debug_symbols,
+        dynamic_compiler = dynamic_compiler,
+        shuffle_blocks = resolved.shuffle_blocks,
+        hide_runtime = resolved.hide_runtime,
+        anti_debug = resolved.anti_debug,
+        name = resolved.name,
+    }
+    return options
+end
+
+local function build(source, resolved, flow, dynamic_compiler, string_mode)
+    local ok, output, info = pcall(obfuscator.obfuscate, source,
+        obfuscate_options(resolved, flow, dynamic_compiler, string_mode))
+    if not ok then return nil, tostring(output) end
+    if resolved.validate ~= false then
+        local valid, err = M.validate(output)
+        if not valid then return nil, "generated chunk does not compile: " .. tostring(err) end
+    end
+    return output, info
+end
+
+--- Protect a Lua source string.
+---@param source string
+---@param options table|nil
+---@return string output
+---@return table info  { mode, string_mode, seed, strings, bytes, fallback }
+function M.protect(source, options)
+    assert(type(source) == "string", "source must be a string")
+    local resolved = resolve_options(options)
+
+    local dynamic_compiler = resolved.dynamic_compiler
+    if dynamic_compiler == nil and resolved.vm ~= "off" then
+        dynamic_compiler = mentions_dynamic_loading(source)
+    end
+
+    local fallback
+    if resolved.vm ~= "off" then
+        -- In VM builds the user's own strings live in the virtualized constant
+        -- pool; the outer string pass only covers runtime literals (hex
+        -- ciphertexts, error text, debug names). Decoding those per use is pure
+        -- cost: __getconst memoizes the result anyway. Force lazy there.
+        local output, info = build(source, resolved, true, dynamic_compiler, "lazy")
+        if output then
+            return output, {
+                mode = "vm",
+                string_mode = info.string_mode,
+                seed = info.seed,
+                strings = info.strings,
+                bytes = #output,
+                source_bytes = #source,
+                dynamic_compiler = dynamic_compiler,
+                fallback = nil,
+            }
+        end
+        fallback = info
+        if resolved.vm == "on" then
+            error("VM mode failed: " .. tostring(fallback), 2)
+        end
+    end
+
+    local output, info = build(source, resolved, false, dynamic_compiler)
+    if not output then
+        error("obfuscation failed: " .. tostring(info), 2)
+    end
+    return output, {
+        mode = "source",
+        string_mode = info.string_mode,
+        seed = info.seed,
+        strings = info.strings,
+        bytes = #output,
+        source_bytes = #source,
+        fallback = fallback,
+    }
+end
+
+local function usage()
+    io.stderr:write([[
+Usage: luajit tools/luaprotect.lua <input.lua> [-o output.lua] [options]
+
+  --preset fast|balanced|max   starting point (default: balanced)
+  --vm auto|on|off             VM virtualization policy (default: auto)
+  --seed N                    reproducible build (still not a secret)
+  --junk N                    decoy blocks, 0..100
+  --string-mode lazy|inline|cache  lazy memoization (default), per-use or startup cache
+  --max-steps N               VM instruction budget (VM mode only)
+  --name NAME                 source name embedded in runtime errors
+  --no-encrypt-strings        keep string literals in clear text
+  --no-rename-locals          keep local/parameter names
+  --no-mangle-numbers         keep integer literals as-is
+  --no-shuffle-blocks         keep VM basic blocks in order
+  --no-dynamic-compiler       drop the embedded dynamic compiler (VM mode)
+  --anti-debug                 refuse to run when a debug hook is installed
+  --no-hide-runtime            keep the VM interpreter as readable source
+                             (for hosts that do not expose loadstring)
+  --debug-symbols             keep original local/upvalue names (VM mode)
+  --no-validate               skip the final loadstring() compile check
+  --quiet                     no summary line on stderr
+  -h, --help                  show this help
+
+"auto" falls back to source-level obfuscation when the input uses syntax the
+VM subset does not support, so a build never fails just because of that.
+]])
+end
+
+if ... ~= "tools.luaprotect" then
+    local input, output
+    local opts = { validate = true }
+    local quiet = false
+
+    local function need_value(i, flag)
+        local value = arg[i + 1]
+        if not value then
+            io.stderr:write(flag .. " requires a value\n")
+            os.exit(2)
+        end
+        return value
+    end
+
+    local i = 1
+    while i <= #arg do
+        local a = arg[i]
+        if a == "-o" or a == "--output" then
+            output = need_value(i, a); i = i + 1
+        elseif a == "--preset" then
+            opts.preset = need_value(i, a); i = i + 1
+        elseif a == "--vm" then
+            opts.vm = need_value(i, a); i = i + 1
+        elseif a == "--seed" then
+            opts.seed = tonumber(need_value(i, a)); i = i + 1
+            if not opts.seed then io.stderr:write("--seed requires a number\n"); os.exit(2) end
+        elseif a == "--junk" then
+            opts.junk_count = tonumber(need_value(i, a)); i = i + 1
+            if not opts.junk_count then io.stderr:write("--junk requires a number\n"); os.exit(2) end
+        elseif a == "--string-mode" or a == "--strings" then
+            opts.string_mode = need_value(i, a); i = i + 1
+        elseif a == "--max-steps" then
+            opts.max_steps = tonumber(need_value(i, a)); i = i + 1
+            if not opts.max_steps then io.stderr:write("--max-steps requires a number\n"); os.exit(2) end
+        elseif a == "--name" then
+            opts.name = need_value(i, a); i = i + 1
+        elseif a == "--no-encrypt-strings" then opts.encrypt_strings = false
+        elseif a == "--no-rename-locals" then opts.rename_locals = false
+        elseif a == "--no-mangle-numbers" then opts.mangle_numbers = false
+        elseif a == "--no-shuffle-blocks" then opts.shuffle_blocks = false
+        elseif a == "--no-dynamic-compiler" then opts.dynamic_compiler = false
+        elseif a == "--no-hide-runtime" then opts.hide_runtime = false
+        elseif a == "--hide-runtime" then opts.hide_runtime = true
+        elseif a == "--anti-debug" then opts.anti_debug = true
+        elseif a == "--no-anti-debug" then opts.anti_debug = false
+        elseif a == "--debug-symbols" then opts.debug_symbols = true
+        elseif a == "--no-validate" then opts.validate = false
+        elseif a == "--quiet" then quiet = true
+        elseif a == "-h" or a == "--help" then usage(); os.exit(0)
+        elseif not input then input = a
+        else io.stderr:write("unexpected argument: " .. a .. "\n"); usage(); os.exit(2) end
+        i = i + 1
+    end
+
+    if not input then usage(); os.exit(2) end
+    if opts.junk_count and (opts.junk_count < 0 or opts.junk_count > 100) then
+        io.stderr:write("--junk must be between 0 and 100\n"); os.exit(2)
+    end
+
+    local file, err = io.open(input, "rb")
+    if not file then io.stderr:write(tostring(err) .. "\n"); os.exit(1) end
+    local source = file:read("*a")
+    file:close()
+
+    local ok, result, info = pcall(M.protect, source, opts)
+    if not ok then
+        io.stderr:write("luaprotect: " .. tostring(result) .. "\n")
+        os.exit(1)
+    end
+
+    local target = io.stdout
+    if output then
+        local output_file, output_err = io.open(output, "wb")
+        if not output_file then io.stderr:write(tostring(output_err) .. "\n"); os.exit(1) end
+        target = output_file
+    end
+    target:write(result, "\n")
+    if output then target:close() end
+
+    if not quiet then
+        local summary = string.format(
+            "luaprotect: %s, %d strings, %d -> %d bytes, seed %s",
+            info.mode, info.strings or 0, info.source_bytes, info.bytes, tostring(info.seed))
+        if info.fallback then
+            summary = summary .. "\nluaprotect: VM unavailable, used source obfuscation: " .. info.fallback
+        end
+        io.stderr:write(summary .. "\n")
+    end
+end
+
+return M

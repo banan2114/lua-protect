@@ -1,0 +1,168 @@
+-- Shared token-aware Lua lexer.
+-- Used by the source obfuscator, the VM output polisher and the tests.
+local M = {}
+
+local function fail(message, line, col)
+    error(string.format("luaobfuscator:%d:%d: %s", line, col, message), 0)
+end
+
+local function lex(source)
+    local tokens, i, line, col, n = {}, 1, 1, 1, #source
+    local function advance(count)
+        local text = source:sub(i, i + count - 1)
+        for j = 1, #text do
+            if text:sub(j, j) == "\n" then line, col = line + 1, 1 else col = col + 1 end
+        end
+        i = i + count
+        return text
+    end
+    local function add(kind, raw, value, at_line, at_col)
+        tokens[#tokens + 1] = { kind = kind, raw = raw, value = value, line = at_line, col = at_col }
+    end
+    local function long_open(at)
+        local eq = source:match("^%[(=*)%[", at)
+        return eq and ("[" .. eq .. "["), eq
+    end
+    local function scan_quoted(quote, at_line, at_col)
+        local start = i
+        advance(1)
+        while i <= n do
+            local c = source:sub(i, i)
+            if c == quote then
+                advance(1)
+                return source:sub(start, i - 1)
+            elseif c == "\\" then
+                advance(1)
+                if i <= n then
+                    if source:sub(i, i + 1) == "\r\n" then advance(2)
+                    else advance(1) end
+                end
+            elseif c == "\n" or c == "\r" then
+                fail("newline in quoted string", at_line, at_col)
+            else
+                advance(1)
+            end
+        end
+        fail("unfinished quoted string", at_line, at_col)
+    end
+    local function scan_long(eq, at_line, at_col)
+        local start = i
+        local opener = "[" .. eq .. "["
+        advance(#opener)
+        local closer = "]" .. eq .. "]"
+        local at = source:find(closer, i, true)
+        if not at then fail("unfinished long string/comment", at_line, at_col) end
+        advance(at - i + #closer)
+        return source:sub(start, i - 1)
+    end
+    local function scan_number()
+        local rest = source:sub(i)
+        local patterns = {
+            "^(0[xX][%da-fA-F]+%.[%da-fA-F]*[pP][%+%-]?%d+)",
+            "^(0[xX][%da-fA-F]+[pP][%+%-]?%d+)",
+            "^(0[xX][%da-fA-F]+%.[%da-fA-F]*)",
+            "^(0[xX][%da-fA-F]+)",
+            "^(%d+%.%d*[eE][%+%-]?%d+)",
+            "^(%d+[eE][%+%-]?%d+)",
+            "^(%.%d+[eE][%+%-]?%d+)",
+        }
+        for _, pattern in ipairs(patterns) do
+            local candidate = rest:match(pattern)
+            if candidate then return candidate end
+        end
+        if rest:sub(1, 2) ~= ".." then
+            local decimal = rest:match("^(%d+%.%d*)")
+            if decimal then return decimal end
+        end
+        return rest:match("^(%d+)") or rest:match("^(%.%d+)")
+    end
+    local operators = { "...", "..", "==", "~=", "<=", ">=", "::", "<<", ">>" }
+
+    while i <= n do
+        local c = source:sub(i, i)
+        if c:match("%s") then
+            advance(1)
+        elseif i == 1 and source:sub(i, i + 1) == "#!" then
+            local eol = source:find("\n", i, true)
+            advance(eol and (eol - i) or (n - i + 1))
+        elseif source:sub(i, i + 1) == "--" then
+            local at_line, at_col = line, col
+            advance(2)
+            local opener, eq = long_open(i)
+            if opener then scan_long(eq, at_line, at_col)
+            else
+                local eol = source:find("\n", i, true)
+                advance(eol and (eol - i) or (n - i + 1))
+            end
+        elseif c == "'" or c == '"' then
+            local at_line, at_col = line, col
+            local raw = scan_quoted(c, at_line, at_col)
+            add("string", raw, nil, at_line, at_col)
+        elseif c == "[" and long_open(i) then
+            local at_line, at_col = line, col
+            local _, eq = long_open(i)
+            local raw = scan_long(eq, at_line, at_col)
+            add("longstring", raw, nil, at_line, at_col)
+        elseif c:match("[%a_]") then
+            local at_line, at_col = line, col
+            local raw = source:sub(i):match("^([%a_][%w_]*)")
+            advance(#raw)
+            add("word", raw, nil, at_line, at_col)
+        elseif c:match("%d") or (c == "." and source:sub(i + 1, i + 1):match("%d")) then
+            local at_line, at_col = line, col
+            local raw = scan_number()
+            if not raw then fail("invalid number", at_line, at_col) end
+            advance(#raw)
+            add("number", raw, nil, at_line, at_col)
+        else
+            local at_line, at_col = line, col
+            local raw
+            for _, op in ipairs(operators) do
+                if source:sub(i, i + #op - 1) == op then raw = op; break end
+            end
+            if not raw then
+                if c:match("[%+%-%*/%%%^#=<>%(%)%{%}%[%],;:.&|~]") then raw = c
+                else fail("unsupported character " .. string.format("%q", c), at_line, at_col) end
+            end
+            advance(#raw)
+            add("symbol", raw, nil, at_line, at_col)
+        end
+    end
+    return tokens
+end
+
+local function needs_space(previous, current)
+    local left, right = previous.raw, current.raw
+    local a, b = left:sub(-1), right:sub(1, 1)
+    if a:match("[%w_]") and b:match("[%w_]") then return true end
+    if previous.kind == "number" and (b:match("[%w_.]") or right:sub(1, 2) == "..") then return true end
+    if (a == "-" and b == "-") or (a == "." and b == ".") or
+        (a == ":" and b == ":") or (a == "=" and b == "=") or
+        (a == "~" and b == "=") or (a == "<" and (b == "=" or b == "<")) or
+        (a == ">" and (b == "=" or b == ">")) or (a == "/" and b == "/") or
+        (a == "[" and (b == "[" or b == "=")) then
+        return true
+    end
+    if a == "=" and b == "[" then return true end
+    return false
+end
+--- Serialize tokens back to source, keeping token boundaries intact.
+--- Uses token.replacement when present (numeric mangling).
+---@param tokens table
+---@return string
+function M.to_source(tokens)
+    local out, previous = {}, nil
+    for _, token in ipairs(tokens) do
+        local text = token.replacement or token.raw
+        local current = { raw = text, kind = token.kind }
+        if previous and needs_space(previous, current) then out[#out + 1] = " " end
+        out[#out + 1] = text
+        previous = current
+    end
+    return table.concat(out)
+end
+
+M.lex = lex
+M.needs_space = needs_space
+
+return M

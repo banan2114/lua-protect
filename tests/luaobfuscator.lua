@@ -21,23 +21,12 @@ end
 
 local function pack(...) return { n = select("#", ...), ... } end
 
-local function upvalue(fn, wanted)
-    for i = 1, 100 do
-        local name, value = debug.getupvalue(fn, i)
-        if not name then break end
-        if name == wanted then return value end
-    end
-    error("missing internal upvalue " .. wanted)
-end
-
 test("ChaCha20 block matches the RFC test vector", function()
-    local encoded_call = upvalue(obfuscator.obfuscate, "encoded_call")
-    local encrypt_bytes = upvalue(encoded_call, "encrypt_bytes")
-    local block = upvalue(encrypt_bytes, "chacha_block")
+    local chacha = require("tools.chacha")
     local function u32(a, b, c, d) return a + b * 256 + c * 65536 + d * 16777216 end
     local key = {}
     for i = 0, 7 do key[i + 1] = u32(i * 4, i * 4 + 1, i * 4 + 2, i * 4 + 3) end
-    local bytes, hex = block(key, { 0x09000000, 0x4a000000, 0 }, 1, require("bit")), {}
+    local bytes, hex = chacha.block(key, { 0x09000000, 0x4a000000, 0 }, 1, require("bit")), {}
     for i = 1, #bytes do hex[i] = string.format("%02x", bytes[i]) end
     assert(table.concat(hex) == "10f1e7e4d13b5915500fdd1fa32071c4c7d1f4c733c068030422aa9ac3d46c4e" ..
         "d2826446079faa0914c2d705d98b02a2b5129cd1de164eb9cbd083e8a2503c4e", "ChaCha20 test vector mismatch")
@@ -137,13 +126,50 @@ test("encrypts long strings across ChaCha blocks and varies by seed", function()
         "plaintext literal leaked")
 end)
 
-test("decrypts each distinct literal once and reuses its cached value", function()
+test("inline string mode decrypts at each use site and keeps no plaintext cache", function()
     local source = "local s='same'; for i=1,5 do s=s..'same' end; return s, 'other'"
-    local output = obfuscator.obfuscate(source, { encrypt_strings = true, seed = 78 })
-    local decoder = assert(output:match("local function (__obf_decode_[%w_]+)"))
-    local _, count = output:gsub(decoder .. "%(%{", "")
-    assert(count == 2, "expected one decryption per distinct string, got " .. count)
+    local output, info = obfuscator.obfuscate(source, {
+        encrypt_strings = true, string_mode = "inline", seed = 78, junk_count = 0,
+    })
+    assert(info.string_mode == "inline", "inline mode was not selected")
+    local names = assert(info.names, "missing generated names metadata")
+    local _, calls = output:gsub(names.decode .. "%(" .. names.data .. "%[", "")
+    assert(calls == 3, "expected one decryption per literal occurrence, got " .. calls)
+    assert(not output:find(names.cache, 1, true), "inline mode must not build a plaintext cache")
+    assert(evaluate(output) == "samesamesamesamesamesame", "inline string result changed")
+end)
+
+test("lazy string mode is the default and memoizes per literal", function()
+    local source = "local s='same'; for i=1,5 do s=s..'same' end; return s, 'other'"
+    local output, info = obfuscator.obfuscate(source, { encrypt_strings = true, seed = 78, junk_count = 0 })
+    assert(info.string_mode == "lazy", "lazy mode should be the default")
+    local names = assert(info.names)
+    assert(names.get and names.cache, "lazy mode metadata is incomplete")
+    assert(output:find("if v==nil", 1, true), "lazy lookup does not memoize")
+    assert(not output:find("for i=1,#" .. names.data, 1, true), "lazy mode must not eagerly decode")
+    assert(evaluate(output) == "samesamesamesamesamesame", "lazy string result changed")
+end)
+
+test("cache string mode decrypts each distinct literal once at startup", function()
+    local source = "local s='same'; for i=1,5 do s=s..'same' end; return s, 'other'"
+    local output, info = obfuscator.obfuscate(source, {
+        encrypt_strings = true, string_mode = "cache", seed = 78, junk_count = 0,
+    })
+    assert(info.string_mode == "cache", "cache mode was not selected")
+    local names = assert(info.names)
+    local _, calls = output:gsub(names.decode .. "%(", "")
+    assert(calls == 2, "expected a single startup decryption call, got " .. calls .. " decode occurrences")
+    local _, refs = output:gsub(names.cache .. "%[%d+%]", "")
+    assert(refs == 3, "expected three cached lookups, got " .. refs)
     assert(evaluate(output) == "samesamesamesamesamesame", "cached string result changed")
+end)
+
+test("generated helpers carry no fixed identifier signature", function()
+    local output = obfuscator.obfuscate("return 'marker'", {
+        encrypt_strings = true, seed = 781, junk_count = 3,
+    })
+    assert(not output:find("__obf_", 1, true), "fixed helper prefix leaked into output")
+    assert(not output:find("decode", 1, true), "descriptive helper name leaked into output")
 end)
 
 test("unseeded encryption gets fresh ciphertext each build", function()
@@ -154,11 +180,9 @@ test("unseeded encryption gets fresh ciphertext each build", function()
 end)
 
 test("fixed-seed key material is bound to the generated source", function()
-    local a = obfuscator.obfuscate("return 'alpha'", { encrypt_strings = true, seed = 79, junk_count = 0 })
-    local b = obfuscator.obfuscate("return 'bravo'", { encrypt_strings = true, seed = 79, junk_count = 0 })
-    local key_a = assert(a:match("__obf_key_[%w_]+={(.-)}"))
-    local key_b = assert(b:match("__obf_key_[%w_]+={(.-)}"))
-    assert(key_a ~= key_b, "different sources reused the same deterministic key")
+    local _, a = obfuscator.obfuscate("return 'alpha'", { encrypt_strings = true, seed = 79, junk_count = 0 })
+    local _, b = obfuscator.obfuscate("return 'bravo'", { encrypt_strings = true, seed = 79, junk_count = 0 })
+    assert(table.concat(a.key, ",") ~= table.concat(b.key, ","), "different sources reused the same deterministic key")
 end)
 
 test("injects configurable input-dependent junk blocks without changing results", function()

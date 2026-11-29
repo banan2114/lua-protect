@@ -1,9 +1,9 @@
 # Global
 - ~~Add safe libraries load (LoadLibraryA)~~ — сделано: `libs/lua.lua` резолвит
   символы через `ffi.load` + `safe_get` с канарейской проверкой static-сборок
-- ~~CI: smoke-тесты на Linux + Windows (VM)~~ — сделано: `.github/workflows/ci.yml`
-  (matrix `ubuntu-latest` + `windows-latest`, smoke под LuaJIT). ⚠️ Windows-нога
-  не проверена в песочнице разработки (Chocolatey-пакет `luajit` может переехать)
+- ~~CI: smoke-тесты на Linux + Windows (VM)~~ — был `.github/workflows/ci.yml`
+  (matrix `ubuntu-latest` + `windows-latest`); воркфлоу удалён, наборы гоняются
+  локально через `make test` (Windows-нога так и не проверялась)
 - Покрыть Windows-специфичные пути (PEB, GetThreadContext) unit-тестами в VM
 
 # Antidebug
@@ -64,7 +64,8 @@
 - ~~One-shot builder~~ — `tools/luaprotect.lua`: presets `fast/balanced/max`,
   VM `auto|on|off`, automatic source-level fallback for unsupported syntax,
   `loadstring` validation of the artifact, reproducible `--seed`.
-- ~~Tests/CI~~ — `tests/luaprotect.lua` added to `make test` and CI.
+- ~~Tests/CI~~ — `tests/luaprotect.lua` added to `make test` (CI-воркфлоу убран,
+  проверки запускаются локально).
 - ~~Schema aliases~~ — prototype field names are randomized per build and the
   dynamic-code append factory lives inside the payload, so the release does not
   describe the prototype schema at all.

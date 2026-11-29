@@ -786,5 +786,14 @@ test("a wrapped pcall cannot intercept error handling in guarded builds", functi
     assert(not leaked, "the decoded runtime reached the attacker's pcall")
 end)
 
+test("multiple assignment follows the host order for aliased targets", function()
+    -- LuaJIT stores multiple-assignment targets right to left. Patching code
+    -- like `t[i], t[i] = a, b` must not diverge from plain Lua.
+    local source = "local t = {} t[1], t[1] = 1, 2 return t[1]"
+    local plain = assert(loadstring(source))()
+    assert(run(source, { seed = 905 }) == plain,
+        "aliased assignment order differs from the host: " .. tostring(run(source, { seed = 905 })))
+end)
+
 print(string.format("\n%d/%d VM tests passed", total - failed, total))
 if failed > 0 then os.exit(1) end

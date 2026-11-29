@@ -6,3 +6,11 @@ Thumbs.db
 
 # Демо-архив для передачи наружу (генерируется, см. examples/protected-app)
 examples/protected-app.zip
+
+# Локальные сборки пользовательских скриптов (не коммитим)
+builds/
+
+# Артефакты защищённых скриптов в корне (локальные, не для git)
+/demonside.max.lua
+/demonside.balanced.lua
+/demonside-protected.zip

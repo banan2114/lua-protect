@@ -7,6 +7,8 @@ local function fail(message, line, col)
 end
 
 local function lex(source)
+    -- A UTF-8 BOM is not valid Lua; strip it instead of failing on it.
+    if source:sub(1, 3) == "\239\187\191" then source = source:sub(4) end
     local tokens, i, line, col, n = {}, 1, 1, 1, #source
     local function advance(count)
         local text = source:sub(i, i + count - 1)
@@ -55,8 +57,10 @@ local function lex(source)
         advance(at - i + #closer)
         return source:sub(start, i - 1)
     end
+    -- Matching from the token start (string.match with an init position and a
+    -- leading `^`) keeps this linear: `source:sub(i)` copies the whole tail and
+    -- made lexing quadratic on large inputs.
     local function scan_number()
-        local rest = source:sub(i)
         local patterns = {
             "^(0[xX][%da-fA-F]+%.[%da-fA-F]*[pP][%+%-]?%d+)",
             "^(0[xX][%da-fA-F]+[pP][%+%-]?%d+)",
@@ -67,14 +71,14 @@ local function lex(source)
             "^(%.%d+[eE][%+%-]?%d+)",
         }
         for _, pattern in ipairs(patterns) do
-            local candidate = rest:match(pattern)
+            local candidate = source:match(pattern, i)
             if candidate then return candidate end
         end
-        if rest:sub(1, 2) ~= ".." then
-            local decimal = rest:match("^(%d+%.%d*)")
+        if source:sub(i, i + 1) ~= ".." then
+            local decimal = source:match("^(%d+%.%d*)", i)
             if decimal then return decimal end
         end
-        return rest:match("^(%d+)") or rest:match("^(%.%d+)")
+        return source:match("^(%d+)", i) or source:match("^(%.%d+)", i)
     end
     local operators = { "...", "..", "==", "~=", "<=", ">=", "::", "<<", ">>" }
 
@@ -105,7 +109,7 @@ local function lex(source)
             add("longstring", raw, nil, at_line, at_col)
         elseif c:match("[%a_]") then
             local at_line, at_col = line, col
-            local raw = source:sub(i):match("^([%a_][%w_]*)")
+            local raw = source:match("^([%a_][%w_]*)", i)
             advance(#raw)
             add("word", raw, nil, at_line, at_col)
         elseif c:match("%d") or (c == "." and source:sub(i + 1, i + 1):match("%d")) then

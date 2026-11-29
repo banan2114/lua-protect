@@ -119,6 +119,17 @@ test("dynamic compiler is embedded only when the input loads code at runtime", f
     assert(evaluate(output) == 42, "virtualized loadstring changed behavior")
 end)
 
+test("loader polish is on by default and can be turned off", function()
+    local src = "local t = 0 for i = 1, 12 do t = t + i end return t"
+    local plain = assert(protect.protect(src, { preset = "balanced", seed = 9, obfuscate_loader = false }))
+    protect.validate(plain)
+    local polished = assert(protect.protect(src, { preset = "balanced", seed = 9 }))
+    protect.validate(polished)
+    assert(plain ~= polished, "loader polish did not change the artifact")
+    assert(evaluate(polished) == 78, "polished loader changed the result")
+    assert(evaluate(plain) == 78, "plain loader changed the result")
+end)
+
 test("fixed seed makes the whole build reproducible", function()
     local first = (protect.protect(VM_SOURCE, { seed = 108 }))
     local second = (protect.protect(VM_SOURCE, { seed = 108 }))
@@ -158,6 +169,52 @@ test("invalid input is rejected loudly", function()
     local ok, err = pcall(protect.protect, "return ((( ", { seed = 112 })
     assert(not ok, "invalid Lua was accepted")
     assert(tostring(err):find("failed", 1, true), "unexpected error: " .. tostring(err))
+end)
+
+test("option typos are rejected instead of silently ignored", function()
+    local cases = {
+        { "line_numbers", "weird", "line_numbers must be" },
+        { "line_numbers", true, "line_numbers must be" },
+        { "payload_frames", "lots", "payload_frames must be" },
+        { "payload_frames", 0, "payload_frames must be" },
+        { "payload_frames", 33, "payload_frames must be" },
+        { "payload_frames", 2.5, "payload_frames must be" },
+        { "string_mode", "nope", "string_mode must be" },
+        { "vm", "maybe", "vm must be" },
+    }
+    for _, case in ipairs(cases) do
+        local ok, err = pcall(protect.protect, "return 1", { [case[1]] = case[2], seed = 113 })
+        assert(not ok, "[" .. case[1] .. "=" .. tostring(case[2]) .. "] was accepted")
+        assert(tostring(err):find(case[3], 1, true), "unexpected error for " .. case[1] .. ": " .. tostring(err))
+    end
+    for _, good in ipairs({ 1, 4, 32 }) do
+        assert(protect.protect("return 1", { payload_frames = good, seed = 114 }), "valid payload_frames rejected")
+    end
+    for _, good in ipairs({ "exact", "proto", "none" }) do
+        assert(protect.protect("return 1", { line_numbers = good, seed = 115 }), "valid line_numbers rejected")
+    end
+end)
+
+test("build time grows linearly with input size", function()
+    local clock = os.clock
+    local function build(kb)
+        local rows = {}
+        for i = 1, kb * 4 do
+            rows[#rows + 1] = "do local a = " .. i .. " local b = a + " .. (i % 7) .. " end"
+        end
+        rows[#rows + 1] = "return 1"
+        local t0 = clock()
+        local output = protect.protect(table.concat(rows, "\n"), { preset = "fast", seed = 116 })
+        return clock() - t0, #output
+    end
+    build(16) -- warm the JIT and the module cache
+    local small = build(64)
+    local large = build(256)
+    -- Quadratic lexing made this ratio explode (4x input -> ~16x time); a
+    -- linear lexer keeps it near 4 on any machine. The slack absorbs noise.
+    assert(large < small * 12 + 1,
+        string.format("256 KB build took %.2fs versus %.2fs for 64 KB", large, small))
+    assert(small < 8, string.format("64 KB build took %.2fs, expected well under a second", small))
 end)
 
 print(string.format("\n%d/%d luaprotect tests passed", total - failed, total))

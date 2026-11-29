@@ -3,3 +3,6 @@ test.lua
 *.log
 Thumbs.db
 .DS_Store
+
+# Демо-архив для передачи наружу (генерируется, см. examples/protected-app)
+examples/protected-app.zip

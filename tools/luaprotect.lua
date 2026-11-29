@@ -33,6 +33,7 @@ local PRESETS = {
         string_mode = "lazy",
         mangle_numbers = true,
         hide_runtime = true,
+        obfuscate_loader = true,
     },
     max = {
         vm = "auto",
@@ -43,6 +44,7 @@ local PRESETS = {
         shuffle_blocks = true,
         hide_runtime = true,
         anti_debug = true,
+        obfuscate_loader = true,
     },
 }
 
@@ -71,6 +73,18 @@ local function resolve_options(options)
         and resolved.string_mode ~= "cache" and resolved.string_mode ~= "cached"
         and resolved.string_mode ~= "lazy" then
         error("string_mode must be 'lazy', 'inline' or 'cache'", 2)
+    end
+    if resolved.line_numbers ~= nil then
+        local mode = resolved.line_numbers
+        if mode ~= "exact" and mode ~= "proto" and mode ~= "none" then
+            error("line_numbers must be 'exact', 'proto' or 'none'", 2)
+        end
+    end
+    if resolved.payload_frames ~= nil then
+        local frames = resolved.payload_frames
+        if type(frames) ~= "number" or frames % 1 ~= 0 or frames < 1 or frames > 32 then
+            error("payload_frames must be an integer between 1 and 32", 2)
+        end
     end
     if resolved.encrypt_strings == nil then resolved.encrypt_strings = true end
     if resolved.rename_locals == nil then resolved.rename_locals = true end
@@ -118,6 +132,9 @@ local function obfuscate_options(resolved, flow, dynamic_compiler, string_mode)
         shuffle_blocks = resolved.shuffle_blocks,
         hide_runtime = resolved.hide_runtime,
         anti_debug = resolved.anti_debug,
+        line_numbers = resolved.line_numbers,
+        payload_frames = resolved.payload_frames,
+        obfuscate_loader = resolved.obfuscate_loader,
         name = resolved.name,
     }
     return options
@@ -205,6 +222,9 @@ Usage: luajit tools/luaprotect.lua <input.lua> [-o output.lua] [options]
   --no-shuffle-blocks         keep VM basic blocks in order
   --no-dynamic-compiler       drop the embedded dynamic compiler (VM mode)
   --anti-debug                 refuse to run when a debug hook is installed
+  --line-numbers exact|proto|none  error line detail (default: proto)
+  --payload-frames N           chained payload frames (default: 4)
+  --plain-loader               keep the builder glue readable (debugging only)
   --no-hide-runtime            keep the VM interpreter as readable source
                              (for hosts that do not expose loadstring)
   --debug-symbols             keep original local/upvalue names (VM mode)
@@ -258,8 +278,23 @@ if ... ~= "tools.luaprotect" then
         elseif a == "--no-mangle-numbers" then opts.mangle_numbers = false
         elseif a == "--no-shuffle-blocks" then opts.shuffle_blocks = false
         elseif a == "--no-dynamic-compiler" then opts.dynamic_compiler = false
+        elseif a == "--plain-loader" then opts.obfuscate_loader = false
         elseif a == "--no-hide-runtime" then opts.hide_runtime = false
         elseif a == "--hide-runtime" then opts.hide_runtime = true
+        elseif a == "--line-numbers" then
+            local value = arg[i + 1]
+            if value ~= "exact" and value ~= "proto" and value ~= "none" then
+                io.stderr:write("--line-numbers expects exact, proto or none\n"); os.exit(2)
+            end
+            opts.line_numbers = value
+            i = i + 1
+        elseif a == "--payload-frames" then
+            local value = tonumber(arg[i + 1])
+            if not value or value < 1 or value > 32 then
+                io.stderr:write("--payload-frames expects 1..32\n"); os.exit(2)
+            end
+            opts.payload_frames = value
+            i = i + 1
         elseif a == "--anti-debug" then opts.anti_debug = true
         elseif a == "--no-anti-debug" then opts.anti_debug = false
         elseif a == "--debug-symbols" then opts.debug_symbols = true

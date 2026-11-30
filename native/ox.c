@@ -482,6 +482,10 @@ static int license_valid(const unsigned char *token, size_t n,
 
 static int g_guard = 0;
 static int g_text_known = 0;
+/* Guard cadence: the maps scan is heavier than the status check, so it runs on
+ * the first call and then every 64th, while the cheap checks run every time. */
+static unsigned g_guard_calls = 0;
+static int g_dumpable_dropped = 0;
 static unsigned char g_text_baseline[OX_GUARD_SLOTS * OX_TEXT_WINDOW];
 
 static int prologue_hooked(const unsigned char *code)
@@ -537,6 +541,42 @@ static int debugger_present(void)
     return 0;
 }
 #else
+#include <sys/prctl.h>
+
+/* Libraries that only show up when someone attached an instrumentation
+ * framework instead of a classic debugger. The plain TracerPid check misses
+ * them: Frida and friends inject, then detach the tracer, so the process looks
+ * clean while a JS agent is still running in it. */
+static int injected_libraries(void)
+{
+    static const char *marks[] = {
+        "frida", "gum-js", "gadget", "gdbserver", "libSegFault",
+        "libdynamorio", "dynamorio", "libpin", "libinject", "x64dbg", "ida64"
+    };
+    FILE *maps;
+    char line[512];
+    int hit = 0, i, n = (int)(sizeof(marks) / sizeof(marks[0]));
+
+    maps = fopen("/proc/self/maps", "rb");
+    if (!maps) return 0;
+    while (!hit && fgets(line, sizeof(line), maps)) {
+        for (i = 0; i < n; ++i) {
+            if (strstr(line, marks[i])) { hit = 1; break; }
+        }
+    }
+    fclose(maps);
+    return hit;
+}
+
+/* After the first clean check the process stops being dumpable: a same-uid
+ * ptrace attach or a core dump of the decoded prototypes no longer works, and
+ * /proc/<pid>/mem of another process stays closed. */
+static int drop_dumpable(void)
+{
+    if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0) return -1;
+    return 0;
+}
+
 static int debugger_present(void)
 {
     FILE *status = fopen("/proc/self/status", "rb");
@@ -699,6 +739,14 @@ OX_API int ox_guard(void)
         }
     }
     if (debugger_present()) { g_guard = -1; return -3; }
+
+#if !defined(_WIN32)
+    if (g_guard_calls % 64 == 0) {
+        if (injected_libraries()) { g_guard = -1; return -4; }
+        if (!g_dumpable_dropped) { drop_dumpable(); g_dumpable_dropped = 1; }
+    }
+#endif
+    ++g_guard_calls;
 
     g_guard = 1;
     return 0;

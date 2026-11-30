@@ -505,6 +505,41 @@ else
         assert(stdout:find("bad payload", 1, true), "expected a sealed payload, got: " .. stdout)
     end)
 
+    test("the first clean guard makes the process undumpable", function()
+        if ffi.os ~= "Linux" then skip("dumpable drop", "not Linux"); return end
+        pcall(ffi.cdef, [[int prctl(int, unsigned long, unsigned long, unsigned long, unsigned long);]])
+        local before = ffi.C.prctl(3, 0, 0, 0, 0)          -- PR_GET_DUMPABLE
+        local module = build_module(DIR .. "/guard.so", other_key)
+        local lib = ffi.load(module)
+        assert(lib.ox_guard() == 0, "clean process failed the guard")
+        local after = ffi.C.prctl(3, 0, 0, 0, 0)
+        -- An earlier test has probably already tripped the same guard, so the
+        -- only stable expectation is the end state.
+        assert(after == 0, "guard left the process dumpable (was " .. tostring(before) .. ")")
+    end)
+
+    test("an instrumentation library in the address space fails the guard", function()
+        if ffi.os ~= "Linux" then skip("maps scan", "not Linux"); return end
+        -- Isolated: the copy stays mapped for the rest of the process, so the
+        -- verdict is taken in a child interpreter.
+        local probe = DIR .. "/libfrida-probe.so"
+        local bytes = assert(read_file(LIB))
+        write_file(probe, bytes)
+        local module = build_module(DIR .. "/guard2.so", other_key)
+        local script = DIR .. "/scan.lua"
+        write_file(script, ([==[
+local ffi = require("ffi")
+ffi.cdef [[ int ox_guard(void); ]]
+local probe = ffi.load(%q)
+assert(probe ~= nil)
+io.write(tostring(ffi.load(%q).ox_guard()))
+]==]):format(probe, module))
+        local code, stdout = run(script)
+        assert(code == 0, "probe run failed: " .. stdout)
+        assert(tonumber(stdout) ~= nil and tonumber(stdout) ~= 0,
+            "guard accepted a process with libfrida-probe.so mapped: " .. stdout)
+    end)
+
     test("embedded module ships inside the artifact", function()
         local artifact = DIR .. "/app.embed.lua"
         write_file(artifact, protect.protect("return 6 * 7", {

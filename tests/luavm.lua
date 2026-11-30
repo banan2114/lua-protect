@@ -32,6 +32,24 @@ test("arithmetic, locals, while, if/else, break", function()
     assert(result == 16, "expected 16, got " .. tostring(result))
 end)
 
+test("opcode ids are rotated per position, not per prototype", function()
+    local source = "local t = 0\nfor i = 1, 40 do t = t + i % 3 end\nreturn t"
+    local visible = vm.emit(vm.compile(source), "rot.lua",
+        { seed = 909, hide_runtime = false, rename_runtime = false })
+    -- Proto field names are per-build tokens, so the term is matched by shape.
+    local shape = "pc%*%(%(__delta%*7%+%(__proto%.[%w_]+ or 1%)%*13%)%%__nops%)%)%%__nops%)"
+    assert(visible:find("(pc*((__delta*7+(__proto.", 1, true),
+        "the runtime has no per-position rotation")
+    assert(loadstring(visible)() == 40, "rotated build changed the result")
+
+    -- Square the rotation back to the old single-delta rule: if the stream were
+    -- really keyed by one table per prototype, this would still decode.
+    local flat, hits = visible:gsub(shape, "0", 1)
+    assert(hits == 1, "could not neutralise the rotation, matched " .. hits .. " times")
+    local ok, result = pcall(function() return assert(loadstring(flat))() end)
+    assert(not ok or result ~= 40, "one delta table decoded the whole prototype")
+end)
+
 test("decoy prototypes and junk tails change the bytes, not the behaviour", function()
     local source = "local s = 0\nfor i = 1, 10 do s = s + i end\nreturn s"
     local program = vm.compile(source)

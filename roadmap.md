@@ -148,6 +148,15 @@
   a time while re-running the anti-debug guard. The base is derived from the
   module secret, so deleting the call leaves ciphertext instead of a working
   build; decoded prototypes live in a bounded `--code-cache` window.
+- [x] Per-position opcode rotation: the stored opcode byte is
+  `id − delta − token·pk (mod nops)` with `pk` derived from `delta` and the
+  prototype id and never stored, so one recovered table decodes one position
+  only. The test proves it by squaring the rotation back and watching the build
+  break.
+- [x] Anti-instrumentation in the guard: `/proc/self/maps` scan for Frida-style
+  agents (they detach the tracer, so `TracerPid` stays 0) and
+  `PR_SET_DUMPABLE(0)` after the first clean check, which closes same-uid
+  ptrace, `process_vm_readv` and core dumps.
 - [x] Decoys and junk in the instruction stream: every prototype carries a few
   unreachable records past its last real instruction, the build adds
   unreachable prototypes (`--junk-protos`, 6% by default, at most 16) holding a

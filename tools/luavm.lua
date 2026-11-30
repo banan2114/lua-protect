@@ -300,6 +300,9 @@ local function __append_program(program,name)
   local function addconst(v) local id=#__constants+1; if type(v)=='string' then local key=(__seed+id*37)%251+1; local o={} for j=1,#v do o[j]=string.char((v:byte(j)+key+(j*11)%256)%256) end; __constants[id]={table.concat(o)} else __constants[id]=v end; return id end
   for pi,p in ipairs(program.protos) do
     local chunks,offsets={},{}
+    -- Same position-dependent rotation as the static emitter (delta is 0 for
+    -- runtime prototypes, so pk comes from the new id alone).
+    local pk = ((base + pi) * 13) % __NOPS
     for pc,ins in ipairs(p.code) do
       local op=ins[1]
       local id=__opcodes[op]
@@ -314,7 +317,8 @@ local function __append_program(program,name)
         end
         args[#args+1]=v
       end
-      local r={string.char(id,(#args+__ARGB)%256)}
+      local stored=(id-((pc*pk)%__NOPS)-1)%__NOPS+1
+      local r={string.char(stored,(#args+__ARGB)%256)}
       for _,v in ipairs(args) do
         if type(v)=='number' then r[#r+1]=string.char(__TAG_NUM); __writeu(r,v)
         elseif type(v)=='table' then r[#r+1]=string.char(__TAG_TAB); __writeu(r,#v); for _,x in ipairs(v) do __writeu(r,x) end
@@ -693,6 +697,12 @@ local function emit(program, source_name, options)
         -- instructions in different protos, so one proto's stream does not
         -- yield a global opcode map.
         local delta = rand(nops) - 1
+        -- Position-dependent rotation. delta alone is one table for the whole
+        -- prototype, so a devirtualizer that recovers the id seen at slot pc
+        -- decodes every other slot too. With the extra (pc*pk) term every
+        -- position has its own offset, and pk itself comes from delta and the
+        -- prototype id, so it is not stored anywhere either.
+        local pk = (delta * 7 + pi * 13) % nops
         local chunks, offsets, next_token, stored_lines = {}, {}, {}, {}
         local function source_line(pc)
             if line_mode == "none" then return 0 end
@@ -716,10 +726,12 @@ local function emit(program, source_name, options)
                 end
                 args[#args+1]=v
             end
-            local stored=opid[op]-delta; if stored<1 then stored=stored+nops end
+            -- The rotation is keyed by the token the record lands on (the
+            -- decoder only knows the token), not by the execution index.
+            local token=perm[pc]
+            local stored=opid[op]-delta-((token*pk)%nops); stored=(stored-1)%nops+1
             local record={string.char(stored,(#args+arg_bias)%256)}
             for _,v in ipairs(args) do encode_operand(record,v) end
-            local token = perm[pc]
             chunks[token]=table.concat(record)
             stored_lines[token]=source_line(pc)
             next_token[token]= pc < count and perm[pc+1] or 0
@@ -889,7 +901,7 @@ local function emit(program, source_name, options)
     local compiler_payload, append_payload, opcode_pairs = "", "", {}
     if dynamic_compiler then
         compiler_payload = compiler_src or ""
-        append_payload = substitute_fields(alias_opcode_names(APPEND_SOURCE))
+        append_payload = substitute_fields(alias_opcode_names(APPEND_SOURCE)):gsub("__NOPS", tostring(nops))
         for _, name in ipairs(names) do opcode_pairs[#opcode_pairs+1] = { op_alias[name], opid[name] } end
         for id = #names + 1, nops do opcode_pairs[#opcode_pairs+1] = { alias_name(), id } end
     end
@@ -1073,7 +1085,7 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
         " local function __return(n) local r=values(n); return __unpack(r,1,r.n) end\n",
         " local __prefix=",quote(error_prefix),"\n",
         " local __result=__pack(__host_pcall(function() while true do\n",
-        "  local pc=__pc; local ins=__cache[pc]; if not ins then local __o,__a=__decode(__proto,pc,__code); if not __o then return nil end; if __delta~=0 then __o=__o+__delta; if __o>__nops then __o=__o-__nops end end; local __sp=__map[__o]; if not __sp then error('invalid VM opcode ' .. tostring(__o)) end; ins={__sp,__a}; local __cn=__cache[true] or 0; if __cn>=__INS_LIMIT then __cache={}; __ins_cache[__proto]=__cache; __cn=0 end; __cache[pc]=ins; __cache[true]=__cn+1 end; local __sp=ins[1]; local args=ins[2]; local a,b,c,d,e,f=args[1],args[2],args[3],args[4],args[5],args[6]; __frame.pc=pc; __frame.line=__proto.__F_lines[pc] or 0; __pc=__next[pc]\n",
+        "  local pc=__pc; local ins=__cache[pc]; if not ins then local __o,__a=__decode(__proto,pc,__code); if not __o then return nil end; __o=(__o-1+__delta+(pc*((__delta*7+(__proto.__F_id or 1)*13)%__nops))%__nops)%__nops+1; local __sp=__map[__o]; if not __sp then error('invalid VM opcode ' .. tostring(__o)) end; ins={__sp,__a}; local __cn=__cache[true] or 0; if __cn>=__INS_LIMIT then __cache={}; __ins_cache[__proto]=__cache; __cn=0 end; __cache[pc]=ins; __cache[true]=__cn+1 end; local __sp=ins[1]; local args=ins[2]; local a,b,c,d,e,f=args[1],args[2],args[3],args[4],args[5],args[6]; __frame.pc=pc; __frame.line=__proto.__F_lines[pc] or 0; __pc=__next[pc]\n",
         (emitted_line_tracking or "  __frame.pc=pc"),
         "  __budget.steps=__budget.steps+1; if __max_steps>0 and __budget.steps>__max_steps then error('instruction limit exceeded') end; if __anti and __budget.steps%8192==0 then __guard() if __budget.steps%65536==0 then __guard_core() end end",
         (options.native and options.native.beat and "; if __BEAT and __budget.steps%131072==0 then __BEAT() end" or ""),

@@ -795,5 +795,26 @@ test("multiple assignment follows the host order for aliased targets", function(
         "aliased assignment order differs from the host: " .. tostring(run(source, { seed = 905 })))
 end)
 
+test("anti-debug builds refuse Lua wrappers on the decoding primitives", function()
+    local output = vm.emit(vm.compile("return 41 + 1"), "prims.lua", { seed = 906, anti_debug = true })
+    local chunk = assert(loadstring(output, "@prims"))
+    local real_concat, real_char = table.concat, string.char
+    local cases = {
+        { name = "table.concat", install = function() table.concat = function(t, sep) return real_concat(t, sep) end end,
+          restore = function() table.concat = real_concat end },
+        { name = "string.char", install = function() string.char = function(...) return real_char(...) end end,
+          restore = function() string.char = real_char end },
+    }
+    for _, case in ipairs(cases) do
+        case.install()
+        local ok, err = pcall(chunk)
+        case.restore()
+        assert(not ok and tostring(err):find("instrumentation detected", 1, true),
+            case.name .. " wrapper was not refused: " .. tostring(err))
+    end
+    -- untouched primitives still work
+    assert(chunk() == 42, "clean environment must still run")
+end)
+
 print(string.format("\n%d/%d VM tests passed", total - failed, total))
 if failed > 0 then os.exit(1) end

@@ -223,6 +223,8 @@ function M.obfuscate(source, options)
             anti_debug = options.anti_debug,
             line_numbers = options.line_numbers,
             payload_frames = options.payload_frames,
+            code_cache = options.code_cache,
+            junk_protos = options.junk_protos,
             obfuscate_loader = options.obfuscate_loader,
             bind_probe = options.bind_probe,
             bind_expect = options.bind_expect,

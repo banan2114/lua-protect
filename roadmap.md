@@ -148,6 +148,14 @@
   a time while re-running the anti-debug guard. The base is derived from the
   module secret, so deleting the call leaves ciphertext instead of a working
   build; decoded prototypes live in a bounded `--code-cache` window.
+- [x] Decoys and junk in the instruction stream: every prototype carries a few
+  unreachable records past its last real instruction, the build adds
+  unreachable prototypes (`--junk-protos`, 6% by default, at most 16) holding a
+  re-encoded copy of real code under their own id and mask, and the arity byte
+  is shifted by a per-build constant. A linear disassembler therefore reports
+  extra instructions and the wrong operand count; recovering the program needs
+  the reachable-token set and the constant of that particular build. Cost: +4%
+  to the artifact, no measurable slowdown.
 - [ ] Split `__F_offsets` + code into per-instruction records so a dump cannot
   reconstruct even the current proto by concatenation.
 

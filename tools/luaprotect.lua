@@ -86,6 +86,12 @@ local function resolve_options(options)
             error("payload_frames must be an integer between 1 and 32", 2)
         end
     end
+    if resolved.junk_protos ~= nil then
+        local count = resolved.junk_protos
+        if type(count) ~= "number" or count % 1 ~= 0 or count < 0 or count > 4096 then
+            error("junk_protos must be an integer between 0 and 4096 (0 disables decoys)", 2)
+        end
+    end
     if resolved.code_cache ~= nil then
         local limit = resolved.code_cache
         if type(limit) ~= "number" or limit % 1 ~= 0 or limit < 0 or limit > 100000 then
@@ -352,6 +358,7 @@ local function obfuscate_options(resolved, flow, dynamic_compiler, string_mode)
         line_numbers = resolved.line_numbers,
         payload_frames = resolved.payload_frames,
         code_cache = resolved.code_cache,
+        junk_protos = resolved.junk_protos,
         obfuscate_loader = resolved.obfuscate_loader,
         bind_probe = resolved.bind_probe,
         bind_expect = resolved.bind_expect,
@@ -579,6 +586,7 @@ Usage: luajit tools/luaprotect.lua <input.lua> [-o output.lua] [options]
   --vm auto|on|off             VM virtualization policy (default: auto)
   --seed N                    reproducible build (still not a secret)
   --junk N                    decoy blocks, 0..100
+  --junk-protos N             unreachable decoy prototypes (default: 6% of protos, max 16)
   --string-mode lazy|inline|cache  lazy memoization (default), per-use or startup cache
   --max-steps N               VM instruction budget (VM mode only)
   --code-cache N              decoded prototypes kept in memory (0 = all, default 256)
@@ -661,6 +669,9 @@ if ... ~= "tools.luaprotect" then
         elseif a == "--max-steps" then
             opts.max_steps = tonumber(need_value(i, a)); i = i + 1
             if not opts.max_steps then io.stderr:write("--max-steps requires a number\n"); os.exit(2) end
+        elseif a == "--junk-protos" then
+            opts.junk_protos = tonumber(need_value(i, a)); i = i + 1
+            if not opts.junk_protos then io.stderr:write("--junk-protos requires a number\n"); os.exit(2) end
         elseif a == "--code-cache" then
             opts.code_cache = tonumber(need_value(i, a)); i = i + 1
             if not opts.code_cache then io.stderr:write("--code-cache requires a number\n"); os.exit(2) end

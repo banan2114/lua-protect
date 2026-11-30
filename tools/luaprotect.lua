@@ -86,6 +86,18 @@ local function resolve_options(options)
             error("payload_frames must be an integer between 1 and 32", 2)
         end
     end
+    local probe, expect = resolved.bind_probe, resolved.bind_expect
+    if (probe == nil) ~= (expect == nil) then
+        error("bind_probe and bind_expect must be set together", 2)
+    end
+    if probe ~= nil then
+        if type(probe) ~= "string" or probe == "" then
+            error("bind_probe must be a non-empty Lua expression", 2)
+        end
+        if type(expect) ~= "string" then
+            error("bind_expect must be a string", 2)
+        end
+    end
     if resolved.encrypt_strings == nil then resolved.encrypt_strings = true end
     if resolved.rename_locals == nil then resolved.rename_locals = true end
     resolved.vm = resolved.vm or "auto"
@@ -135,6 +147,8 @@ local function obfuscate_options(resolved, flow, dynamic_compiler, string_mode)
         line_numbers = resolved.line_numbers,
         payload_frames = resolved.payload_frames,
         obfuscate_loader = resolved.obfuscate_loader,
+        bind_probe = resolved.bind_probe,
+        bind_expect = resolved.bind_expect,
         name = resolved.name,
     }
     return options
@@ -190,6 +204,11 @@ function M.protect(source, options)
         end
     end
 
+    if resolved.bind_probe ~= nil then
+        error("host binding (bind_probe) needs VM mode: the payload is virtualized, " ..
+            "source-level obfuscation has nothing to gate", 2)
+    end
+
     local output, info = build(source, resolved, false, dynamic_compiler)
     if not output then
         error("obfuscation failed: " .. tostring(info), 2)
@@ -221,6 +240,10 @@ Usage: luajit tools/luaprotect.lua <input.lua> [-o output.lua] [options]
   --no-mangle-numbers         keep integer literals as-is
   --no-shuffle-blocks         keep VM basic blocks in order
   --no-dynamic-compiler       drop the embedded dynamic compiler (VM mode)
+  --bind-probe EXPR            Lua expression evaluated in the host at startup;
+                             its value is mixed into the payload key (VM only)
+  --bind-expect VALUE          value EXPR must produce; anything else leaves the
+                             payload undecodable (rebuild when the game updates)
   --anti-debug                 refuse to run when a debug hook is installed
   --line-numbers exact|proto|none  error line detail (default: proto)
   --payload-frames N           chained payload frames (default: 4)
@@ -295,6 +318,10 @@ if ... ~= "tools.luaprotect" then
             end
             opts.payload_frames = value
             i = i + 1
+        elseif a == "--bind-probe" then
+            opts.bind_probe = need_value(i, a); i = i + 1
+        elseif a == "--bind-expect" then
+            opts.bind_expect = need_value(i, a); i = i + 1
         elseif a == "--anti-debug" then opts.anti_debug = true
         elseif a == "--no-anti-debug" then opts.anti_debug = false
         elseif a == "--debug-symbols" then opts.debug_symbols = true

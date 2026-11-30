@@ -224,6 +224,8 @@ function M.obfuscate(source, options)
             line_numbers = options.line_numbers,
             payload_frames = options.payload_frames,
             obfuscate_loader = options.obfuscate_loader,
+            bind_probe = options.bind_probe,
+            bind_expect = options.bind_expect,
         })
     end
 

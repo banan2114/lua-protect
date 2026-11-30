@@ -217,5 +217,32 @@ test("build time grows linearly with input size", function()
     assert(small < 8, string.format("64 KB build took %.2fs, expected well under a second", small))
 end)
 
+test("host binding keeps the payload sealed outside the expected host", function()
+    _G.__luaprotect_host = "build-7f3"
+    local output = protect.protect("return 21 * 2", {
+        preset = "max", seed = 120, bind_probe = "_G.__luaprotect_host", bind_expect = "build-7f3",
+    })
+    assert(evaluate(output) == 42, "bound build must run with the expected host value")
+
+    _G.__luaprotect_host = "build-000"
+    local ok, err = pcall(assert(loadstring(output)))
+    _G.__luaprotect_host = "build-7f3"
+    assert(not ok, "a different host value must not decode the payload")
+    assert(tostring(err):find("bad payload", 1, true), "unexpected error: " .. tostring(err))
+
+    _G.__luaprotect_host = nil
+    local ok2 = pcall(assert(loadstring(output)))
+    _G.__luaprotect_host = "build-7f3"
+    assert(not ok2, "a missing host value must not decode the payload")
+end)
+
+test("host binding options are validated", function()
+    local ok, err = pcall(protect.protect, "return 1", { preset = "max", bind_probe = "_G.x" })
+    assert(not ok and tostring(err):find("bind_expect", 1, true), "missing bind_expect accepted: " .. tostring(err))
+
+    local ok2, err2 = pcall(protect.protect, "return 1", { preset = "fast", bind_probe = "_G.x", bind_expect = "y" })
+    assert(not ok2 and tostring(err2):find("VM mode", 1, true), "source mode accepted binding: " .. tostring(err2))
+end)
+
 print(string.format("\n%d/%d luaprotect tests passed", total - failed, total))
 if failed > 0 then os.exit(1) end

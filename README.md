@@ -33,7 +33,7 @@
 | `docs/native-module.md` | План выноса ключевого материала и проверок в нативный модуль: что даёт, что нет, этапы и оценки |
 | `docs/host-binding.md` | Как работает `--bind-auto`/`--bind-probe`, где привязка ломается и чем закрывается по-настоящему |
 | `examples/protected-app/` | Демо-набор для внешней проверки: приложение, 4 защищённые сборки и `check.lua` на 19 проверок (см. [`examples/protected-app/README.md`](examples/protected-app/README.md)) |
-| `tests/luaobfuscator.lua`, `tests/luavm.lua`, `tests/luaprotect.lua` | Тесты обфускатора, VM и release-сборки (всего 156 проверок, `make test`) |
+| `tests/luaobfuscator.lua`, `tests/luavm.lua`, `tests/luaprotect.lua` | Тесты обфускатора, VM и release-сборки (всего 162 проверки, `make test`) |
 
 ## Защита Lua-скриптов (release-сборка)
 
@@ -390,6 +390,17 @@ make check         # test + lint
 - `pipeline.add(name, fn)` — добавить свою проверку (`fn` возвращает `true, reason` при детекте);
 - `pipeline.run_all(tag, confirm_hits)` / `pipeline.run_step(tag, name, fn)`;
 - `pipeline.step_count()`.
+
+## Производительность и аудит
+
+- **Аудит кода** (найденные и исправленные дефекты, замеры, что осталось):
+  [`docs/audit.md`](docs/audit.md).
+- VM — это интерпретатор на Lua: ~8 млн инструкций/с, то есть **в сотни раз
+  медленнее обычного LuaJIT** на горячем коде (1005 мс против 2.7 мс на цикле
+  из 1 млн итераций). `fast` не замедляет почти ничего, `max`/`balanced` — для
+  холодного кода. Замеры и причины — в отчёте.
+- `--preset max` подходит для инициализации и обработчиков событий, но не для
+  циклов, которые крутятся каждый кадр.
 
 ## Ограничения и честные компромиссы
 

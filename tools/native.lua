@@ -151,10 +151,12 @@ function M.inspect(token)
     }
 end
 
---- Lua mirror of license_valid() in native/ox.c; used by the builder to fail
---- fast on a bad token and by the tests.
----@return boolean ok, string|nil reason
-function M.verify(secret, token, tag_label, hwid, now)
+--- Everything a token can be checked against without knowing the machine it
+--- will run on: signature, product tag and expiry. The builder uses this, since
+--- it builds tokens for *other* people's machines; the module does the full
+--- check, including the machine binding, at run time.
+---@return boolean ok, string|nil reason, table|nil layout
+function M.verify_token(secret, token, tag_label, now)
     local layout, err = M.inspect(token)
     if not layout then return false, err end
     if layout.signature ~= sha256.hmac_sha256(signing_key(secret), token:sub(1, 32)) then
@@ -165,6 +167,15 @@ function M.verify(secret, token, tag_label, hwid, now)
     end
     now = now or os.time()
     if layout.expiry ~= 0 and now > layout.expiry then return false, "token expired" end
+    return true, nil, layout
+end
+
+--- Lua mirror of license_valid() in native/ox.c; used by the tests and by
+--- `inspect` to show the verdict for this machine.
+---@return boolean ok, string|nil reason
+function M.verify(secret, token, tag_label, hwid, now)
+    local ok, reason, layout = M.verify_token(secret, token, tag_label, now)
+    if not ok then return false, reason end
     if layout.pinned then
         hwid = hwid or M.machine_hwid()
         if not hwid or hwid ~= layout.hwid then return false, "token is pinned to another machine" end

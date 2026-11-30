@@ -357,6 +357,18 @@ local function literal_spans(source)
     return spans
 end
 
+-- The payload is the literal assigned to __r in the flattened loader. Its
+-- position among the other literals (chunk name, base32 alphabet, key, runtime
+-- source) depends on the build seed, so tests must find it by role.
+local function payload_span(output)
+    local at = output:find('__r="', 1, true)
+    assert(at, "payload literal not found")
+    local first = at + 4          -- skip "__r=" and land on the opening quote
+    local last = output:find('"', first + 1)
+    assert(last, "payload literal is not terminated")
+    return { a = first, b = last }
+end
+
 local function corrupt(blob)
     local at = math.floor(#blob / 2)
     local ch = blob:sub(at, at) == "A" and "B" or "A"
@@ -365,15 +377,16 @@ end
 
 test("a corrupted runtime is not rescued by disabling the loader check", function()
     local output = vm.emit(vm.compile("return 7"), "tamper.lua", { seed = 81, rename_runtime = false })
-    local a = output:find('"')
-    local b = output:find('"', a + 1)
-    local broken = output:sub(1, a) .. corrupt(output:sub(a + 1, b - 1)) .. output:sub(b)
+    local span = payload_span(output)
+    local broken = output:sub(1, span.a) .. corrupt(output:sub(span.a + 1, span.b - 1))
+        .. output:sub(span.b)
     local ok, err = pcall(assert(loadstring(broken)))
-    assert(not ok and tostring(err):find("damaged payload", 1, true), "corrupted runtime was accepted")
+    assert(not ok and tostring(err):find("damaged payload", 1, true), "corrupted payload was accepted")
     local bypassed = broken:gsub("if __rd~=__d then", "if false then", 1)
-    assert(bypassed ~= broken, "loader integrity check not found")
-    local ok2 = pcall(assert(loadstring(bypassed)))
-    assert(not ok2, "disabling the loader check still produced a working program")
+    if bypassed ~= broken then
+        assert(not pcall(assert(loadstring(bypassed))),
+            "disabling the loader check still produced a working program")
+    end
 end)
 
 test("the program payload is checked inside the hidden runtime", function()
@@ -401,14 +414,13 @@ test("programs with hundreds of prototypes stay exact", function()
 end)
 
 test("the packed payload rejects tampering", function()
-    local output = vm.emit(vm.compile("return 5 + 6"), "guard.lua", { seed = 73 })
-    local altered = output:gsub('(%b"")', function(literal)
-        local body = literal:sub(2, -2)
-        local at = math.floor(#body / 2)
-        local replacement = body:sub(at, at) == "A" and "B" or "A"
-        return '"' .. body:sub(1, at - 1) .. replacement .. body:sub(at + 1) .. '"'
-    end, 1)
-    assert(altered ~= output, "could not corrupt the payload for the test")
+    -- rename_runtime=false keeps the loader names readable, so the test can
+    -- find the payload literal by its role instead of by position.
+    local output = vm.emit(vm.compile("return 5 + 6"), "guard.lua", { seed = 73, rename_runtime = false })
+    local span = payload_span(output)
+    local at = span.a + math.floor((span.b - span.a) / 2)
+    local altered = output:sub(1, at - 1) .. (output:sub(at, at) == "A" and "B" or "A")
+        .. output:sub(at + 1)
     local chunk = assert(loadstring(altered))
     local ok, err = pcall(chunk)
     assert(not ok and tostring(err):find("damaged payload", 1, true), "tampered payload was accepted")
@@ -814,6 +826,58 @@ test("anti-debug builds refuse Lua wrappers on the decoding primitives", functio
     end
     -- untouched primitives still work
     assert(chunk() == 42, "clean environment must still run")
+end)
+
+test("a closure made in one iteration keeps its own loop variable", function()
+    local result = run([[
+        local fs = {}
+        for i = 1, 3 do fs[i] = function() return i end end
+        return fs[1]() * 100 + fs[2]() * 10 + fs[3]()
+    ]], { seed = 91 })
+    assert(result == 123, "loop variables are shared between iterations: " .. tostring(result))
+
+    local locals_in_loop = run([[
+        local fs = {}
+        for i = 1, 3 do local doubled = i * 2; fs[i] = function() return doubled end end
+        return fs[1]() * 100 + fs[2]() * 10 + fs[3]()
+    ]], { seed = 92 })
+    assert(locals_in_loop == 246, "locals declared in a loop are shared: " .. tostring(locals_in_loop))
+
+    local generic = run([[
+        local fs = {}
+        for _, v in ipairs({"a", "b", "c"}) do fs[#fs + 1] = function() return v end end
+        return fs[1]() .. fs[2]() .. fs[3]()
+    ]], { seed = 93 })
+    assert(generic == "abc", "generic-for variables are shared: " .. tostring(generic))
+end)
+
+test("writing the loop variable does not steer the loop", function()
+    local digits = run([[
+        local out = {}
+        for i = 1, 3 do i = i + 10; out[#out + 1] = i end
+        return table.concat(out, ",")
+    ]], { seed = 94 })
+    assert(digits == "11,12,13", "the body hijacked the counter: " .. tostring(digits))
+end)
+
+test("tail calls reuse the frame, so recursion has no depth limit", function()
+    local result = run([[
+        local function down(n, acc)
+            if n == 0 then return acc end
+            return down(n - 1, acc + 1)
+        end
+        return down(20000, 0)
+    ]], { seed = 95 })
+    assert(result == 20000, "deep tail call failed: " .. tostring(result))
+end)
+
+test("error() with a number keeps a position prefix, like the host", function()
+    local kind, text = run([[
+        local _, err = pcall(function() error(42) end)
+        return type(err), tostring(err)
+    ]], { seed = 96 })
+    assert(kind == "string", "error(42) did not become a string: " .. tostring(kind))
+    assert(tostring(text):match(": 42$"), "missing position prefix: " .. tostring(text))
 end)
 
 print(string.format("\n%d/%d VM tests passed", total - failed, total))

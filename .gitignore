@@ -13,4 +13,5 @@ builds/
 # Артефакты защищённых скриптов в корне (локальные, не для git)
 /demonside.max.lua
 /demonside.balanced.lua
+/demonside.bound.lua
 /demonside-protected.zip

@@ -986,6 +986,24 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
         if bind_offset == 0 then bind_offset = 1 end
     end
 
+    -- Anti-emulator battery: every check must return exactly `true` in the
+    -- target host. Its digest is mixed into the same payload key, so a sandbox
+    -- that fails one check never gets a working decoder and never learns which
+    -- check it tripped. The build assumes the honest answer (`true`) for each
+    -- check; anything else shifts the key.
+    local emu_checks, emu_salts, emu_offset = {}, {}, 0
+    if options.anti_emulator then
+        if options.hide_runtime == false then
+            error("anti-emulator checks need the hidden runtime (drop --no-hide-runtime)", 3)
+        end
+        emu_checks = require("tools.luavm.antiemu").select(options.anti_emulator)
+        for index, check in ipairs(emu_checks) do
+            local salt = (math.floor(seed or 0) * 2654435761 + index * 40503) % 1000003
+            emu_salts[index] = salt
+            emu_offset = (emu_offset + bind_digest_of("true", salt)) % 2147483647
+        end
+    end
+
     if options.hide_runtime == false then
         -- Compatibility escape hatch: hosts without loadstring get the VM as
         -- plain source (the packed payload still hides the program itself).
@@ -1020,7 +1038,7 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
     local runtime_sum = payload_digest(runtime_blob, runtime_digest_key)
     -- The program key is derived from the runtime digest: patching one blob
     -- without the other produces garbage instead of a working script.
-    local payload_key = (payload_key_base + runtime_sum + bind_offset) % 2147483647
+    local payload_key = (payload_key_base + runtime_sum + bind_offset + emu_offset) % 2147483647
     if payload_key == 0 then payload_key = 1 end
     local payload_packed = frame_payload(pack_payload(constants, prototypes, compiler_payload, append_payload, opcode_pairs, seed), payload_key, payload_digest_key, payload_frames)
     local payload_size = #payload_packed
@@ -1052,6 +1070,17 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
             " for __i=1,#__bv do __bind=(__bind*131+__bv:byte(__i))%2147483647 end",
         })
         loader_stmts[#loader_stmts + 1] = "__rd=(__rd+__bind)%2147483647"
+    end
+
+    for index, check in ipairs(emu_checks) do
+        loader_stmts[#loader_stmts + 1] = table.concat({
+            "__af=__ld(", quote("return (" .. check.expr .. ")"),
+            ") __ab=nil if __af then local __ok,__v=pcall(__af) if __ok then __ab=tostring(__v) end end",
+            " if __ab==nil then __ab='?' end",
+            " __ae=(2166136261+", tostring(emu_salts[index]), ")%2147483647",
+            " for __i=1,#__ab do __ae=(__ae*131+__ab:byte(__i))%2147483647 end",
+            " __rd=(__rd+__ae)%2147483647",
+        })
     end
 
     if options.anti_debug then

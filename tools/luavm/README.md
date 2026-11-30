@@ -52,6 +52,17 @@ luajit protected.lua
   режется payload. Кадр сжимается и скремблируется ключом, выведенным из
   дайджеста открытого текста предыдущего кадра, так что распаковка
   последовательная и целая: половина данных ничего не даёт.
+- `anti_emulator` (`--anti-emulator` в `tools/luaprotect.lua`) — батарея
+  проверок рантайма из `tools/luavm/antiemu.lua`. Каждая проверка должна вернуть
+  ровно `true`: `loadstring`/`getfenv`/`newproxy`/`unpack`, `jit.version`,
+  `bit.*`, `require("ffi")`, магия `string.dump` (`1B 4C 4A`), C-природа
+  примитивов (`debug.getinfo(f,'S').what == 'C'`), рост `collectgarbage("count")`
+  на ~1 МБ, ход `os.clock()`, правдоподобное `os.time()`, `tostring(3.0) == "3"`,
+  `select('#', coroutine.running()) == 1`. Дайджест результата каждой проверки
+  подмешивается в ключ payload (`+H(tostring(value), salt_i)`), поэтому провал
+  даёт `bad payload` без указания виновника. Требует скрытого рантайма.
+  Список можно сузить: `anti_emulator = "luajit,ffi,dump"` — перед выкаткой
+  прогони `tools/hostcheck.lua` в целевом хосте.
 - `--anti-debug` (`anti_debug = true` в `vm.emit`) отказывается запускать
   программу, если `debug.gethook()` показывает установленный хук или если
   `loadstring`/`load`, `pcall`, `string.char`, `table.concat`, `bit.*` подменены

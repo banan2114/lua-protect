@@ -308,9 +308,80 @@ local function parse(source)
     return body
 end
 
+-- ---------------------------------------------------------------------------
+-- Cell identity inside loops.
+--
+-- Locals and upvalues live in heap cells, so a closure that captures a
+-- variable sees every later write to it. That is what Lua does for an ordinary
+-- local, but a loop makes a new variable on every iteration: in plain Lua
+--   for i = 1, 3 do fs[i] = function() return i end end
+-- gives 1, 2, 3, and writing to `i` inside the body does not steer the loop.
+-- The VM used one cell per slot for the whole frame, so the same program
+-- returned 4, 4, 4 and `i = i + 10` collapsed the loop. Both are fixed by
+-- giving the variable a fresh cell at the top of the iteration (NEWCELL) and
+-- keeping the loop counter in a hidden slot -- but only for loops where the
+-- body can tell the difference: capturing the name in a closure or assigning
+-- to it. Every other loop keeps the three-instruction fast path.
+-- ---------------------------------------------------------------------------
+
+-- Walk every AST table below `node`; stops as soon as `visit` returns true.
+local function walk(node, visit)
+    if type(node) ~= "table" then return false end
+    if visit(node) then return true end
+    for key, child in pairs(node) do
+        if key ~= "line" and type(child) == "table" then
+            if walk(child, visit) then return true end
+        end
+    end
+    return false
+end
+
+local function declares(nodes, name)
+    for _, node in ipairs(nodes) do
+        local tag = node.tag
+        if tag == "Local" then
+            for _, declared in ipairs(node.names) do if declared == name then return true end end
+        elseif tag == "LocalFunction" then
+            if node.name == name then return true end
+        elseif tag == "ForNum" then
+            if node.name == name then return true end
+        elseif tag == "ForIn" then
+            for _, declared in ipairs(node.names) do if declared == name then return true end end
+        end
+    end
+    return false
+end
+
+-- Is `name` referenced inside this function literal as a free variable?
+local function uses_free(fn, name)
+    if declares(fn.body, name) then return false end
+    return walk(fn.body, function(node)
+        return node.tag == "Var" and node.name == name
+    end)
+end
+
+-- Does any closure created in this block capture `name`?
+local function block_captures(block, name)
+    return walk(block, function(node)
+        return node.tag == "Function" and uses_free(node, name)
+    end)
+end
+
+-- Does this block assign to `name` (outside of nested function literals, where
+-- the write goes through an upvalue and is already covered by capturing)?
+local function block_assigns(block, name)
+    return walk(block, function(node)
+        if node.tag ~= "Assign" then return false end
+        for _, target in ipairs(node.targets) do
+            if target.tag == "Var" and target.name == name then return true end
+        end
+        return false
+    end)
+end
+
 local function compile_ast(body)
     local protos, loops={},{}
-    local emit_expr, emit_block, compile_function
+    local emit_expr, emit_block, compile_function, emit_tail
     local function new_proto()
         local p={code={},lines={},upvalues={},upvalue_map={},params={},local_names={},vararg=false,vararg_slot=nil}
         protos[#protos+1]=p; p.id=#protos
@@ -433,6 +504,18 @@ local function compile_ast(body)
         else error("internal compiler error: expression "..tostring(tag),0) end
     end
 
+    emit_tail=function(ctx,node)
+        if node.self then
+            emit_expr(ctx,node.self,false); emit(ctx,"DUP"); emit_expr(ctx,node.fn.key,false); emit(ctx,"GETTABLE"); emit(ctx,"SWAP")
+            for i,arg in ipairs(node.args) do emit_expr(ctx,arg,i==#node.args) end
+            emit(ctx,"TAILCALL",#node.args+1)
+        else
+            emit_expr(ctx,node.fn,false)
+            for i,arg in ipairs(node.args) do emit_expr(ctx,arg,i==#node.args) end
+            emit(ctx,"TAILCALL",#node.args)
+        end
+    end
+
     emit_block=function(ctx,body,new_scope)
         if new_scope then scope_push(ctx) end
         for _,s in ipairs(body) do
@@ -444,9 +527,15 @@ local function compile_ast(body)
                 if #s.values>0 then emit_values(ctx,s.values,true) end
                 local slots={}
                 for _,name in ipairs(s.names) do slots[#slots+1]=define(ctx,name) end
+                if #ctx.loops>0 then
+                    for i,name in ipairs(s.names) do
+                        if block_captures(body,name) then emit(ctx,"NEWCELL",slots[i]) end
+                    end
+                end
                 emit(ctx,"INITLOCALS",slots,#s.values)
             elseif tag=="LocalFunction" then
                 local slot=define(ctx,s.name)
+                if #ctx.loops>0 and block_captures(body,s.name) then emit(ctx,"NEWCELL",slot) end
                 -- bind before compiling body so recursion captures the local cell
                 local id=compile_function(s.fn,ctx); emit(ctx,"CLOSURE",id); emit(ctx,"SETL",slot)
             elseif tag=="Assign" then
@@ -455,7 +544,14 @@ local function compile_ast(body)
                 emit(ctx,"ASSIGN",#s.targets,#s.values)
             elseif tag=="CallStmt" then emit_expr(ctx,s.call,true); emit(ctx,"POP")
             elseif tag=="Return" then
-                emit_values(ctx,s.values,true); emit(ctx,"RETURN",#s.values)
+                -- `return f(...)` in tail position: let the runtime reuse the
+                -- frame instead of nesting a call, so deep tail recursion (state
+                -- machines, loops written as recursion) behaves like plain Lua.
+                if #s.values==1 and s.values[1].tag=="Call" then
+                    emit_tail(ctx,s.values[1])
+                else
+                    emit_values(ctx,s.values,true); emit(ctx,"RETURN",#s.values)
+                end
             elseif tag=="If" then
                 local exits={}
                 for _,branch in ipairs(s.branches) do
@@ -482,10 +578,21 @@ local function compile_ast(body)
             elseif tag=="ForNum" then
                 scope_push(ctx)
                 emit_expr(ctx,s.init,false); emit_expr(ctx,s.limit,false); emit_expr(ctx,s.step,false)
-                local var=define(ctx,s.name); local lim=define(ctx,"(limit)"); local step=define(ctx,"(step)"); emit(ctx,"FORINIT",var,lim,step)
-                local start=#ctx.proto.code+1; local test=emit(ctx,"FORTEST",var,lim,step,0)
+                local own = block_captures(s.body,s.name) or block_assigns(s.body,s.name)
+                local ctrl=define(ctx,"(for)"); local lim=define(ctx,"(limit)"); local step=define(ctx,"(step)"); emit(ctx,"FORINIT",ctrl,lim,step)
+                local var=ctrl
+                if own then
+                    var=define(ctx,s.name)
+                else
+                    -- No closure and no write: the body cannot tell a per-frame
+                    -- cell from a per-iteration one, so use the counter directly.
+                    ctx.proto.local_names[ctrl]=s.name
+                    ctx.scopes[#ctx.scopes][s.name]=ctrl
+                end
+                local start=#ctx.proto.code+1; local test=emit(ctx,"FORTEST",ctrl,lim,step,0)
                 local loop={breaks={}}; ctx.loops[#ctx.loops+1]=loop
-                emit_block(ctx,s.body,true); emit(ctx,"FORINC",var,step); emit(ctx,"JMP",start)
+                if own then emit(ctx,"NEWCELL",var); emit(ctx,"GETL",ctrl); emit(ctx,"SETL",var) end
+                emit_block(ctx,s.body,true); emit(ctx,"FORINC",ctrl,step); emit(ctx,"JMP",start)
                 local finish=#ctx.proto.code+1; ctx.proto.code[test][5]=finish; ctx.loops[#ctx.loops]=nil
                 for _,j in ipairs(loop.breaks) do ctx.proto.code[j][2]=finish end; scope_pop(ctx)
             elseif tag=="ForIn" then
@@ -494,7 +601,12 @@ local function compile_ast(body)
                 local f,st,ctrl=define(ctx,"(iter-fn)"),define(ctx,"(iter-state)"),define(ctx,"(iter-control)")
                 emit(ctx,"INITLOCALS",{f,st,ctrl},#s.values)
                 local vars={}; for _,name in ipairs(s.names) do vars[#vars+1]=define(ctx,name) end
-                local start=#ctx.proto.code+1; local iter=emit(ctx,"ITERN",#vars,f,st,ctrl,0,vars)
+                local fresh=false
+                for _,name in ipairs(s.names) do
+                    if block_captures(s.body,name) then fresh=true end
+                end
+                local start=#ctx.proto.code+1
+                local iter=emit(ctx,fresh and "ITERNF" or "ITERN",#vars,f,st,ctrl,0,vars)
                 local loop={breaks={}}; ctx.loops[#ctx.loops+1]=loop
                 emit_block(ctx,s.body,true); emit(ctx,"JMP",start)
                 local finish=#ctx.proto.code+1; ctx.proto.code[iter][6]=finish; ctx.loops[#ctx.loops]=nil

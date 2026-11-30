@@ -127,6 +127,7 @@ if not COMPILER then
     skip("native build refuses to open without its module", "no C compiler")
     skip("module built from another secret cannot open the artifact", "no C compiler")
     skip("embedded module ships inside the artifact", "no C compiler")
+    skip("a token pinned to another machine builds, and refuses to run here", "no C compiler")
 else
     local LIB = DIR .. "/libox.so"
     local other_key = OTHER_KEY
@@ -297,6 +298,22 @@ else
         ffi.C.waitpid(pid, status, 0)
         local traced = bit.rshift(status[0], 8)
         assert(traced ~= 0, "a traced process opened the guarded build")
+    end)
+
+    test("a token pinned to another machine builds, and refuses to run here", function()
+        local secret = assert(native.read_secret(SECRET))
+        local foreign = string.rep("\7\9", 8)          -- 16 bytes, not this box
+        local token = native.issue(secret, { days = 1, tag = "pinned", hwid = foreign })
+        -- The builder does not know the recipient's machine and must not care:
+        -- it checks the signature, tag and expiry only.
+        assert(native.verify_token(secret, token, "pinned"), "a foreign-machine token was rejected at build time")
+        local artifact = DIR .. "/app.pinned.lua"
+        write_file(artifact, protect.protect("return 5 * 5", {
+            preset = "max", seed = 61, native_lib = LIB, native_secret = SECRET,
+            license = token, license_tag = "pinned",
+        }))
+        local code = run(artifact)
+        assert(code ~= 0, "an artifact pinned to another machine opened here")
     end)
 
     test("native build refuses to open without its module", function()

@@ -404,23 +404,32 @@ function M.protect(source, options)
                 text = file:read("*a")
                 file:close()
             end
-            text = text:gsub("%s", "")
+            -- A raw token is 64 arbitrary bytes, so it must be taken verbatim:
+            -- stripping "whitespace" out of it would silently mangle bytes like
+            -- \t or \n. Only the hex form may carry line breaks and spaces.
             local token
-            if #text == native_mod.TOKEN_LEN * 2 and text:match("^%x+$") then
-                token = sha256.unhex(text)
-            elseif #text == native_mod.TOKEN_LEN then
+            if #text == native_mod.TOKEN_LEN then
                 token = text
             else
-                error("license: expected 64 bytes or 128 hex characters, got " .. #text, 2)
+                local hex = (text:gsub("%s", ""))
+                if #hex == native_mod.TOKEN_LEN * 2 and hex:match("^%x+$") then
+                    token = sha256.unhex(hex)
+                else
+                    error("license: expected 64 raw bytes or 128 hex characters, got " ..
+                        #text .. " bytes", 2)
+                end
             end
             local tag_label = resolved.license_tag or "default"
-            local ok, reason = native_mod.verify(secret, token, tag_label, nil, os.time())
+            -- Only the parts a builder can know: the machine binding belongs to
+            -- the machine that runs the artifact, and tokens are usually issued
+            -- for someone else's box.
+            local ok, reason, layout = native_mod.verify_token(secret, token, tag_label, os.time())
             if not ok then
                 error("license: " .. tostring(reason) ..
                     "\nissue a new one with `luajit tools/native.lua issue --tag " ..
                     tag_label .. " --days 30`", 2)
             end
-            native.license = { token = token, tag = native_mod.tag_for(tag_label) }
+            native.license = { token = token, tag = native_mod.tag_for(tag_label), pinned = layout.pinned }
             native.license_tag = tag_label
             native.beat = true
         end
@@ -673,6 +682,11 @@ if ... ~= "tools.luaprotect" then
     end
 
     if not input then usage(); os.exit(2) end
+    -- Errors from the artifact should name the script the author wrote, not a
+    -- placeholder: the protected file is a drop-in replacement for it. Only the
+    -- base name is embedded, so the build machine's directory layout stays out
+    -- of the release.
+    if opts.name == nil then opts.name = input:match("[^/\\]+$") or input end
     if opts.junk_count and (opts.junk_count < 0 or opts.junk_count > 100) then
         io.stderr:write("--junk must be between 0 and 100\n"); os.exit(2)
     end
@@ -709,8 +723,9 @@ if ... ~= "tools.luaprotect" then
                 summary = summary .. "\nluaprotect: anti-debug guard in C, re-checked every 131072 VM steps"
             end
             if info.native.license then
-                summary = summary .. string.format("\nluaprotect: license tag %q, checks in C",
-                    info.native.license_tag or "default")
+                summary = summary .. string.format("\nluaprotect: license tag %q, checks in C%s",
+                    info.native.license_tag or "default",
+                    info.native.license.pinned and " (bound to the recipient's machine, checked there)" or "")
             end
         end
         if info.anti_emulator then

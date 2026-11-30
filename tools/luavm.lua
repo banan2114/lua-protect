@@ -331,10 +331,28 @@ local handlers={
     ADD="local y,x=pop(),pop(); push(x+y)", SUB="local y,x=pop(),pop(); push(x-y)", MUL="local y,x=pop(),pop(); push(x*y)", DIV="local y,x=pop(),pop(); push(x/y)", MOD="local y,x=pop(),pop(); push(x%y)", POW="local y,x=pop(),pop(); push(x^y)", CONCAT="local y,x=pop(),pop(); push(x..y)",
     EQ="local y,x=pop(),pop(); push(x==y)", NE="local y,x=pop(),pop(); push(x~=y)", LT="local y,x=pop(),pop(); push(x<y)", GT="local y,x=pop(),pop(); push(x>y)", LE="local y,x=pop(),pop(); push(x<=y)", GE="local y,x=pop(),pop(); push(x>=y)",
     GETTABLE="local k,t=pop(),pop(); push(t[k])", NEWTABLE="push({})", SETTABLE_KEEP="local v,k=pop(),pop(); __stack[__top][k]=v", SETLISTM_KEEP="local vs=values(1); local k=pop(); local t=__stack[__top]; for i=1,vs.n do t[k+i-1]=vs[i] end",
-    CLOSURE="push(__closure(a))", CALL1="__call(a,false)", CALLM="__call(a,true)", VARARG1="push(__varargs[1])", VARARGM="push({tag=__multi_tag,v=__varargs,n=__varargs.n})",
+    CLOSURE="push(__closure(a))", CALL1="local args=values(a); local fn=pop(); push(fn(__unpack(args,1,args.n)))", CALLM="__call(a,true)", VARARG1="push(__varargs[1])", VARARGM="push({tag=__multi_tag,v=__varargs,n=__varargs.n})",
     JMP="__pc=a", JMPF="if not pop() then __pc=a end", JMPF_KEEP="if not __stack[__top] then __pc=a else pop() end", JMPTRUE_KEEP="if __stack[__top] then __pc=a else pop() end",
     FORINIT="__forinit(a,b,c)", FORTEST="if not __fortest(a,b,c) then __pc=d end", FORINC="__locals[a].v=__locals[a].v+__locals[b].v",
-    ITERN="if not __itern(a,b,c,d,f) then __pc=e end", RETURN="return __return(a)",
+    ITERN="if not __itern(a,b,c,d,f) then __pc=e end", ITERNF="if not __iternf(a,b,c,d,f) then __pc=e end",
+    RETURN="return __return(a)",
+    -- Give a slot a new cell, keeping its value: a loop iteration is a new
+    -- variable, so closures made in different iterations must not share one.
+    NEWCELL="__locals[a]={v=__locals[a].v}",
+    -- Tail call: a VM callee takes over this frame (proto, code, locals) instead
+    -- of nesting another interpreter, so `return f(...)` recursion has no depth
+    -- limit. A host callee is simply returned from.
+    TAILCALL="do local args=values(a); local fn=pop(); local st=__vm_functions[fn];" ..
+        " if not st then return fn(__unpack(args,1,args.n)) end;" ..
+        " local np=__protos[st.proto]; __proto=np; __code=__code_of(np);" ..
+        " local cache=__ins_cache[np]; if not cache then cache={}; __ins_cache[np]=cache end; __cache=cache;" ..
+        " __next=np.__F_next; __delta=np.__F_delta or 0;" ..
+        " local nl={}; for i=1,np.__F_slots do nl[i]={v=nil} end;" ..
+        " for i=1,#np.__F_params do nl[np.__F_params[i]].v=args[i] end;" ..
+        " local va={n=0}; if np.__F_vararg then for i=#np.__F_params+1,args.n do va.n=va.n+1; va[va.n]=args[i] end end;" ..
+        " if np.__F_varslot>0 then nl[np.__F_varslot].v=va end; __varargs=va;" ..
+        " __up=st.up; __locals=nl; __stack={}; __top=0; __pc=1;" ..
+        " __frame.proto=st.proto; __frame.env=st.env; __frame.fn=fn; __frame.state=st; __frame.locals=nl; __frame.pc=1; __frame.line=np.__F_lines[1] or 0 end",
 }
 
 local function emit(program, source_name, options)
@@ -490,7 +508,7 @@ local function emit(program, source_name, options)
                 add_target(ins[2]); if pc < n then leaders[pc + 1] = true end
             elseif op == "FORTEST" then
                 add_target(ins[5]); if pc < n then leaders[pc + 1] = true end
-            elseif op == "ITERN" then
+            elseif op == "ITERN" or op == "ITERNF" then
                 add_target(ins[6]); if pc < n then leaders[pc + 1] = true end
             elseif op == "RETURN" and pc < n then
                 leaders[pc + 1] = true
@@ -556,7 +574,7 @@ local function emit(program, source_name, options)
                     ins[2] = remap(ins[2])
                 elseif op == "FORTEST" then
                     ins[5] = remap(ins[5])
-                elseif op == "ITERN" then
+                elseif op == "ITERN" or op == "ITERNF" then
                     ins[6] = remap(ins[6])
                 end
                 append(ins, lines and lines[pc])
@@ -665,7 +683,7 @@ local function emit(program, source_name, options)
                     v=token_of(v)
                 elseif op=="FORTEST" and j==5 then
                     v=token_of(v)
-                elseif op=="ITERN" and j==6 then
+                elseif (op=="ITERN" or op=="ITERNF") and j==6 then
                     v=token_of(v)
                 end
                 args[#args+1]=v
@@ -730,6 +748,12 @@ local function emit(program, source_name, options)
             end
         end
     end
+    -- In "proto" and "none" mode every instruction of a prototype carries the
+    -- same line, so updating it per instruction is wasted work on the hottest
+    -- path in the interpreter: set it once when the frame is entered.
+    local emitted_line_tracking = line_mode == "exact"
+        and "  __frame.pc=pc; __frame.line=__proto.__F_lines[pc] or 0" or nil
+
     local max_steps=tonumber(options.max_steps) or 0
     if max_steps<0 then error("max_steps must be non-negative") end
 
@@ -897,7 +921,7 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
         -- `error()` inside virtualized code must look like Lua: one position tag,
         -- the virtual (not the runtime chunk) name, and non-string objects passed
         -- through untouched so `pcall` users keep their structured errors.
-        "local function __vm_error(message,level) level=tonumber(level) or 1; if type(message)~='string' or level<=0 then __host_error(message,0) end; local frames=__getframes(); local f=frames[#frames-level+1] or frames[#frames]; local name,line='source',1; if f then local p=__protos[f.proto]; if p then name=p.__F_name or 'source'; line=p.__F_lines[f.pc or 1] or 1 end end; __host_error(name..':'..line..': '..message,0) end\n",
+        "local function __vm_error(message,level) level=tonumber(level) or 1; local mt=type(message); if (mt~='string' and mt~='number') or level<=0 then __host_error(message,0) end; local frames=__getframes(); local f=frames[#frames-level+1] or frames[#frames]; local name,line='source',1; if f then local p=__protos[f.proto]; if p then name=p.__F_name or 'source'; line=p.__F_lines[f.pc or 1] or 1 end end; __host_error(name..':'..line..': '..message,0) end\n",
         "local function __getglobal(frame,key) local v=frame.env[key]; if __host_getfenv and v==__host_getfenv then return __vm_getfenv elseif __host_setfenv and v==__host_setfenv then return __vm_setfenv elseif __host_loadstring and v==__host_loadstring then return __vm_loadstring elseif __host_load and v==__host_load then return __vm_load elseif __host_loadfile and v==__host_loadfile then return __vm_loadfile elseif __host_error and v==__host_error then return __vm_error elseif __host_debug and key=='debug' and v==__host_debug then return __debug_proxy end; return v end\n",
         "local function __vm_debug_getinfo(subject,what,extra) local frame,state; if type(subject)=='thread' then local frames=__frame_map[subject] or {}; local level=what; what=extra; frame=frames[#frames-level+1]; if not frame then return nil end; state=frame.state elseif type(subject)=='number' then local frames=__getframes(); frame=frames[#frames-subject+1]; if not frame then return nil end; state=frame.state elseif type(subject)=='function' then state=__vm_functions[subject] end; if not state and not frame then return __host_debug.getinfo(subject,what,extra) end; local p=__protos[state and state.proto or frame.proto]; local info={source=p.__F_name,short_src=p.__F_name,what=(frame and frame.proto==1) and 'main' or 'Lua',linedefined=p.__F_linedefined or 0,lastlinedefined=p.__F_lastlinedefined or 0,currentline=frame and frame.line or -1,nups=#p.__F_up,nparams=#p.__F_params,isvararg=p.__F_vararg and true or false,func=subject}; if type(what)=='string' and not what:find('S',1,true) then info.source=nil; info.short_src=nil; info.what=nil; info.linedefined=nil; info.lastlinedefined=nil end; if type(what)=='string' and not what:find('l',1,true) then info.currentline=nil end; if type(what)=='string' and not what:find('u',1,true) then info.nups=nil; info.nparams=nil; info.isvararg=nil end; if type(what)=='string' and not what:find('f',1,true) then info.func=nil end; return info end\n",
         "local function __vm_debug_getupvalue(fn,n) local s=__vm_functions[fn]; if not s then return __host_debug.getupvalue(fn,n) end; local p=__protos[s.proto]; local d=p.__F_up[n]; if not d then return nil end; return d[3],s.up[n] and s.up[n].v end\n",
@@ -916,12 +940,18 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
         "local __host_dump=string.dump\n",
         "local function __wrapped() if type(__host_dump)~='function' then return false end if not __host_pcall(__host_dump,function() end) then return false end if __host_pcall(__host_dump,string.char) then return true end if __host_pcall(__host_dump,table.concat) then return true end if __host_pcall(__host_dump,__host_pcall) then return true end if type(bit)=='table' and __host_pcall(__host_dump,bit.band) then return true end return false end\n",
         "local function __guard() if __host_debug and __host_debug.gethook then local ok,h=__host_pcall(__host_debug.gethook); if ok and h~=nil then error(__guard_msg,0) end end end\n",
+        -- A debug hook stays installed until it is removed, so checking on
+        -- every call only burns time: sample it, always including the first
+        -- call, and let the instruction counter (every 8192 steps) cover the
+        -- rest of the run.
+        "local __calls=0\n",
+        "local function __guard_sampled() if __calls%32==0 then __guard() end __calls=__calls+1 end\n",
         "local function __guard_core() if __wrapped() then error(__guard_msg,0) end end\n",
         "local __run,__make_closure\n",
         "__run=function(__proto_id,__env,__up,__args,__budget,__fn,__state)\n",
-        " if __anti then __guard() end\n",
+        " if __anti then __guard_sampled() end\n",
         " if __anti and not __core_checked then __core_checked=true; __guard_core() end\n",
-        " local __frames=__getframes(); local __proto=__protos[__proto_id]; local __stack,__top,__pc={},0,1; local __cache=__ins_cache[__proto] or {}; __ins_cache[__proto]=__cache; local __code=__code_of(__proto); local __next=__proto.__F_next; local __delta=__proto.__F_delta or 0; local __locals={}; local __multi_tag={}; local __frame={env=__env,fn=__fn,state=__state,budget=__budget,proto=__proto_id,locals=__locals,pc=0,line=0}; __frames[#__frames+1]=__frame\n",
+        " local __frames=__getframes(); local __proto=__protos[__proto_id]; local __stack,__top,__pc={},0,1; local __cache=__ins_cache[__proto] or {}; __ins_cache[__proto]=__cache; local __code=__code_of(__proto); local __next=__proto.__F_next; local __delta=__proto.__F_delta or 0; local __locals={}; local __multi_tag={}; local __frame={env=__env,fn=__fn,state=__state,budget=__budget,proto=__proto_id,locals=__locals,pc=0,line=__proto.__F_lines[1] or 0}; __frames[#__frames+1]=__frame\n",
         " for i=1,__proto.__F_slots do __locals[i]={v=nil} end\n",
         " for i=1,#__proto.__F_params do __locals[__proto.__F_params[i]].v=__args[i] end\n",
         " local __varargs={n=0}; if __proto.__F_vararg then for i=#__proto.__F_params+1,__args.n do __varargs.n=__varargs.n+1; __varargs[__varargs.n]=__args[i] end end\n",
@@ -937,10 +967,14 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
         " local function __forinit(v,l,s) local step,limit,init=pop(),pop(),pop(); __locals[v].v=init; __locals[l].v=limit; __locals[s].v=step end\n",
         " local function __fortest(v,l,s) local x,limit,step=__locals[v].v,__locals[l].v,__locals[s].v; return step>=0 and x<=limit or step<0 and x>=limit end\n",
         " local function __itern(n,f,s,c,slots) local fn,state,ctrl=__locals[f].v,__locals[s].v,__locals[c].v; local r=__pack(fn(state,ctrl)); if r[1]==nil then return false end; __locals[c].v=r[1]; for i=1,n do __locals[slots[i]].v=r[i] end; return true end\n",
+        -- Same step, but every loop variable gets a new cell: a closure made in
+        -- one iteration must not see the next iteration's value.
+        " local function __iternf(n,f,s,c,slots) local fn,state,ctrl=__locals[f].v,__locals[s].v,__locals[c].v; local r=__pack(fn(state,ctrl)); if r[1]==nil then return false end; __locals[c].v=r[1]; for i=1,n do __locals[slots[i]]={v=r[i]} end; return true end\n",
         " local function __return(n) local r=values(n); return __unpack(r,1,r.n) end\n",
         " local __prefix=",quote(error_prefix),"\n",
         " local __result=__pack(__host_pcall(function() while true do\n",
-        "  local pc=__pc; local ins=__cache[pc]; if not ins then local __o,__a=__decode(__proto,pc,__code); if not __o then return nil end; ins={__o,__a}; local __cn=__cache[true] or 0; if __cn>=__INS_LIMIT then __cache={}; __ins_cache[__proto]=__cache; __cn=0 end; __cache[pc]=ins; __cache[true]=__cn+1 end; local op,args=ins[1],ins[2]; if __delta~=0 then op=op+__delta; if op>__nops then op=op-__nops end end; local __sp=__map[op]; if not __sp then error('invalid VM opcode ' .. tostring(op)) end; local a,b,c,d,e,f=args[1],args[2],args[3],args[4],args[5],args[6]; __frame.pc=pc; __frame.line=__proto.__F_lines[pc] or 0; __pc=__next[pc]\n",
+        "  local pc=__pc; local ins=__cache[pc]; if not ins then local __o,__a=__decode(__proto,pc,__code); if not __o then return nil end; if __delta~=0 then __o=__o+__delta; if __o>__nops then __o=__o-__nops end end; local __sp=__map[__o]; if not __sp then error('invalid VM opcode ' .. tostring(__o)) end; ins={__sp,__a}; local __cn=__cache[true] or 0; if __cn>=__INS_LIMIT then __cache={}; __ins_cache[__proto]=__cache; __cn=0 end; __cache[pc]=ins; __cache[true]=__cn+1 end; local __sp=ins[1]; local args=ins[2]; local a,b,c,d,e,f=args[1],args[2],args[3],args[4],args[5],args[6]; __frame.pc=pc; __frame.line=__proto.__F_lines[pc] or 0; __pc=__next[pc]\n",
+        (emitted_line_tracking or "  __frame.pc=pc"),
         "  __budget.steps=__budget.steps+1; if __max_steps>0 and __budget.steps>__max_steps then error('instruction limit exceeded') end; if __anti and __budget.steps%8192==0 then __guard() if __budget.steps%65536==0 then __guard_core() end end",
         (options.native and options.native.beat and "; if __BEAT and __budget.steps%131072==0 then __BEAT() end" or ""),
         "\n",

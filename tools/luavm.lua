@@ -26,6 +26,16 @@ local B32_POOL = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 -- Varints are unsigned and must stay inside the exact-integer range; a negative
 -- or fractional value used to encode garbage (or spin forever) instead of
 -- failing the build.
+-- Host gate: the program key is mixed with a digest of a value that only the
+-- intended host can produce, so a static parser cannot decode the payload.
+local function bind_digest_of(text, salt)
+    local h = (2166136261 + salt) % 2147483647
+    for i = 1, #text do
+        h = (h * 131 + text:byte(i)) % 2147483647
+    end
+    return h
+end
+
 local function put_u(out, value)
     value = math.floor(value)
     if value ~= value or value < 0 or value > 2 ^ 53 then
@@ -959,6 +969,23 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
         if alias then return "'" .. alias .. "'" end
     end)
 
+    -- Optional host binding: the payload key includes a digest of a value the
+    -- running host must produce (game build id, session token, engine version).
+    -- Without the expected value the frames decrypt to garbage.
+    local bind_probe, bind_expect = options.bind_probe, options.bind_expect
+    local bind_salt, bind_offset = 0, 0
+    if type(bind_probe) == "string" and bind_probe ~= "" then
+        if type(bind_expect) ~= "string" then
+            error("bind_expect must be a string when bind_probe is set", 3)
+        end
+        if options.hide_runtime == false then
+            error("host binding needs the hidden runtime (drop --no-hide-runtime)", 3)
+        end
+        bind_salt = (math.floor(seed or 0) * 2654435761) % 1000003
+        bind_offset = bind_digest_of(bind_expect, bind_salt)
+        if bind_offset == 0 then bind_offset = 1 end
+    end
+
     if options.hide_runtime == false then
         -- Compatibility escape hatch: hosts without loadstring get the VM as
         -- plain source (the packed payload still hides the program itself).
@@ -993,7 +1020,7 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
     local runtime_sum = payload_digest(runtime_blob, runtime_digest_key)
     -- The program key is derived from the runtime digest: patching one blob
     -- without the other produces garbage instead of a working script.
-    local payload_key = (payload_key_base + runtime_sum) % 2147483647
+    local payload_key = (payload_key_base + runtime_sum + bind_offset) % 2147483647
     if payload_key == 0 then payload_key = 1 end
     local payload_packed = frame_payload(pack_payload(constants, prototypes, compiler_payload, append_payload, opcode_pairs, seed), payload_key, payload_digest_key, payload_frames)
     local payload_size = #payload_packed
@@ -1013,6 +1040,20 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
         "__rd=__dig(__r,__dk) if __rd~=__d then error('damaged payload') end",
         "__ld=loadstring or load if type(__ld)~='function' then error('protected chunk needs loadstring') end",
     }
+    if bind_offset ~= 0 then
+        -- The probe runs in the host environment and must produce exactly the
+        -- value the build was made for; anything else leaves the frames
+        -- undecodable, so a static parser cannot open the payload.
+        loader_stmts[#loader_stmts + 1] = table.concat({
+            "__bf=__ld(" , quote("return (" .. bind_probe .. ")"),
+            ") __bv=nil if __bf then local __ok,__v=pcall(__bf) if __ok then __bv=tostring(__v) end end",
+            " if __bv==nil then error('damaged payload') end",
+            " __bind=(2166136261+", tostring(bind_salt), ")%2147483647",
+            " for __i=1,#__bv do __bind=(__bind*131+__bv:byte(__i))%2147483647 end",
+        })
+        loader_stmts[#loader_stmts + 1] = "__rd=(__rd+__bind)%2147483647"
+    end
+
     if options.anti_debug then
         local guard_msg = quote("instrumentation detected")
         loader_stmts[#loader_stmts + 1] = table.concat({

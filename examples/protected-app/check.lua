@@ -208,6 +208,14 @@ for _, artifact in ipairs(ARTIFACTS) do
             wrapped == nil and tostring(wrap_err):find("instrumentation detected", 1, true) ~= nil,
             wrapped and "ran anyway" or tostring(wrap_err))
 
+        local real_char = string.char
+        _G.string.char = function(...) return real_char(...) end
+        local char_wrapped, char_err = run_source(source, "charwrapped", "ALPHA-2026")
+        _G.string.char = real_char
+        check(string.format("%s refuses to run with a wrapped string.char", artifact.file),
+            char_wrapped == nil and tostring(char_err):find("instrumentation detected", 1, true) ~= nil,
+            char_wrapped and "ran anyway" or tostring(char_err))
+
         local plain = readfile(DIST .. "/app.plain.lua")
         debug.sethook(function() end, "", 1000)
         local reference, reference_err = run_source(plain, "plain-hooked", "ALPHA-2026")

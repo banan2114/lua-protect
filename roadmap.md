@@ -95,11 +95,18 @@
   are revealed one at a time on first use; the encoded payload blob is dropped
   from the runtime locals after unpacking.
 - ~~Opt-in anti-instrumentation~~ — `--anti-debug` refuses to start when
-  `debug.gethook()` reports an installed hook, and also when `loadstring`/`load`
-  are Lua wrappers rather than C functions; the check is repeated on every proto
-  entry and every 8192 instructions. Off by default: some sandboxes and
-  profilers install hooks or wrap loaders themselves, and that would turn into
-  false positives.
+  `debug.gethook()` reports an installed hook, and when `loadstring`/`load`,
+  `pcall`, `string.char`, `table.concat` or `bit.*` are Lua wrappers rather than
+  C functions. The primitive check does not trust `debug.getinfo`: `string.dump`
+  only works on Lua closures, so a wrapper is visible directly (if the host has
+  no `string.dump`, the signal is skipped instead of false-positiving). The hook
+  check runs on every proto entry, the primitive check once at start and every
+  65536 instructions. Off by default: sandboxes and profilers install hooks or
+  wrap loaders themselves, and that would turn into false positives.
+- Open: a native module for key material and checks — see
+  [`docs/native-module.md`](docs/native-module.md). Cheap Lua-level hardening
+  (this item) raises the cost from minutes to tens of minutes; it does not make
+  the code unreadable, and the roadmap keeps that claim honest.
 - ~~Line mapping~~ — `line_numbers = "proto"` by default: every instruction of a
   proto points at the proto's declaration line, so errors still name the
   function but the per-line layout of the source is gone. `exact`/`none` opt out.

@@ -890,10 +890,20 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
         "local function __vm_traceback(message,level,extra) local frames; if type(message)=='thread' then frames=__frame_map[message] or {}; message,level=level,extra else frames=__getframes() end; local out={}; if message~=nil then out[1]=tostring(message) end; out[#out+1]='stack traceback:'; local skip=tonumber(level) or 1; local first=#frames-skip+1; if first>#frames then first=#frames end; for i=first,1,-1 do local f=frames[i]; local p=__protos[f.proto]; out[#out+1]=string.format('\\n\\t%s:%d: in %s',p.__F_name or 'source',f.line or 0,f.proto==1 and 'main chunk' or 'virtual function') end; return table.concat(out,'\\n') end\n",
         "if __host_debug then __debug_proxy={}; for k,v in pairs(__host_debug) do __debug_proxy[k]=v end; __debug_proxy.getinfo=__vm_debug_getinfo; __debug_proxy.getupvalue=__vm_debug_getupvalue; __debug_proxy.setupvalue=__vm_debug_setupvalue; __debug_proxy.getlocal=__vm_debug_getlocal; __debug_proxy.setlocal=__vm_debug_setlocal; __debug_proxy.traceback=__vm_traceback end\n",
         id_table,
-        "local __guard_msg=",quote("instrumentation detected"),"\nlocal function __guard() if __host_debug and __host_debug.gethook then local ok,h=__host_pcall(__host_debug.gethook); if ok and h~=nil then error(__guard_msg,0) end end end\n",
+        "local __guard_msg=",quote("instrumentation detected"),"\n",
+        -- Cheap second signal, independent of debug.getinfo: only Lua closures
+        -- can be dumped, C functions cannot. A Lua wrapper on string.char or
+        -- table.concat (the usual way to harvest decrypted literals) shows up
+        -- as dumpable. If the host has no string.dump at all the signal is
+        -- skipped instead of turning into a false positive.
+        "local __host_dump=string.dump\n",
+        "local function __wrapped() if type(__host_dump)~='function' then return false end if not __host_pcall(__host_dump,function() end) then return false end if __host_pcall(__host_dump,string.char) then return true end if __host_pcall(__host_dump,table.concat) then return true end if __host_pcall(__host_dump,__host_pcall) then return true end if type(bit)=='table' and __host_pcall(__host_dump,bit.band) then return true end return false end\n",
+        "local function __guard() if __host_debug and __host_debug.gethook then local ok,h=__host_pcall(__host_debug.gethook); if ok and h~=nil then error(__guard_msg,0) end end end\n",
+        "local function __guard_core() if __wrapped() then error(__guard_msg,0) end end\n",
         "local __run,__make_closure\n",
         "__run=function(__proto_id,__env,__up,__args,__budget,__fn,__state)\n",
         " if __anti then __guard() end\n",
+        " if __anti and not __core_checked then __core_checked=true; __guard_core() end\n",
         " local __frames=__getframes(); local __proto=__protos[__proto_id]; local __stack,__top,__pc={},0,1; local __cache=__ins_cache[__proto] or {}; __ins_cache[__proto]=__cache; local __code=__code_of(__proto); local __next=__proto.__F_next; local __delta=__proto.__F_delta or 0; local __locals={}; local __multi_tag={}; local __frame={env=__env,fn=__fn,state=__state,budget=__budget,proto=__proto_id,locals=__locals,pc=0,line=0}; __frames[#__frames+1]=__frame\n",
         " for i=1,__proto.__F_slots do __locals[i]={v=nil} end\n",
         " for i=1,#__proto.__F_params do __locals[__proto.__F_params[i]].v=__args[i] end\n",
@@ -914,7 +924,7 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
         " local __prefix=",quote(error_prefix),"\n",
         " local __result=__pack(__host_pcall(function() while true do\n",
         "  local pc=__pc; local ins=__cache[pc]; if not ins then local __o,__a=__decode(__proto,pc,__code); if not __o then return nil end; ins={__o,__a}; local __cn=__cache[true] or 0; if __cn>=__INS_LIMIT then __cache={}; __ins_cache[__proto]=__cache; __cn=0 end; __cache[pc]=ins; __cache[true]=__cn+1 end; local op,args=ins[1],ins[2]; if __delta~=0 then op=op+__delta; if op>__nops then op=op-__nops end end; local __sp=__map[op]; if not __sp then error('invalid VM opcode ' .. tostring(op)) end; local a,b,c,d,e,f=args[1],args[2],args[3],args[4],args[5],args[6]; __frame.pc=pc; __frame.line=__proto.__F_lines[pc] or 0; __pc=__next[pc]\n",
-        "  __budget.steps=__budget.steps+1; if __max_steps>0 and __budget.steps>__max_steps then error('instruction limit exceeded') end; if __anti and __budget.steps%8192==0 then __guard() end\n",
+        "  __budget.steps=__budget.steps+1; if __max_steps>0 and __budget.steps>__max_steps then error('instruction limit exceeded') end; if __anti and __budget.steps%8192==0 then __guard() if __budget.steps%65536==0 then __guard_core() end end\n",
         "  ",table.concat(dispatch,"\n  "),"\n",
         " end end))\n",
         " __frames[#__frames]=nil\n",
@@ -1010,6 +1020,13 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
             guard_msg, ",0) end end; local __gi=debug.getinfo; if __gi then local __ok,__d2=pcall(__gi,__ld,'S'); if __ok and __d2 and __d2.what~='C' then error(",
             guard_msg, ",0) end; local __ok,__p2=pcall(__gi,pcall,'S'); if __ok and __p2 and __p2.what~='C' then error(",
             guard_msg, ",0) end end end",
+        })
+        -- Second signal, independent of debug.getinfo: string.dump only works
+        -- on Lua closures, so a Lua wrapper on a C primitive used by the
+        -- decoder (string.char, table.concat, bit.*) is dumpable and refused.
+        loader_stmts[#loader_stmts + 1] = table.concat({
+            "local __dp=string.dump if type(__dp)=='function' and pcall(__dp,function() end) then if pcall(__dp,string.char) or pcall(__dp,table.concat) or pcall(__dp,__ld) or pcall(__dp,pcall) or (type(bit)=='table' and pcall(__dp,bit.band)) then error(",
+            guard_msg, ",0) end end",
         })
     end
     loader_stmts[#loader_stmts + 1] = "__mk=assert(__ld(__unblob(__desc(__b32(__r,__a),__k):sub(1,__n))," ..

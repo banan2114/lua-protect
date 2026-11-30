@@ -148,8 +148,10 @@ else
     test("C and Lua derive the same key", function()
         build_module(LIB, SECRET)
         local lib = ffi.load(LIB)
-        assert(lib.ox_abi() == 0x00020002, "unexpected ABI: " .. lib.ox_abi())
+        assert(lib.ox_abi() == 0x00020003, "unexpected ABI: " .. lib.ox_abi())
         local secret = assert(native.read_secret(SECRET))
+        -- ox_open() only derives a usable key after a passed guard.
+        assert(lib.ox_guard() == 0, "clean process failed the guard")
         for _ = 1, 12 do
             local salt = native.new_salt()
             local extra = math.random(0, 2147483646)
@@ -188,6 +190,7 @@ else
         local salt, extra = native.new_salt(), 424242
         local out = ffi.new("uint32_t[1]")
 
+        assert(lib.ox_guard() == 0, "clean process failed the guard")
         assert(lib.ox_check(native.issue(secret, { days = 1, tag = "demo" }), 64, tag, 8) == 0)
         assert(lib.ox_open(salt, 16, extra, out) == 0)
         local good = tonumber(out[0])
@@ -207,6 +210,29 @@ else
         assert(lib.ox_beat(now) == 0, "clean beat failed")
         assert(lib.ox_beat(now - 3600) ~= 0, "clock rollback was accepted")
         assert(lib.ox_beat(now) ~= 0, "poisoned beat still reported alive")
+    end)
+
+    test("a build that never calls ox_guard cannot derive the payload key", function()
+        -- Fresh copy: the module keeps its state per loaded instance.
+        local copy = DIR .. "/libox_noguard.so"
+        assert(sh("cp '" .. LIB .. "' '" .. copy .. "'"))
+        local lib = ffi.load(copy)
+        local secret = assert(native.read_secret(SECRET))
+        local salt, extra = native.new_salt(), 31337
+        local out = ffi.new("uint32_t[1]")
+
+        -- The attack this locks out: delete the __nx.ox_guard() line from the
+        -- loader and keep the payload. Nobody ran the guard, so the key must
+        -- not be the real one.
+        assert(lib.ox_open(salt, 16, extra, out) == 0)
+        assert(tonumber(out[0]) ~= (native.kdf(secret, salt) + extra) % native.MOD,
+            "payload key survived a missing ox_guard() call")
+
+        -- After a passed guard the same call is honest again.
+        assert(lib.ox_guard() == 0, "clean process failed the guard")
+        assert(lib.ox_open(salt, 16, extra, out) == 0)
+        assert(tonumber(out[0]) == (native.kdf(secret, salt) + extra) % native.MOD,
+            "clean key is wrong after the guard")
     end)
 
     test("licensed builds open with a good token and refuse a foreign tag", function()

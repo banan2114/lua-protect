@@ -48,7 +48,7 @@
 extern "C" {
 #endif
 
-#define OX_ABI 0x00020002u
+#define OX_ABI 0x00020003u
 #define OX_MOD 2147483647u
 
 /* ---------------------------------------------------------------- ChaCha20 */
@@ -548,8 +548,14 @@ OX_API int ox_open(const unsigned char *salt, size_t salt_len,
     k = ox_kdf(salt);
     k = (uint32_t)(((uint64_t)k + extra) % OX_MOD);
     /* A rejected license does not report anything: it derives a stable but
-     * wrong key, so the payload fails exactly like a corrupted build. */
-    if (g_license < 0 || g_guard < 0)
+     * wrong key, so the payload fails exactly like a corrupted build.
+     *
+     * The guard must have RUN and passed: g_guard != 1 covers a tracer that
+     * failed the check (g_guard == -1) and, just as important, a patched
+     * loader that deleted the ox_guard() call altogether (g_guard == 0).
+     * Without this an attacker could drop the anti-debug call and keep a
+     * working key — the check would only be a Lua-level if(). */
+    if (g_license < 0 || g_guard != 1)
         k = (uint32_t)(((uint64_t)k * 7919u + 104729u) % OX_MOD);
     if (k == 0) k = 1;
     *out = k;

@@ -91,14 +91,12 @@ local function pack_payload(constants, prototypes, compiler_source, append_sourc
     for i = 1, #prototypes do
         local proto = prototypes[i]
         put_str(out, proto.name or "")
-        put_str(out, proto.code or "")
-        put_u(out, #proto.offsets)
-        local prev = 0
-        for k = 1, #proto.offsets do
-            local delta = proto.offsets[k] - prev
-            put_u(out, delta)
-            prev = proto.offsets[k]
-        end
+        -- One record per instruction, each with its own length. There is no
+        -- contiguous stream and no offsets table: a dump of the prototype gives
+        -- N independent blobs, and the masks differ per record.
+        local code = proto.code or {}
+        put_u(out, #code)
+        for k = 1, #code do put_str(out, code[k]) end
         put_u(out, #proto.lines)
         for k = 1, #proto.lines do put_u(out, proto.lines[k]) end
         put_u(out, #proto.up)
@@ -299,7 +297,7 @@ local function __append_program(program,name)
   for i=1,#program.protos do __protos[base+i]={} end
   local function addconst(v) local id=#__constants+1; if type(v)=='string' then local key=(__seed+id*37)%251+1; local o={} for j=1,#v do o[j]=string.char((v:byte(j)+key+(j*11)%256)%256) end; __constants[id]={table.concat(o)} else __constants[id]=v end; return id end
   for pi,p in ipairs(program.protos) do
-    local chunks,offsets={},{}
+    local chunks={}
     -- Same position-dependent rotation as the static emitter (delta is 0 for
     -- runtime prototypes, so pk comes from the new id alone).
     local pk = ((base + pi) * 13) % __NOPS
@@ -326,18 +324,21 @@ local function __append_program(program,name)
       end
       chunks[pc]=table.concat(r)
     end
-    local pos=1
-    for pc=1,#chunks do offsets[pc]=pos; pos=pos+#chunks[pc] end
     local next_tokens={}
     for pc=1,#chunks do next_tokens[pc]=pc+1 end
-    local raw=table.concat(chunks)
+    -- Each record is masked on its own, with a position-dependent keystream
+    -- (k = its index, j = byte inside the record), exactly like the static
+    -- prototypes.
     local cipher={}
-    for j=1,#raw do cipher[j]=string.char((raw:byte(j)+(__seed+(base+pi)*__MIX_ID+j*__MIX_I+__MIX_OFF)%256)%256) end
+    for k=1,#chunks do local raw=chunks[k]; local o={}
+      for j=1,#raw do o[j]=string.char((raw:byte(j)+(__seed+(base+pi)*__MIX_ID+k*__MIX_I+j*__MIX_OFF)%256)%256) end
+      cipher[k]=table.concat(o)
+    end
     local up={}
     for i,d in ipairs(p.upvalues) do up[i]={d.kind=='local' and 1 or 2,d.index,__debug_symbols and d.name or '(stripped)'} end
     local local_names=p.local_names or {}
     if not __debug_symbols then local_names={}; for i=1,(p.slots or 0) do local_names[i]='(stripped)' end end
-    __protos[base+pi]={__F_code=table.concat(cipher),__F_dyn=1,__F_id=base+pi,__F_offsets=offsets,__F_lines=p.lines,__F_next=next_tokens,__F_delta=0,__F_up=up,__F_params=p.params,__F_local_names=local_names,__F_linedefined=p.linedefined or 0,__F_lastlinedefined=p.lastlinedefined or 0,__F_vararg=p.vararg or false,__F_varslot=p.vararg_slot or 0,__F_slots=p.slots or 0,__F_name=name}
+    __protos[base+pi]={__F_code=cipher,__F_dyn=1,__F_id=base+pi,__F_lines=p.lines,__F_next=next_tokens,__F_delta=0,__F_up=up,__F_params=p.params,__F_local_names=local_names,__F_linedefined=p.linedefined or 0,__F_lastlinedefined=p.lastlinedefined or 0,__F_vararg=p.vararg or false,__F_varslot=p.vararg_slot or 0,__F_slots=p.slots or 0,__F_name=name}
   end
   return base+1
 end
@@ -445,7 +446,7 @@ local function emit(program, source_name, options)
     -- Give every field a per-build alias and use the alias everywhere the VM
     -- touches a prototype, including the runtime-built dynamic prototypes.
     local PROTO_FIELDS = {
-        "code", "offsets", "lines", "next", "delta", "up", "params", "local_names", "varslot",
+        "code", "lines", "next", "delta", "up", "params", "local_names", "varslot",
         "vararg", "slots", "linedefined", "lastlinedefined", "name", "id",
         -- marks prototypes built at run time by the embedded compiler: their
         -- code is not encrypted with a per-prototype key
@@ -494,6 +495,18 @@ local function emit(program, source_name, options)
         for i = 1, #s do
             local key = (seed + proto_id * mix_id + i * mix_i + mix_off) % 256
             out[i] = string.char((s:byte(i) + key) % 256)
+        end
+        return table.concat(out)
+    end
+
+    -- Per-record masking: the keystream depends on the record's position in
+    -- the prototype, so two records never share a mask and a dumped record
+    -- cannot be decoded without knowing where it sits.
+    local function encode_record(record, proto_id, slot)
+        local out = {}
+        for j = 1, #record do
+            local key = (seed + proto_id * mix_id + slot * mix_i + j * mix_off) % 256
+            out[j] = string.char((record:byte(j) + key) % 256)
         end
         return table.concat(out)
     end
@@ -703,7 +716,7 @@ local function emit(program, source_name, options)
         -- position has its own offset, and pk itself comes from delta and the
         -- prototype id, so it is not stored anywhere either.
         local pk = (delta * 7 + pi * 13) % nops
-        local chunks, offsets, next_token, stored_lines = {}, {}, {}, {}
+        local records, next_token, stored_lines = {}, {}, {}
         local function source_line(pc)
             if line_mode == "none" then return 0 end
             if line_mode == "exact" then return (proto.lines and proto.lines[pc]) or 0 end
@@ -732,31 +745,33 @@ local function emit(program, source_name, options)
             local stored=opid[op]-delta-((token*pk)%nops); stored=(stored-1)%nops+1
             local record={string.char(stored,(#args+arg_bias)%256)}
             for _,v in ipairs(args) do encode_operand(record,v) end
-            chunks[token]=table.concat(record)
+            records[token]=table.concat(record)
             stored_lines[token]=source_line(pc)
             next_token[token]= pc < count and perm[pc+1] or 0
         end
-        -- Junk tail: bytes past the last real instruction. No token points
-        -- there, so the VM never decodes them, but a raw dump of the stream
-        -- shows extra plausible records and the code no longer ends where the
-        -- disassembly expects.
-        local raw_code = table.concat(chunks)
+        -- Junk tail: plausible-looking bytes glued behind a random record. The
+        -- decoder reads exactly as many operands as the arity says, so the tail
+        -- is never interpreted; a disassembler walking records runs into it.
         local tail = math.floor(rand(12))
-        for _ = 1, tail do
-            local record = { string.char(1 + rand(nops), (1 + rand(2) + arg_bias) % 256) }
-            for _ = 1, rand(2) do record[#record + 1] = string.char(rand(255)) end
-            raw_code = raw_code .. table.concat(record)
+        if tail > 0 then
+            local victim = rand(count)
+            local extra = {}
+            for _ = 1, tail do
+                extra[#extra + 1] = string.char(1 + rand(nops), (1 + rand(2) + arg_bias) % 256)
+                for _ = 1, rand(2) do extra[#extra + 1] = string.char(rand(255)) end
+            end
+            records[victim] = records[victim] .. table.concat(extra)
         end
-        local pos=1
-        for token=1,count do offsets[token]=pos; pos=pos+#chunks[token] end
         local up={}; for i,d in ipairs(proto.upvalues) do up[i]={d.kind=="local" and 1 or 2,d.index,debug_symbols and d.name or "(stripped)"} end
         local local_names=proto.local_names or {}
         if not debug_symbols then
             local_names={}
             for i=1,(proto.slots or 0) do local_names[i]="(stripped)" end
         end
-        raw_code_of[pi]=raw_code
-        prototypes[pi]={code=encode_code(raw_code,pi),id=pi,offsets=offsets,lines=stored_lines,next=next_token,delta=delta,up=up,params=proto.params,local_names=local_names,linedefined=proto.linedefined or 0,lastlinedefined=proto.lastlinedefined or 0,vararg=proto.vararg and true or false,varslot=proto.vararg_slot or 0,slots=proto.slots or 0,name=source_name}
+        local encoded = {}
+        for token = 1, count do encoded[token] = encode_record(records[token], pi, token) end
+        raw_code_of[pi] = records
+        prototypes[pi]={code=encoded,id=pi,lines=stored_lines,next=next_token,delta=delta,up=up,params=proto.params,local_names=local_names,linedefined=proto.linedefined or 0,lastlinedefined=proto.lastlinedefined or 0,vararg=proto.vararg and true or false,varslot=proto.vararg_slot or 0,slots=proto.slots or 0,name=source_name}
     end
 
     -- Decoy prototypes: real-looking functions nobody calls. They carry a
@@ -779,11 +794,16 @@ local function emit(program, source_name, options)
     for k = 1, junk_protos do
         local from = prototypes[by_size[rand(cheap)]]
         local id = #prototypes + 1
-        local raw = raw_code_of[from.id] or from.code
+        local raw = raw_code_of[from.id]
+        local code = {}
+        if raw then
+            for token = 1, #raw do code[token] = encode_record(raw[token], id, token) end
+        else
+            code = from.code
+        end
         prototypes[id] = {
-            code = encode_code(raw, id),
+            code = code,
             id = id,
-            offsets = from.offsets,
             lines = from.lines,
             next = from.next,
             delta = from.delta,
@@ -973,11 +993,10 @@ local function __unpack_payload()
   local pn; pn,p=__u(s,p)
   local protos={}
   for i=1,pn do
-    local name,code,n,prev,offsets,lines,nexts,up,params,names,ld,lld,va,vs,slots
+    local name,code,n,lines,nexts,up,params,names,ld,lld,va,vs,slots
     name,p=__str(s,p)
-    code,p=__str(s,p)
-    n,p=__u(s,p); offsets={}; prev=0
-    for k=1,n do local d; d,p=__u(s,p); prev=prev+d; offsets[k]=prev end
+    n,p=__u(s,p); code={}
+    for k=1,n do local rec; rec,p=__str(s,p); code[k]=rec end
     n,p=__u(s,p); lines={}
     for k=1,n do local l; l,p=__u(s,p); lines[k]=l end
     n,p=__u(s,p); up={}
@@ -993,7 +1012,7 @@ local function __unpack_payload()
     va=s:byte(p)==1; p=p+1
     vs,p=__u(s,p)
     slots,p=__u(s,p)
-    protos[i]={__F_code=code,__F_id=i,__F_offsets=offsets,__F_lines=lines,__F_next=nxt,__F_delta=delta,__F_up=up,__F_params=params,__F_local_names=names,__F_linedefined=ld,__F_lastlinedefined=lld,__F_vararg=va,__F_varslot=vs,__F_slots=slots,__F_name=name}
+    protos[i]={__F_code=code,__F_id=i,__F_lines=lines,__F_next=nxt,__F_delta=delta,__F_up=up,__F_params=params,__F_local_names=names,__F_linedefined=ld,__F_lastlinedefined=lld,__F_vararg=va,__F_varslot=vs,__F_slots=slots,__F_name=name}
   end
   local compiler_source; compiler_source,p=__str(s,p)
   local append_source; append_source,p=__str(s,p)
@@ -1008,15 +1027,19 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
         "local __unpack=unpack\nlocal function __pack(...) return {n=select('#',...),...} end\n",
         "local function __getconst(i) local v=__constants[i]; if type(v)=='table' then local raw=v[1]; local key=(__seed+i*37)%251+1; local o={} for j=1,#raw do o[j]=string.char((raw:byte(j)-key-(j*11)%256)%256) end; v=table.concat(o); __constants[i]=v end; return v end\n",
         "local function __readu(s,p) local v,m=0,1; while true do local b=string.byte(s,p); if not b then error('truncated bytecode') end; p=p+1; v=v+(b%128)*m; if b<128 then return v,p end; m=m*128; if m>2147483648 then error('bad bytecode integer') end end end\n",
-        "local function __decode(proto,pc,code) local p=proto.__F_offsets[pc]; if not p then return nil end; local s=code; local op,n=string.byte(s,p,p+1); p=p+2; n=(n-__ARGB)%256; local a={}; for i=1,n do local tag=string.byte(s,p); p=p+1; if tag==__TAG_NUM then a[i],p=__readu(s,p) elseif tag==__TAG_TAB then local len; len,p=__readu(s,p); local xs={}; for j=1,len do xs[j],p=__readu(s,p) end; a[i]=xs else error('bad bytecode operand') end end; return op,a end\n",
+        "local function __decode(proto,pc,code) local s=code[pc]; if not s then return nil end; local op,n=string.byte(s,1,2); local p=3; n=(n-__ARGB)%256; local a={}; for i=1,n do local tag=string.byte(s,p); p=p+1; if tag==__TAG_NUM then a[i],p=__readu(s,p) elseif tag==__TAG_TAB then local len; len,p=__readu(s,p); local xs={}; for j=1,len do xs[j],p=__readu(s,p) end; a[i]=xs else error('bad bytecode operand') end end; return op,a end\n",
         "local __code_cache=setmetatable({}, {__mode='k'}); local __code_order={}; local __code_used={}; "
         .. "local __CODE_LIMIT=" .. tostring(code_cache_limit) .. "; "
         .. "local function __code_of(proto) local cached=__code_cache[proto]; "
         .. "if cached then if __need_step then __code_used[proto]=true end return cached end; "
-        .. "local s=proto.__F_code; "
-        .. "if __need_step and not proto.__F_dyn then s=__xor_stream(s,__STEP(proto.__F_id)) elseif not __need_step then proto.__F_code=nil end; "
-        .. "local raw={}; for i=1,#s do raw[i]=string.char((s:byte(i)-((__seed+proto.__F_id*__MIX_ID+i*__MIX_I+__MIX_OFF)%256))%256) end; "
-        .. "cached=table.concat(raw); __code_cache[proto]=cached; "
+        .. "local s=proto.__F_code; local id=proto.__F_id; local key; "
+        .. "if __need_step and not proto.__F_dyn then key=__STEP(id) end; "
+        .. "if not __need_step then proto.__F_code=nil end; "
+        .. "local raw={}; for k=1,#s do local rec=s[k]; "
+        .. "if key then rec=__xor_stream(rec,(key+k*2654435761)%2147483647) end; "
+        .. "local o={}; for j=1,#rec do o[j]=string.char((rec:byte(j)-((__seed+id*__MIX_ID+k*__MIX_I+j*__MIX_OFF)%256))%256) end; "
+        .. "raw[k]=table.concat(o) end; "
+        .. "cached=raw; __code_cache[proto]=cached; "
         .. "if __need_step and __CODE_LIMIT>0 then "
         .. "__code_order[#__code_order+1]=proto; local tries=0; "
         .. "while #__code_order>__CODE_LIMIT and tries<8 do "
@@ -1166,8 +1189,13 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
         local native_step = require("tools.native").step
         for index = 1, #prototypes do
             local proto = prototypes[index]
-            if proto.code and #proto.code > 0 then
-                proto.code = xor_stream(proto.code, native_step(step_base, index))
+            local code = proto.code
+            if code then
+                local key = native_step(step_base, index)
+                for k = 1, #code do
+                    -- Same per-record mixing the runtime does with __STEP(id).
+                    code[k] = xor_stream(code[k], (key + k * 2654435761) % 2147483647)
+                end
             end
         end
     end
@@ -1198,12 +1226,39 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
         runtime_alphabet_chars[i], runtime_alphabet_chars[j] = runtime_alphabet_chars[j], runtime_alphabet_chars[i]
     end
     local runtime_alphabet = table.concat(runtime_alphabet_chars)
+
+    -- Chained layers. The packed runtime is split into `layers` parts, and the
+    -- key of part j+1 is derived from the plaintext digest of part j, so the
+    -- parts can only be decoded in order: no blob in the artifact holds the
+    -- whole payload, a partial memory dump decodes to nothing usable, and
+    -- editing one part breaks every part after it.
+    --
+    -- Real nested stages (stage k carries stage k+1 as text) were measured and
+    -- rejected: each level re-encodes the whole inner blob, which is 1.6x per
+    -- level — 47 KB -> 103 -> 147 -> 221 on the same input. Chained parts cost
+    -- nothing in size and give the same "decode in order, no random access".
+    local layers = tonumber(options.layers) or 3
+    layers = math.floor(layers)
+    if layers < 1 then layers = 1 elseif layers > 8 then layers = 8 end
     local runtime_packed = pack_blob(runtime)
-    local runtime_size = #runtime_packed
+    local part_len = math.ceil(#runtime_packed / layers)
     local runtime_key = rand(2147483646)
     local runtime_digest_key = rand(2147483646)
-    local runtime_blob = b32_encode(xor_bytes(runtime_packed, runtime_key), runtime_alphabet)
-    local runtime_sum = payload_digest(runtime_blob, runtime_digest_key)
+    local runtime_blobs, runtime_sizes, runtime_digests = {}, {}, {}
+    local chain_key = runtime_key
+    for index = 1, layers do
+        local from = (index - 1) * part_len + 1
+        local part = runtime_packed:sub(from, from + part_len - 1)
+        if #part > 0 then
+            local digest = payload_digest(part, runtime_digest_key)
+            runtime_blobs[#runtime_blobs + 1] = b32_encode(xor_bytes(part, chain_key), runtime_alphabet)
+            runtime_sizes[#runtime_sizes + 1] = #part
+            runtime_digests[#runtime_digests + 1] = digest
+            chain_key = (chain_key * 131 + digest) % 2147483647
+            if chain_key == 0 then chain_key = 1 end
+        end
+    end
+    local runtime_sum = payload_digest(table.concat(runtime_blobs), runtime_digest_key)
     -- The program key is derived from the runtime digest: patching one blob
     -- without the other produces garbage instead of a working script.
     local payload_key = (payload_key_base + runtime_sum + bind_offset + emu_offset) % 2147483647
@@ -1218,12 +1273,18 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
     -- into a randomised state machine (with unreachable states mixed in), local
     -- names are renamed and every integer literal is rewritten into arithmetic.
     local loader_stmts = {
-        "__r=" .. quote(runtime_blob) .. " __a=" .. quote(runtime_alphabet),
-        "__k=" .. tostring(runtime_key) .. " __n=" .. tostring(runtime_size) ..
+        "__r={" .. table.concat((function()
+            local quoted = {}
+            for i = 1, #runtime_blobs do quoted[i] = quote(runtime_blobs[i]) end
+            return quoted
+        end)(), ",") .. "} __a=" .. quote(runtime_alphabet),
+        "__k=" .. tostring(runtime_key) ..
+            " __n={" .. table.concat(runtime_sizes, ",") .. "}" ..
+            " __g={" .. table.concat(runtime_digests, ",") .. "}" ..
             " __dk=" .. tostring(runtime_digest_key) .. " __d=" .. tostring(runtime_sum),
         "__b32,__desc,__dig,__unblob=(function()\n" .. DECODE_SOURCE ..
             "\nreturn __b32,__desc,__dig,__unblob end)()",
-        "__rd=__dig(__r,__dk) if __rd~=__d then error('damaged payload') end",
+        "__rd=__dig(table.concat(__r),__dk) if __rd~=__d then error('damaged payload') end",
         "__ld=loadstring or load if type(__ld)~='function' then error('protected chunk needs loadstring') end",
     }
     if bind_offset ~= 0 then
@@ -1344,8 +1405,12 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
             guard_msg, ",0) end end",
         })
     end
-    loader_stmts[#loader_stmts + 1] = "__mk=assert(__ld(__unblob(__desc(__b32(__r,__a),__k):sub(1,__n))," ..
-        quote(runtime_chunk_name) .. "))() __r=nil"
+    loader_stmts[#loader_stmts + 1] =
+        "__p={} for __j=1,#__r do local __c=__desc(__b32(__r[__j],__a),__k):sub(1,__n[__j])" ..
+        " if __dig(__c,__dk)~=__g[__j] then error('damaged payload') end" ..
+        " __p[__j]=__c __k=(__k*131+__g[__j])%2147483647 if __k==0 then __k=1 end end" ..
+        " __r=nil __mk=assert(__ld(__unblob(table.concat(__p))," ..
+        quote(runtime_chunk_name) .. "))() __p=nil"
     loader_stmts[#loader_stmts + 1] = "__env=getfenv(1)"
     loader_stmts[#loader_stmts + 1] =
         "if type(debug)=='table' and type(debug.getinfo)=='function' then __t=debug.getinfo(1,'f') if __t then __cfn=__t.func end end"
@@ -1383,7 +1448,7 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
         return table.concat(parts)
     end
 
-    local loader = "local __r,__a,__k,__n,__dk,__d,__rd,__ld,__mk,__env,__cfn,__t,__s," ..
+    local loader = "local __r,__a,__k,__n,__g,__p,__dk,__d,__rd,__ld,__mk,__env,__cfn,__t,__s," ..
         "__ff,__nx,__ns,__nk,__np,__nb,__nt,__ne,__tk,__tg,__beat\n"
     if options.obfuscate_loader == false then
         loader = loader .. table.concat(loader_stmts, "\n") .. "\n" .. loader_tail

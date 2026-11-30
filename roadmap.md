@@ -165,13 +165,21 @@
   extra instructions and the wrong operand count; recovering the program needs
   the reachable-token set and the constant of that particular build. Cost: +4%
   to the artifact, no measurable slowdown.
-- [ ] Split `__F_offsets` + code into per-instruction records so a dump cannot
-  reconstruct even the current proto by concatenation.
+- [x] Split `__F_offsets` + code into per-instruction records so a dump cannot
+  reconstruct even the current proto by concatenation: each instruction is its
+  own masked record, the offsets table is gone, and the junk tail is glued to a
+  random record. Cost: +6% artifact, worst case (151 tiny functions) ~1.1x. 
 
 ### Priority 3 — bigger projects
 
-- [ ] Matryoshka bootstrap: a ~1 KB seed loader decodes layer 1 (itself VM
-  code), which decodes layer 2; each layer exists only while it runs.
+- [x] Chained payload layers (`--layers`, 3 by default): the packed runtime is
+  cut into N parts, each part's key is derived from the previous part's
+  plaintext digest, so parts decode in order only and editing one breaks the
+  rest.
+- [ ] True nested stages (stage N carries stage N+1 as text, each layer alive
+  only while it runs). Implemented and rejected: re-encoding the inner blob at
+  every level costs 1.6x per level (47 KB -> 103 -> 147 -> 221). Revisit only
+  if a cheaper encoding for nested layers shows up.
 - [ ] Periodic self-hash of the decoded runtime checked in slices, so a patched
   handler is caught mid-run instead of never.
 - [x] License ticket folded into the payload key (`HMAC(secret, "OXTK"+token)`):

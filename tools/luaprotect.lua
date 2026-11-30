@@ -371,6 +371,20 @@ end
 ---@param options table|nil
 ---@return string output
 ---@return table info  { mode, string_mode, seed, strings, bytes, fallback }
+-- Offline lease compiled into the module (ox_build_expires()). Best effort:
+-- under plain Lua 5.1 there is no ffi, so the check is skipped and the module
+-- still refuses to derive the key at run time.
+local function module_expires(path)
+    local ok, ffi = pcall(require, "ffi")
+    if not ok or type(ffi) ~= "table" then return nil end
+    pcall(ffi.cdef, "uint32_t ox_build_expires(void);")
+    local loaded, lib = pcall(ffi.load, path)
+    if not loaded then return nil end
+    local got, value = pcall(function() return tonumber(lib.ox_build_expires()) end)
+    if not got then return nil end
+    return value
+end
+
 function M.protect(source, options)
     assert(type(source) == "string", "source must be a string")
     local resolved = resolve_options(options)
@@ -391,6 +405,16 @@ function M.protect(source, options)
             salt = salt,
             key_base = native_mod.kdf(secret, salt),
         }
+        local expires = module_expires(resolved.native_lib)
+        if expires and expires ~= 0 then
+            if expires <= os.time() then
+                error(string.format(
+                    "native module expired on %s: rebuild it with a later lease " ..
+                    "(make native EXPIRES=<unix time>)",
+                    os.date("%Y-%m-%d %H:%M", expires)), 2)
+            end
+            native.expires = expires
+        end
         if resolved.native_guard then
             native.guard = true
             native.beat = true
@@ -431,6 +455,10 @@ function M.protect(source, options)
             end
             native.license = { token = token, tag = native_mod.tag_for(tag_label), pinned = layout.pinned }
             native.license_tag = tag_label
+            -- Bind the payload key to the ticket that only a successful
+            -- ox_check() can produce: deleting that call from the loader leaves
+            -- the key without it and the payload dies as damaged.
+            native.key_base = (native.key_base + native_mod.ticket(secret, token)) % native_mod.MOD
             native.beat = true
         end
         if resolved.native_embed then
@@ -723,9 +751,13 @@ if ... ~= "tools.luaprotect" then
                 summary = summary .. "\nluaprotect: anti-debug guard in C, re-checked every 131072 VM steps"
             end
             if info.native.license then
-                summary = summary .. string.format("\nluaprotect: license tag %q, checks in C%s",
+                summary = summary .. string.format("\nluaprotect: license tag %q, checks in C%s; key bound to the token ticket",
                     info.native.license_tag or "default",
                     info.native.license.pinned and " (bound to the recipient's machine, checked there)" or "")
+            end
+            if info.native.expires then
+                summary = summary .. string.format("\nluaprotect: build lease ends %s",
+                    os.date("%Y-%m-%d %H:%M", info.native.expires))
             end
         end
         if info.anti_emulator then

@@ -58,7 +58,7 @@ end
 
 local COMPILER = have_compiler() and (sh("cc --version >/dev/null 2>&1") and "cc" or "gcc") or nil
 
-local function build_module(out_path, secret_path)
+local function build_module(out_path, secret_path, define)
     -- The header must sit next to the .c file: "ox_secret.h" is a quoted include.
     local work = DIR .. "/build"
     local key = read_file(secret_path)
@@ -66,7 +66,8 @@ local function build_module(out_path, secret_path)
     sh("mkdir -p '" .. work .. "'")
     write_file(work .. "/ox_secret.h", native.header(key))
     write_file(work .. "/ox.c", read_file("native/ox.c"))
-    assert(sh(COMPILER .. " -O2 -fPIC -shared -o '" .. out_path .. "' '" .. work .. "/ox.c'"),
+    assert(sh(COMPILER .. " -O2 -fPIC -shared " .. (define or "") .. " -o '" .. out_path ..
+        "' '" .. work .. "/ox.c'"),
         "compiler failed for " .. out_path)
     return out_path
 end
@@ -134,6 +135,7 @@ else
 
     local ffi = require("ffi")
     pcall(ffi.cdef, [[uint32_t ox_abi(void);
+        uint32_t ox_build_expires(void);
         int ox_open(const uint8_t*, size_t, uint32_t, uint32_t*);
         int ox_check(const uint8_t*, size_t, const uint8_t*, size_t);
         int ox_beat(uint32_t);
@@ -148,7 +150,7 @@ else
     test("C and Lua derive the same key", function()
         build_module(LIB, SECRET)
         local lib = ffi.load(LIB)
-        assert(lib.ox_abi() == 0x00020003, "unexpected ABI: " .. lib.ox_abi())
+        assert(lib.ox_abi() == 0x00020004, "unexpected ABI: " .. lib.ox_abi())
         local secret = assert(native.read_secret(SECRET))
         -- ox_open() only derives a usable key after a passed guard.
         assert(lib.ox_guard() == 0, "clean process failed the guard")
@@ -191,10 +193,12 @@ else
         local out = ffi.new("uint32_t[1]")
 
         assert(lib.ox_guard() == 0, "clean process failed the guard")
-        assert(lib.ox_check(native.issue(secret, { days = 1, tag = "demo" }), 64, tag, 8) == 0)
+        local token = native.issue(secret, { days = 1, tag = "demo" })
+        assert(lib.ox_check(token, 64, tag, 8) == 0)
         assert(lib.ox_open(salt, 16, extra, out) == 0)
         local good = tonumber(out[0])
-        assert(good == (native.kdf(secret, salt) + extra) % native.MOD, "clean key is wrong")
+        assert(good == (native.kdf(secret, salt) + extra + native.ticket(secret, token)) % native.MOD,
+            "clean key is wrong: the ticket is not folded in")
 
         assert(lib.ox_check(string.rep("\0", 64), 64, tag, 8) ~= 0)
         lib.ox_open(salt, 16, extra, out)
@@ -233,6 +237,97 @@ else
         assert(lib.ox_open(salt, 16, extra, out) == 0)
         assert(tonumber(out[0]) == (native.kdf(secret, salt) + extra) % native.MOD,
             "clean key is wrong after the guard")
+    end)
+
+    test("the ticket is part of the key: no ox_check means no honest key", function()
+        local secret = assert(native.read_secret(SECRET))
+        local tag = native.tag_for("demo")
+        local salt, extra = native.new_salt(), 5150
+        local out = ffi.new("uint32_t[1]")
+
+        -- Instance A: a proper check, so the ticket is folded in.
+        local copy_a = DIR .. "/libox_ticket_a.so"
+        assert(sh("cp '" .. LIB .. "' '" .. copy_a .. "'"))
+        local a = ffi.load(copy_a)
+        assert(a.ox_guard() == 0)
+        local token = native.issue(secret, { days = 1, tag = "demo" })
+        assert(a.ox_check(token, 64, tag, 8) == 0)
+        assert(a.ox_open(salt, 16, extra, out) == 0)
+        local licensed = tonumber(out[0])
+        assert(licensed == (native.kdf(secret, salt) + extra + native.ticket(secret, token)) % native.MOD,
+            "the licensed key does not match kdf + extra + ticket")
+
+        -- Instance B: the same module, but the loader never called ox_check.
+        local copy_b = DIR .. "/libox_ticket_b.so"
+        assert(sh("cp '" .. LIB .. "' '" .. copy_b .. "'"))
+        local b = ffi.load(copy_b)
+        assert(b.ox_guard() == 0)
+        assert(b.ox_open(salt, 16, extra, out) == 0)
+        assert(tonumber(out[0]) == (native.kdf(secret, salt) + extra) % native.MOD,
+            "a build without ox_check must derive the ticket-free key")
+        assert(tonumber(out[0]) ~= licensed,
+            "deleting ox_check left the licensed key intact")
+    end)
+
+    test("a build lease compiled into the module poisons the key after its date", function()
+        local secret = assert(native.read_secret(SECRET))
+        local salt, extra = native.new_salt(), 2024
+        local out = ffi.new("uint32_t[1]")
+        local honest = (native.kdf(secret, salt) + extra) % native.MOD
+
+        local past = os.time() - 60
+        local expired_lib = DIR .. "/libox_expired.so"
+        build_module(expired_lib, SECRET, "-DOX_BUILD_EXPIRES=" .. past)
+        local expired = ffi.load(expired_lib)
+        assert(tonumber(expired.ox_build_expires()) == past, "the lease is not readable from the module")
+        assert(expired.ox_guard() == 0, "clean process failed the guard")
+        assert(expired.ox_open(salt, 16, extra, out) == 0)
+        assert(tonumber(out[0]) ~= honest, "an expired lease still derived the honest key")
+
+        local future = os.time() + 3600
+        local live_lib = DIR .. "/libox_lease_ok.so"
+        build_module(live_lib, SECRET, "-DOX_BUILD_EXPIRES=" .. future)
+        local live = ffi.load(live_lib)
+        assert(live.ox_guard() == 0, "clean process failed the guard")
+        assert(live.ox_open(salt, 16, extra, out) == 0)
+        assert(tonumber(out[0]) == honest, "a live lease must keep the honest key")
+    end)
+
+    test("the builder refuses a module whose lease is already over", function()
+        local secret = assert(native.read_secret(SECRET))
+        local expired_lib = DIR .. "/libox_expired.so"
+        if not read_file(expired_lib) then
+            build_module(expired_lib, SECRET, "-DOX_BUILD_EXPIRES=" .. (os.time() - 60))
+        end
+        local ok, err = pcall(protect.protect, "return 1", {
+            preset = "max", seed = 41, native_lib = expired_lib, native_secret = SECRET,
+        })
+        assert(not ok and tostring(err):find("expired", 1, true),
+            "the builder packaged a dead module: " .. tostring(err))
+        assert(secret and #secret == 32)
+    end)
+
+    test("a licensed build dies when the ox_check call is deleted", function()
+        local secret = assert(native.read_secret(SECRET))
+        local token = native.issue(secret, { days = 1, tag = "demo", hwid = native.machine_hwid() })
+        local artifact = DIR .. "/app.ticket.lua"
+        write_file(artifact, protect.protect("return 6 * 7", {
+            preset = "max", seed = 42, native_lib = LIB, native_secret = SECRET,
+            license = native.hex(token), license_tag = "demo",
+        }))
+        local code, stdout = run(artifact)
+        assert(code == 0, "licensed build failed: " .. stdout)
+
+        -- The classic bypass: delete the check, keep the payload.
+        local text = assert(read_file(artifact))
+        local patched, hits = text:gsub("[%w_]+%.ox_check%([^%)]*%)", "")
+        assert(hits > 0, "the artifact does not call ox_check at all")
+        local attacked = DIR .. "/app.ticket_stripped.lua"
+        write_file(attacked, patched)
+        local code2, stdout2 = run(attacked)
+        assert(code2 ~= 0, "a build with ox_check deleted still ran")
+        assert(stdout2:find("bad payload", 1, true),
+            "expected a damaged payload, got: " .. stdout2)
     end)
 
     test("licensed builds open with a good token and refuse a foreign tag", function()

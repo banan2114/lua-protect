@@ -12,7 +12,7 @@
 | M2 — ключ уходит из файла | **готово** | `--native-lib` / `--native-embed`, KDF в `tools/native.lua` |
 | M3 — лицензия/срок/HWID в C | **готово** | `ox_check` / `ox_beat` / `ox_hwid`, `--license` |
 | M4 — anti-debug в C | **готово** | `ox_guard`, `--native-guard` |
-| M5 — серверный ключ | план | ниже |
+| M5 — серверный ключ | план (оффлайн-часть — тикет и аренда — сделана) | ниже |
 
 Отклонения от первоначального плана:
 
@@ -76,7 +76,7 @@ artifact.lua ──ffi.load──► libox.so/dll
 
 ```c
 // реальный API M1–M2 (три экспорта)
-uint32_t ox_abi(void);                                     // 0x00020003
+uint32_t ox_abi(void);                                     // 0x00020004
 int ox_open(const uint8_t *salt, size_t n, uint32_t extra,
             uint32_t *out);                                // 0 = успех
 void ox_close(void);

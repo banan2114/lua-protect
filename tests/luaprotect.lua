@@ -335,5 +335,21 @@ test("anti-emulator options are validated", function()
         "source mode accepted anti-emulator: " .. tostring(err3))
 end)
 
+test("native key holder options are validated", function()
+    local ok, err = pcall(protect.protect, "return 1", { preset = "fast", native_lib = "ox.so" })
+    assert(not ok and tostring(err):find("VM mode", 1, true),
+        "source mode accepted a native key holder: " .. tostring(err))
+
+    local ok2, err2 = pcall(protect.protect, "return 1", {
+        preset = "max", native_lib = "ox.so", native_secret = "does/not/exist.key",
+    })
+    assert(not ok2 and tostring(err2):find("native module", 1, true),
+        "missing secret accepted: " .. tostring(err2))
+
+    local ok3, err3 = pcall(protect.protect, "return 1", { preset = "max", native_embed = true })
+    assert(not ok3 and tostring(err3):find("native_lib", 1, true),
+        "native_embed without native_lib accepted: " .. tostring(err3))
+end)
+
 print(string.format("\n%d/%d luaprotect tests passed", total - failed, total))
 if failed > 0 then os.exit(1) end

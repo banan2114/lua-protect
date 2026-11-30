@@ -227,6 +227,7 @@ function M.obfuscate(source, options)
             bind_probe = options.bind_probe,
             bind_expect = options.bind_expect,
             anti_emulator = options.anti_emulator,
+            native = options.native,
         })
     end
 

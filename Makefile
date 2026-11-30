@@ -4,16 +4,36 @@
 
 LUAJIT ?= luajit
 LUACHECK ?= luacheck
+CC ?= cc
+NATIVE_DIR ?= native
+NATIVE_LIB ?= $(NATIVE_DIR)/libox.so
 
-.PHONY: test lint check
+.PHONY: test lint check native native-secret native-test
 
-test: ## Прогнать smoke-, VM-, обфускатор- и release-builder-тесты
+test: ## Прогнать smoke-, VM-, обфускатор-, release-builder- и нативные тесты
 	$(LUAJIT) tests/smoke.lua
 	$(LUAJIT) tests/luavm.lua
 	$(LUAJIT) tests/luaobfuscator.lua
 	$(LUAJIT) tests/luaprotect.lua
+	$(LUAJIT) tests/native.lua
+
+native-test: ## Только тесты нативного модуля
+	$(LUAJIT) tests/native.lua
 
 lint: ## Статический анализ (требуется luacheck)
 	$(LUACHECK) .
 
 check: test lint ## test + lint
+
+native: $(NATIVE_LIB) ## Собрать нативный модуль (ключ внутри .so/.dll)
+
+$(NATIVE_DIR)/secret.key:
+	$(LUAJIT) tools/native.lua gen $@
+
+$(NATIVE_DIR)/ox_secret.h: $(NATIVE_DIR)/secret.key
+	$(LUAJIT) tools/native.lua header $< $@
+
+$(NATIVE_LIB): $(NATIVE_DIR)/ox.c $(NATIVE_DIR)/ox_secret.h
+	$(CC) -O2 -fPIC -shared -o $@ $(NATIVE_DIR)/ox.c
+
+native-secret: $(NATIVE_DIR)/secret.key ## Только сгенерировать секрет

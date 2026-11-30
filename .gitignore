@@ -16,3 +16,11 @@ builds/
 /demonside.bound.lua
 /demonside.guard.lua
 /demonside-protected.zip
+
+# Нативный ключ: секрет, сгенерированный заголовок и собранные модули
+native/secret.key
+native/ox_secret.h
+native/*.so
+native/*.dll
+native/*.dylib
+native/*.obj

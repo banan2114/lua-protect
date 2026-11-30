@@ -101,6 +101,27 @@ test("generated header carries the secret as bytes, not text", function()
     assert(count == 32, "expected 32 byte literals, got " .. count)
 end)
 
+test("license tokens round-trip through the Lua mirror", function()
+    local secret = assert(native.read_secret(SECRET))
+    local token = native.issue(secret, { days = 30, tag = "demo" })
+    assert(#token == native.TOKEN_LEN, "token is not 64 bytes")
+    local ok, reason = native.verify(secret, token, "demo")
+    assert(ok, "valid token rejected: " .. tostring(reason))
+    assert(not native.verify(secret, token, "other"), "token accepted under another tag")
+    assert(not native.verify(secret, native.issue(secret, { expires = os.time() - 5, tag = "demo" }), "demo"),
+        "expired token accepted")
+    local tampered = token:sub(1, 32) .. string.rep("\1", 32)
+    assert(not native.verify(secret, tampered, "demo"), "tampered token accepted")
+    local other_secret = assert(native.read_secret(OTHER_KEY))
+    assert(not native.verify(other_secret, token, "demo"), "token verified under another secret")
+    local pinned = native.issue(secret, {
+        days = 1, tag = "demo", hwid = assert(native.machine_hwid()),
+    })
+    assert(native.verify(secret, pinned, "demo"), "token pinned to this machine was rejected")
+    assert(not native.verify(secret, pinned, "demo", string.rep("\2", 16)),
+        "token accepted on a foreign machine")
+end)
+
 if not COMPILER then
     skip("C and Lua derive the same key", "no C compiler")
     skip("native build refuses to open without its module", "no C compiler")
@@ -110,11 +131,15 @@ else
     local LIB = DIR .. "/libox.so"
     local other_key = OTHER_KEY
 
+    local ffi = require("ffi")
+    pcall(ffi.cdef, [[uint32_t ox_abi(void);
+        int ox_open(const uint8_t*, size_t, uint32_t, uint32_t*);
+        int ox_check(const uint8_t*, size_t, const uint8_t*, size_t);
+        int ox_beat(uint32_t);
+        int ox_hwid(uint8_t*);]])
+
     test("C and Lua derive the same key", function()
         build_module(LIB, SECRET)
-        local ffi = require("ffi")
-        pcall(ffi.cdef, [[uint32_t ox_abi(void);
-            int ox_open(const uint8_t*, size_t, uint32_t, uint32_t*);]])
         local lib = ffi.load(LIB)
         assert(lib.ox_abi() == 0x00020001, "unexpected ABI: " .. lib.ox_abi())
         local secret = assert(native.read_secret(SECRET))
@@ -130,6 +155,87 @@ else
         end
         assert(lib.ox_open(native.new_salt(), 15, 0, ffi.new("uint32_t[1]")) ~= 0,
             "a 15-byte salt was accepted")
+    end)
+
+    test("C verifies tokens exactly like the Lua mirror", function()
+        local lib = ffi.load(LIB)
+        local secret = assert(native.read_secret(SECRET))
+        local tag = native.tag_for("demo")
+        local token = native.issue(secret, { days = 30, tag = "demo" })
+        assert(lib.ox_check(token, #token, tag, #tag) == 0, "valid token rejected by C")
+        assert(lib.ox_check(token:sub(1, 32) .. string.rep("\1", 32), 64, tag, 8) ~= 0,
+            "tampered token accepted by C")
+        assert(lib.ox_check(native.issue(secret, { expires = os.time() - 5, tag = "demo" }), 64, tag, 8) ~= 0,
+            "expired token accepted by C")
+        assert(lib.ox_check(token, 64, native.tag_for("other"), 8) ~= 0,
+            "token accepted for another tag by C")
+        local foreign = native.issue(secret, { days = 1, tag = "demo", hwid = string.rep("\9", 16) })
+        assert(lib.ox_check(foreign, 64, tag, 8) ~= 0, "token pinned elsewhere accepted by C")
+        assert(lib.ox_check(token, 63, tag, 8) ~= 0, "short token accepted by C")
+    end)
+
+    test("a rejected license poisons the payload key", function()
+        local lib = ffi.load(LIB)
+        local secret = assert(native.read_secret(SECRET))
+        local tag = native.tag_for("demo")
+        local salt, extra = native.new_salt(), 424242
+        local out = ffi.new("uint32_t[1]")
+
+        assert(lib.ox_check(native.issue(secret, { days = 1, tag = "demo" }), 64, tag, 8) == 0)
+        assert(lib.ox_open(salt, 16, extra, out) == 0)
+        local good = tonumber(out[0])
+        assert(good == (native.kdf(secret, salt) + extra) % native.MOD, "clean key is wrong")
+
+        assert(lib.ox_check(string.rep("\0", 64), 64, tag, 8) ~= 0)
+        lib.ox_open(salt, 16, extra, out)
+        local poisoned = tonumber(out[0])
+        assert(poisoned ~= good, "rejected license still derived the right key")
+        assert(poisoned ~= 0, "poisoned key must stay in range")
+        lib.ox_open(salt, 16, extra, out)
+        assert(tonumber(out[0]) == poisoned, "poisoned key is not stable")
+
+        -- the heartbeat notices a licence that expired and a wound-back clock
+        assert(lib.ox_check(native.issue(secret, { days = 1, tag = "demo" }), 64, tag, 8) == 0)
+        local now = os.time()
+        assert(lib.ox_beat(now) == 0, "clean beat failed")
+        assert(lib.ox_beat(now - 3600) ~= 0, "clock rollback was accepted")
+        assert(lib.ox_beat(now) ~= 0, "poisoned beat still reported alive")
+    end)
+
+    test("licensed builds open with a good token and refuse a foreign tag", function()
+        local secret = assert(native.read_secret(SECRET))
+        local token = native.issue(secret, { days = 1, tag = "demo" })
+        local artifact = DIR .. "/app.licensed.lua"
+        write_file(artifact, protect.protect("return 6 * 7", {
+            preset = "max", seed = 34, native_lib = LIB, native_secret = SECRET,
+            license = native.hex(token), license_tag = "demo",
+        }))
+        local code, stdout = run(artifact)
+        assert(code == 0, "licensed build failed: " .. stdout)
+
+        local ok, err = pcall(protect.protect, "return 1", {
+            preset = "max", seed = 35, native_lib = LIB, native_secret = SECRET,
+            license = native.hex(token), license_tag = "another-product",
+        })
+        assert(not ok and tostring(err):find("another tag", 1, true),
+            "build accepted a token issued for another tag: " .. tostring(err))
+    end)
+
+    test("heartbeat kills a run that outlives its licence", function()
+        local secret = assert(native.read_secret(SECRET))
+        local token = native.issue(secret, { expires = os.time() + 1, tag = "demo" })
+        local artifact = DIR .. "/app.heartbeat.lua"
+        write_file(artifact, protect.protect(
+            "local n = 0\nfor i = 1, 6000000 do n = (n + i) % 1000003 end\nreturn n", {
+                preset = "max", seed = 36, native_lib = LIB, native_secret = SECRET,
+                license = native.hex(token), license_tag = "demo",
+            }))
+        local started = os.time()
+        local code, stdout = run(artifact)
+        assert(code ~= 0, "run outlived its licence without complaint")
+        assert(stdout:find("invalid VM opcode", 1, true),
+            "expected a VM-shaped failure, got: " .. stdout)
+        assert(os.time() - started < 30, "the beat took too long to fire")
     end)
 
     test("native build refuses to open without its module", function()
@@ -172,7 +278,12 @@ else
 
         local text = read_file(artifact)
         assert(text and #text > 1024, "artifact is empty")
-        assert(not text:find("ELF", 1, true), "artifact contains the module in clear text")
+        local module_bytes = read_file(LIB)
+        assert(module_bytes, "module vanished")
+        assert(not text:find(module_bytes:sub(1, 32), 1, true),
+            "artifact carries the module as raw bytes")
+        assert(not text:find(module_bytes:sub(-32), 1, true),
+            "artifact carries the module tail as raw bytes")
     end)
 end
 

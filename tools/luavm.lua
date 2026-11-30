@@ -812,7 +812,7 @@ local function emit(program, source_name, options)
     dispatch[#dispatch+1]="else error('invalid VM opcode ' .. tostring(op)) end"
     local id_table="local __ids={"..table.concat(id_list,",").."}\nlocal __nops="..nops.."\nlocal __map={}\nfor i=1,__nops do __map[__ids[i]]=i end\n"
     local runtime=table.concat({
-        "return function(__PB,__RD,__PS,__PD,__ENV,__CHUNK)\nlocal __blob,__blob_alpha=__PB,",
+        "return function(__PB,__RD,__PS,__PD,__ENV,__CHUNK,__BEAT)\nlocal __blob,__blob_alpha=__PB,",
         quote(b32_alphabet),
         "\nlocal __blob_key=(", tostring(runtime_key_base), "+__RD)%2147483647\nif __blob_key==0 then __blob_key=1 end\nlocal __blob_size,__blob_digest=__PS,__PD\nlocal __dig_key=", tostring(payload_digest_key), "\n",
         "local __max_steps=", tostring(math.floor(max_steps)), "\nlocal __seed=", tostring(seed), "\nlocal __debug_symbols=", tostring(debug_symbols), "\nlocal __anti=", tostring(options.anti_debug and true or false), "\n",
@@ -941,7 +941,9 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
         " local __prefix=",quote(error_prefix),"\n",
         " local __result=__pack(__host_pcall(function() while true do\n",
         "  local pc=__pc; local ins=__cache[pc]; if not ins then local __o,__a=__decode(__proto,pc,__code); if not __o then return nil end; ins={__o,__a}; local __cn=__cache[true] or 0; if __cn>=__INS_LIMIT then __cache={}; __ins_cache[__proto]=__cache; __cn=0 end; __cache[pc]=ins; __cache[true]=__cn+1 end; local op,args=ins[1],ins[2]; if __delta~=0 then op=op+__delta; if op>__nops then op=op-__nops end end; local __sp=__map[op]; if not __sp then error('invalid VM opcode ' .. tostring(op)) end; local a,b,c,d,e,f=args[1],args[2],args[3],args[4],args[5],args[6]; __frame.pc=pc; __frame.line=__proto.__F_lines[pc] or 0; __pc=__next[pc]\n",
-        "  __budget.steps=__budget.steps+1; if __max_steps>0 and __budget.steps>__max_steps then error('instruction limit exceeded') end; if __anti and __budget.steps%8192==0 then __guard() if __budget.steps%65536==0 then __guard_core() end end\n",
+        "  __budget.steps=__budget.steps+1; if __max_steps>0 and __budget.steps>__max_steps then error('instruction limit exceeded') end; if __anti and __budget.steps%8192==0 then __guard() if __budget.steps%65536==0 then __guard_core() end end",
+        (options.native and options.native.beat and "; if __BEAT and __budget.steps%131072==0 then __BEAT() end" or ""),
+        "\n",
         "  ",table.concat(dispatch,"\n  "),"\n",
         " end end))\n",
         " __frames[#__frames]=nil\n",
@@ -1104,7 +1106,8 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
         end
         loader_stmts[#loader_stmts + 1] = table.concat({
             "__ff=require('ffi') if type(__ff)~='table' then error('native module required') end",
-            " pcall(__ff.cdef,[[uint32_t ox_abi(void); int ox_open(const uint8_t*,size_t,uint32_t,uint32_t*);]])",
+            " pcall(__ff.cdef,[[uint32_t ox_abi(void); int ox_open(const uint8_t*,size_t,uint32_t,uint32_t*);" ..
+            " int ox_check(const uint8_t*,size_t,const uint8_t*,size_t); int ox_beat(uint32_t);]])",
             " __ns=", quote(native.salt), " __nk=__ff.new('uint32_t[1]')",
         })
         if native.embedded then
@@ -1129,11 +1132,25 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
                 " if not __ok2 then error('native module not found') end __nx=__lib end",
             })
         end
+        if native.license then
+            -- The verdict never reaches Lua as a flag: a rejected token simply
+            -- makes ox_open() derive a wrong key, and the payload dies with the
+            -- same "damaged payload" a corrupted build produces.
+            loader_stmts[#loader_stmts + 1] = table.concat({
+                "__tk=", quote(native.license.token), " __tg=", quote(native.license.tag),
+                " __nx.ox_check(__tk,#__tk,__tg,#__tg)",
+            })
+        end
         loader_stmts[#loader_stmts + 1] = table.concat({
             " if __nx.ox_abi()~=", tostring(NATIVE_ABI), " then error('native module mismatch') end",
             " if __nx.ox_open(__ns,#__ns,__rd,__nk)~=0 then error('damaged payload') end",
             " __rd=tonumber(__nk[0])",
         })
+        if native.license then
+            loader_stmts[#loader_stmts + 1] = table.concat({
+                "__beat=function() if __nx.ox_beat(os.time())~=0 then error('invalid VM opcode') end end",
+            })
+        end
     end
 
     if options.anti_debug then
@@ -1158,7 +1175,8 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
     loader_stmts[#loader_stmts + 1] =
         "if type(debug)=='table' and type(debug.getinfo)=='function' then __t=debug.getinfo(1,'f') if __t then __cfn=__t.func end end"
     local loader_tail = "return __mk(" .. quote(payload_blob) .. ",__rd," .. tostring(payload_size) .. "," ..
-        tostring(payload_sum) .. ",__env,__cfn)(...)\n"
+        tostring(payload_sum) .. ",__env,__cfn," .. ((options.native and options.native.beat) and "__beat" or "nil") ..
+        ")(...)\n"
 
     local function flatten_loader(stmts)
         local n = #stmts
@@ -1191,7 +1209,7 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
     end
 
     local loader = "local __r,__a,__k,__n,__dk,__d,__rd,__ld,__mk,__env,__cfn,__t,__s," ..
-        "__ff,__nx,__ns,__nk,__np,__nb,__nt,__ne\n"
+        "__ff,__nx,__ns,__nk,__np,__nb,__nt,__ne,__tk,__tg,__beat\n"
     if options.obfuscate_loader == false then
         loader = loader .. table.concat(loader_stmts, "\n") .. "\n" .. loader_tail
     else

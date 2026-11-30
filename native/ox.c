@@ -26,6 +26,14 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include <stdio.h>
+#include <time.h>
+
+#if defined(_WIN32)
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
 
 #include "ox_secret.h"
 
@@ -114,9 +122,321 @@ static uint32_t ox_kdf(const unsigned char salt[16])
     return k;
 }
 
+/* -------------------------------------------------------------- SHA-256 */
+
+typedef struct {
+    uint32_t h[8];
+    uint64_t length;
+    unsigned char buffer[64];
+    size_t used;
+} sha256_ctx;
+
+static const uint32_t SHA_K[64] = {
+    0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u,
+    0x923f82a4u, 0xab1c5ed5u, 0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u,
+    0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u, 0xe49b69c1u, 0xefbe4786u,
+    0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+    0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u,
+    0x06ca6351u, 0x14292967u, 0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u,
+    0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u, 0xa2bfe8a1u, 0xa81a664bu,
+    0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+    0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au,
+    0x5b9cca4fu, 0x682e6ff3u, 0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u,
+    0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u,
+};
+
+#define ROR32(x, n) (((x) >> (n)) | ((x) << (32 - (n))))
+
+static void sha256_block(sha256_ctx *ctx, const unsigned char *block)
+{
+    uint32_t w[64], a, b, c, d, e, f, g, h;
+    int i;
+
+    for (i = 0; i < 16; ++i) {
+        /* SHA-256 reads its message words big endian. */
+        w[i] = ((uint32_t)block[4 * i] << 24) | ((uint32_t)block[4 * i + 1] << 16) |
+               ((uint32_t)block[4 * i + 2] << 8) | (uint32_t)block[4 * i + 3];
+    }
+    for (i = 16; i < 64; ++i) {
+        uint32_t s0 = ROR32(w[i - 15], 7) ^ ROR32(w[i - 15], 18) ^ (w[i - 15] >> 3);
+        uint32_t s1 = ROR32(w[i - 2], 17) ^ ROR32(w[i - 2], 19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    a = ctx->h[0]; b = ctx->h[1]; c = ctx->h[2]; d = ctx->h[3];
+    e = ctx->h[4]; f = ctx->h[5]; g = ctx->h[6]; h = ctx->h[7];
+    for (i = 0; i < 64; ++i) {
+        uint32_t S1 = ROR32(e, 6) ^ ROR32(e, 11) ^ ROR32(e, 25);
+        uint32_t ch = (e & f) ^ (~e & g);
+        uint32_t t1 = h + S1 + ch + SHA_K[i] + w[i];
+        uint32_t S0 = ROR32(a, 2) ^ ROR32(a, 13) ^ ROR32(a, 22);
+        uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+        uint32_t t2 = S0 + maj;
+        h = g; g = f; f = e; e = d + t1;
+        d = c; c = b; b = a; a = t1 + t2;
+    }
+    ctx->h[0] += a; ctx->h[1] += b; ctx->h[2] += c; ctx->h[3] += d;
+    ctx->h[4] += e; ctx->h[5] += f; ctx->h[6] += g; ctx->h[7] += h;
+    memset(w, 0, sizeof(w));
+}
+
+static void sha256_init(sha256_ctx *ctx)
+{
+    static const uint32_t iv[8] = { 0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u,
+                                    0xa54ff53au, 0x510e527fu, 0x9b05688cu,
+                                    0x1f83d9abu, 0x5be0cd19u };
+    memcpy(ctx->h, iv, sizeof(iv));
+    ctx->length = 0;
+    ctx->used = 0;
+}
+
+static void sha256_update(sha256_ctx *ctx, const unsigned char *data, size_t n)
+{
+    size_t i;
+    ctx->length += n;
+    for (i = 0; i < n; ++i) {
+        ctx->buffer[ctx->used++] = data[i];
+        if (ctx->used == 64) {
+            sha256_block(ctx, ctx->buffer);
+            ctx->used = 0;
+        }
+    }
+}
+
+static void sha256_final(sha256_ctx *ctx, unsigned char out[32])
+{
+    uint64_t bits = ctx->length * 8;
+    unsigned char pad[72];
+    size_t pad_len = (ctx->used < 56) ? (56 - ctx->used) : (120 - ctx->used);
+    int i;
+
+    memset(pad, 0, sizeof(pad));
+    pad[0] = 0x80;
+    for (i = 0; i < 8; ++i) pad[pad_len + i] = (unsigned char)(bits >> (56 - 8 * i));
+    sha256_update(ctx, pad, pad_len + 8);
+    for (i = 0; i < 8; ++i) {
+        out[4 * i] = (unsigned char)(ctx->h[i] >> 24);
+        out[4 * i + 1] = (unsigned char)(ctx->h[i] >> 16);
+        out[4 * i + 2] = (unsigned char)(ctx->h[i] >> 8);
+        out[4 * i + 3] = (unsigned char)(ctx->h[i]);
+    }
+    memset(ctx, 0, sizeof(*ctx));
+}
+
+static void sha256(const unsigned char *data, size_t n, unsigned char out[32])
+{
+    sha256_ctx ctx;
+    sha256_init(&ctx);
+    sha256_update(&ctx, data, n);
+    sha256_final(&ctx, out);
+}
+
+static void hmac_sha256(const unsigned char *key, size_t key_len,
+                        const unsigned char *message, size_t message_len,
+                        unsigned char out[32])
+{
+    unsigned char block[64], inner[32], outer[32];
+    sha256_ctx ctx;
+    size_t i;
+
+    memset(block, 0, sizeof(block));
+    if (key_len > 64) sha256(key, key_len, block);
+    else memcpy(block, key, key_len);
+
+    for (i = 0; i < 64; ++i) block[i] ^= 0x36;
+    sha256_init(&ctx);
+    sha256_update(&ctx, block, 64);
+    sha256_update(&ctx, message, message_len);
+    sha256_final(&ctx, inner);
+
+    for (i = 0; i < 64; ++i) block[i] ^= 0x36 ^ 0x5c;
+    sha256_init(&ctx);
+    sha256_update(&ctx, block, 64);
+    sha256_update(&ctx, inner, 32);
+    sha256_final(&ctx, outer);
+
+    memcpy(out, outer, 32);
+    memset(block, 0, sizeof(block));
+    memset(inner, 0, sizeof(inner));
+}
+
+/* --------------------------------------------------------------- licensing */
+
+/*
+ * Token: 64 bytes, issued off-line by `luajit tools/native.lua issue`:
+ *   0..2   "LP1"
+ *   3      flags (bit0: pinned to a machine)
+ *   4..7   expiry, unix seconds, little endian (0 = never)
+ *   8..15  build tag (ties the token to one product, not one artifact)
+ *   16..31 machine id (zeros when the token is not pinned)
+ *   32..63 HMAC-SHA256(signing key, bytes 0..31)
+ *
+ * The signing key is derived from the module secret, so only the builder can
+ * mint tokens; the module itself cannot sign, only verify.
+ */
+#define OX_TOKEN_LEN 64
+
+static int g_license = 0;         /* 0 = no token seen, 1 = valid, -1 = failed */
+static uint32_t g_last_seen = 0;  /* highest wall clock seen by ox_beat */
+static uint32_t g_expiry = 0;     /* expiry of the accepted token, 0 = never */
+
+static void signing_key(unsigned char out[32])
+{
+    static const char label[] = "LP1-license";
+    unsigned char material[32 + sizeof(label) - 1];
+    memcpy(material, OX_SECRET, 32);
+    memcpy(material + 32, label, sizeof(label) - 1);
+    sha256(material, sizeof(material), out);
+    memset(material, 0, sizeof(material));
+}
+
+static int constant_time_equal(const unsigned char *a, const unsigned char *b, size_t n)
+{
+    unsigned char diff = 0;
+    size_t i;
+    for (i = 0; i < n; ++i) diff |= (unsigned char)(a[i] ^ b[i]);
+    return diff == 0;
+}
+
+static void machine_id(unsigned char out[16])
+{
+    unsigned char material[512];
+    size_t used = 0;
+    unsigned char digest[32];
+
+#if defined(_WIN32)
+    {
+        DWORD serial = 0;
+        char name[MAX_COMPUTERNAME_LENGTH + 1];
+        DWORD name_len = (DWORD)sizeof(name);
+        if (GetVolumeInformationA("C:\\", NULL, 0, &serial, NULL, NULL, NULL, 0) && used + 4 < sizeof(material)) {
+            material[used++] = (unsigned char)(serial);
+            material[used++] = (unsigned char)(serial >> 8);
+            material[used++] = (unsigned char)(serial >> 16);
+            material[used++] = (unsigned char)(serial >> 24);
+        }
+        if (GetComputerNameA(name, &name_len) && used + name_len < sizeof(material)) {
+            memcpy(material + used, name, name_len);
+            used += name_len;
+        }
+    }
+#else
+    {
+        static const char *paths[] = { "/etc/machine-id", "/var/lib/dbus/machine-id" };
+        size_t i;
+        for (i = 0; i < sizeof(paths) / sizeof(paths[0]); ++i) {
+            FILE *file = fopen(paths[i], "rb");
+            if (file) {
+                size_t read = fread(material + used, 1, sizeof(material) - used, file);
+                fclose(file);
+                used += read;
+                break;
+            }
+        }
+        if (used == 0) {
+            char host[256];
+            if (gethostname(host, sizeof(host)) == 0) {
+                size_t len = 0;
+                while (len < sizeof(host) && host[len] != 0) ++len;
+                if (used + len < sizeof(material)) {
+                    memcpy(material + used, host, len);
+                    used += len;
+                }
+            }
+        }
+    }
+#endif
+
+    if (used == 0) {
+        static const char fallback[] = "lua-protect";
+        memcpy(material, fallback, sizeof(fallback) - 1);
+        used = sizeof(fallback) - 1;
+    }
+    sha256(material, used, digest);
+    memcpy(out, digest, 16);
+    memset(material, 0, sizeof(material));
+    memset(digest, 0, sizeof(digest));
+}
+
+static int license_valid(const unsigned char *token, size_t n,
+                         const unsigned char *tag, size_t tag_n)
+{
+    unsigned char key[32], mac[32], hwid[16];
+    uint32_t expiry;
+    unsigned int flags;
+    time_t now = time(NULL);
+
+    if (!token || n != OX_TOKEN_LEN || !tag || tag_n != 8) return -2;
+    if (token[0] != 'L' || token[1] != 'P' || token[2] != '1') return -3;
+
+    signing_key(key);
+    hmac_sha256(key, 32, token, 32, mac);
+    memset(key, 0, sizeof(key));
+    if (!constant_time_equal(mac, token + 32, 32)) return -4;
+
+    if (!constant_time_equal(token + 8, tag, 8)) return -5;
+
+    expiry = load32_le(token + 4);
+    if (expiry != 0 && now > 0 && (uint64_t)now > (uint64_t)expiry) return -6;
+
+    flags = token[3];
+    if ((flags & 1u) != 0) {
+        machine_id(hwid);
+        if (!constant_time_equal(hwid, token + 16, 16)) return -7;
+    }
+    return 0;
+}
+
 /* ----------------------------------------------------------------- exports */
 
+
 OX_API uint32_t ox_abi(void) { return OX_ABI; }
+
+/* Stable 16-byte machine id: volume serial + computer name on Windows,
+ * /etc/machine-id (or the host name) elsewhere. */
+OX_API int ox_hwid(unsigned char *out)
+{
+    if (!out) return -1;
+    machine_id(out);
+    return 0;
+}
+
+/*
+ * Verify a license token against one build tag. Returns 0 when the token is
+ * good, a negative code otherwise (the code is not shown to the user: a failed
+ * check only makes ox_open() derive a wrong key).
+ */
+OX_API int ox_check(const unsigned char *token, size_t n,
+                    const unsigned char *tag, size_t tag_n)
+{
+    int rc = license_valid(token, n, tag, tag_n);
+    g_license = (rc == 0) ? 1 : -1;
+    g_expiry = (rc == 0) ? load32_le(token + 4) : 0;
+    if (rc == 0) g_last_seen = 0;
+    return rc;
+}
+
+/*
+ * Runtime heartbeat: refuses a license that expired while the process was
+ * running and notices a clock rolled back by more than five minutes. A failed
+ * beat poisons the key state, so any later ox_open() returns garbage.
+ */
+OX_API int ox_beat(uint32_t now)
+{
+    if (g_license != 1) return -1;
+    if (now != 0 && g_expiry != 0 && now > g_expiry) {
+        /* The licence ran out while the script was running. */
+        g_license = -1;
+        return -3;
+    }
+    if (now != 0) {
+        if (g_last_seen != 0 && now + 300u < g_last_seen) {
+            g_license = -1;
+            return -2;
+        }
+        if (now > g_last_seen) g_last_seen = now;
+    }
+    return 0;
+}
 
 /*
  * Derive the payload key for one release.
@@ -132,6 +452,9 @@ OX_API int ox_open(const unsigned char *salt, size_t salt_len,
     if (!salt || !out || salt_len != 16) return -1;
     k = ox_kdf(salt);
     k = (uint32_t)(((uint64_t)k + extra) % OX_MOD);
+    /* A rejected license does not report anything: it derives a stable but
+     * wrong key, so the payload fails exactly like a corrupted build. */
+    if (g_license < 0) k = (uint32_t)(((uint64_t)k * 7919u + 104729u) % OX_MOD);
     if (k == 0) k = 1;
     *out = k;
     return 0;

@@ -151,6 +151,12 @@ local function resolve_options(options)
     if resolved.native_embed and resolved.native_lib == nil then
         error("native_embed needs native_lib", 2)
     end
+    if resolved.license_tag ~= nil and type(resolved.license_tag) ~= "string" then
+        error("license_tag must be a string", 2)
+    end
+    if resolved.license ~= nil and resolved.native_lib == nil then
+        error("a license token is verified by the native module: pass native_lib too", 2)
+    end
     if resolved.encrypt_strings == nil then resolved.encrypt_strings = true end
     if resolved.rename_locals == nil then resolved.rename_locals = true end
     resolved.vm = resolved.vm or "auto"
@@ -379,6 +385,35 @@ function M.protect(source, options)
             salt = salt,
             key_base = native_mod.kdf(secret, salt),
         }
+        if resolved.license then
+            local sha256 = require("tools.sha256")
+            local text = tostring(resolved.license)
+            if text:sub(1, 1) == "@" then
+                local file, file_err = io.open(text:sub(2), "rb")
+                if not file then error("license: " .. tostring(file_err), 2) end
+                text = file:read("*a")
+                file:close()
+            end
+            text = text:gsub("%s", "")
+            local token
+            if #text == native_mod.TOKEN_LEN * 2 and text:match("^%x+$") then
+                token = sha256.unhex(text)
+            elseif #text == native_mod.TOKEN_LEN then
+                token = text
+            else
+                error("license: expected 64 bytes or 128 hex characters, got " .. #text, 2)
+            end
+            local tag_label = resolved.license_tag or "default"
+            local ok, reason = native_mod.verify(secret, token, tag_label, nil, os.time())
+            if not ok then
+                error("license: " .. tostring(reason) ..
+                    "\nissue a new one with `luajit tools/native.lua issue --tag " ..
+                    tag_label .. " --days 30`", 2)
+            end
+            native.license = { token = token, tag = native_mod.tag_for(tag_label) }
+            native.license_tag = tag_label
+            native.beat = true
+        end
         if resolved.native_embed then
             local module_file, module_err = io.open(resolved.native_lib, "rb")
             if not module_file then
@@ -507,6 +542,9 @@ Usage: luajit tools/luaprotect.lua <input.lua> [-o output.lua] [options]
                              lives there, not in the artifact
   --native-secret PATH         build-time secret (default: native/secret.key)
   --native-embed              ship the module inside the .lua and unpack at start
+  --license HEX|@FILE          signed license token (see tools/native.lua issue);
+                             a rejected token silently ruins the payload key
+  --license-tag LABEL          product tag the token must carry (default: default)
   --anti-emulator              refuse sandboxes: checks that only a real LuaJIT
                              host passes (jit/bit/ffi/newproxy, dump magic, GC,
                              clocks, coroutine semantics, C primitives)
@@ -591,6 +629,10 @@ if ... ~= "tools.luaprotect" then
         elseif a == "--native-secret" then
             opts.native_secret = need_value(i, a); i = i + 1
         elseif a == "--native-embed" then opts.native_embed = true
+        elseif a == "--license" then
+            opts.license = need_value(i, a); i = i + 1
+        elseif a == "--license-tag" then
+            opts.license_tag = need_value(i, a); i = i + 1
         elseif a == "--anti-emulator" then opts.anti_emulator = true
         elseif a == "--anti-emulator-only" then
             opts.anti_emulator = need_value(i, a); i = i + 1
@@ -650,6 +692,10 @@ if ... ~= "tools.luaprotect" then
             summary = summary .. string.format(
                 "\nluaprotect: native key holder %s (%s)", info.native.lib,
                 info.native.embedded and "embedded, no sidecar file" or "sidecar file")
+            if info.native.license then
+                summary = summary .. string.format("\nluaprotect: license tag %q, checks in C",
+                    info.native.license_tag or "default")
+            end
         end
         if info.anti_emulator then
             summary = summary .. "\nluaprotect: anti-emulator checks: " ..

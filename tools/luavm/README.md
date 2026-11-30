@@ -58,6 +58,11 @@ luajit protected.lua
   `native/ox.c` и получает `KDF(секрет, salt) + __rd`. В рантайм-шаблон при этом
   попадает `0` вместо базовой константы, а `embedded` упаковывает сам модуль в
   артефакт (base32, распаковка в `%TEMP%`/`/tmp`). Нужен скрытый рантайм.
+  При `license = { token, tag }` загрузчик зовёт `ox_check`, а в VM-цикл
+  добавляется вызов `__BEAT` раз в 131 072 инструкций (`ox_beat(os.time())`):
+  истёкшая во время работы лицензия убивает запуск ошибкой `invalid VM opcode`.
+  Отказ проверки не возвращается флагом — он меняет ключ, поэтому payload
+  просто не расшифровывается.
 - `anti_emulator` (`--anti-emulator` в `tools/luaprotect.lua`) — батарея
   проверок рантайма из `tools/luavm/antiemu.lua`. Каждая проверка должна вернуть
   ровно `true`: `loadstring`/`getfenv`/`newproxy`/`unpack`, `jit.version`,

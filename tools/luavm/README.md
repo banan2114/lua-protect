@@ -52,6 +52,12 @@ luajit protected.lua
   режется payload. Кадр сжимается и скремблируется ключом, выведенным из
   дайджеста открытого текста предыдущего кадра, так что распаковка
   последовательная и целая: половина данных ничего не даёт.
+- `native` (`--native-lib` / `--native-embed` в `tools/luaprotect.lua`) —
+  таблица `{ lib, salt, key_base, embedded }`. При `key_base` payload шифруется
+  ключом, который в файле не лежит: загрузчик зовёт `ox_open(salt, __rd)` из
+  `native/ox.c` и получает `KDF(секрет, salt) + __rd`. В рантайм-шаблон при этом
+  попадает `0` вместо базовой константы, а `embedded` упаковывает сам модуль в
+  артефакт (base32, распаковка в `%TEMP%`/`/tmp`). Нужен скрытый рантайм.
 - `anti_emulator` (`--anti-emulator` в `tools/luaprotect.lua`) — батарея
   проверок рантайма из `tools/luavm/antiemu.lua`. Каждая проверка должна вернуть
   ровно `true`: `loadstring`/`getfenv`/`newproxy`/`unpack`, `jit.version`,

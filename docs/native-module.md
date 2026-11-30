@@ -4,7 +4,31 @@
 вскрыли за минуты». Ниже — зачем модуль нужен, что именно в него уносить, как
 он стыкуется с `tools/luaprotect.lua`, этапы и честные границы.
 
-## 0. Отправная точка
+## 0. Статус
+
+| Этап | Состояние | Где |
+|---|---|---|
+| M1 — скелет модуля, FFI-биндинг, сборка | **готово** | `native/ox.c`, `native/build-windows.bat`, `make native` |
+| M2 — ключ уходит из файла | **готово** | `--native-lib` / `--native-embed`, KDF в `tools/native.lua` |
+| M3 — лицензия/срок/HWID в C | план | ниже |
+| M4 — anti-debug в C | план | ниже |
+| M5 — серверный ключ | план | ниже |
+
+Отклонения от первоначального плана:
+
+- API урезан до трёх функций (`ox_abi`, `ox_open`, `ox_close`): `ox_verify` и
+  `ox_beat` пока не нужны — целостность уже проверяется дайджестами кадров в
+  загрузчике, а heartbeat относится к M3.
+- Ключ не «сессионный»: `ox_open` считает `KDF(секрет, соль) + extra` без
+  состояния, поэтому модуль можно звать сколько угодно раз и он не хранит
+  ничего между запусками. Состояние понадобится в M3/M4.
+- Интеграция сделана через `--native-lib` (а не `--native-strings`): проще
+  держать один ключ на весь payload, чем отдельный на литерал, и на замер
+  выходит дешевле.
+
+Подробности эксплуатации — в [`native/README.md`](../native/README.md).
+
+## 0a. Отправная точка
 
 Факт: сборка `max` демо-приложения (2.3 KB, 7 функций) восстановлена в рабочий
 Lua-код за минуты. Строки достаются перехватом `string.char`/`table.concat`,
@@ -51,12 +75,15 @@ artifact.lua ──ffi.load──► libox.so/dll
 **Минимальный API** (чем меньше поверхности, тем меньше подсказок реверсеру):
 
 ```c
-// все функции возвращают 0 при успехе и отрицательный код при отказе
-int ox_init(const uint8_t *challenge, size_t n, uint8_t out_token[32]);
-int ox_dec(const uint8_t token[32], const uint8_t *blob, size_t n,
-           const uint8_t nonce[12], uint8_t *out, size_t *out_n);
-int ox_verify(const uint8_t token[32], const uint8_t *proof, size_t n);
-int ox_beat(const uint8_t token[32]);   // 0 — живы, иначе Lua обязана умереть
+// реальный API M1–M2 (три экспорта)
+uint32_t ox_abi(void);                                     // 0x00020001
+int ox_open(const uint8_t *salt, size_t n, uint32_t extra,
+            uint32_t *out);                                // 0 = успех
+void ox_close(void);
+
+// планировалось в M3–M5 (ещё нет)
+// int ox_verify(const uint8_t token[32], const uint8_t *proof, size_t n);
+// int ox_beat(const uint8_t token[32]);
 ```
 
 **Ключевая схема:**
@@ -75,14 +102,17 @@ int ox_beat(const uint8_t token[32]);   // 0 — живы, иначе Lua обя
 
 ```sh
 luajit tools/luaprotect.lua game/script.lua -o dist/script.lua \
-    --preset max --native-strings libox.so
+    --preset max --native-lib libox.so [--native-embed]
 ```
 
-- `--native-strings <path>` — строки шифруются ключом, который знает только
-  модуль; в артефакт вшивается путь/имя модуля и challenge;
-- `--native-required` (по умолчанию) — без модуля артефакт отказывается
-  работать (fail-closed); `--native-optional` — деградирует к нынешней схеме;
-- проверка наличия модуля и его CRC — на старте, до расшифровки payload.
+- `--native-lib <path>` — имя/путь модуля; в артефакт вшивается соль, имя и
+  `ox_abi`; ключ считает модуль;
+- fail-closed по умолчанию: без модуля артефакт не открывается вовсе
+  (`native module not found`);
+- `--native-embed` — модуль едет внутри `.lua`, распаковывается в `%TEMP%`/`/tmp`
+  при старте (для получателя это по-прежнему один файл);
+- `--native-secret <path>` — секрет сборки (`native/secret.key`), сменa секрета
+  ломает все прежние артефакты (ротация ключа).
 
 ## 3. Этапы
 

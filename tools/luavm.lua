@@ -23,6 +23,10 @@ local function quote(s) return string.format("%q", s) end
 -- release shows nothing but one long literal (the shape Luraph releases use).
 local B32_POOL = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
+-- ABI version exported by native/ox.c (ox_abi()). Bump both together when the
+-- exports or the KDF change: a stale module must be rejected, not misread.
+local NATIVE_ABI = 0x00020001
+
 -- Varints are unsigned and must stay inside the exact-integer range; a negative
 -- or fractional value used to encode garbage (or spin forever) instead of
 -- failing the build.
@@ -789,7 +793,10 @@ local function emit(program, source_name, options)
     for i=1,#B32_POOL do alphabet_chars[i]=B32_POOL:sub(i,i) end
     for i=#alphabet_chars,2,-1 do local j=rand(i); alphabet_chars[i],alphabet_chars[j]=alphabet_chars[j],alphabet_chars[i] end
     local b32_alphabet=table.concat(alphabet_chars)
-    local payload_key_base=rand(2147483646)
+    -- In native builds the module already folds its secret into __rd, so the
+    -- constant baked into the runtime must be zero: the file adds nothing.
+    local payload_key_base=(options.native and options.native.key_base) or rand(2147483646)
+    local runtime_key_base=(options.native and options.native.key_base) and 0 or payload_key_base
     local payload_digest_key=rand(2147483646)
 
     -- The dispatch chain carries no opcode numbers: it switches on a slot
@@ -807,7 +814,7 @@ local function emit(program, source_name, options)
     local runtime=table.concat({
         "return function(__PB,__RD,__PS,__PD,__ENV,__CHUNK)\nlocal __blob,__blob_alpha=__PB,",
         quote(b32_alphabet),
-        "\nlocal __blob_key=(", tostring(payload_key_base), "+__RD)%2147483647\nif __blob_key==0 then __blob_key=1 end\nlocal __blob_size,__blob_digest=__PS,__PD\nlocal __dig_key=", tostring(payload_digest_key), "\n",
+        "\nlocal __blob_key=(", tostring(runtime_key_base), "+__RD)%2147483647\nif __blob_key==0 then __blob_key=1 end\nlocal __blob_size,__blob_digest=__PS,__PD\nlocal __dig_key=", tostring(payload_digest_key), "\n",
         "local __max_steps=", tostring(math.floor(max_steps)), "\nlocal __seed=", tostring(seed), "\nlocal __debug_symbols=", tostring(debug_symbols), "\nlocal __anti=", tostring(options.anti_debug and true or false), "\n",
         "local function __mkconst(v,i) local key=(__seed+i*37)%251+1; local o={} for j=1,#v do o[j]=string.char((v:byte(j)+key+(j*11)%256)%256) end; return table.concat(o) end\n",
         "local function __unmask(v,i) local key=(__seed+i*37)%251+1; local o={} for j=1,#v do o[j]=string.char((v:byte(j)-key-(j*11)%256)%256) end; return table.concat(o) end\n",
@@ -1083,6 +1090,52 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
         })
     end
 
+    -- Native key holder (native/ox.c). The artifact carries a salt and the
+    -- module name, never the key: ox_open() mixes the module's embedded secret
+    -- into __rd, and the payload key is that sum. Without the binary the key
+    -- cannot be computed, so nothing decodes.
+    local native = options.native
+    if native and native.key_base then
+        if options.hide_runtime == false then
+            error("native key holder needs the hidden runtime (drop --no-hide-runtime)", 3)
+        end
+        if type(native.salt) ~= "string" or #native.salt ~= 16 then
+            error("native.salt must be 16 bytes", 3)
+        end
+        loader_stmts[#loader_stmts + 1] = table.concat({
+            "__ff=require('ffi') if type(__ff)~='table' then error('native module required') end",
+            " pcall(__ff.cdef,[[uint32_t ox_abi(void); int ox_open(const uint8_t*,size_t,uint32_t,uint32_t*);]])",
+            " __ns=", quote(native.salt), " __nk=__ff.new('uint32_t[1]')",
+        })
+        if native.embedded then
+            local blob = b32_encode(native.embedded, runtime_alphabet)
+            loader_stmts[#loader_stmts + 1] = table.concat({
+                "__nb=__b32(", quote(blob), ",__a)",
+                " __nt=(os.getenv('TEMP') or os.getenv('TMP') or os.getenv('TMPDIR') or '/tmp')..",
+                quote("/" .. (native.temp_name or "ox.tmp")),
+                " do local __f=io.open(__nt,'wb') if not __f then error('native module cannot be unpacked') end",
+                " __f:write(__nb) __f:close() end",
+                " local __ok,__lib=pcall(__ff.load,__nt) if not __ok then error('native module cannot be loaded') end",
+                " __nx=__lib pcall(os.remove,__nt)",
+            })
+        else
+            loader_stmts[#loader_stmts + 1] = table.concat({
+                "__np=", quote(native.lib or "ox"),
+                " do local __ok,__i=pcall(function() return debug.getinfo(1,'S') end)",
+                " if __ok and type(__i)=='table' and type(__i.source)=='string' and __i.source:sub(1,1)=='@'",
+                " and not __np:find('[/\\]') then local __d=__i.source:sub(2):match('^(.*)[/\\]')",
+                " if __d then pcall(function() __nx=__ff.load(__d..'/'..__np) end) end end end",
+                " if not __nx then local __ok2,__lib=pcall(__ff.load,__np)",
+                " if not __ok2 then error('native module not found') end __nx=__lib end",
+            })
+        end
+        loader_stmts[#loader_stmts + 1] = table.concat({
+            " if __nx.ox_abi()~=", tostring(NATIVE_ABI), " then error('native module mismatch') end",
+            " if __nx.ox_open(__ns,#__ns,__rd,__nk)~=0 then error('damaged payload') end",
+            " __rd=tonumber(__nk[0])",
+        })
+    end
+
     if options.anti_debug then
         local guard_msg = quote("instrumentation detected")
         loader_stmts[#loader_stmts + 1] = table.concat({
@@ -1137,7 +1190,8 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
         return table.concat(parts)
     end
 
-    local loader = "local __r,__a,__k,__n,__dk,__d,__rd,__ld,__mk,__env,__cfn,__t,__s\n"
+    local loader = "local __r,__a,__k,__n,__dk,__d,__rd,__ld,__mk,__env,__cfn,__t,__s," ..
+        "__ff,__nx,__ns,__nk,__np,__nb,__nt,__ne\n"
     if options.obfuscate_loader == false then
         loader = loader .. table.concat(loader_stmts, "\n") .. "\n" .. loader_tail
     else

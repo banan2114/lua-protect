@@ -138,6 +138,19 @@ local function resolve_options(options)
         -- Validates the ids now, so a typo does not silently weaken the build.
         require("tools.luavm.antiemu").select(resolved.anti_emulator)
     end
+    if resolved.native_lib ~= nil and (type(resolved.native_lib) ~= "string"
+        or resolved.native_lib == "") then
+        error("native_lib must be a module path", 2)
+    end
+    if resolved.native_secret ~= nil and type(resolved.native_secret) ~= "string" then
+        error("native_secret must be a path", 2)
+    end
+    if resolved.native_embed ~= nil and type(resolved.native_embed) ~= "boolean" then
+        error("native_embed must be a boolean", 2)
+    end
+    if resolved.native_embed and resolved.native_lib == nil then
+        error("native_embed needs native_lib", 2)
+    end
     if resolved.encrypt_strings == nil then resolved.encrypt_strings = true end
     if resolved.rename_locals == nil then resolved.rename_locals = true end
     resolved.vm = resolved.vm or "auto"
@@ -324,6 +337,7 @@ local function obfuscate_options(resolved, flow, dynamic_compiler, string_mode)
         bind_probe = resolved.bind_probe,
         bind_expect = resolved.bind_expect,
         anti_emulator = resolved.anti_emulator,
+        native = resolved.native,
         name = resolved.name,
     }
     return options
@@ -348,6 +362,40 @@ end
 function M.protect(source, options)
     assert(type(source) == "string", "source must be a string")
     local resolved = resolve_options(options)
+
+    local native
+    if resolved.native_lib then
+        local native_mod = require("tools.native")
+        local secret_path = resolved.native_secret or "native/secret.key"
+        local secret, secret_err = native_mod.read_secret(secret_path)
+        if not secret then
+            error("native module: " .. tostring(secret_err) ..
+                "\ncreate it with `luajit tools/native.lua gen " .. secret_path ..
+                "` and rebuild the module (see native/README.md)", 2)
+        end
+        local salt = native_mod.new_salt()
+        native = {
+            lib = resolved.native_lib,
+            salt = salt,
+            key_base = native_mod.kdf(secret, salt),
+        }
+        if resolved.native_embed then
+            local module_file, module_err = io.open(resolved.native_lib, "rb")
+            if not module_file then
+                error("native_embed needs the module at build time: " .. tostring(module_err), 2)
+            end
+            local bytes = module_file:read("*a")
+            module_file:close()
+            if not bytes or #bytes < 64 then
+                error("native module looks empty: " .. resolved.native_lib, 2)
+            end
+            native.embedded = bytes
+            native.lib = resolved.native_lib:match("[^/\\]+$")
+            native.temp_name = "ox_" .. native_mod.hex(salt) ..
+                (resolved.native_lib:match("%.[%a]+$") or ".so")
+        end
+        resolved.native = native
+    end
 
     local bind_roots
     if resolved.bind_auto or resolved.bind_roots ~= nil then
@@ -388,6 +436,7 @@ function M.protect(source, options)
                 bind_roots = bind_roots,
                 bind_tolerate = resolved.bind_tolerate or 0,
                 anti_emulator = resolved.anti_emulator,
+                native = native,
                 fallback = nil,
             }
         end
@@ -405,6 +454,11 @@ function M.protect(source, options)
     if resolved.anti_emulator then
         error("anti-emulator checks need VM mode: the payload is virtualized, " ..
             "source-level obfuscation has nothing to gate", 2)
+    end
+
+    if resolved.native_lib then
+        error("native key holder needs VM mode: the payload is virtualized, " ..
+            "source-level obfuscation has no key to hold", 2)
     end
 
     local output, info = build(source, resolved, false, dynamic_compiler)
@@ -449,6 +503,10 @@ Usage: luajit tools/luaprotect.lua <input.lua> [-o output.lua] [options]
                              its value is mixed into the payload key (VM only)
   --bind-expect VALUE          value EXPR must produce; anything else leaves the
                              payload undecodable (rebuild when the game updates)
+  --native-lib PATH            native key holder (ox.so/ox.dll); the payload key
+                             lives there, not in the artifact
+  --native-secret PATH         build-time secret (default: native/secret.key)
+  --native-embed              ship the module inside the .lua and unpack at start
   --anti-emulator              refuse sandboxes: checks that only a real LuaJIT
                              host passes (jit/bit/ffi/newproxy, dump magic, GC,
                              clocks, coroutine semantics, C primitives)
@@ -528,6 +586,11 @@ if ... ~= "tools.luaprotect" then
             end
             opts.payload_frames = value
             i = i + 1
+        elseif a == "--native-lib" then
+            opts.native_lib = need_value(i, a); i = i + 1
+        elseif a == "--native-secret" then
+            opts.native_secret = need_value(i, a); i = i + 1
+        elseif a == "--native-embed" then opts.native_embed = true
         elseif a == "--anti-emulator" then opts.anti_emulator = true
         elseif a == "--anti-emulator-only" then
             opts.anti_emulator = need_value(i, a); i = i + 1
@@ -583,6 +646,11 @@ if ... ~= "tools.luaprotect" then
         local summary = string.format(
             "luaprotect: %s, %d strings, %d -> %d bytes, seed %s",
             info.mode, info.strings or 0, info.source_bytes, info.bytes, tostring(info.seed))
+        if info.native then
+            summary = summary .. string.format(
+                "\nluaprotect: native key holder %s (%s)", info.native.lib,
+                info.native.embedded and "embedded, no sidecar file" or "sidecar file")
+        end
         if info.anti_emulator then
             summary = summary .. "\nluaprotect: anti-emulator checks: " ..
                 tostring(#require("tools.luavm.antiemu").select(info.anti_emulator))

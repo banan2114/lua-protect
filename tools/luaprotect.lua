@@ -157,6 +157,12 @@ local function resolve_options(options)
     if resolved.license ~= nil and resolved.native_lib == nil then
         error("a license token is verified by the native module: pass native_lib too", 2)
     end
+    if resolved.native_guard ~= nil and type(resolved.native_guard) ~= "boolean" then
+        error("native_guard must be a boolean", 2)
+    end
+    if resolved.native_guard and resolved.native_lib == nil then
+        error("native_guard needs native_lib: the checks live in the module", 2)
+    end
     if resolved.encrypt_strings == nil then resolved.encrypt_strings = true end
     if resolved.rename_locals == nil then resolved.rename_locals = true end
     resolved.vm = resolved.vm or "auto"
@@ -385,6 +391,10 @@ function M.protect(source, options)
             salt = salt,
             key_base = native_mod.kdf(secret, salt),
         }
+        if resolved.native_guard then
+            native.guard = true
+            native.beat = true
+        end
         if resolved.license then
             local sha256 = require("tools.sha256")
             local text = tostring(resolved.license)
@@ -542,6 +552,8 @@ Usage: luajit tools/luaprotect.lua <input.lua> [-o output.lua] [options]
                              lives there, not in the artifact
   --native-secret PATH         build-time secret (default: native/secret.key)
   --native-embed              ship the module inside the .lua and unpack at start
+  --native-guard              anti-debug in C (tracer, PEB/flags, debug registers,
+                             patched prologues), re-checked from the VM loop
   --license HEX|@FILE          signed license token (see tools/native.lua issue);
                              a rejected token silently ruins the payload key
   --license-tag LABEL          product tag the token must carry (default: default)
@@ -629,6 +641,7 @@ if ... ~= "tools.luaprotect" then
         elseif a == "--native-secret" then
             opts.native_secret = need_value(i, a); i = i + 1
         elseif a == "--native-embed" then opts.native_embed = true
+        elseif a == "--native-guard" then opts.native_guard = true
         elseif a == "--license" then
             opts.license = need_value(i, a); i = i + 1
         elseif a == "--license-tag" then
@@ -692,6 +705,9 @@ if ... ~= "tools.luaprotect" then
             summary = summary .. string.format(
                 "\nluaprotect: native key holder %s (%s)", info.native.lib,
                 info.native.embedded and "embedded, no sidecar file" or "sidecar file")
+            if info.native.guard then
+                summary = summary .. "\nluaprotect: anti-debug guard in C, re-checked every 131072 VM steps"
+            end
             if info.native.license then
                 summary = summary .. string.format("\nluaprotect: license tag %q, checks in C",
                     info.native.license_tag or "default")

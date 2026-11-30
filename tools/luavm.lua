@@ -25,7 +25,7 @@ local B32_POOL = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
 -- ABI version exported by native/ox.c (ox_abi()). Bump both together when the
 -- exports or the KDF change: a stale module must be rejected, not misread.
-local NATIVE_ABI = 0x00020001
+local NATIVE_ABI = 0x00020002
 
 -- Varints are unsigned and must stay inside the exact-integer range; a negative
 -- or fractional value used to encode garbage (or spin forever) instead of
@@ -1107,7 +1107,8 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
         loader_stmts[#loader_stmts + 1] = table.concat({
             "__ff=require('ffi') if type(__ff)~='table' then error('native module required') end",
             " pcall(__ff.cdef,[[uint32_t ox_abi(void); int ox_open(const uint8_t*,size_t,uint32_t,uint32_t*);" ..
-            " int ox_check(const uint8_t*,size_t,const uint8_t*,size_t); int ox_beat(uint32_t);]])",
+            " int ox_check(const uint8_t*,size_t,const uint8_t*,size_t); int ox_beat(uint32_t);" ..
+            " int ox_guard(void);]])",
             " __ns=", quote(native.salt), " __nk=__ff.new('uint32_t[1]')",
         })
         if native.embedded then
@@ -1141,15 +1142,27 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
                 " __nx.ox_check(__tk,#__tk,__tg,#__tg)",
             })
         end
+        if native.guard then
+            -- Anti-debug runs before the key is derived: a tracer, a patched
+            -- prologue or a modified code page all end in a wrong key and the
+            -- same "damaged payload" a corrupted build produces.
+            loader_stmts[#loader_stmts + 1] = " __nx.ox_guard()"
+        end
         loader_stmts[#loader_stmts + 1] = table.concat({
             " if __nx.ox_abi()~=", tostring(NATIVE_ABI), " then error('native module mismatch') end",
             " if __nx.ox_open(__ns,#__ns,__rd,__nk)~=0 then error('damaged payload') end",
             " __rd=tonumber(__nk[0])",
         })
-        if native.license then
-            loader_stmts[#loader_stmts + 1] = table.concat({
-                "__beat=function() if __nx.ox_beat(os.time())~=0 then error('invalid VM opcode') end end",
-            })
+        if native.license or native.guard then
+            local beat = { "__beat=function()" }
+            if native.guard then
+                beat[#beat + 1] = " if __nx.ox_guard()~=0 then error('invalid VM opcode') end"
+            end
+            if native.license then
+                beat[#beat + 1] = " if __nx.ox_beat(os.time())~=0 then error('invalid VM opcode') end"
+            end
+            beat[#beat + 1] = " end"
+            loader_stmts[#loader_stmts + 1] = table.concat(beat)
         end
     end
 

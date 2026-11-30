@@ -14,6 +14,10 @@ local chacha = require("tools.chacha")
 M.SECRET_LEN = 32
 M.SALT_LEN = 16
 M.MOD = 2147483647
+M.TOKEN_LEN = 64
+M.TAG_LEN = 8
+
+local sha256 = require("tools.sha256")
 
 local function load32_le(bytes, offset)
     return bytes[offset] + bytes[offset + 1] * 256 +
@@ -86,6 +90,104 @@ function M.header(secret)
     }, "\n")
 end
 
+-- --------------------------------------------------------------- licenses --
+-- Token layout (native/ox.c reads the same bytes):
+--   0..2 "LP1" | 3 flags (bit0 = pinned to a machine) | 4..7 expiry (LE)
+--   8..15 build tag | 16..31 machine id | 32..63 HMAC-SHA256(signing key, 0..31)
+
+local function le32(value)
+    value = value % 4294967296
+    return string.char(value % 256, math.floor(value / 256) % 256,
+        math.floor(value / 65536) % 256, math.floor(value / 16777216) % 256)
+end
+
+local function le32_to_int(text, offset)
+    local a, b, c, d = text:byte(offset, offset + 3)
+    return a + b * 256 + c * 65536 + d * 16777216
+end
+
+local function signing_key(secret)
+    return sha256.sha256(secret .. "LP1-license")
+end
+
+--- 8-byte tag that ties a token to one product line (not to one build).
+---@param label string|nil
+---@return string
+function M.tag_for(label)
+    return sha256.sha256("tag:" .. tostring(label or "default")):sub(1, M.TAG_LEN)
+end
+
+---@param secret string 32 bytes
+---@param options table { days|expires, hwid = 16 raw bytes, tag = label }
+---@return string token 64 bytes
+function M.issue(secret, options)
+    options = options or {}
+    assert(#secret == M.SECRET_LEN, "secret must be 32 bytes")
+    local expiry = options.expires
+    if not expiry and options.days then
+        expiry = os.time() + math.floor(options.days * 86400)
+    end
+    expiry = math.floor(expiry or 0)
+    local hwid = options.hwid
+    if hwid then assert(#hwid == 16, "hwid must be 16 bytes") end
+    local body = "LP1" .. string.char(hwid and 1 or 0) .. le32(expiry) ..
+        M.tag_for(options.tag) .. (hwid or string.rep("\0", 16))
+    assert(#body == 32, "token body must be 32 bytes")
+    return body .. sha256.hmac_sha256(signing_key(secret), body)
+end
+
+---@return table|nil layout, string|nil error
+function M.inspect(token)
+    if type(token) ~= "string" or #token ~= M.TOKEN_LEN then
+        return nil, "token must be exactly 64 bytes"
+    end
+    if token:sub(1, 3) ~= "LP1" then return nil, "not an LP1 token" end
+    return {
+        pinned = token:byte(4) % 2 == 1,
+        expiry = le32_to_int(token, 5),
+        tag = token:sub(9, 16),
+        hwid = token:sub(17, 32),
+        signature = token:sub(33, 64),
+    }
+end
+
+--- Lua mirror of license_valid() in native/ox.c; used by the builder to fail
+--- fast on a bad token and by the tests.
+---@return boolean ok, string|nil reason
+function M.verify(secret, token, tag_label, hwid, now)
+    local layout, err = M.inspect(token)
+    if not layout then return false, err end
+    if layout.signature ~= sha256.hmac_sha256(signing_key(secret), token:sub(1, 32)) then
+        return false, "signature mismatch (token from another secret?)"
+    end
+    if layout.tag ~= M.tag_for(tag_label) then
+        return false, "token was issued for another tag"
+    end
+    now = now or os.time()
+    if layout.expiry ~= 0 and now > layout.expiry then return false, "token expired" end
+    if layout.pinned then
+        hwid = hwid or M.machine_hwid()
+        if not hwid or hwid ~= layout.hwid then return false, "token is pinned to another machine" end
+    end
+    return true
+end
+
+--- Machine id of this box, computed exactly like machine_id() in native/ox.c
+--- for the current platform (Windows uses the module instead).
+function M.machine_hwid()
+    local material
+    for _, path in ipairs({ "/etc/machine-id", "/var/lib/dbus/machine-id" }) do
+        local file = io.open(path, "rb")
+        if file then material = file:read("*a"); file:close(); break end
+    end
+    if not material then
+        local pipe = io.popen("hostname 2>/dev/null")
+        if pipe then material = (pipe:read("*a") or ""):gsub("%s+$", ""); pipe:close() end
+    end
+    if not material or material == "" then return nil end
+    return sha256.sha256(material):sub(1, 16)
+end
+
 function M.new_salt()
     local salt = chacha.random_bytes(M.SALT_LEN)
     assert(salt and #salt == M.SALT_LEN, "cannot read randomness for the salt")
@@ -94,6 +196,13 @@ end
 
 function M.hex(bytes)
     return (bytes:gsub(".", function(c) return string.format("%02x", c:byte()) end))
+end
+
+local function flag(argv, name, default)
+    for i = 1, #argv do
+        if argv[i] == name and argv[i + 1] then return argv[i + 1] end
+    end
+    return default
 end
 
 local function main(argv)
@@ -128,11 +237,77 @@ local function main(argv)
         print(M.kdf(secret, salt))
         return
     end
+    if command == "issue" then
+        local key_path = flag(argv, "--key", "native/secret.key")
+        local tag = flag(argv, "--tag", "default")
+        local secret, err = M.read_secret(key_path)
+        if not secret then io.stderr:write(tostring(err) .. "\n"); os.exit(1) end
+        local hwid_hex = flag(argv, "--hwid", nil)
+        local hwid
+        if hwid_hex == "auto" then
+            hwid = M.machine_hwid()
+            if not hwid then io.stderr:write("cannot read this machine id; pass --hwid HEX\n"); os.exit(1) end
+        elseif hwid_hex then
+            hwid = sha256.unhex(hwid_hex)
+            if #hwid ~= 16 then io.stderr:write("--hwid must be 32 hex characters\n"); os.exit(2) end
+        end
+        local days = tonumber(flag(argv, "--days", nil))
+        local expires = tonumber(flag(argv, "--expires", nil))
+        if not days and not expires then
+            io.stderr:write("pass --days N or --expires UNIX_TIME (0 for a token that never expires)\n")
+            os.exit(2)
+        end
+        local token = M.issue(secret, { days = days, expires = expires, hwid = hwid, tag = tag })
+        local hex = sha256.hex(token)
+        local out = flag(argv, "--out", nil)
+        if out then
+            local file = assert(io.open(out, "wb"))
+            file:write(hex, "\n")
+            file:close()
+            io.stderr:write("native: wrote " .. out .. "\n")
+        else
+            print(hex)
+        end
+        local ok, reason = M.verify(secret, token, tag, hwid)
+        if not ok then io.stderr:write("native: warning: " .. tostring(reason) .. "\n") end
+        return
+    elseif command == "inspect" then
+        local key_path = flag(argv, "--key", "native/secret.key")
+        local token_hex = argv[2] and not argv[2]:match("^%-%-") and argv[2] or flag(argv, "--token", nil)
+        if not token_hex then io.stderr:write("usage: ... inspect <token-hex> [--tag LABEL]\n"); os.exit(2) end
+        local secret, err = M.read_secret(key_path)
+        if not secret then io.stderr:write(tostring(err) .. "\n"); os.exit(1) end
+        local token = sha256.unhex(token_hex)
+        local layout, layout_err = M.inspect(token)
+        if not layout then io.stderr:write(tostring(layout_err) .. "\n"); os.exit(1) end
+        print(string.format("pinned   %s", tostring(layout.pinned)))
+        print(string.format("expires  %s%s", layout.expiry == 0 and "never" or os.date("!%Y-%m-%d %H:%M:%SZ", layout.expiry),
+            layout.expiry ~= 0 and layout.expiry < os.time() and "  (EXPIRED)" or ""))
+        print(string.format("tag      %s (label %s)", sha256.hex(layout.tag), tostring(flag(argv, "--tag", "default"))))
+        print(string.format("hwid     %s", sha256.hex(layout.hwid)))
+        local ok, reason = M.verify(secret, token, flag(argv, "--tag", "default"))
+        print(string.format("verdict  %s", ok and "ok" or tostring(reason)))
+        return
+    elseif command == "hwid" then
+        local lib_path = flag(argv, "--lib", "native/libox.so")
+        local ffi = require("ffi")
+        pcall(ffi.cdef, [[int ox_hwid(uint8_t *out);]])
+        local lib = ffi.load(lib_path)
+        local buffer = ffi.new("uint8_t[16]")
+        if lib.ox_hwid(buffer) ~= 0 then io.stderr:write("ox_hwid failed\n"); os.exit(1) end
+        print(sha256.hex(ffi.string(buffer, 16)))
+        return
+    end
+
     io.stderr:write([[
 usage:
   luajit tools/native.lua gen [path]              fresh 32-byte secret
   luajit tools/native.lua header <key> <out.h>    header for native/ox.c
   luajit tools/native.lua kdf <key> <salt-hex>    payload key for one salt
+  luajit tools/native.lua issue --days N [--hwid HEX|auto] [--tag LABEL]
+                                  [--key PATH] [--out FILE]
+  luajit tools/native.lua inspect <token-hex> [--key PATH] [--tag LABEL]
+  luajit tools/native.lua hwid [--lib PATH]       machine id via the module
 ]])
     os.exit(2)
 end

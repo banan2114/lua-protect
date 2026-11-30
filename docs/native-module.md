@@ -76,7 +76,7 @@ artifact.lua ──ffi.load──► libox.so/dll
 
 ```c
 // реальный API M1–M2 (три экспорта)
-uint32_t ox_abi(void);                                     // 0x00020001
+uint32_t ox_abi(void);                                     // 0x00020003
 int ox_open(const uint8_t *salt, size_t n, uint32_t extra,
             uint32_t *out);                                // 0 = успех
 void ox_close(void);

@@ -48,7 +48,7 @@
 extern "C" {
 #endif
 
-#define OX_ABI 0x00020004u
+#define OX_ABI 0x00020005u
 #define OX_MOD 2147483647u
 
 /* Offline lease: a build can be told to stop working after a moment in time.
@@ -288,6 +288,7 @@ static int g_license = 0;         /* 0 = no token seen, 1 = valid, -1 = failed *
 static uint32_t g_last_seen = 0;  /* highest wall clock seen by ox_beat */
 static uint32_t g_expiry = 0;     /* expiry of the accepted token, 0 = never */
 static uint32_t g_ticket = 0;     /* secret-derived token ticket, see ox_check() */
+static uint32_t g_step_key = 0;   /* per-release step base, see ox_step() */
 
 static void signing_key(unsigned char out[32])
 {
@@ -390,6 +391,47 @@ static uint32_t token_ticket(const unsigned char *token, size_t n)
     ticket = load32_le(mac);
     memset(mac, 0, sizeof(mac));
     return ticket ? ticket : 1u;
+}
+
+/*
+ * Per-prototype keys. The builder encrypts every prototype's instruction
+ * stream with step_mix(step_base, index); the base is derived from the module
+ * secret and never leaves C, so a run that does not call ox_step() for each
+ * prototype decodes garbage instead of code. ox_step() re-runs the anti-debug
+ * guard, so a tracer that attaches after start is caught between prototypes,
+ * not only at startup.
+ *
+ * step_mix() must stay bit-identical to M.step() in tools/native.lua (checked by
+ * tests/native.lua) and to the builder side of tools/luavm.lua.
+ */
+static uint32_t step_mix(uint32_t key, uint32_t index)
+{
+    uint32_t x = key ^ (index * 0x9E3779B1u);
+    x ^= x >> 16;
+    x += (index << 7) ^ 0x5BD1E995u;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x += key;
+    x ^= x >> 15;
+    x %= OX_MOD;
+    return x ? x : 1u;
+}
+
+static uint32_t step_base_from(const unsigned char *salt, size_t n)
+{
+    unsigned char key[32], mac[32], buf[6 + 16];
+    uint32_t base;
+
+    if (!salt || n != 16) return 0;
+    memcpy(buf, "OXSTEP", 6);
+    memcpy(buf + 6, salt, 16);
+    signing_key(key);
+    hmac_sha256(key, 32, buf, sizeof(buf), mac);
+    memset(key, 0, sizeof(key));
+    memset(buf, 0, sizeof(buf));
+    base = load32_le(mac);
+    memset(mac, 0, sizeof(mac));
+    return base ? base : 1u;
 }
 
 static int license_valid(const unsigned char *token, size_t n,
@@ -586,6 +628,7 @@ OX_API int ox_open(const unsigned char *salt, size_t salt_len,
     if (!salt || !out || salt_len != 16) return -1;
     k = ox_kdf(salt);
     k = (uint32_t)(((uint64_t)k + (uint64_t)extra + (uint64_t)g_ticket) % OX_MOD);
+    g_step_key = step_base_from(salt, salt_len);
     if (OX_BUILD_EXPIRES != 0u && (uint64_t)time((time_t *)0) > (uint64_t)OX_BUILD_EXPIRES)
         expired = 1;
     /* A rejected license does not report anything: it derives a stable but
@@ -600,6 +643,27 @@ OX_API int ox_open(const unsigned char *salt, size_t salt_len,
         k = (uint32_t)(((uint64_t)k * 7919u + 104729u) % OX_MOD);
     if (k == 0) k = 1;
     *out = k;
+    return 0;
+}
+
+/* Declared here because ox_step() re-runs it; defined below. */
+OX_API int ox_guard(void);
+
+/*
+ * Key for one prototype's instruction stream. The verdict never reaches Lua:
+ * a failed guard yields a wrong key, so the payload decodes to garbage and dies
+ * exactly like a corrupted build.
+ */
+OX_API int ox_step(uint32_t index, uint32_t *out)
+{
+    if (!out) return -1;
+    if (g_step_key == 0) { *out = step_mix(0x5EED1234u, index); return 0; }
+    if (ox_guard() != 0 || g_license < 0) {
+        /* Silently wrong: no flag the caller could branch on. */
+        *out = step_mix(g_step_key ^ 0xA5A5A5A5u, index);
+        return 0;
+    }
+    *out = step_mix(g_step_key, index);
     return 0;
 }
 

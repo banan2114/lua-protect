@@ -143,6 +143,11 @@
   debugging the builder itself. Not covered: general source-level
   control-flow flattening of the runtime source (it is already hidden inside the
   payload, see below).
+- [x] Per-prototype keys: a native build encrypts every prototype's code with
+  `step_mix(step_base, id)`, and `ox_step()` hands the key out one prototype at
+  a time while re-running the anti-debug guard. The base is derived from the
+  module secret, so deleting the call leaves ciphertext instead of a working
+  build; decoded prototypes live in a bounded `--code-cache` window.
 - [ ] Split `__F_offsets` + code into per-instruction records so a dump cannot
   reconstruct even the current proto by concatenation.
 

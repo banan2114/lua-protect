@@ -126,6 +126,43 @@ function M.ticket(secret, token)
     return t
 end
 
+--- Base of the per-prototype key schedule: an HMAC of the salt under a key
+--- derived from the module secret. Mirrors step_base_from() in native/ox.c; it
+--- never leaves the module at run time, so a build that does not call ox_step()
+--- cannot decode its own prototypes.
+---@param secret string 32 bytes
+---@param salt string 16 bytes
+---@return integer in [1, 2^32-1]
+function M.step_base(secret, salt)
+    assert(#secret == M.SECRET_LEN, "secret must be 32 bytes")
+    assert(#salt == M.SALT_LEN, "salt must be 16 bytes")
+    local base = le32_to_int(sha256.hmac_sha256(signing_key(secret), "OXSTEP" .. salt), 1)
+    if base == 0 then base = 1 end
+    return base
+end
+
+local function as_uint32(x)
+    return x >= 0 and x or x + 4294967296
+end
+
+--- Key for prototype `index`. Mirrors step_mix() in native/ox.c bit for bit
+--- (tests/native.lua compares the two on random inputs).
+---@param key integer step base in [1, 2^32-1]
+---@param index integer prototype id (1-based)
+---@return integer in [1, MOD-1]
+function M.step(key, index)
+    local x = bit.bxor(key, bit.tobit(index * 0x9E3779B1))
+    x = bit.bxor(x, bit.rshift(x, 16))
+    x = bit.tobit(x + bit.bxor(bit.lshift(index, 7), 0x5BD1E995))
+    x = bit.bxor(x, bit.lshift(x, 13))
+    x = bit.bxor(x, bit.rshift(x, 17))
+    x = bit.tobit(x + key)
+    x = bit.bxor(x, bit.rshift(x, 15))
+    local v = as_uint32(x) % M.MOD
+    if v == 0 then v = 1 end
+    return v
+end
+
 --- 8-byte tag that ties a token to one product line (not to one build).
 ---@param label string|nil
 ---@return string

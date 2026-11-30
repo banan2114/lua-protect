@@ -136,12 +136,18 @@ else
         int ox_open(const uint8_t*, size_t, uint32_t, uint32_t*);
         int ox_check(const uint8_t*, size_t, const uint8_t*, size_t);
         int ox_beat(uint32_t);
-        int ox_hwid(uint8_t*);]])
+        int ox_hwid(uint8_t*);
+        int ox_guard(void);
+        int fork(void);
+        long ptrace(int, int, void*, void*);
+        int waitpid(int, int*, int);
+        void _exit(int);
+        int mprotect(void*, size_t, int);]])
 
     test("C and Lua derive the same key", function()
         build_module(LIB, SECRET)
         local lib = ffi.load(LIB)
-        assert(lib.ox_abi() == 0x00020001, "unexpected ABI: " .. lib.ox_abi())
+        assert(lib.ox_abi() == 0x00020002, "unexpected ABI: " .. lib.ox_abi())
         local secret = assert(native.read_secret(SECRET))
         for _ = 1, 12 do
             local salt = native.new_salt()
@@ -236,6 +242,61 @@ else
         assert(stdout:find("invalid VM opcode", 1, true),
             "expected a VM-shaped failure, got: " .. stdout)
         assert(os.time() - started < 30, "the beat took too long to fire")
+    end)
+
+    test("anti-debug guard is clean and stable in an untraced process", function()
+        local lib = ffi.load(LIB)
+        assert(lib.ox_guard() == 0, "clean process failed the guard")
+        assert(lib.ox_guard() == 0, "the second guard call disagreed with the first")
+    end)
+
+    test("guard spots a patched prologue and poisons the key", function()
+        -- A fresh copy: the module keeps its state per loaded instance.
+        local copy = DIR .. "/libox_guard.so"
+        assert(sh("cp '" .. LIB .. "' '" .. copy .. "'"))
+        local lib = ffi.load(copy)
+        local salt, extra = native.new_salt(), 777
+        local out = ffi.new("uint32_t[1]")
+        assert(lib.ox_guard() == 0, "baseline guard failed")
+        assert(lib.ox_open(salt, 16, extra, out) == 0)
+        local honest = tonumber(out[0])
+
+        local code = ffi.cast("unsigned char *", lib.ox_open)
+        if ffi.os ~= "Windows" then
+            local address = tonumber(ffi.cast("uintptr_t", code))
+            local page = math.floor(address / 4096) * 4096
+            assert(ffi.C.mprotect(ffi.cast("void *", page), 4096, 7) == 0,
+                "mprotect failed")
+        end
+        local saved = code[0]
+        code[0] = 0xCC
+        local verdict = lib.ox_guard()
+        code[0] = saved
+        assert(verdict ~= 0, "an int3 breakpoint in the prologue went unnoticed")
+
+        lib.ox_open(salt, 16, extra, out)
+        assert(tonumber(out[0]) ~= honest, "poisoned guard still derived the right key")
+    end)
+
+    test("a traced process cannot open a guarded build", function()
+        local artifact = DIR .. "/app.guarded.lua"
+        write_file(artifact, protect.protect("return 6 * 7", {
+            preset = "max", seed = 41, native_lib = LIB, native_secret = SECRET,
+            native_guard = true,
+        }))
+        local code, stdout = run(artifact)
+        assert(code == 0, "guarded build failed in a clean process: " .. stdout)
+
+        local pid = ffi.C.fork()
+        if pid == 0 then
+            ffi.C.ptrace(0, 0, nil, nil)   -- PTRACE_TRACEME: what a debugger does
+            local ok = pcall(function() assert(loadfile(artifact))() end)
+            ffi.C._exit(ok and 0 or 1)
+        end
+        local status = ffi.new("int[1]")
+        ffi.C.waitpid(pid, status, 0)
+        local traced = bit.rshift(status[0], 8)
+        assert(traced ~= 0, "a traced process opened the guarded build")
     end)
 
     test("native build refuses to open without its module", function()

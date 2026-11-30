@@ -351,5 +351,17 @@ test("native key holder options are validated", function()
         "native_embed without native_lib accepted: " .. tostring(err3))
 end)
 
+test("native guard needs the module and VM mode", function()
+    local ok, err = pcall(protect.protect, "return 1", { preset = "max", native_guard = true })
+    assert(not ok and tostring(err):find("native_lib", 1, true),
+        "guard without a module accepted: " .. tostring(err))
+
+    local ok2, err2 = pcall(protect.protect, "return 1", {
+        preset = "fast", native_lib = "ox.so", native_guard = true,
+    })
+    assert(not ok2 and tostring(err2):find("VM mode", 1, true),
+        "source mode accepted the guard: " .. tostring(err2))
+end)
+
 print(string.format("\n%d/%d luaprotect tests passed", total - failed, total))
 if failed > 0 then os.exit(1) end

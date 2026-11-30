@@ -27,6 +27,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <time.h>
 
 #if defined(_WIN32)
@@ -47,7 +48,7 @@
 extern "C" {
 #endif
 
-#define OX_ABI 0x00020001u
+#define OX_ABI 0x00020002u
 #define OX_MOD 2147483647u
 
 /* ---------------------------------------------------------------- ChaCha20 */
@@ -386,7 +387,99 @@ static int license_valid(const unsigned char *token, size_t n,
     return 0;
 }
 
+/* --------------------------------------------------------------- anti-debug */
+
+/*
+ * All checks land in one verdict, and the verdict never leaves C as a message:
+ * a failed guard makes ox_open() derive a wrong key, exactly like a rejected
+ * licence. Lua only sees "the payload is damaged".
+ *
+ *   * a debugger or tracer attached to this process (TracerPid on Linux,
+ *     IsDebuggerPresent / CheckRemoteDebuggerPresent / PEB flags / hardware
+ *     breakpoints on Windows);
+ *   * an inline hook on the module's own exports (INT3 or a jmp in the
+ *     prologue), and any byte-level change in their first 64 bytes after the
+ *     first guard call (runtime patching, hook DLLs, memory editors).
+ */
+#define OX_TEXT_WINDOW 64
+#define OX_GUARD_SLOTS 6
+
+static int g_guard = 0;
+static int g_text_known = 0;
+static unsigned char g_text_baseline[OX_GUARD_SLOTS * OX_TEXT_WINDOW];
+
+static int prologue_hooked(const unsigned char *code)
+{
+    if (code[0] == 0xCC) return 1;                 /* int3 breakpoint */
+    if (code[0] == 0xE9) return 1;                 /* rel32 jmp (inline hook) */
+    if (code[0] == 0xEB) return 1;                 /* rel8 jmp */
+    if (code[0] == 0xFF && (code[1] == 0x25 || code[1] == 0xE0 || code[1] == 0xE1))
+        return 1;                                  /* jmp [rip+x] / jmp rax */
+    return 0;
+}
+
+#if defined(_WIN32)
+static int hardware_breakpoints(void)
+{
+    CONTEXT ctx;
+    DWORD thread_id = GetCurrentThreadId();
+    HANDLE thread = OpenThread(THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, thread_id);
+    int hit;
+    if (!thread) return 0;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+    hit = GetThreadContext(thread, &ctx) ? 1 : 0;
+    CloseHandle(thread);
+    if (!hit) return 0;
+    if (ctx.Dr0 || ctx.Dr1 || ctx.Dr2 || ctx.Dr3) return 1;
+    if (ctx.Dr6 & 0xFu) return 1;
+    if (ctx.Dr7 & 0xFFu) return 1;
+    return 0;
+}
+
+static int peb_flags(void)
+{
+#if defined(_WIN64) || defined(__x86_64__)
+    unsigned char *teb = (unsigned char *)NtCurrentTeb();
+    unsigned char *peb;
+    if (!teb) return 0;
+    peb = *(unsigned char **)(teb + 0x60);
+    if (!peb) return 0;
+    if (peb[0x02] != 0) return 1;                       /* PEB->BeingDebugged */
+    if ((*(uint32_t *)(peb + 0xBC) & 0x70u) != 0) return 1;  /* NtGlobalFlag */
+#endif
+    return 0;
+}
+
+static int debugger_present(void)
+{
+    BOOL remote = FALSE;
+    if (IsDebuggerPresent()) return 1;
+    if (CheckRemoteDebuggerPresent(GetCurrentProcess(), &remote) && remote) return 1;
+    if (peb_flags()) return 1;
+    if (hardware_breakpoints()) return 1;
+    return 0;
+}
+#else
+static int debugger_present(void)
+{
+    FILE *status = fopen("/proc/self/status", "rb");
+    char line[256];
+    int pid = 0;
+    if (!status) return 0;
+    while (fgets(line, sizeof(line), status)) {
+        if (strncmp(line, "TracerPid:", 10) == 0) {
+            pid = atoi(line + 10);
+            break;
+        }
+    }
+    fclose(status);
+    return pid != 0;
+}
+#endif
+
 /* ----------------------------------------------------------------- exports */
+
 
 
 OX_API uint32_t ox_abi(void) { return OX_ABI; }
@@ -422,7 +515,9 @@ OX_API int ox_check(const unsigned char *token, size_t n,
  */
 OX_API int ox_beat(uint32_t now)
 {
-    if (g_license != 1) return -1;
+    if (g_guard < 0) return -1;
+    if (g_license < 0) return -1;
+    if (g_license == 0) return 0;   /* build without a licence token */
     if (now != 0 && g_expiry != 0 && now > g_expiry) {
         /* The licence ran out while the script was running. */
         g_license = -1;
@@ -454,9 +549,47 @@ OX_API int ox_open(const unsigned char *salt, size_t salt_len,
     k = (uint32_t)(((uint64_t)k + extra) % OX_MOD);
     /* A rejected license does not report anything: it derives a stable but
      * wrong key, so the payload fails exactly like a corrupted build. */
-    if (g_license < 0) k = (uint32_t)(((uint64_t)k * 7919u + 104729u) % OX_MOD);
+    if (g_license < 0 || g_guard < 0)
+        k = (uint32_t)(((uint64_t)k * 7919u + 104729u) % OX_MOD);
     if (k == 0) k = 1;
     *out = k;
+    return 0;
+}
+
+/*
+ * Run the anti-debug checks. 0 = clean. Anything else also poisons the key
+ * derivation, so the payload stops opening without pointing at the guard.
+ */
+OX_API int ox_guard(void)
+{
+    const unsigned char *slots[OX_GUARD_SLOTS];
+    int i;
+
+    slots[0] = (const unsigned char *)&ox_abi;
+    slots[1] = (const unsigned char *)&ox_open;
+    slots[2] = (const unsigned char *)&ox_check;
+    slots[3] = (const unsigned char *)&ox_beat;
+    slots[4] = (const unsigned char *)&ox_hwid;
+    slots[5] = (const unsigned char *)&ox_guard;
+
+    for (i = 0; i < OX_GUARD_SLOTS; ++i) {
+        if (prologue_hooked(slots[i])) { g_guard = -1; return -1; }
+    }
+    if (!g_text_known) {
+        for (i = 0; i < OX_GUARD_SLOTS; ++i)
+            memcpy(g_text_baseline + i * OX_TEXT_WINDOW, slots[i], OX_TEXT_WINDOW);
+        g_text_known = 1;
+    } else {
+        for (i = 0; i < OX_GUARD_SLOTS; ++i) {
+            if (memcmp(g_text_baseline + i * OX_TEXT_WINDOW, slots[i], OX_TEXT_WINDOW) != 0) {
+                g_guard = -1;
+                return -2;
+            }
+        }
+    }
+    if (debugger_present()) { g_guard = -1; return -3; }
+
+    g_guard = 1;
     return 0;
 }
 

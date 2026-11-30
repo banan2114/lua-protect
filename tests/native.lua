@@ -136,6 +136,7 @@ else
     local ffi = require("ffi")
     pcall(ffi.cdef, [[uint32_t ox_abi(void);
         uint32_t ox_build_expires(void);
+        int ox_step(uint32_t, uint32_t*);
         int ox_open(const uint8_t*, size_t, uint32_t, uint32_t*);
         int ox_check(const uint8_t*, size_t, const uint8_t*, size_t);
         int ox_beat(uint32_t);
@@ -150,7 +151,7 @@ else
     test("C and Lua derive the same key", function()
         build_module(LIB, SECRET)
         local lib = ffi.load(LIB)
-        assert(lib.ox_abi() == 0x00020004, "unexpected ABI: " .. lib.ox_abi())
+        assert(lib.ox_abi() == 0x00020005, "unexpected ABI: " .. lib.ox_abi())
         local secret = assert(native.read_secret(SECRET))
         -- ox_open() only derives a usable key after a passed guard.
         assert(lib.ox_guard() == 0, "clean process failed the guard")
@@ -328,6 +329,44 @@ else
         assert(code2 ~= 0, "a build with ox_check deleted still ran")
         assert(stdout2:find("bad payload", 1, true),
             "expected a damaged payload, got: " .. stdout2)
+    end)
+
+    test("ox_step derives the per-prototype keys exactly like the builder mirror", function()
+        local lib = ffi.load(LIB)
+        local secret = assert(native.read_secret(SECRET))
+        local salt, extra = native.new_salt(), 99
+        local out = ffi.new("uint32_t[1]")
+        assert(lib.ox_guard() == 0, "clean process failed the guard")
+        assert(lib.ox_open(salt, 16, extra, out) == 0)
+        local base = native.step_base(secret, salt)
+        for index = 1, 32 do
+            local step = ffi.new("uint32_t[1]")
+            assert(lib.ox_step(index, step) == 0, "ox_step failed")
+            assert(tonumber(step[0]) == native.step(base, index),
+                "C and Lua disagree on the key for prototype " .. index)
+            assert(tonumber(step[0]) >= 1 and tonumber(step[0]) < native.MOD,
+                "step key is out of range")
+        end
+    end)
+
+    test("a native build decodes garbage when ox_step is patched out", function()
+        local artifact = DIR .. "/app.step.lua"
+        write_file(artifact, protect.protect("return 6 * 7", {
+            preset = "max", seed = 51, native_lib = LIB, native_secret = SECRET, native_guard = true,
+        }))
+        local code, stdout = run(artifact)
+        assert(code == 0, "native build failed: " .. stdout)
+
+        -- The bypass that used to work: keep the payload, neuter the key call.
+        local text = assert(read_file(artifact))
+        local patched, hits = text:gsub("[%w_]+%.ox_step%([%w_,]+%)", "0")
+        assert(hits > 0, "the artifact does not call ox_step at all")
+        local attacked = DIR .. "/app.step_stripped.lua"
+        write_file(attacked, patched)
+        local code2, stdout2 = run(attacked)
+        assert(code2 ~= 0, "a build with ox_step neutered still ran")
+        assert(stdout2:find("bad bytecode operand", 1, true) or stdout2:find("invalid VM opcode", 1, true),
+            "expected a decoder failure, got: " .. stdout2)
     end)
 
     test("licensed builds open with a good token and refuse a foreign tag", function()

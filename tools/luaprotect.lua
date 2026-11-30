@@ -86,6 +86,12 @@ local function resolve_options(options)
             error("payload_frames must be an integer between 1 and 32", 2)
         end
     end
+    if resolved.code_cache ~= nil then
+        local limit = resolved.code_cache
+        if type(limit) ~= "number" or limit % 1 ~= 0 or limit < 0 or limit > 100000 then
+            error("code_cache must be an integer between 0 and 100000 (0 disables eviction)", 2)
+        end
+    end
     local probe, expect = resolved.bind_probe, resolved.bind_expect
     if (probe == nil) ~= (expect == nil) then
         error("bind_probe and bind_expect must be set together", 2)
@@ -345,6 +351,7 @@ local function obfuscate_options(resolved, flow, dynamic_compiler, string_mode)
         anti_debug = resolved.anti_debug,
         line_numbers = resolved.line_numbers,
         payload_frames = resolved.payload_frames,
+        code_cache = resolved.code_cache,
         obfuscate_loader = resolved.obfuscate_loader,
         bind_probe = resolved.bind_probe,
         bind_expect = resolved.bind_expect,
@@ -404,6 +411,10 @@ function M.protect(source, options)
             lib = resolved.native_lib,
             salt = salt,
             key_base = native_mod.kdf(secret, salt),
+            -- Per-prototype key schedule. The base never leaves the module at
+            -- run time, so the loader cannot decode a prototype without
+            -- ox_step(); deleting that call leaves ciphertext behind.
+            step_base = native_mod.step_base(secret, salt),
         }
         local expires = module_expires(resolved.native_lib)
         if expires and expires ~= 0 then
@@ -570,6 +581,7 @@ Usage: luajit tools/luaprotect.lua <input.lua> [-o output.lua] [options]
   --junk N                    decoy blocks, 0..100
   --string-mode lazy|inline|cache  lazy memoization (default), per-use or startup cache
   --max-steps N               VM instruction budget (VM mode only)
+  --code-cache N              decoded prototypes kept in memory (0 = all, default 256)
   --name NAME                 source name embedded in runtime errors
   --no-encrypt-strings        keep string literals in clear text
   --no-rename-locals          keep local/parameter names
@@ -649,6 +661,9 @@ if ... ~= "tools.luaprotect" then
         elseif a == "--max-steps" then
             opts.max_steps = tonumber(need_value(i, a)); i = i + 1
             if not opts.max_steps then io.stderr:write("--max-steps requires a number\n"); os.exit(2) end
+        elseif a == "--code-cache" then
+            opts.code_cache = tonumber(need_value(i, a)); i = i + 1
+            if not opts.code_cache then io.stderr:write("--code-cache requires a number\n"); os.exit(2) end
         elseif a == "--name" then
             opts.name = need_value(i, a); i = i + 1
         elseif a == "--no-encrypt-strings" then opts.encrypt_strings = false

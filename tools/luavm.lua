@@ -25,7 +25,7 @@ local B32_POOL = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
 -- ABI version exported by native/ox.c (ox_abi()). Bump both together when the
 -- exports or the KDF change: a stale module must be rejected, not misread.
-local NATIVE_ABI = 0x00020004
+local NATIVE_ABI = 0x00020005
 
 -- Varints are unsigned and must stay inside the exact-integer range; a negative
 -- or fractional value used to encode garbage (or spin forever) instead of
@@ -221,6 +221,26 @@ end
 -- Decoder primitives shared by the visible loader and the packed VM. The
 -- loader only needs them to unwrap the VM source; the VM itself unwraps the
 -- program payload with the same code.
+-- Per-prototype instruction encryption. The exact same text is emitted into the
+-- runtime, so the builder and the loader cannot drift apart: the builder encrypts
+-- every proto with step_mix(step_base, id) and the runtime asks the native module
+-- for the same key through ox_step().
+local STEP_XOR_SOURCE = [==[
+local function __xor_stream(s,k)
+  local bxor,lshift,rshift=bit.bxor,bit.lshift,bit.rshift
+  local out={}
+  local x=k%4294967296
+  for i=1,#s do
+    x=bxor(x,lshift(x,13))
+    x=bxor(x,rshift(x,17))
+    x=bxor(x,lshift(x,5))
+    out[i]=string.char(bxor(s:byte(i),x%256))
+  end
+  return table.concat(out)
+end
+]==]
+local xor_stream = assert(loadstring(STEP_XOR_SOURCE .. "\nreturn __xor_stream"))()
+
 local DECODE_SOURCE = [==[
 local function __b32(s,alpha)
   local map={}
@@ -313,7 +333,7 @@ local function __append_program(program,name)
     for i,d in ipairs(p.upvalues) do up[i]={d.kind=='local' and 1 or 2,d.index,__debug_symbols and d.name or '(stripped)'} end
     local local_names=p.local_names or {}
     if not __debug_symbols then local_names={}; for i=1,(p.slots or 0) do local_names[i]='(stripped)' end end
-    __protos[base+pi]={__F_code=table.concat(cipher),__F_id=base+pi,__F_offsets=offsets,__F_lines=p.lines,__F_next=next_tokens,__F_delta=0,__F_up=up,__F_params=p.params,__F_local_names=local_names,__F_linedefined=p.linedefined or 0,__F_lastlinedefined=p.lastlinedefined or 0,__F_vararg=p.vararg or false,__F_varslot=p.vararg_slot or 0,__F_slots=p.slots or 0,__F_name=name}
+    __protos[base+pi]={__F_code=table.concat(cipher),__F_dyn=1,__F_id=base+pi,__F_offsets=offsets,__F_lines=p.lines,__F_next=next_tokens,__F_delta=0,__F_up=up,__F_params=p.params,__F_local_names=local_names,__F_linedefined=p.linedefined or 0,__F_lastlinedefined=p.lastlinedefined or 0,__F_vararg=p.vararg or false,__F_varslot=p.vararg_slot or 0,__F_slots=p.slots or 0,__F_name=name}
   end
   return base+1
 end
@@ -420,6 +440,9 @@ local function emit(program, source_name, options)
     local PROTO_FIELDS = {
         "code", "offsets", "lines", "next", "delta", "up", "params", "local_names", "varslot",
         "vararg", "slots", "linedefined", "lastlinedefined", "name", "id",
+        -- marks prototypes built at run time by the embedded compiler: their
+        -- code is not encrypted with a per-prototype key
+        "dyn",
     }
     local proto_alias, used_field = {}, {}
     local field_state = (seed * 31 + 17) % 2147483647
@@ -819,6 +842,10 @@ local function emit(program, source_name, options)
     local b32_alphabet=table.concat(alphabet_chars)
     -- In native builds the module already folds its secret into __rd, so the
     -- constant baked into the runtime must be zero: the file adds nothing.
+    -- Per-prototype key schedule (native builds only). Declared here because the
+    -- runtime source below bakes in whether prototypes are encrypted.
+    local code_cache_limit = tonumber(options.code_cache) or 256
+    local step_base = options.native and options.native.step_base
     local payload_key_base=(options.native and options.native.key_base) or rand(2147483646)
     local runtime_key_base=(options.native and options.native.key_base) and 0 or payload_key_base
     local payload_digest_key=rand(2147483646)
@@ -836,13 +863,14 @@ local function emit(program, source_name, options)
     dispatch[#dispatch+1]="else error('invalid VM opcode ' .. tostring(op)) end"
     local id_table="local __ids={"..table.concat(id_list,",").."}\nlocal __nops="..nops.."\nlocal __map={}\nfor i=1,__nops do __map[__ids[i]]=i end\n"
     local runtime=table.concat({
-        "return function(__PB,__RD,__PS,__PD,__ENV,__CHUNK,__BEAT)\nlocal __blob,__blob_alpha=__PB,",
+        "return function(__PB,__RD,__PS,__PD,__ENV,__CHUNK,__BEAT,__STEP)\nlocal __blob,__blob_alpha=__PB,",
         quote(b32_alphabet),
         "\nlocal __blob_key=(", tostring(runtime_key_base), "+__RD)%2147483647\nif __blob_key==0 then __blob_key=1 end\nlocal __blob_size,__blob_digest=__PS,__PD\nlocal __dig_key=", tostring(payload_digest_key), "\n",
-        "local __max_steps=", tostring(math.floor(max_steps)), "\nlocal __seed=", tostring(seed), "\nlocal __debug_symbols=", tostring(debug_symbols), "\nlocal __anti=", tostring(options.anti_debug and true or false), "\n",
+        "local __need_step=", tostring(step_base and true or false), "\nlocal __max_steps=", tostring(math.floor(max_steps)), "\nlocal __seed=", tostring(seed), "\nlocal __debug_symbols=", tostring(debug_symbols), "\nlocal __anti=", tostring(options.anti_debug and true or false), "\n",
         "local function __mkconst(v,i) local key=(__seed+i*37)%251+1; local o={} for j=1,#v do o[j]=string.char((v:byte(j)+key+(j*11)%256)%256) end; return table.concat(o) end\n",
         "local function __unmask(v,i) local key=(__seed+i*37)%251+1; local o={} for j=1,#v do o[j]=string.char((v:byte(j)-key-(j*11)%256)%256) end; return table.concat(o) end\n",
-        DECODE_SOURCE, [[if __dig(__blob,__dig_key)~=__blob_digest then error('damaged payload') end
+        DECODE_SOURCE, (step_base and STEP_XOR_SOURCE or ""),
+        [[if __dig(__blob,__dig_key)~=__blob_digest then error('damaged payload') end
 local function __u(s,p) local v,m=0,1; while true do local b=s:byte(p); if not b then error('bad payload') end; p=p+1; v=v+(b%128)*m; if b<128 then return v,p end; m=m*128; if m>2147483648 then error('bad payload') end end end
 local function __str(s,p) local n; n,p=__u(s,p); return s:sub(p,p+n-1),p+n end
 local function __unframe(s,kin)
@@ -912,7 +940,22 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
         "local function __getconst(i) local v=__constants[i]; if type(v)=='table' then local raw=v[1]; local key=(__seed+i*37)%251+1; local o={} for j=1,#raw do o[j]=string.char((raw:byte(j)-key-(j*11)%256)%256) end; v=table.concat(o); __constants[i]=v end; return v end\n",
         "local function __readu(s,p) local v,m=0,1; while true do local b=string.byte(s,p); if not b then error('truncated bytecode') end; p=p+1; v=v+(b%128)*m; if b<128 then return v,p end; m=m*128; if m>2147483648 then error('bad bytecode integer') end end end\n",
         "local function __decode(proto,pc,code) local p=proto.__F_offsets[pc]; if not p then return nil end; local s=code; local op,n=string.byte(s,p,p+1); p=p+2; local a={}; for i=1,n do local tag=string.byte(s,p); p=p+1; if tag==__TAG_NUM then a[i],p=__readu(s,p) elseif tag==__TAG_TAB then local len; len,p=__readu(s,p); local xs={}; for j=1,len do xs[j],p=__readu(s,p) end; a[i]=xs else error('bad bytecode operand') end end; return op,a end\n",
-        "local __code_cache=setmetatable({}, {__mode='k'}); local function __code_of(proto) local cached=__code_cache[proto]; if cached then return cached end; local s=proto.__F_code; local raw={}; for i=1,#s do raw[i]=string.char((s:byte(i)-((__seed+proto.__F_id*__MIX_ID+i*__MIX_I+__MIX_OFF)%256))%256) end; cached=table.concat(raw); proto.__F_code=nil; __code_cache[proto]=cached; return cached end\n",
+        "local __code_cache=setmetatable({}, {__mode='k'}); local __code_order={}; local __code_used={}; "
+        .. "local __CODE_LIMIT=" .. tostring(code_cache_limit) .. "; "
+        .. "local function __code_of(proto) local cached=__code_cache[proto]; "
+        .. "if cached then if __need_step then __code_used[proto]=true end return cached end; "
+        .. "local s=proto.__F_code; "
+        .. "if __need_step and not proto.__F_dyn then s=__xor_stream(s,__STEP(proto.__F_id)) elseif not __need_step then proto.__F_code=nil end; "
+        .. "local raw={}; for i=1,#s do raw[i]=string.char((s:byte(i)-((__seed+proto.__F_id*__MIX_ID+i*__MIX_I+__MIX_OFF)%256))%256) end; "
+        .. "cached=table.concat(raw); __code_cache[proto]=cached; "
+        .. "if __need_step and __CODE_LIMIT>0 then "
+        .. "__code_order[#__code_order+1]=proto; local tries=0; "
+        .. "while #__code_order>__CODE_LIMIT and tries<8 do "
+        .. "local old=table.remove(__code_order,1); tries=tries+1; "
+        .. "if __code_used[old] then __code_used[old]=nil; __code_order[#__code_order+1]=old "
+        .. "elseif old~=proto then __code_cache[old]=nil end end; "
+        .. "if #__code_order>__CODE_LIMIT then local old=table.remove(__code_order,1); if old~=proto then __code_cache[old]=nil end end end; "
+        .. "return cached end\n",
         "local __ins_cache=setmetatable({}, {__mode='k'}); local __INS_LIMIT=64\n",
         "local __main_frames,__frame_map,__vm_functions={},setmetatable({}, {__mode='k'}),setmetatable({}, {__mode='k'}); local __host_pcall,__host_error=pcall,error; local __self_name=",quote(runtime_chunk_name:sub(2)),"; local __host_getfenv,__host_setfenv=getfenv,setfenv; local __host_loadstring,__host_load,__host_loadfile=loadstring,load,loadfile; local __vm_loadstring,__vm_load,__vm_loadfile,__debug_proxy; local __host_debug=debug; local __global_env=getfenv(0)\n",
         "local function __getframes() local co=coroutine.running(); if not co then return __main_frames end; local frames=__frame_map[co]; if not frames then frames={}; __frame_map[co]=frames end; return frames end\n",
@@ -1047,6 +1090,19 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
         end
     end
 
+    -- Native builds encrypt every prototype's instruction stream with a key
+    -- that only the module can derive (ox_step). Deleting the call from the
+    -- loader leaves ciphertext behind, so the payload decodes to garbage.
+    if step_base then
+        local native_step = require("tools.native").step
+        for index = 1, #prototypes do
+            local proto = prototypes[index]
+            if proto.code and #proto.code > 0 then
+                proto.code = xor_stream(proto.code, native_step(step_base, index))
+            end
+        end
+    end
+
     if options.hide_runtime == false then
         -- Compatibility escape hatch: hosts without loadstring get the VM as
         -- plain source (the packed payload still hides the program itself).
@@ -1142,7 +1198,7 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
             "__ff=require('ffi') if type(__ff)~='table' then error('native module required') end",
             " pcall(__ff.cdef,[[uint32_t ox_abi(void); int ox_open(const uint8_t*,size_t,uint32_t,uint32_t*);" ..
             " int ox_check(const uint8_t*,size_t,const uint8_t*,size_t); int ox_beat(uint32_t);" ..
-            " int ox_guard(void);]])",
+            " int ox_guard(void); int ox_step(uint32_t,uint32_t*);]])",
             " __ns=", quote(native.salt), " __nk=__ff.new('uint32_t[1]')",
         })
         if native.embedded then
@@ -1188,6 +1244,7 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
         loader_stmts[#loader_stmts + 1] = table.concat({
             " if __nx.ox_open(__ns,#__ns,__rd,__nk)~=0 then error('damaged payload') end",
             " __rd=tonumber(__nk[0])",
+            " __step=function(i) if __nx.ox_step(i,__nk)~=0 then error('damaged payload') end return tonumber(__nk[0]) end",
         })
         if native.license or native.guard then
             local beat = { "__beat=function()" }
@@ -1225,7 +1282,7 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
         "if type(debug)=='table' and type(debug.getinfo)=='function' then __t=debug.getinfo(1,'f') if __t then __cfn=__t.func end end"
     local loader_tail = "return __mk(" .. quote(payload_blob) .. ",__rd," .. tostring(payload_size) .. "," ..
         tostring(payload_sum) .. ",__env,__cfn," .. ((options.native and options.native.beat) and "__beat" or "nil") ..
-        ")(...)\n"
+        "," .. (step_base and "__step" or "nil") .. ")(...)\n"
 
     local function flatten_loader(stmts)
         local n = #stmts

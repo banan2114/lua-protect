@@ -300,5 +300,40 @@ test("bind_roots and bind_tolerate are validated", function()
     assert(not ok3 and tostring(err3):find("bind_auto", 1, true), "stray tolerance accepted: " .. tostring(err3))
 end)
 
+test("anti-emulator battery passes in a real LuaJIT", function()
+    local antiemu = require("tools.luavm.antiemu")
+    local results = antiemu.evaluate(true)
+    assert(#results >= 10, "battery shrank to " .. #results .. " checks")
+    for _, result in ipairs(results) do
+        assert(result.ok, "check failed in this host: " .. result.id .. " " .. tostring(result.err))
+    end
+end)
+
+test("anti-emulator build runs here and seals a sandbox-shaped host", function()
+    local output = protect.protect("return 6 * 7", { preset = "max", seed = 122, anti_emulator = true })
+    assert(evaluate(output) == 42, "clean host must run the build")
+
+    local saved = os.time
+    os.time = function() return 0 end
+    local ok, err = pcall(assert(loadstring(output)))
+    os.time = saved
+    assert(not ok, "frozen clock must leave the payload sealed")
+    assert(tostring(err):find("bad payload", 1, true), "unexpected error: " .. tostring(err))
+end)
+
+test("anti-emulator options are validated", function()
+    local ok, err = pcall(protect.protect, "return 1", { preset = "max", anti_emulator = "nope" })
+    assert(not ok and tostring(err):find("unknown anti_emulator check", 1, true),
+        "unknown check id accepted: " .. tostring(err))
+
+    local ok2, err2 = pcall(protect.protect, "return 1", { preset = "max", anti_emulator = 5 })
+    assert(not ok2 and tostring(err2):find("anti_emulator must be", 1, true),
+        "bad option type accepted: " .. tostring(err2))
+
+    local ok3, err3 = pcall(protect.protect, "return 1", { preset = "fast", anti_emulator = true })
+    assert(not ok3 and tostring(err3):find("VM mode", 1, true),
+        "source mode accepted anti-emulator: " .. tostring(err3))
+end)
+
 print(string.format("\n%d/%d luaprotect tests passed", total - failed, total))
 if failed > 0 then os.exit(1) end

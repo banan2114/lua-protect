@@ -130,6 +130,14 @@ local function resolve_options(options)
     if (resolved.bind_auto or resolved.bind_roots ~= nil) and resolved.bind_probe ~= nil then
         error("bind_auto/bind_roots derive the probe themselves; do not combine them with bind_probe", 2)
     end
+    if resolved.anti_emulator ~= nil and resolved.anti_emulator ~= false then
+        if resolved.anti_emulator ~= true and type(resolved.anti_emulator) ~= "string"
+            and type(resolved.anti_emulator) ~= "table" then
+            error("anti_emulator must be true, false, 'all' or a list of check ids", 2)
+        end
+        -- Validates the ids now, so a typo does not silently weaken the build.
+        require("tools.luavm.antiemu").select(resolved.anti_emulator)
+    end
     if resolved.encrypt_strings == nil then resolved.encrypt_strings = true end
     if resolved.rename_locals == nil then resolved.rename_locals = true end
     resolved.vm = resolved.vm or "auto"
@@ -315,6 +323,7 @@ local function obfuscate_options(resolved, flow, dynamic_compiler, string_mode)
         obfuscate_loader = resolved.obfuscate_loader,
         bind_probe = resolved.bind_probe,
         bind_expect = resolved.bind_expect,
+        anti_emulator = resolved.anti_emulator,
         name = resolved.name,
     }
     return options
@@ -378,6 +387,7 @@ function M.protect(source, options)
                 dynamic_compiler = dynamic_compiler,
                 bind_roots = bind_roots,
                 bind_tolerate = resolved.bind_tolerate or 0,
+                anti_emulator = resolved.anti_emulator,
                 fallback = nil,
             }
         end
@@ -389,6 +399,11 @@ function M.protect(source, options)
 
     if resolved.bind_probe ~= nil then
         error("host binding (bind_probe) needs VM mode: the payload is virtualized, " ..
+            "source-level obfuscation has nothing to gate", 2)
+    end
+
+    if resolved.anti_emulator then
+        error("anti-emulator checks need VM mode: the payload is virtualized, " ..
             "source-level obfuscation has nothing to gate", 2)
     end
 
@@ -434,6 +449,11 @@ Usage: luajit tools/luaprotect.lua <input.lua> [-o output.lua] [options]
                              its value is mixed into the payload key (VM only)
   --bind-expect VALUE          value EXPR must produce; anything else leaves the
                              payload undecodable (rebuild when the game updates)
+  --anti-emulator              refuse sandboxes: checks that only a real LuaJIT
+                             host passes (jit/bit/ffi/newproxy, dump magic, GC,
+                             clocks, coroutine semantics, C primitives)
+  --anti-emulator-only a,b,c   run only the listed checks (see tools/hostcheck.lua)
+  --no-anti-emulator           disable the checks (default)
   --anti-debug                 refuse to run when a debug hook is installed
   --line-numbers exact|proto|none  error line detail (default: proto)
   --payload-frames N           chained payload frames (default: 4)
@@ -508,6 +528,10 @@ if ... ~= "tools.luaprotect" then
             end
             opts.payload_frames = value
             i = i + 1
+        elseif a == "--anti-emulator" then opts.anti_emulator = true
+        elseif a == "--anti-emulator-only" then
+            opts.anti_emulator = need_value(i, a); i = i + 1
+        elseif a == "--no-anti-emulator" then opts.anti_emulator = false
         elseif a == "--bind-auto" then opts.bind_auto = true
         elseif a == "--bind-roots" then
             opts.bind_roots = need_value(i, a); i = i + 1
@@ -559,6 +583,10 @@ if ... ~= "tools.luaprotect" then
         local summary = string.format(
             "luaprotect: %s, %d strings, %d -> %d bytes, seed %s",
             info.mode, info.strings or 0, info.source_bytes, info.bytes, tostring(info.seed))
+        if info.anti_emulator then
+            summary = summary .. "\nluaprotect: anti-emulator checks: " ..
+                tostring(#require("tools.luavm.antiemu").select(info.anti_emulator))
+        end
         if info.bind_roots then
             summary = summary .. string.format(
                 "\nluaprotect: bound to %d host globals (tolerating %d): %s",

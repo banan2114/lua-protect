@@ -152,8 +152,10 @@
   code), which decodes layer 2; each layer exists only while it runs.
 - [ ] Periodic self-hash of the decoded runtime checked in slices, so a patched
   handler is caught mid-run instead of never.
-- [ ] Optional external key (license file / server nonce) as the only route to
-  real secrecy: `key = f(secret, runtime_digest)`, documented as opt-in.
+- [x] License ticket folded into the payload key (`HMAC(secret, "OXTK"+token)`):
+  deleting the `ox_check` call now yields a wrong key, so a licence is no
+  longer a removable `if`. Offline lease (`make native EXPIRES=...`) ships
+  with it. Server-side revocation/activation is still M5.
 - [ ] Probe the host for foreign readers of the runtime (hook on `string.dump`
   and `debug.getupvalue` installed by the artifact itself, restored right away).
 

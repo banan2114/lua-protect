@@ -110,6 +110,22 @@ local function signing_key(secret)
     return sha256.sha256(secret .. "LP1-license")
 end
 
+--- Ticket that only a successful ox_check() can produce and that ox_open()
+--- mixes into the payload key. Mirrors token_ticket() in native/ox.c: an HMAC
+--- over "OXTK" + token under a key derived from the module secret, so it cannot
+--- be computed from the artifact (unlike the token signature, which travels in
+--- the clear inside the token itself).
+---@param secret string 32 bytes
+---@param token string 64 bytes
+---@return integer ticket in [1, 2^32-1]
+function M.ticket(secret, token)
+    assert(#secret == M.SECRET_LEN, "secret must be 32 bytes")
+    assert(#token == M.TOKEN_LEN, "token must be 64 bytes")
+    local t = le32_to_int(sha256.hmac_sha256(signing_key(secret), "OXTK" .. token), 1)
+    if t == 0 then t = 1 end
+    return t
+end
+
 --- 8-byte tag that ties a token to one product line (not to one build).
 ---@param label string|nil
 ---@return string

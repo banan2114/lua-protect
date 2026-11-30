@@ -5,6 +5,8 @@
 LUAJIT ?= luajit
 LUACHECK ?= luacheck
 CC ?= cc
+# Срок жизни сборки модуля (unix time, 0 = бессрочно): make native EXPIRES=1893456000
+EXPIRES ?= 0
 NATIVE_DIR ?= native
 NATIVE_LIB ?= $(NATIVE_DIR)/libox.so
 
@@ -34,6 +36,6 @@ $(NATIVE_DIR)/ox_secret.h: $(NATIVE_DIR)/secret.key
 	$(LUAJIT) tools/native.lua header $< $@
 
 $(NATIVE_LIB): $(NATIVE_DIR)/ox.c $(NATIVE_DIR)/ox_secret.h
-	$(CC) -O2 -fPIC -shared -o $@ $(NATIVE_DIR)/ox.c
+	$(CC) -O2 -fPIC -shared -DOX_BUILD_EXPIRES=$(EXPIRES) -o $@ $(NATIVE_DIR)/ox.c
 
 native-secret: $(NATIVE_DIR)/secret.key ## Только сгенерировать секрет

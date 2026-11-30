@@ -48,8 +48,16 @@
 extern "C" {
 #endif
 
-#define OX_ABI 0x00020003u
+#define OX_ABI 0x00020004u
 #define OX_MOD 2147483647u
+
+/* Offline lease: a build can be told to stop working after a moment in time.
+ *   make native EXPIRES=$(date -u -d 2027-01-01 +%s)
+ * Zero means "no expiry". The value is compiled in, so patching it means
+ * patching the binary, not the Lua text. */
+#ifndef OX_BUILD_EXPIRES
+#define OX_BUILD_EXPIRES 0u
+#endif
 
 /* ---------------------------------------------------------------- ChaCha20 */
 
@@ -279,6 +287,7 @@ static void hmac_sha256(const unsigned char *key, size_t key_len,
 static int g_license = 0;         /* 0 = no token seen, 1 = valid, -1 = failed */
 static uint32_t g_last_seen = 0;  /* highest wall clock seen by ox_beat */
 static uint32_t g_expiry = 0;     /* expiry of the accepted token, 0 = never */
+static uint32_t g_ticket = 0;     /* secret-derived token ticket, see ox_check() */
 
 static void signing_key(unsigned char out[32])
 {
@@ -356,6 +365,31 @@ static void machine_id(unsigned char out[16])
     memcpy(out, digest, 16);
     memset(material, 0, sizeof(material));
     memset(digest, 0, sizeof(digest));
+}
+
+/*
+ * Ticket that only a successful ox_check() can produce: an HMAC of the token
+ * under a key derived from the module secret. It is NOT the token signature —
+ * that one travels inside the artifact, so it is public. The ticket is mixed
+ * into the payload key by ox_open(), which is why deleting the ox_check() call
+ * from the loader no longer leaves a working build: the key comes out without
+ * the ticket and the payload fails like a corrupted one.
+ */
+static uint32_t token_ticket(const unsigned char *token, size_t n)
+{
+    unsigned char key[32], mac[32], buf[4 + OX_TOKEN_LEN];
+    uint32_t ticket;
+
+    if (!token || n != OX_TOKEN_LEN) return 0;
+    memcpy(buf, "OXTK", 4);
+    memcpy(buf + 4, token, n);
+    signing_key(key);
+    hmac_sha256(key, 32, buf, sizeof(buf), mac);
+    memset(key, 0, sizeof(key));
+    memset(buf, 0, sizeof(buf));
+    ticket = load32_le(mac);
+    memset(mac, 0, sizeof(mac));
+    return ticket ? ticket : 1u;
 }
 
 static int license_valid(const unsigned char *token, size_t n,
@@ -484,6 +518,9 @@ static int debugger_present(void)
 
 OX_API uint32_t ox_abi(void) { return OX_ABI; }
 
+/* Unix time after which this build refuses to open the payload, 0 = never. */
+OX_API uint32_t ox_build_expires(void) { return OX_BUILD_EXPIRES; }
+
 /* Stable 16-byte machine id: volume serial + computer name on Windows,
  * /etc/machine-id (or the host name) elsewhere. */
 OX_API int ox_hwid(unsigned char *out)
@@ -504,6 +541,7 @@ OX_API int ox_check(const unsigned char *token, size_t n,
     int rc = license_valid(token, n, tag, tag_n);
     g_license = (rc == 0) ? 1 : -1;
     g_expiry = (rc == 0) ? load32_le(token + 4) : 0;
+    g_ticket = (rc == 0) ? token_ticket(token, n) : 0;
     if (rc == 0) g_last_seen = 0;
     return rc;
 }
@@ -544,9 +582,12 @@ OX_API int ox_open(const unsigned char *salt, size_t salt_len,
                    uint32_t extra, uint32_t *out)
 {
     uint32_t k;
+    int expired = 0;
     if (!salt || !out || salt_len != 16) return -1;
     k = ox_kdf(salt);
-    k = (uint32_t)(((uint64_t)k + extra) % OX_MOD);
+    k = (uint32_t)(((uint64_t)k + (uint64_t)extra + (uint64_t)g_ticket) % OX_MOD);
+    if (OX_BUILD_EXPIRES != 0u && (uint64_t)time((time_t *)0) > (uint64_t)OX_BUILD_EXPIRES)
+        expired = 1;
     /* A rejected license does not report anything: it derives a stable but
      * wrong key, so the payload fails exactly like a corrupted build.
      *
@@ -555,7 +596,7 @@ OX_API int ox_open(const unsigned char *salt, size_t salt_len,
      * loader that deleted the ox_guard() call altogether (g_guard == 0).
      * Without this an attacker could drop the anti-debug call and keep a
      * working key — the check would only be a Lua-level if(). */
-    if (g_license < 0 || g_guard != 1)
+    if (g_license < 0 || g_guard != 1 || expired)
         k = (uint32_t)(((uint64_t)k * 7919u + 104729u) % OX_MOD);
     if (k == 0) k = 1;
     *out = k;

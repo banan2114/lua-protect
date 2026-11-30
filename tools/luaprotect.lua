@@ -86,6 +86,12 @@ local function resolve_options(options)
             error("payload_frames must be an integer between 1 and 32", 2)
         end
     end
+    if resolved.layers ~= nil then
+        local count = resolved.layers
+        if type(count) ~= "number" or count % 1 ~= 0 or count < 1 or count > 8 then
+            error("layers must be an integer between 1 and 8", 2)
+        end
+    end
     if resolved.junk_protos ~= nil then
         local count = resolved.junk_protos
         if type(count) ~= "number" or count % 1 ~= 0 or count < 0 or count > 4096 then
@@ -359,6 +365,7 @@ local function obfuscate_options(resolved, flow, dynamic_compiler, string_mode)
         payload_frames = resolved.payload_frames,
         code_cache = resolved.code_cache,
         junk_protos = resolved.junk_protos,
+        layers = resolved.layers,
         obfuscate_loader = resolved.obfuscate_loader,
         bind_probe = resolved.bind_probe,
         bind_expect = resolved.bind_expect,
@@ -587,6 +594,7 @@ Usage: luajit tools/luaprotect.lua <input.lua> [-o output.lua] [options]
   --seed N                    reproducible build (still not a secret)
   --junk N                    decoy blocks, 0..100
   --junk-protos N             unreachable decoy prototypes (default: 6% of protos, max 16)
+  --layers N                  chained payload layers, 1..8 (default: 3)
   --string-mode lazy|inline|cache  lazy memoization (default), per-use or startup cache
   --max-steps N               VM instruction budget (VM mode only)
   --code-cache N              decoded prototypes kept in memory (0 = all, default 256)
@@ -669,6 +677,9 @@ if ... ~= "tools.luaprotect" then
         elseif a == "--max-steps" then
             opts.max_steps = tonumber(need_value(i, a)); i = i + 1
             if not opts.max_steps then io.stderr:write("--max-steps requires a number\n"); os.exit(2) end
+        elseif a == "--layers" then
+            opts.layers = tonumber(need_value(i, a)); i = i + 1
+            if not opts.layers then io.stderr:write("--layers requires a number\n"); os.exit(2) end
         elseif a == "--junk-protos" then
             opts.junk_protos = tonumber(need_value(i, a)); i = i + 1
             if not opts.junk_protos then io.stderr:write("--junk-protos requires a number\n"); os.exit(2) end

@@ -32,6 +32,36 @@ test("arithmetic, locals, while, if/else, break", function()
     assert(result == 16, "expected 16, got " .. tostring(result))
 end)
 
+test("chained layers decode in order and cost almost nothing", function()
+    local source = "local t = {} for i = 1, 30 do t[i] = i * 3 end return t[30]"
+    local sizes = {}
+    for _, layers in ipairs({ 1, 3, 8 }) do
+        local output = vm.emit(vm.compile(source), "layers.lua", { seed = 31, layers = layers })
+        assert(assert(loadstring(output))() == 90, "layers=" .. layers .. " changed the result")
+        sizes[#sizes + 1] = #output
+    end
+    -- Each part is the same bytes, just cut up: the growth must stay in the
+    -- hundreds of bytes, not the 1.6x that nesting inner text would cost.
+    assert(sizes[3] - sizes[1] < 1024,
+        "layers inflate the artifact by " .. (sizes[3] - sizes[1]) .. " bytes")
+
+    -- The loader must carry a list of parts, not one blob.
+    local visible = vm.emit(vm.compile(source), "layers.lua",
+        { seed = 31, layers = 4, hide_runtime = false })
+    assert(assert(loadstring(visible))() == 90, "layers ignored in the visible build")
+end)
+
+test("instructions are stored as separate records, not one stream", function()
+    local source = "local a, b = 4, 7 return a * b + 2"
+    local visible = vm.emit(vm.compile(source), "records.lua",
+        { seed = 43, hide_runtime = false, rename_runtime = false })
+    assert(visible:find("local s=code[pc]", 1, true),
+        "the decoder still indexes into one code string")
+    assert(not visible:find("__F_offsets", 1, true),
+        "the prototype still carries an offsets table")
+    assert(assert(loadstring(visible))() == 30, "record layout changed the result")
+end)
+
 test("opcode ids are rotated per position, not per prototype", function()
     local source = "local t = 0\nfor i = 1, 40 do t = t + i % 3 end\nreturn t"
     local visible = vm.emit(vm.compile(source), "rot.lua",
@@ -397,9 +427,17 @@ end
 -- position among the other literals (chunk name, base32 alphabet, key, runtime
 -- source) depends on the build seed, so tests must find it by role.
 local function payload_span(output)
-    local at = output:find('__r="', 1, true)
-    assert(at, "payload literal not found")
-    local first = at + 4          -- skip "__r=" and land on the opening quote
+    -- The runtime ships as a list of chained parts (`__r={...}`); the first
+    -- literal is the one to corrupt.
+    local at = output:find('__r={"', 1, true)
+    local first
+    if at then
+        first = at + 5            -- land on the opening quote
+    else
+        at = output:find('__r="', 1, true)
+        assert(at, "payload literal not found")
+        first = at + 4
+    end
     local last = output:find('"', first + 1)
     assert(last, "payload literal is not terminated")
     return { a = first, b = last }

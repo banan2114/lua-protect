@@ -225,6 +225,7 @@ function M.obfuscate(source, options)
             payload_frames = options.payload_frames,
             code_cache = options.code_cache,
             junk_protos = options.junk_protos,
+            layers = options.layers,
             obfuscate_loader = options.obfuscate_loader,
             bind_probe = options.bind_probe,
             bind_expect = options.bind_expect,

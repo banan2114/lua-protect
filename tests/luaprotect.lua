@@ -244,5 +244,61 @@ test("host binding options are validated", function()
     assert(not ok2 and tostring(err2):find("VM mode", 1, true), "source mode accepted binding: " .. tostring(err2))
 end)
 
+test("host roots are the globals the script dereferences, not locals or stdlib", function()
+    local roots = protect.host_roots([[
+        local cfg, name = {}, "x"
+        local function bump(n) return n + 1 end
+        cfg.count = bump(#ui.list)
+        render.draw(cfg, name)
+        return memory.read(4), string.format("%d", 1)
+    ]])
+    local set = {}
+    for _, root in ipairs(roots) do set[root] = true end
+    assert(set.ui and set.render and set.memory, "missing host roots: " .. table.concat(roots, ","))
+    assert(not set.cfg, "local table leaked into the bind list")
+    assert(not set.bump, "local function leaked into the bind list")
+    assert(not set.string and not set.format, "standard library leaked into the bind list")
+end)
+
+test("unknown-host binding opens only where the script globals exist", function()
+    _G.__luaprotect_a, _G.__luaprotect_b = {}, nil
+    local output = protect.protect("return 7", {
+        preset = "max", seed = 121, bind_roots = { "__luaprotect_a", "__luaprotect_b" },
+    })
+    local ok = pcall(assert(loadstring(output)))
+    assert(not ok, "a missing host global must leave the payload sealed")
+
+    _G.__luaprotect_b = {}
+    assert(evaluate(output) == 7, "bound build must run once every global exists")
+
+    local loose = protect.protect("return 7", {
+        preset = "max", seed = 121, bind_roots = { "__luaprotect_a", "__luaprotect_b" },
+        bind_tolerate = 1,
+    })
+    _G.__luaprotect_b = nil
+    assert(evaluate(loose) == 7, "tolerated global must not seal the payload")
+    _G.__luaprotect_a, _G.__luaprotect_b = nil, nil
+end)
+
+test("bind_auto without host globals falls back to an explicit error", function()
+    local ok, err = pcall(protect.protect, "return string.format('%d', 1)", { preset = "max", bind_auto = true })
+    assert(not ok and tostring(err):find("standard library", 1, true),
+        "stdlib-only source accepted: " .. tostring(err))
+end)
+
+test("bind_roots and bind_tolerate are validated", function()
+    local ok, err = pcall(protect.protect, "return 1", { preset = "max", bind_roots = { "1bad" } })
+    assert(not ok and tostring(err):find("invalid global name", 1, true), "bad root accepted: " .. tostring(err))
+
+    local ok2, err2 = pcall(protect.protect, "return 1", {
+        preset = "max", bind_roots = { "__luaprotect_a" }, bind_tolerate = 1,
+    })
+    assert(not ok2 and tostring(err2):find("smaller than the number", 1, true),
+        "tolerating every root accepted: " .. tostring(err2))
+
+    local ok3, err3 = pcall(protect.protect, "return 1", { preset = "max", bind_tolerate = 1 })
+    assert(not ok3 and tostring(err3):find("bind_auto", 1, true), "stray tolerance accepted: " .. tostring(err3))
+end)
+
 print(string.format("\n%d/%d luaprotect tests passed", total - failed, total))
 if failed > 0 then os.exit(1) end

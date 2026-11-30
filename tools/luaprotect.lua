@@ -98,6 +98,38 @@ local function resolve_options(options)
             error("bind_expect must be a string", 2)
         end
     end
+    if resolved.bind_auto ~= nil and type(resolved.bind_auto) ~= "boolean" then
+        error("bind_auto must be a boolean", 2)
+    end
+    if resolved.bind_roots ~= nil then
+        local roots = resolved.bind_roots
+        if type(roots) == "string" then
+            local list = {}
+            for name in roots:gmatch("[^,%s]+") do list[#list + 1] = name end
+            resolved.bind_roots = list
+            roots = list
+        end
+        if type(roots) ~= "table" or #roots == 0 then
+            error("bind_roots must be a list of global names", 2)
+        end
+        for _, name in ipairs(roots) do
+            if type(name) ~= "string" or not name:match("^[%a_][%w_]*$") then
+                error("bind_roots contains an invalid global name: " .. tostring(name), 2)
+            end
+        end
+    end
+    if resolved.bind_tolerate ~= nil then
+        local tolerate = resolved.bind_tolerate
+        if type(tolerate) ~= "number" or tolerate % 1 ~= 0 or tolerate < 0 then
+            error("bind_tolerate must be a non-negative integer", 2)
+        end
+        if not (resolved.bind_auto or resolved.bind_roots ~= nil) then
+            error("bind_tolerate needs bind_auto or bind_roots", 2)
+        end
+    end
+    if (resolved.bind_auto or resolved.bind_roots ~= nil) and resolved.bind_probe ~= nil then
+        error("bind_auto/bind_roots derive the probe themselves; do not combine them with bind_probe", 2)
+    end
     if resolved.encrypt_strings == nil then resolved.encrypt_strings = true end
     if resolved.rename_locals == nil then resolved.rename_locals = true end
     resolved.vm = resolved.vm or "auto"
@@ -127,6 +159,140 @@ local function mentions_dynamic_loading(source)
         if token.kind == "word" and DYNAMIC_LOADERS[token.raw] then return true end
     end
     return false
+end
+
+-- ---------------------------------------------------------------------------
+-- Host binding without naming any host function.
+--
+-- A hard-coded probe such as `engine.get_version()` only works for one build of
+-- one game: if the host lacks that function the payload never opens. So the
+-- portable form of the same idea is derived from the input itself: the script
+-- can only work where the globals it dereferences exist. We extract those roots
+-- and gate the payload on their presence (with a type check), which is true in
+-- every deployment that could run the script at all and false in a bare Lua
+-- interpreter used for static analysis.
+-- ---------------------------------------------------------------------------
+local KEYWORDS = {}
+for word in ([[and break do else elseif end false for function goto if in local nil
+    not or repeat return then true until while]]):gmatch("%S+") do
+    KEYWORDS[word] = true
+end
+
+-- Names that exist in any Lua interpreter, so they are no evidence of a host.
+local STDLIB = {}
+for name in ([[_G _VERSION assert collectgarbage dofile error getfenv getmetatable
+    ipairs load loadfile loadstring module newproxy next pairs pcall print rawequal
+    rawget rawset require select setfenv setmetatable tonumber tostring type unpack
+    xpcall coroutine debug io math os package string table jit bit ffi]]):gmatch("%S+") do
+    STDLIB[name] = true
+end
+
+local MAX_BIND_ROOTS = 24
+
+-- Locals shadow globals, so a dereferenced name may be a local table and not a
+-- host global at all. Collect every name introduced by `local`, a parameter
+-- list or a `for` header; everything else that is dereferenced is a global.
+local function collect_locals(tokens)
+    local locals = { self = true }
+    local n = #tokens
+    local function take_names(j)
+        while j <= n do
+            local token = tokens[j]
+            if token.kind == "word" then
+                if KEYWORDS[token.raw] then return end
+                locals[token.raw] = true
+                j = j + 1
+            elseif token.raw == "," then
+                j = j + 1
+            elseif token.raw == "<" then -- <const> / <close> attribute
+                while j <= n and tokens[j].raw ~= ">" do j = j + 1 end
+                j = j + 1
+            else
+                return
+            end
+            if j <= n and tokens[j].raw == "=" then return end
+        end
+    end
+    for i = 1, n do
+        local token = tokens[i]
+        if token.kind == "word" then
+            if token.raw == "local" then
+                local j = i + 1
+                if j <= n and tokens[j].raw == "function" then j = j + 1 end
+                take_names(j)
+            elseif token.raw == "function" then
+                local j = i + 1
+                if j <= n and tokens[j].kind == "word" then j = j + 1 end
+                if j <= n and tokens[j].raw == ":" then j = j + 2 end
+                if j <= n and tokens[j].raw == "(" then
+                    j = j + 1
+                    while j <= n and tokens[j].raw ~= ")" do
+                        if tokens[j].kind == "word" then locals[tokens[j].raw] = true end
+                        j = j + 1
+                    end
+                end
+            elseif token.raw == "for" then
+                local j = i + 1
+                while j <= n and tokens[j].raw ~= "in" and tokens[j].raw ~= "="
+                    and tokens[j].raw ~= "do" do
+                    if tokens[j].kind == "word" then locals[tokens[j].raw] = true end
+                    j = j + 1
+                end
+            end
+        end
+    end
+    return locals
+end
+
+--- Global roots the script dereferences (`root.field`, `root:method`), most
+--- used first. These are exactly the names a host has to provide.
+---@param source string
+---@return string[]
+function M.host_roots(source)
+    local tokens = lexer.lex(source)
+    local locals = collect_locals(tokens)
+    local counts, order = {}, {}
+    for i, token in ipairs(tokens) do
+        if token.kind == "word" then
+            local raw = token.raw
+            local next_raw = tokens[i + 1] and tokens[i + 1].raw
+            local prev_raw = tokens[i - 1] and tokens[i - 1].raw
+            if not KEYWORDS[raw] and not STDLIB[raw] and not locals[raw]
+                and (next_raw == "." or next_raw == ":")
+                and prev_raw ~= "." and prev_raw ~= ":" then
+                if not counts[raw] then order[#order + 1] = raw end
+                counts[raw] = (counts[raw] or 0) + 1
+            end
+        end
+    end
+    table.sort(order, function(a, b)
+        if counts[a] ~= counts[b] then return counts[a] > counts[b] end
+        return a < b
+    end)
+    if #order > MAX_BIND_ROOTS then
+        for i = #order, MAX_BIND_ROOTS + 1, -1 do order[i] = nil end
+    end
+    return order
+end
+
+--- Build the probe expression that counts how many of the roots exist as a
+--- dereferenceable value, plus the count the host must reach. The build never
+--- has to know what the host actually returns; it only knows how many globals
+--- a working deployment necessarily has.
+---@param roots string[]
+---@param tolerate integer|nil  roots allowed to be absent (default 0)
+---@return string probe
+---@return string expect
+function M.bind_expression(roots, tolerate)
+    assert(#roots > 0, "bind_expression needs at least one root")
+    tolerate = tolerate or 0
+    local parts = {}
+    for i, name in ipairs(roots) do
+        parts[i] = string.format(
+            "((type(%s)=='table' or type(%s)=='userdata' or type(%s)=='function') and 1 or 0)",
+            name, name, name)
+    end
+    return "(" .. table.concat(parts, "+") .. ")", tostring(#roots - tolerate)
 end
 
 local function obfuscate_options(resolved, flow, dynamic_compiler, string_mode)
@@ -174,6 +340,21 @@ function M.protect(source, options)
     assert(type(source) == "string", "source must be a string")
     local resolved = resolve_options(options)
 
+    local bind_roots
+    if resolved.bind_auto or resolved.bind_roots ~= nil then
+        bind_roots = resolved.bind_roots or M.host_roots(source)
+        if #bind_roots == 0 then
+            error("host binding: the source never dereferences a non-standard global " ..
+                "(it only uses the Lua standard library); pass bind_roots or bind_probe", 2)
+        end
+        local tolerate = resolved.bind_tolerate or 0
+        if tolerate >= #bind_roots then
+            error("bind_tolerate must be smaller than the number of bound globals (" ..
+                #bind_roots .. "): tolerating all of them removes the gate", 2)
+        end
+        resolved.bind_probe, resolved.bind_expect = M.bind_expression(bind_roots, tolerate)
+    end
+
     local dynamic_compiler = resolved.dynamic_compiler
     if dynamic_compiler == nil and resolved.vm ~= "off" then
         dynamic_compiler = mentions_dynamic_loading(source)
@@ -195,6 +376,8 @@ function M.protect(source, options)
                 bytes = #output,
                 source_bytes = #source,
                 dynamic_compiler = dynamic_compiler,
+                bind_roots = bind_roots,
+                bind_tolerate = resolved.bind_tolerate or 0,
                 fallback = nil,
             }
         end
@@ -220,6 +403,8 @@ function M.protect(source, options)
         strings = info.strings,
         bytes = #output,
         source_bytes = #source,
+        bind_roots = bind_roots,
+        bind_tolerate = resolved.bind_tolerate or 0,
         fallback = fallback,
     }
 end
@@ -240,6 +425,11 @@ Usage: luajit tools/luaprotect.lua <input.lua> [-o output.lua] [options]
   --no-mangle-numbers         keep integer literals as-is
   --no-shuffle-blocks         keep VM basic blocks in order
   --no-dynamic-compiler       drop the embedded dynamic compiler (VM mode)
+  --bind-auto                  unknown-host binding: gate the payload on the globals
+                             the script itself dereferences (no API names needed)
+  --bind-roots a,b,c           explicit list of host globals to gate on (implies
+                             --bind-auto); true only where all of them exist
+  --bind-tolerate N            allow N of the bound globals to be missing (default 0)
   --bind-probe EXPR            Lua expression evaluated in the host at startup;
                              its value is mixed into the payload key (VM only)
   --bind-expect VALUE          value EXPR must produce; anything else leaves the
@@ -318,6 +508,13 @@ if ... ~= "tools.luaprotect" then
             end
             opts.payload_frames = value
             i = i + 1
+        elseif a == "--bind-auto" then opts.bind_auto = true
+        elseif a == "--bind-roots" then
+            opts.bind_roots = need_value(i, a); i = i + 1
+        elseif a == "--bind-tolerate" then
+            local value = tonumber(need_value(i, a)); i = i + 1
+            if not value then io.stderr:write("--bind-tolerate requires a number\n"); os.exit(2) end
+            opts.bind_tolerate = value
         elseif a == "--bind-probe" then
             opts.bind_probe = need_value(i, a); i = i + 1
         elseif a == "--bind-expect" then
@@ -362,6 +559,11 @@ if ... ~= "tools.luaprotect" then
         local summary = string.format(
             "luaprotect: %s, %d strings, %d -> %d bytes, seed %s",
             info.mode, info.strings or 0, info.source_bytes, info.bytes, tostring(info.seed))
+        if info.bind_roots then
+            summary = summary .. string.format(
+                "\nluaprotect: bound to %d host globals (tolerating %d): %s",
+                #info.bind_roots, info.bind_tolerate or 0, table.concat(info.bind_roots, ", "))
+        end
         if info.fallback then
             summary = summary .. "\nluaprotect: VM unavailable, used source obfuscation: " .. info.fallback
         end

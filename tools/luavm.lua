@@ -314,7 +314,7 @@ local function __append_program(program,name)
         end
         args[#args+1]=v
       end
-      local r={string.char(id,#args)}
+      local r={string.char(id,(#args+__ARGB)%256)}
       for _,v in ipairs(args) do
         if type(v)=='number' then r[#r+1]=string.char(__TAG_NUM); __writeu(r,v)
         elseif type(v)=='table' then r[#r+1]=string.char(__TAG_TAB); __writeu(r,#v); for _,x in ipairs(v) do __writeu(r,x) end
@@ -395,6 +395,9 @@ local function emit(program, source_name, options)
     local mix_id = rand(251) - 1
     local mix_i = rand(251) - 1
     local mix_off = rand(256) - 1
+    -- The arity byte is shifted by a per-build constant: a decoder written
+    -- for another release reads the wrong operand count.
+    local arg_bias = rand(256) - 1
 
     local names={}
     for name in pairs(handlers) do names[#names+1]=name end
@@ -478,6 +481,7 @@ local function emit(program, source_name, options)
         source = source:gsub("__MIX_ID", tostring(mix_id))
         source = source:gsub("__MIX_I", tostring(mix_i))
         source = source:gsub("__MIX_OFF", tostring(mix_off))
+        source = source:gsub("__ARGB", tostring(arg_bias))
         return source
     end
 
@@ -665,6 +669,7 @@ local function emit(program, source_name, options)
     end
     local nops = #slots
     local prototypes={}
+    local raw_code_of={}
     for pi,original_proto in ipairs(program.protos) do
         local proto = shuffled_proto(original_proto, pi)
         local count = #proto.code
@@ -712,12 +717,23 @@ local function emit(program, source_name, options)
                 args[#args+1]=v
             end
             local stored=opid[op]-delta; if stored<1 then stored=stored+nops end
-            local record={string.char(stored,#args)}
+            local record={string.char(stored,(#args+arg_bias)%256)}
             for _,v in ipairs(args) do encode_operand(record,v) end
             local token = perm[pc]
             chunks[token]=table.concat(record)
             stored_lines[token]=source_line(pc)
             next_token[token]= pc < count and perm[pc+1] or 0
+        end
+        -- Junk tail: bytes past the last real instruction. No token points
+        -- there, so the VM never decodes them, but a raw dump of the stream
+        -- shows extra plausible records and the code no longer ends where the
+        -- disassembly expects.
+        local raw_code = table.concat(chunks)
+        local tail = math.floor(rand(12))
+        for _ = 1, tail do
+            local record = { string.char(1 + rand(nops), (1 + rand(2) + arg_bias) % 256) }
+            for _ = 1, rand(2) do record[#record + 1] = string.char(rand(255)) end
+            raw_code = raw_code .. table.concat(record)
         end
         local pos=1
         for token=1,count do offsets[token]=pos; pos=pos+#chunks[token] end
@@ -727,7 +743,48 @@ local function emit(program, source_name, options)
             local_names={}
             for i=1,(proto.slots or 0) do local_names[i]="(stripped)" end
         end
-        prototypes[pi]={code=encode_code(table.concat(chunks),pi),id=pi,offsets=offsets,lines=stored_lines,next=next_token,delta=delta,up=up,params=proto.params,local_names=local_names,linedefined=proto.linedefined or 0,lastlinedefined=proto.lastlinedefined or 0,vararg=proto.vararg and true or false,varslot=proto.vararg_slot or 0,slots=proto.slots or 0,name=source_name}
+        raw_code_of[pi]=raw_code
+        prototypes[pi]={code=encode_code(raw_code,pi),id=pi,offsets=offsets,lines=stored_lines,next=next_token,delta=delta,up=up,params=proto.params,local_names=local_names,linedefined=proto.linedefined or 0,lastlinedefined=proto.lastlinedefined or 0,vararg=proto.vararg and true or false,varslot=proto.vararg_slot or 0,slots=proto.slots or 0,name=source_name}
+    end
+
+    -- Decoy prototypes: real-looking functions nobody calls. They carry a
+    -- copy of a real prototype's instructions re-encoded for their own id (so
+    -- they decode cleanly in a disassembler), plausible frames and the same
+    -- chunk name. A reader has to prove they are unreachable instead of just
+    -- counting prototypes.
+    local junk_protos = options.junk_protos
+    if junk_protos == nil then
+        junk_protos = math.min(16, math.max(3, math.floor(#prototypes * 0.06)))
+    end
+    junk_protos = tonumber(junk_protos) or 0
+    local real_protos = #prototypes
+    -- Copy the cheapest prototypes: a decoy has to look real, not to double the
+    -- artifact. Sorting by size keeps the cost at a couple of percent.
+    local by_size = {}
+    for i = 1, real_protos do by_size[i] = i end
+    table.sort(by_size, function(a, b) return #prototypes[a].code < #prototypes[b].code end)
+    local cheap = math.max(1, math.floor(real_protos / 2))
+    for k = 1, junk_protos do
+        local from = prototypes[by_size[rand(cheap)]]
+        local id = #prototypes + 1
+        local raw = raw_code_of[from.id] or from.code
+        prototypes[id] = {
+            code = encode_code(raw, id),
+            id = id,
+            offsets = from.offsets,
+            lines = from.lines,
+            next = from.next,
+            delta = from.delta,
+            up = from.up,
+            params = from.params,
+            local_names = from.local_names,
+            linedefined = from.linedefined,
+            lastlinedefined = from.lastlinedefined,
+            vararg = from.vararg,
+            varslot = from.varslot,
+            slots = from.slots,
+            name = source_name,
+        }
     end
 
     -- A fixed "__LUAVM_ERROR__" marker (and a generator banner naming the tool)
@@ -939,7 +996,7 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
         "local __unpack=unpack\nlocal function __pack(...) return {n=select('#',...),...} end\n",
         "local function __getconst(i) local v=__constants[i]; if type(v)=='table' then local raw=v[1]; local key=(__seed+i*37)%251+1; local o={} for j=1,#raw do o[j]=string.char((raw:byte(j)-key-(j*11)%256)%256) end; v=table.concat(o); __constants[i]=v end; return v end\n",
         "local function __readu(s,p) local v,m=0,1; while true do local b=string.byte(s,p); if not b then error('truncated bytecode') end; p=p+1; v=v+(b%128)*m; if b<128 then return v,p end; m=m*128; if m>2147483648 then error('bad bytecode integer') end end end\n",
-        "local function __decode(proto,pc,code) local p=proto.__F_offsets[pc]; if not p then return nil end; local s=code; local op,n=string.byte(s,p,p+1); p=p+2; local a={}; for i=1,n do local tag=string.byte(s,p); p=p+1; if tag==__TAG_NUM then a[i],p=__readu(s,p) elseif tag==__TAG_TAB then local len; len,p=__readu(s,p); local xs={}; for j=1,len do xs[j],p=__readu(s,p) end; a[i]=xs else error('bad bytecode operand') end end; return op,a end\n",
+        "local function __decode(proto,pc,code) local p=proto.__F_offsets[pc]; if not p then return nil end; local s=code; local op,n=string.byte(s,p,p+1); p=p+2; n=(n-__ARGB)%256; local a={}; for i=1,n do local tag=string.byte(s,p); p=p+1; if tag==__TAG_NUM then a[i],p=__readu(s,p) elseif tag==__TAG_TAB then local len; len,p=__readu(s,p); local xs={}; for j=1,len do xs[j],p=__readu(s,p) end; a[i]=xs else error('bad bytecode operand') end end; return op,a end\n",
         "local __code_cache=setmetatable({}, {__mode='k'}); local __code_order={}; local __code_used={}; "
         .. "local __CODE_LIMIT=" .. tostring(code_cache_limit) .. "; "
         .. "local function __code_of(proto) local cached=__code_cache[proto]; "

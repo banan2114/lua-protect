@@ -32,6 +32,24 @@ test("arithmetic, locals, while, if/else, break", function()
     assert(result == 16, "expected 16, got " .. tostring(result))
 end)
 
+test("decoy prototypes and junk tails change the bytes, not the behaviour", function()
+    local source = "local s = 0\nfor i = 1, 10 do s = s + i end\nreturn s"
+    local program = vm.compile(source)
+    local lean = vm.emit(program, "test.lua", { seed = 77, junk_protos = 0 })
+    local noisy = vm.emit(vm.compile(source), "test.lua", { seed = 77, junk_protos = 12 })
+    assert(#noisy > #lean, "decoy prototypes did not change the artifact")
+    assert(loadstring(lean)() == 55, "lean build is wrong")
+    assert(loadstring(noisy)() == 55, "build with decoys is wrong")
+end)
+
+test("the arity byte is shifted per build", function()
+    local source = "local t = {1, 2, 3}\nreturn t[2] + #t"
+    local a = vm.emit(vm.compile(source), "test.lua", { seed = 5 })
+    local b = vm.emit(vm.compile(source), "test.lua", { seed = 6 })
+    assert(a ~= b, "two seeds produced the same artifact")
+    assert(loadstring(a)() == 5 and loadstring(b)() == 5, "arity shift broke decoding")
+end)
+
 test("Lua logical operators short-circuit and return operands", function()
     local calls = 0
     _G.__luavm_test_bump = function() calls = calls + 1; return "hit" end

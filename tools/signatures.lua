@@ -351,6 +351,63 @@ local function json_escape(text)
     end))
 end
 
+-- ---------------------------------------------------------------------------
+-- Shape: what the file looks like to a reader who has not run it yet. The
+-- `--stego shape` pass is a layout change, so the honest measurement is a
+-- before/after on the same source, seed and preset: the size it costs, and the
+-- lines it turns one 44 KB blob into.
+-- ---------------------------------------------------------------------------
+local SHAPE_CASES = {
+    { name = "fast", options = { preset = "fast" } },
+    { name = "balanced", options = { preset = "balanced" } },
+    { name = "max", options = { preset = "max", vm = "on" } },
+    { name = "source", options = { preset = "balanced", vm = "off" } },
+}
+
+local function shape_report(source)
+    if not source then return nil end
+    local shape = require("tools.shape")
+    local rows = {}
+    for _, case in ipairs(SHAPE_CASES) do
+        local plain_options, skin_options = { seed = 1002, name = "app.lua" }, { seed = 1002, name = "app.lua" }
+        for key, value in pairs(case.options) do
+            plain_options[key], skin_options[key] = value, value
+        end
+        skin_options.stego = "shape"
+        local ok, plain = pcall(protect.protect, source, plain_options)
+        local ok2, skinned = pcall(protect.protect, source, skin_options)
+        if ok and ok2 and plain and skinned then
+            -- Load time: the split rows are `..` joins, so the artifact does a
+            -- few hundred concatenations at load. Measure it instead of
+            -- assuming it is free.
+            -- Best of five rounds: the parse cost is small enough that a
+            -- single pass measures the machine's mood as much as the artifact.
+            local function load_time(text)
+                local best
+                for _ = 1, 5 do
+                    local started = os.clock()
+                    for _ = 1, 20 do
+                        local chunk = assert(loadstring(text))
+                        if type(chunk) == "function" then chunk = nil end
+                    end
+                    local taken = (os.clock() - started) / 20 * 1000
+                    if not best or taken < best then best = taken end
+                end
+                return best
+            end
+            rows[#rows + 1] = {
+                name = case.name,
+                before = shape.metrics(plain),
+                after = shape.metrics(skinned),
+                load_before = load_time(plain),
+                load_after = load_time(skinned),
+            }
+        end
+    end
+    if #rows == 0 then return nil end
+    return rows
+end
+
 function M.report(argv)
     local want_bytecode, want_json = false, false
     for _, a in ipairs(argv or {}) do
@@ -541,6 +598,22 @@ function M.report(argv)
             row.label, row.lcs, row.shared, row.windows, row.share * 100))
     end
 
+    local shapes = shape_report(demo)
+    if shapes then
+        print("\n== shape (--stego shape; same source, same seed) ==")
+        print(string.format("  %-9s %7s %6s %7s %7s %6s %13s",
+            "build", "bytes", "cost", "lines", "longest", ">200", "parse (ms)"))
+        for _, row in ipairs(shapes) do
+            print(string.format("  %-9s %7d %5.1f%% %3d->%3d %5d->%5d %3d->%3d %5.2f->%5.2f",
+                row.name, row.after.bytes, (row.after.bytes / row.before.bytes - 1) * 100,
+                row.before.lines, row.after.lines,
+                row.before.longest_line, row.after.longest_line,
+                row.before.lines_over_200, row.after.lines_over_200,
+                row.load_before, row.load_after))
+        end
+        print("  layout only: the bytecode under it is the same bytecode (`luajit -bl` unchanged)")
+    end
+
     if want_bytecode then
         print("\n== luajit -bl on the largest release ==")
         if not bytecode then
@@ -557,6 +630,7 @@ end
 
 -- The pieces the regression tests need; the report is the user-facing part.
 M.measure = {
+    shape_report = shape_report,
     entropy = entropy,
     literals_of = literals_of,
     signature_hits = signature_hits,

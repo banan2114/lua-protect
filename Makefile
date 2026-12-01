@@ -20,6 +20,7 @@ test: ## Прогнать smoke-, VM-, обфускатор-, release-builder-, 
 	$(LUAJIT) tests/ai.lua
 	$(LUAJIT) tests/signatures.lua
 	$(LUAJIT) tests/libs.lua
+	$(LUAJIT) tests/shape.lua
 	$(LUAJIT) tests/native.lua
 	$(LUAJIT) tests/activation.lua
 

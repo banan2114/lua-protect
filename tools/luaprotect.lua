@@ -100,7 +100,7 @@ for _, key in ipairs({
     "license",
     "license_tag", "activate_url", "activate_grace", "activate_cache",
     "activate_transport", "activate_bind", "activate_inc",
-    "name", "source_name", "validate",
+    "name", "source_name", "validate", "stego",
 }) do
     OPTION_KEYS[key] = true
 end
@@ -345,6 +345,14 @@ local function resolve_options(options)
         if not count or count < 0 or count > 32 or count % 1 ~= 0 then
             error("ai_decoys must be an integer between 0 and 32", 2)
         end
+    end
+    if resolved.stego ~= nil then
+        if resolved.stego == true then resolved.stego = "shape" end
+        if resolved.stego == false then resolved.stego = "off" end
+        if resolved.stego ~= "shape" and resolved.stego ~= "off" then
+            error("stego must be 'shape' or 'off'", 2)
+        end
+        if resolved.stego == "off" then resolved.stego = nil end
     end
     if resolved.ai_mark ~= nil then
         if type(resolved.ai_mark) ~= "string" or not resolved.ai_mark:match("^%x%x%x%x%x%x%x%x%x%x%x%x$") then
@@ -677,6 +685,25 @@ local function decoy_prefix(output, resolved, source, mode)
     })
     local dead = ai.dead_code({ seed = (resolved.seed or 0) + 104729 + salt, count = count })
     return blocks .. "\n" .. dead .. "\n" .. output
+end
+
+-- --stego shape: print the artifact the way ordinary Lua is printed
+-- (tools/shape.lua). Layout only -- the artifact underneath is the same one, so
+-- a build either runs both ways or it is a bug, and that is checked here rather
+-- than discovered by a customer. Runs before decoy_prefix, so the manifests
+-- stay comments at the top of the file.
+local function apply_stego(output, resolved)
+    if resolved.stego ~= "shape" then return output, nil end
+    local shape = require("tools.shape")
+    local skinned = shape.skin(output)
+    if not loadstring(skinned) then
+        error("stego: the reshaped artifact does not load; rebuild without --stego " ..
+            "and report it (the pass only moves whitespace)", 2)
+    end
+    local metrics = shape.metrics(skinned)
+    metrics.original_lines = shape.metrics(output).lines
+    metrics.growth = #skinned / #output - 1
+    return skinned, metrics
 end
 
 -- Bytes of the module for --native-embed. Separate because with --native-runtime
@@ -1014,7 +1041,7 @@ function M.protect(source, options)
         dynamic_compiler = mentions_dynamic_loading(source)
     end
 
-    local fallback
+    local fallback, shape_info
     if resolved.vm ~= "off" then
         -- In VM builds the user's own strings live in the virtualized constant
         -- pool; the outer string pass only covers runtime literals (hex
@@ -1043,6 +1070,7 @@ function M.protect(source, options)
                         "the embedded module would not match " .. inc_path, 2)
                 end
             end
+            output, shape_info = apply_stego(output, resolved)
             output = decoy_prefix(output, resolved, source, "vm")
             local decoys, marks = decoys_info(resolved, source, "vm")
             return output, {
@@ -1065,6 +1093,8 @@ function M.protect(source, options)
                 ai_decoys = decoys,
                 ai_mark = marks and marks.build or nil,
                 ai_marks = marks,
+                stego = resolved.stego,
+                shape = shape_info,
             }
         end
         fallback = info
@@ -1120,6 +1150,7 @@ function M.protect(source, options)
     if not output then
         error("obfuscation failed: " .. tostring(info), 2)
     end
+    output, shape_info = apply_stego(output, resolved)
     output = decoy_prefix(output, resolved, source, "source")
     local decoys, marks = decoys_info(resolved, source, "source")
     return output, {
@@ -1138,6 +1169,8 @@ function M.protect(source, options)
         ai_decoys = decoys,
         ai_mark = marks and marks.build or nil,
         ai_marks = marks,
+        stego = resolved.stego,
+        shape = shape_info,
     }
 end
 
@@ -1185,6 +1218,11 @@ Usage: luajit tools/luaprotect.lua <input.lua> [-o output.lua] [options]
   --ai-mark HEX              force the twelve hex digit build id (default: from
                              the build inputs)
   --no-ai-decoys              same as --ai-decoys 0
+  --stego shape|off           print the artifact as ordinary-looking Lua: block
+                             indentation, no 40 KB line, long literals split
+                             into `..`-joined rows, body framed as a module with
+                             one entry point. Layout only; costs about 5% size
+                             (docs/shape.md)
   --ai-plain                  keep those manifests pure ASCII (no lookalikes)
   --string-literal NAME      how ciphertext is written as a Lua literal:
                              auto (default, drawn per build), esc (\ddd), raw,
@@ -1339,6 +1377,9 @@ if ... ~= "tools.luaprotect" then
         elseif a == "--ai-mark" then
             opts.ai_mark = need_value(i, a); i = i + 1
         elseif a == "--no-ai-decoys" then opts.ai_decoys = 0
+        elseif a == "--stego" then
+            opts.stego = need_value(i, a); i = i + 1
+        elseif a == "--no-stego" then opts.stego = "off"
         elseif a == "--ai-plain" then opts.ai_plain = true
         elseif a == "--no-encrypt-strings" then opts.encrypt_strings = false
         elseif a == "--no-rename-locals" then opts.rename_locals = false
@@ -1497,6 +1538,13 @@ if ... ~= "tools.luaprotect" then
             summary = summary .. string.format(
                 "\nluaprotect: %d decoy document(s), build %s batch %s source %s (see docs/anti-ai.md)",
                 info.ai_decoys, info.ai_marks.build, info.ai_marks.batch, info.ai_marks.source)
+        end
+        if info.shape then
+            summary = summary .. string.format(
+                "\nluaprotect: --stego shape: %d lines (was %d), longest %d bytes, about +%d%% size; " ..
+                "layout only, the artifact is the same artifact",
+                info.shape.lines, info.shape.original_lines or 0, info.shape.longest_line,
+                math.floor(0.5 + 100 * (info.shape.growth or 0)))
         end
         if info.literal_codes then
             summary = summary .. string.format(

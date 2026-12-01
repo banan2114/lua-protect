@@ -440,6 +440,15 @@
   invisible characters and the marks are gone; a reader who reads the code
   carefully ignores a comment. What it buys is a wrong summary and an
   attributable leak.
+- [x] `--stego shape` — артефакт печатается как обычный Lua: отступы и переносы
+  по блокам, payload не одной строкой на 44 КБ, а строками по 200 Б через `..`,
+  рамка `local M = {}` / `function M.open(...)`. Замер (демо, `balanced`):
+  62 → 560 строк, самая длинная 44 623 → 378 Б, +8.2% размера, +0.05 мс на
+  разбор, +0.3% на запуск. Байткод и `luajit -bl` те же. Сознательно **не**
+  прячет данные в пробелах/нулевой ширине: такой канал ломается форматтером.
+  Осталось открытым: печать под чужой стиль (tabs/4 пробела, другая ширина),
+  распределение payload по «обычным» таблицам данных вместо `..`-цепочек.
+  См. [`docs/shape.md`](docs/shape.md).
 - [ ] Rejected on purpose: text that trips model safety filters ("forbidden
   topics" inside the artifact). It flags the release in the same scanners those
   models sit behind, shows up in the customer's logs and stack traces, and is

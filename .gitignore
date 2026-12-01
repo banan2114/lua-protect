@@ -29,6 +29,8 @@ native/ox_build.inc
 native/ox_names.h
 # --native-marks: байт, под которым сборка хранит свои метки
 native/ox_marks.h
+# --native-junk: мусор одной сборки (байты + зерно)
+native/ox_junk.h
 native/*.so
 native/*.dll
 native/*.dylib

@@ -162,6 +162,14 @@ static void ox_secret_wipe(void)
 #  endif
 #endif
 
+/* --native-junk: bytes and a seed that exist so that two builds of this module
+ * are not the same file (see the junk section below). */
+#if defined(__has_include)
+#  if __has_include("ox_junk.h")
+#    include "ox_junk.h"
+#  endif
+#endif
+
 /* The builder writes ox_build.inc for artifacts that use --activate: it tells
  * this module to withhold every payload key until a lease has been accepted,
  * and pins the tag/fingerprint that lease has to name. Compiled in, so deleting
@@ -519,6 +527,35 @@ static const char *ox_mark(int id)
     if (!g_marks_ready) ox_marks_init();
     return (const char *)(g_mark_pool + g_mark_at[id]);
 }
+
+/* --------------------------------------------------------------- junk ---
+ *
+ * With --native-junk the builder writes native/ox_junk.h: a size, a seed and
+ * that many random bytes. Nothing here decides anything -- ox_junk_stir() mixes
+ * the table into a volatile sink so the compiler keeps it, and the seed becomes
+ * the guard's scan stride. What it buys: a hash, a YARA rule or an AV signature
+ * for "the lua-protect module" stops matching after a rebuild, because neither
+ * the bytes nor the stride are the same. Without the header the module is the
+ * plain one and behaves identically.
+ */
+#ifdef OX_JUNK_DATA
+static volatile unsigned char g_junk_sink;
+static const unsigned char *const g_junk_ptr = (const unsigned char *)OX_JUNK_DATA;
+
+static void ox_junk_stir(void)
+{
+    unsigned i;
+    unsigned char acc = (unsigned char)(OX_JUNK_SEED & 0xffu);
+    for (i = 0; i < (unsigned)OX_JUNK_LEN; i += 7)
+        acc = (unsigned char)(acc * 31u + g_junk_ptr[i] +
+                              (unsigned char)((OX_JUNK_SEED >> (i % 24)) & 0xffu));
+    g_junk_sink = acc;
+}
+#  define OX_GUARD_STRIDE (48u + (OX_JUNK_SEED % 32u))
+#else
+#  define ox_junk_stir() ((void)0)
+#  define OX_GUARD_STRIDE 64u
+#endif
 
 /* --------------------------------------------------------------- licensing */
 
@@ -1692,8 +1729,10 @@ OX_API int ox_guard(void)
     }
     if (debugger_present()) { g_guard = -1; return -3; }
 
+    ox_junk_stir();
+
 #if !defined(_WIN32)
-    if (g_guard_calls % 64 == 0) {
+    if (g_guard_calls % OX_GUARD_STRIDE == 0) {
         if (injected_libraries()) { g_guard = -1; return -4; }
         if (!g_dumpable_dropped) { drop_dumpable(); g_dumpable_dropped = 1; }
     }

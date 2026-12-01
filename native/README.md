@@ -118,6 +118,8 @@ luajit tools/luaprotect.lua game/script.lua -o dist/script.lua --preset max \
 | `--native-names-header PATH` | куда писать карту имён (по умолчанию `native/ox_names.h`, рядом с `ox.c`) |
 | `--native-marks` | метки модуля (`LP1-license`, `OXTK`, `OXSTEP`, `TracerPid:`, список `frida`/`ida64`/…) хранятся XOR-нутыми с байтом из `native/ox_marks.h` и разворачиваются в приватный буфер; `strings` по `.so` больше ничего не находит. Нужен `--native-cc`, формат не меняется |
 | `--native-marks-header PATH` | куда писать байт маски (по умолчанию `native/ox_marks.h`) |
+| `--native-junk` | мусор на сборку: `native/ox_junk.h` (длина, зерно, случайные байты), который ничего не решает, но делает каждую сборку другим файлом — и по данным, и по `.text`. Нужен `--native-cc` |
+| `--native-junk-header PATH` | куда писать мусор (по умолчанию `native/ox_junk.h`) |
 
 ## Как это работает в артефакте
 

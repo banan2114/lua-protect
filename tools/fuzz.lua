@@ -444,6 +444,48 @@ else
     end
 end
 
+-- ------------------------------------------------------------- junk row
+if not COMPILER then
+    print("skip - junk row (no C compiler)")
+else
+    print("== junk row")
+    local dir = DIR .. "/junk"
+    sh("mkdir -p '" .. dir .. "'")
+    write_file(dir .. "/ox.c", read_file("native/ox.c"))
+    write_file(dir .. "/ox_secret.h", require("tools.native").header(assert(read_file(secret_path))))
+    local built, output, info = pcall(protect.protect, SOURCE, {
+        preset = "max", seed = 947, native_lib = dir .. "/libox.so",
+        native_secret = secret_path, native_junk = true,
+        native_junk_header = dir .. "/ox_junk.h",
+        native_cc = COMPILER .. " -O2 -fPIC -shared -o '" .. dir ..
+            "/libox.so' '" .. dir .. "/ox.c'",
+    })
+    if not built then
+        bad("native/lib+junk", "build failed: " .. tostring(output))
+    else
+        local module = read_file(dir .. "/libox.so") or ""
+        local header = read_file(dir .. "/ox_junk.h") or ""
+        local bytes = {}
+        for hex in header:gmatch("0x(%x%x),") do bytes[#bytes + 1] = string.char(tonumber(hex, 16)) end
+        local run_dir = DIR .. "/run-junk"
+        sh("mkdir -p '" .. run_dir .. "' && rm -f '" .. run_dir ..
+            "/*.lua' '" .. run_dir .. "/libox.so'")
+        write_file(run_dir .. "/app.lua", output)
+        sh("cp '" .. dir .. "/libox.so' '" .. run_dir .. "/libox.so'")
+        local text = run(run_dir .. "/app.lua")
+        if #bytes == 0 then
+            bad("native/lib+junk", "no junk table was written")
+        elseif not module:find(table.concat(bytes), 1, true) then
+            bad("native/lib+junk", "the junk table did not reach the module")
+        elseif text ~= EXPECTED then
+            bad("native/lib+junk", "the artifact prints something else: " ..
+                text:gsub("\n", " / "))
+        else
+            ok("native/lib+junk (" .. #output .. " B, " .. #bytes .. " B of junk)")
+        end
+    end
+end
+
 -- ------------------------------------------------------------- activation rows
 if not COMPILER then
     print("skip - activation rows (no C compiler)")

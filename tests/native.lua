@@ -728,6 +728,105 @@ else
         assert(known, "expected a decoder failure, got: " .. stdout2)
     end)
 
+    test("the cdef names only the symbols the build calls", function()
+        -- A tracer that dumps the cdef string gets a map of the module API: how
+        -- many entry points there are, what they take, and which features this
+        -- build uses. Every artifact used to carry all of them for free; now the
+        -- list is built per build and `ox_lease_until`, which nothing called, is
+        -- gone. The check reads the real string: the loader obfuscates it, so a
+        -- text search of the artifact proves nothing.
+        local host = DIR .. "/cdef_host.lua"
+        write_file(host, [[
+local ffi = require("ffi")
+local real = ffi.cdef
+local seen = {}
+package.loaded.ffi = setmetatable({
+    cdef = function(text) seen[#seen + 1] = text; return real(text) end,
+}, { __index = ffi })
+local file = assert(io.open(arg[1], "rb"))
+local code = file:read("*a"); file:close()
+local chunk = assert((loadstring or load)(code))
+local ok, err = pcall(chunk)
+local names = {}
+for name in table.concat(seen, " "):gmatch("ox_[a-z_0-9]+") do names[name] = true end
+local list = {}
+for name in pairs(names) do list[#list + 1] = name end
+table.sort(list)
+print((ok and "ok" or ("fail: " .. tostring(err))) .. " | " .. table.concat(list, " "))
+os.exit(ok and 0 or 1)
+]])
+
+        local function declared(options)
+            local artifact = DIR .. "/cdef.lua"
+            local built = { preset = "max", seed = 61, native_lib = LIB, native_secret = SECRET }
+            for key, value in pairs(options or {}) do built[key] = value end
+            write_file(artifact, protect.protect("return 6 * 7", built))
+            local pipe = io.popen("'" .. INTERP .. "' '" .. host .. "' '" .. artifact
+                .. "' 2>&1; echo \"__rc=$?\"")
+            local output = pipe:read("*a")
+            pipe:close()
+            local code = tonumber(output:match("__rc=(%d+)%s*$")) or -1
+            local text = output:gsub("__rc=%d+%s*$", "")
+            assert(code == 0, "the build did not run: " .. text)
+            local set = {}
+            for name in text:gmatch("ox_[a-z_0-9]+") do set[name] = true end
+            return set
+        end
+
+        local plain = declared()
+        for _, name in ipairs({ "ox_abi", "ox_open", "ox_guard", "ox_step", "ox_vstr",
+                                "ox_build_expires" }) do
+            assert(plain[name], "a plain build does not declare " .. name)
+        end
+        for _, name in ipairs({ "ox_check", "ox_beat", "ox_activate", "ox_activate_cached",
+                                "ox_activate_cached2", "ox_cache_seal", "ox_hwid",
+                                "ox_activation_nonce", "ox_lease_until", "ox_taint",
+                                "ox_unpack", "ox_runtime" }) do
+            assert(not plain[name], "a plain build declares " .. name .. " and never calls it")
+        end
+
+        local reader = declared({ anti_reader = true })
+        assert(reader.ox_taint, "an --anti-reader build does not declare ox_taint")
+        assert(not reader.ox_unpack, "an --anti-reader build declares ox_unpack")
+
+        local loader = declared({ native_loader = true })
+        assert(loader.ox_unpack, "a --native-loader build does not declare ox_unpack")
+        assert(not loader.ox_taint, "a --native-loader build declares ox_taint")
+    end)
+
+    test("the offline oracle still reproduces every key (docs/oracle.md)", function()
+        -- This is not a feature, it is a measured limit kept as a test: a fresh
+        -- process with only the module and two numbers replays the whole key
+        -- schedule without running the artifact. If it ever stops matching, the
+        -- key schedule changed and docs/oracle.md has to be rewritten, not left
+        -- claiming something the code no longer does.
+        local artifact = DIR .. "/oracle.app.lua"
+        write_file(artifact, protect.protect("return 6 * 7", {
+            preset = "max", seed = 81, native_lib = LIB, native_secret = SECRET,
+        }))
+        local log = DIR .. "/oracle.log"
+
+        local function run_args(path, ...)
+            local command = "'" .. INTERP .. "' '" .. path .. "'"
+            for _, value in ipairs({ ... }) do command = command .. " '" .. value .. "'" end
+            local pipe = io.popen(command .. " 2>&1; echo \"__rc=$?\"")
+            local output = pipe:read("*a")
+            pipe:close()
+            return tonumber(output:match("__rc=(%d+)%s*$")) or -1,
+                (output:gsub("__rc=%d+%s*$", ""))
+        end
+
+        local code1, out1 = run_args("tools/oracle.lua", "log", artifact, log)
+        assert(code1 == 0, "the logging pass failed: " .. out1)
+        local code2, out2 = run_args("tools/oracle.lua", "replay", LIB, log)
+        assert(code2 == 0, "the replay pass failed: " .. out2)
+        assert(out2:find("MATCH" .. "\n", 1, true) or out2:find("MATCH", 1, true),
+            "the open key did not match: " .. out2)
+        local total, same = out2:match("replayed (%d+) keys without running the artifact: (%d+) match")
+        assert(total and tonumber(total) > 0, "the replay printed no count: " .. out2)
+        assert(total == same, string.format("only %s of %s keys replayed", tostring(same), total))
+    end)
+
     test("licensed builds open with a good token and refuse a foreign tag", function()
         local secret = assert(native.read_secret(SECRET))
         local token = native.issue(secret, { days = 1, tag = "demo" })

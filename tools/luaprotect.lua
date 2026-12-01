@@ -385,6 +385,7 @@ local function obfuscate_options(resolved, flow, dynamic_compiler, string_mode)
         junk_protos = resolved.junk_protos,
         layers = resolved.layers,
         obfuscate_loader = resolved.obfuscate_loader,
+        superops = resolved.superops,
         bind_probe = resolved.bind_probe,
         bind_expect = resolved.bind_expect,
         anti_emulator = resolved.anti_emulator,
@@ -628,6 +629,8 @@ Usage: luajit tools/luaprotect.lua <input.lua> [-o output.lua] [options]
   --no-rename-locals          keep local/parameter names
   --no-mangle-numbers         keep integer literals as-is
   --no-shuffle-blocks         keep VM basic blocks in order
+  --no-superops               keep one VM instruction per primitive (fused
+                             opcodes are on by default)
   --no-dynamic-compiler       drop the embedded dynamic compiler (VM mode)
   --bind-auto                  unknown-host binding: gate the payload on the globals
                              the script itself dereferences (no API names needed)
@@ -724,6 +727,8 @@ if ... ~= "tools.luaprotect" then
         elseif a == "--no-rename-locals" then opts.rename_locals = false
         elseif a == "--no-mangle-numbers" then opts.mangle_numbers = false
         elseif a == "--no-shuffle-blocks" then opts.shuffle_blocks = false
+        elseif a == "--no-superops" then opts.superops = false
+        elseif a == "--superops" then opts.superops = true
         elseif a == "--no-dynamic-compiler" then opts.dynamic_compiler = false
         elseif a == "--plain-loader" then opts.obfuscate_loader = false
         elseif a == "--no-hide-runtime" then opts.hide_runtime = false

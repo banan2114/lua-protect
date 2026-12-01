@@ -855,11 +855,137 @@ end)
 
 test("handler bodies are rebuilt per build", function()
     local first, second = dispatch_bodies(802), dispatch_bodies(803)
-    assert(#first == #second, "slot count should not depend on the seed")
+    -- Slot count is no longer seed-stable: a build offers a random subset of
+    -- the superinstruction catalogue, so the instruction set itself differs.
+    -- The variation has to stay bounded, though -- this is a handful of extra
+    -- opcodes, not a second interpreter.
+    local delta = math.abs(#first - #second)
+    assert(delta <= 48, "instruction set grew by " .. delta .. " slots between seeds")
+    local size = math.max(#first, #second)
     local differing = 0
-    for i = 1, #first do if first[i] ~= second[i] then differing = differing + 1 end end
-    assert(differing > #first / 2,
-        "handler bodies barely changed between seeds: " .. differing .. "/" .. #first)
+    for i = 1, math.min(#first, #second) do
+        if first[i] ~= second[i] then differing = differing + 1 end
+    end
+    assert(differing > size / 2,
+        "handler bodies barely changed between seeds: " .. differing .. "/" .. size)
+end)
+
+local superops = require("tools.luavm.superops")
+
+test("fused runs keep branch targets consistent", function()
+    local code = {
+        { "GETL", 1 }, { "CONST", "hp" }, { "GETTABLE" },      -- 1..3  -> one op
+        { "DUP" },                                             -- 4
+        { "JMPF", 8 },                                         -- 5
+        { "GETL", 2 },                                         -- 6
+        { "JMP", 9 },                                          -- 7
+        { "CONST", 3 },                                        -- 8
+        { "RETURN", 1 },                                       -- 9
+    }
+    local state = 7
+    local function rng(n) state = (state * 48271) % 2147483647; return state % n + 1 end
+    -- Force the whole catalogue on: which groups a build offers is random.
+    local cat = superops.catalogue{
+        rng = rng, pooled = true, cache = true, offer = function() return true end,
+        protos = { { code = code } },
+    }
+    local fused = superops.fuse(code, nil, {
+        rules = cat.rules, rng = rng, carry_pct = 0, hoist = 0,
+    })
+    assert(#fused == 7, "expected one fused opcode, got " .. #fused .. " instructions")
+    assert(fused[1][1] == "GTABLS" or fused[1][1] == "GTABL",
+        "field read did not fuse: " .. tostring(fused[1][1]))
+    assert(fused[3][1] == "JMPF" and fused[3][2] == 6,
+        "JMPF target was not remapped: " .. tostring(fused[3][2]))
+    -- Both jumps landed on the RETURN at old pc 9, which is new pc 7.
+    assert(fused[5][1] == "JMP" and fused[5][2] == 7,
+        "JMP target was not remapped: " .. tostring(fused[5][2]))
+    -- The original instructions must not be touched: the emitter keeps the
+    -- compiler's code for decoy prototypes.
+    assert(code[3][1] == "GETTABLE", "fusing mutated the input stream")
+end)
+
+test("a carry consumer reads a hidden register, not the stack", function()
+    local code = {
+        { "GETL", 1 }, { "CONST", "hp" }, { "GETTABLE" },
+        { "RETURN", 1 },
+    }
+    local state = 11
+    local function rng(n) state = (state * 48271) % 2147483647; return state % n + 1 end
+    local cat = superops.catalogue{
+        rng = rng, pooled = true, cache = true, offer = function() return true end,
+        protos = { { code = code } },
+    }
+    local fused = superops.fuse(code, nil, {
+        rules = cat.rules, rng = rng, carry_pct = 100, hoist = 0,
+    })
+    assert(fused[1][1] == "LDCR", "carry lead missing: " .. tostring(fused[1][1]))
+    assert(fused[2][1] == "GTABCRS" or fused[2][1] == "GTABCR",
+        "carry consumer missing: " .. tostring(fused[2][1]))
+    -- The base object is an operand of the lead and never reaches the stack.
+    local body = cat.handlers[fused[2][1]]
+    assert(body and body:find("__cr", 1, true), "consumer does not read the carry register")
+end)
+
+test("a carry lead never jumps into the middle of a run", function()
+    -- The second instruction of the run is a branch target, so the run cannot
+    -- be fused at all: entering it midway would execute half of it.
+    local code = {
+        { "GETL", 1 }, { "CONST", "hp" }, { "GETTABLE" },
+        { "RETURN", 1 },
+    }
+    local target_code = {}
+    for i, ins in ipairs(code) do target_code[i] = ins end
+    target_code[4] = { "JMP", 2 }           -- jumps into CONST of the run
+    local state = 3
+    local function rng(n) state = (state * 48271) % 2147483647; return state % n + 1 end
+    local cat = superops.catalogue{
+        rng = rng, pooled = true, cache = true, offer = function() return true end,
+        protos = { { code = target_code } },
+    }
+    local fused = superops.fuse(target_code, nil, {
+        rules = cat.rules, rng = rng, carry_pct = 100, hoist = 3,
+    })
+    -- The two-instruction tail (CONST/GETTABLE) may still fuse on its own: an
+    -- entry at the CONST executes the same pair. What must not happen is the
+    -- whole three-instruction run collapsing, because then the branch would
+    -- land past the `GETL` it depends on.
+    assert(fused[1][1] == "GETL", "the run was fused over an interior entry point")
+    assert(fused[#fused][1] == "JMP" and fused[#fused][2] == 2,
+        "branch into the run was rewritten wrongly")
+end)
+
+test("superinstructions replace runs of primitives", function()
+    -- A field read of a literal key compiles to three primitives. With the
+    -- superinstruction set the artifact must not carry that run anywhere: the
+    -- fused opcode does the whole thing, so the count of the middle `CONST`
+    -- in front of a table read collapses.
+    local source = [[
+local t = { hp = 3, name = "x" }
+local sum = 0
+for i = 1, 20 do sum = sum + t.hp end
+return sum
+]]
+    local function dispatch_text(seed, extra)
+        return vm.emit(vm.compile(source), "super.lua", {
+            seed = seed, hide_runtime = false, rename_runtime = false,
+            superops = extra,
+        })
+    end
+    local plain = dispatch_text(9, false)
+    local fused = dispatch_text(9, true)
+    local function count(text, needle)
+        local n, at = 0, 1
+        while true do
+            local found = text:find(needle, at, true)
+            if not found then return n end
+            n, at = n + 1, found + 1
+        end
+    end
+    -- Fused builds carry handlers for table reads whose key is an operand.
+    assert(count(fused, "pop() push(t[") > 0 or count(fused, "__cr[") > 0,
+        "no fused field-read handler in the dispatch chain")
+    assert(count(plain, "pop() push(t[") == 0, "plain build should not carry fused handlers")
 end)
 
 

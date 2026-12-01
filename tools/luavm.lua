@@ -1,6 +1,7 @@
 #!/usr/bin/env luajit
 -- Source-to-bytecode CLI and standalone Lua 5.1 VM emitter.
 local compiler = require("tools.luavm.compiler")
+local superops = require("tools.luavm.superops")
 local M = {}
 local function read_compiler_source()
     local source = debug and debug.getinfo and debug.getinfo(1, "S").source or ""
@@ -377,7 +378,7 @@ local STR_BODY_TRANSIENT = "local d=__vdesc[a] local sel=d%256 local q=(d-sel)/2
     "for j=1,ln do t[j]=string.char((s:byte(j)-sel-((off+j)*11)%256)%256) end " ..
     "push(table.concat(t))"
 
-local handlers={
+local base_handlers={
     STR=STR_BODY,
     CONST="push(__getconst(a))", NIL="push(nil)", GETG="push(__getglobal(__frame,__getconst(a)))", SETG="__frame.env[__getconst(a)] = pop()",
     GETL="push(__locals[a].v)", SETL="__locals[a].v = pop()", GETU="push(__up[a].v)", SETU="__up[a].v = pop()",
@@ -422,6 +423,61 @@ local function emit(program, source_name, options)
     if seed==0 then seed=1 end
     local rng=seed
     local function rand(max) rng=(rng*48271)%2147483647; return (rng%max)+1 end
+
+    -- Strings are virtualised unless the build asks for the plain constant
+    -- table; superinstructions need to know before they are chosen.
+    local strings_vm = options.strings ~= "const"
+    local string_cache = (tonumber(options.string_cache) or 64) > 0
+    -- Superinstructions: the runs that dominate real Lua code collapse into one
+    -- opcode, and which of them a build offers comes from this build's RNG, so
+    -- two releases do not share an instruction set. `--no-superops` keeps the
+    -- plain one-instruction-per-primitive stream for A/B measurement.
+    local fuse
+    if options.superops == false then
+        -- Baseline stream: one instruction per primitive, no fused opcodes in
+        -- the dispatch chain at all. Nothing is drawn from the RNG either, so
+        -- this reproduces the pre-superinstruction build byte for byte -- the
+        -- A/B comparison differs in exactly one variable.
+        if tonumber(options.carry_pct) or tonumber(options.carry_hoist) then
+            error("luavm: carry_pct/carry_hoist need superops", 0)
+        end
+        fuse = { rules = {}, handlers = {}, carry_pct = 0, hoist = 0 }
+    else
+        fuse = superops.catalogue{
+            rng = rand,
+            pooled = strings_vm,
+            cache = string_cache,
+            carry_pct = tonumber(options.carry_pct) or (30 + rand(41)),
+            hoist = tonumber(options.carry_hoist) or (2 + rand(2)),
+            limit = tonumber(options.superops_limit),
+            protos = program.protos,
+            trace = os.getenv("LUAVM_TRACE") and function(ranked)
+                for i, e in ipairs(ranked) do
+                    io.stderr:write(string.format("TRACE rank %2d value=%4d cost=%d %s\n",
+                        i, e.value, e.cost, table.concat(e.rule.pattern, " ")))
+                end
+            end or nil,
+        }
+    end
+    -- Operand positions of fused instructions that hold a constant key.
+    local carry_decl = ""
+    if fuse.handlers.LDCR or fuse.handlers.LDCRU then carry_decl = ",__cr" end
+    local key_at = {}
+    for op, list in pairs(superops.KEY_POS) do
+        local set = {}
+        for _, j in ipairs(list) do set[j] = true end
+        key_at[op] = set
+    end
+    -- Operand positions of fused instructions that hold a global name.
+    local name_at = {}
+    for op, list in pairs(superops.INTERN_POS) do
+        local set = {}
+        for _, j in ipairs(list) do set[j] = true end
+        name_at[op] = set
+    end
+    local handlers = {}
+    for name, body in pairs(base_handlers) do handlers[name] = body end
+    for name, body in pairs(fuse.handlers) do handlers[name] = body end
 
     -- Instruction format is build-specific: operand tags, the per-proto stream
     -- key and the operand-count byte all come from this build's RNG, so a
@@ -519,6 +575,9 @@ local function emit(program, source_name, options)
         source = source:gsub("__MIX_I", tostring(mix_i))
         source = source:gsub("__MIX_OFF", tostring(mix_off))
         source = source:gsub("__ARGB", tostring(arg_bias))
+        -- The carry register only exists in builds that offer a carry pair:
+        -- with --no-superops the runtime text stays exactly as it was.
+        source = source:gsub("__CRDECL", carry_decl)
         return source
     end
 
@@ -566,10 +625,15 @@ local function emit(program, source_name, options)
             for _,v in ipairs(value) do put_u(out,v) end
         else error("unexpected VM operand "..type(value)) end
     end
-    local function shuffled_proto(proto, proto_id)
-        local code, lines = proto.code, proto.lines
+    local function shuffled_proto(proto, fused, proto_id)
+        local code, lines = fused.code, fused.lines
         local n = #code
-        if n < 2 or options.shuffle_blocks == false then return proto end
+        if n < 2 or options.shuffle_blocks == false then
+            local copy = {}
+            for key, value in pairs(proto) do copy[key] = value end
+            copy.code, copy.lines = code, lines
+            return copy
+        end
 
         local leaders = { [1] = true }
         local function add_target(target)
@@ -579,14 +643,10 @@ local function emit(program, source_name, options)
             if target <= n then leaders[target] = true end
         end
         for pc, ins in ipairs(code) do
-            local op = ins[1]
-            if op == "JMP" or op == "JMPF" or op == "JMPF_KEEP" or op == "JMPTRUE_KEEP" then
-                add_target(ins[2]); if pc < n then leaders[pc + 1] = true end
-            elseif op == "FORTEST" then
-                add_target(ins[5]); if pc < n then leaders[pc + 1] = true end
-            elseif op == "ITERN" or op == "ITERNF" then
-                add_target(ins[6]); if pc < n then leaders[pc + 1] = true end
-            elseif op == "RETURN" and pc < n then
+            local pos = superops.JUMP_POS[ins[1]]
+            if pos then
+                add_target(ins[pos]); if pc < n then leaders[pc + 1] = true end
+            elseif ins[1] == "RETURN" and pc < n then
                 leaders[pc + 1] = true
             end
         end
@@ -645,14 +705,8 @@ local function emit(program, source_name, options)
             for pc = block.first, block.last do
                 local old, ins = code[pc], {}
                 for j, value in ipairs(old) do ins[j] = value end
-                local op = ins[1]
-                if op == "JMP" or op == "JMPF" or op == "JMPF_KEEP" or op == "JMPTRUE_KEEP" then
-                    ins[2] = remap(ins[2])
-                elseif op == "FORTEST" then
-                    ins[5] = remap(ins[5])
-                elseif op == "ITERN" or op == "ITERNF" then
-                    ins[6] = remap(ins[6])
-                end
+                local pos = superops.JUMP_POS[ins[1]]
+                if pos then ins[pos] = remap(ins[pos]) end
                 append(ins, lines and lines[pc])
             end
             if needs_fallthrough_jump[block] then
@@ -720,7 +774,13 @@ local function emit(program, source_name, options)
     -- recovered dispatch chain cannot separate live instructions from dead ones.
     -- No instruction stream ever encodes a decoy id, but the numbering, the
     -- per-proto shift and the slot table all include them.
-    local dead_count = math.max(3, math.floor(#names * 0.22))
+    -- Every slot is another compare in the dispatch chain, which is walked on
+    -- every instruction, so superinstructions replace decoy slots instead of
+    -- adding to the chain: the decoding cost per instruction stays where it was.
+    local base_count = 0
+    for _ in pairs(base_handlers) do base_count = base_count + 1 end
+    local extra = #names - base_count
+    local dead_count = math.max(3, math.floor(base_count * 0.22) - extra)
     local slots = {}
     for i, name in ipairs(names) do slots[i] = { id = i, body = handler_body(name) } end
     for i = 1, dead_count do
@@ -732,15 +792,36 @@ local function emit(program, source_name, options)
     -- literals never sit in the constant table and are rebuilt by the STR
     -- handler. Ids are randomised inside a space that also holds decoys, so a
     -- dumped descriptor table cannot be read as "id -> string" for real ids.
-    local strings_vm = options.strings ~= "const"
+    -- Superinstructions run before the pool (they carry string keys that have
+    -- to live there too) but after nothing that draws from the RNG, so the
+    -- random stream, and therefore every other build artefact, is unchanged.
+    local fused_protos = {}
+    for pi, original in ipairs(program.protos) do
+        local code, lines = superops.fuse(original.code, original.lines, {
+            rules = fuse.rules, rng = rand,
+            carry_pct = fuse.carry_pct, hoist = fuse.hoist,
+        })
+        fused_protos[pi] = { code = code, lines = original.lines and lines or nil }
+    end
+
     local vpool, vdesc, vid_of = "", {}, {}
     if strings_vm then
         local texts, seen = {}, {}
-        for _, proto in ipairs(program.protos) do
+        for _, proto in ipairs(fused_protos) do
             for _, ins in ipairs(proto.code) do
                 if ins[1] == "CONST" and type(ins[2]) == "string" and not seen[ins[2]] then
                     seen[ins[2]] = true
                     texts[#texts + 1] = ins[2]
+                end
+                local keys = superops.KEY_POS[ins[1]]
+                if keys then
+                    for _, j in ipairs(keys) do
+                        local v = ins[j]
+                        if type(v) == "string" and not seen[v] then
+                            seen[v] = true
+                            texts[#texts + 1] = v
+                        end
+                    end
                 end
             end
         end
@@ -787,7 +868,7 @@ local function emit(program, source_name, options)
     local prototypes={}
     local raw_code_of={}
     for pi,original_proto in ipairs(program.protos) do
-        local proto = shuffled_proto(original_proto, pi)
+        local proto = shuffled_proto(original_proto, fused_protos[pi], pi)
         local count = #proto.code
         -- Control-flow flattening: instruction slots are permuted per proto, so
         -- the stored order is not the execution order. Fallthrough follows an
@@ -831,16 +912,26 @@ local function emit(program, source_name, options)
                 op = "STR"
                 args[1] = vid_of[ins[2]]
             end
+            -- Fused key operands travel like a CONST operand: a pool descriptor
+            -- when strings are virtualised, a plain constant index otherwise.
+            local keys = key_at[op]
+            local names = name_at[op]
+            local jump = superops.JUMP_POS[op]
             for j=2,#ins do
                 if op == "STR" then break end
                 local v=ins[j]
-                if (op=="CONST" and j==2) or ((op=="GETG" or op=="SETG" or op=="REFG") and j==2) then
+                if names and names[j] then
                     v=intern(v)
-                elseif (op=="JMP" or op=="JMPF" or op=="JMPF_KEEP" or op=="JMPTRUE_KEEP") and j==2 then
-                    v=token_of(v)
-                elseif op=="FORTEST" and j==5 then
-                    v=token_of(v)
-                elseif (op=="ITERN" or op=="ITERNF") and j==6 then
+                elseif keys and keys[j] then
+                    if superops.POOLED[op] then
+                        v=vid_of[v]
+                        if v==nil then error("luavm: "..ins[1].." key is missing from the pool",0) end
+                    else
+                        v=intern(v)
+                    end
+                elseif (op=="CONST" and j==2) or ((op=="GETG" or op=="SETG" or op=="REFG") and j==2) then
+                    v=intern(v)
+                elseif jump == j then
                     v=token_of(v)
                 end
                 args[#args+1]=v
@@ -850,7 +941,16 @@ local function emit(program, source_name, options)
             local token=perm[pc]
             local stored=opid[op]-delta-((token*pk)%nops); stored=(stored-1)%nops+1
             local record={string.char(stored,(#args+arg_bias)%256)}
-            for _,v in ipairs(args) do encode_operand(record,v) end
+            for ai,v in ipairs(args) do
+                -- A leftover literal here means some operand kind was not
+                -- translated for this opcode; say which one instead of a bare
+                -- "unexpected operand" from the encoder.
+                local kind=type(v)
+                if kind~="number" and kind~="table" then
+                    error("luavm: "..ins[1].." operand "..ai.." is a "..kind, 0)
+                end
+                encode_operand(record,v)
+            end
             records[token]=table.concat(record)
             stored_lines[token]=source_line(pc)
             next_token[token]= pc < count and perm[pc+1] or 0
@@ -1199,7 +1299,7 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
         "__run=function(__proto_id,__env,__up,__args,__budget,__fn,__state)\n",
         " if __anti then __guard_sampled() end\n",
         " if __anti and not __core_checked then __core_checked=true; __guard_core() end\n",
-        " local __frames=__getframes(); local __proto=__protos[__proto_id]; local __stack,__top,__pc={},0,1; local __cache=__ins_cache[__proto] or {}; __ins_cache[__proto]=__cache; local __code=__code_of(__proto); local __next=__proto.__F_next; local __delta=__proto.__F_delta or 0; local __locals={}; local __multi_tag={}; local __frame={env=__env,fn=__fn,state=__state,budget=__budget,proto=__proto_id,locals=__locals,pc=0,line=__proto.__F_lines[1] or 0}; __frames[#__frames+1]=__frame\n",
+        " local __frames=__getframes(); local __proto=__protos[__proto_id]; local __stack,__top,__pc__CRDECL={},0,1; local __cache=__ins_cache[__proto] or {}; __ins_cache[__proto]=__cache; local __code=__code_of(__proto); local __next=__proto.__F_next; local __delta=__proto.__F_delta or 0; local __locals={}; local __multi_tag={}; local __frame={env=__env,fn=__fn,state=__state,budget=__budget,proto=__proto_id,locals=__locals,pc=0,line=__proto.__F_lines[1] or 0}; __frames[#__frames+1]=__frame\n",
         " for i=1,__proto.__F_slots do __locals[i]={v=nil} end\n",
         " for i=1,#__proto.__F_params do __locals[__proto.__F_params[i]].v=__args[i] end\n",
         " local __varargs={n=0}; if __proto.__F_vararg then for i=#__proto.__F_params+1,__args.n do __varargs.n=__varargs.n+1; __varargs[__varargs.n]=__args[i] end end\n",

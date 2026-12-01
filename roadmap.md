@@ -165,6 +165,18 @@
   extra instructions and the wrong operand count; recovering the program needs
   the reachable-token set and the constant of that particular build. Cost: +4%
   to the artifact, no measurable slowdown.
+- [x] Superinstructions: the dominant runs of primitives collapse into one
+  opcode (`GTABL`, `GTABLLS`, `GTABK`, `CALLP`, `EQBR..GEBR`, `ADDLL`), so a
+  recovered stream no longer reads as one-operation-per-instruction and a
+  branch carries no boolean. A per-build random subset (55-92% per group)
+  means the instruction set of one release does not describe the next, and
+  unused superinstructions sit in the dispatch chain as decoys.
+- [x] Stateful operands: the carry register `__cr`. A read becomes `LDCR
+  slot` (no stack effect) plus `GTABCR key`, and the consumer can sit up to
+  three instructions away -- the base object is interpreter state, neither
+  an operand nor a stack slot, so a stack-only decompiler loses the data
+  flow. Hoisting is refused across branches and across anything that could
+  change the value or the register.
 - [x] Native loader (`--native-loader`): base32 decode, xor descrambling, the
   frame digest chain and LZSS move into `ox_unpack()`. The artifact keeps no
   algorithm to read — a static analyst gets numbers, an alphabet and calls into

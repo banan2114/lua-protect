@@ -334,6 +334,17 @@
   and each combination is checked as a product (mode matches the flags, output
   matches the source, impossible flags stop the build). Re-introducing either
   historical bug (the unbalanced curl loader, a stale module) fails it in seconds.
+- [ ] Review of the 2026-12 proposal list (`docs/proposals-2026-12.md`): five of
+  the six items are already done or misdescribe the tree (per-build polymorphism
+  is in place -- two builds of one script share 0.31% of 32-byte windows -- and
+  the VM text is not in the artifact with `--native-runtime`), one is real and
+  demonstrated: a fresh process with only the module and two numbers taken from
+  the artifact replayed **every** `ox_step` key without running the artifact.
+  What breaks that is not more polymorphism but releasing key `N+1` only on
+  evidence that prototype `N` executed (`ox_beat`), because then an offline walk
+  stalls at the first prototype and "execute to get the keys" means executing the
+  VM -- behaviour instead of structure. Open: that gate (next), lazy handler
+  delivery from the module, cdef trimming, live decoys.
 - [x] Reader detection (`--anti-reader`): the artifact wraps `string.dump`,
   `debug.getupvalue/setupvalue/getlocal/setlocal/getinfo`, `debug.sethook` and
   `jit.util.funcbc/funcinfo`; pointing any of them at the runtime raises the

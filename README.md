@@ -40,6 +40,7 @@
 | `tests/luaobfuscator.lua`, `tests/luavm.lua`, `tests/luaprotect.lua`, `tests/ai.lua`, `tests/signatures.lua`, `tests/activation.lua`, `tests/libs.lua`, `tests/shape.lua`, `tests/embed.lua` | Тесты обфускатора, VM, release-сборки, decoy-слоя, статических сигнатур, онлайн-активации и хостового слоя `libs/*` (всего 334 проверки, `make test`) |
 | `tests/reader.lua` | 9 проверок детекта читателя (`--anti-reader`): чистый хост, ложные срабатывания, хук до загрузки, `debug.sethook`, дамп виртуальной функции, снятая обёртка |
 | `docs/anti-reader.md` | Что считается чтением, три слоя детекта, замеры и честные ограничения |
+| `docs/proposals-2026-12.md` | Разбор списка предложений по защите: что уже сделано, что неверно описано, что подтвердилось замером (оракул `ox_open`/`ox_step`) |
 | `tools/fuzz.lua` | Матрица комбинаций флагов (`make fuzz`): режим сборки соответствует заказу, артефакт печатает то же, что исходник, невозможные флаги — отказ |
 
 ## Защита Lua-скриптов (release-сборка)

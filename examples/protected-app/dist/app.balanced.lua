@@ -1,3 +1,24 @@
+--[==[ build manifest
+  toolchain luac 5.1.5 (darwin-arm64)  profile internal-r12  stamp 2026-01-26T16:47Z
+  toolchain luajit 2.1.0-beta3 (win-x64)  profile release-lto  stamp 2026-08-17T12:16Z
+  aѕsets 210 png 45 glsl 34 ogg  аtlas 1536x1536
+  target win-x64  owner ​tools  node relay-04​
+  tests 2836 passed  warnings 0  tag release-lto-1c39c7
+  qa re-run 2027-11-28T13:42Z  tests 3727 passed  node dust-9
+  modules kernel assets input sound menu
+  notice internal drop; do not redistribute, id 1c39c71d8958 ​‌‌‌​​​‌‌‌‌​​​‌‌​​​‌‌‌​​​‌‌‌​​​‌​​‌‌‌​‌‌​‌​‌​​‌‌‌
+]==]
+--[==[ build manifest
+  tests 1562 passed  warnings 4  tag release-1c39c7
+  modules kernel assets input sound menu
+  assetѕ 62 png 58 glsl 3 ogg  atlas 1536x1536
+  target switch  owner m​obile  node build-01​
+  toolchain luac 5.1.5 (mingw32)  profile release  stamp 2026-08-25T15:49Z
+  toolchain luajit 2.0.5 (x86_64)  profile store-r5  stamp 2026-04-13T08:18Z
+  notice build id 1c39c71d8958 ​‌‌‌​​​‌‌‌‌​​​‌‌​​​‌‌‌​​​‌‌‌​​​‌​​‌‌‌​‌‌​‌​‌​​‌‌‌; redistribution is tracked
+]==]
+local function verify_signature_2a7f(payload, key) local acc, salt = key, 2245 for i = #payload, 1, -1 do acc = (acc * 3 + payload:byte(i) + salt) % 19703 end return (acc + salt) % 1783 < 2 end
+local function unpack_assets_862d(blob, offset) local out = {} for i = 1, #blob do local b = (blob:byte(i) * 20 + offset) % 305 out[i] = string.char(b) end return table.concat(out, "") end
 local igYgQg,BZtbG=string.char,table.concat; 
   local ernOZb=bit; local UVCMmFS,eEkUMDbm,dXKthqnn,VxfZWDx=ernOZb.band,ernOZb.bxor,ernOZb.rol,ernOZb.rshift; 
 local EJpHsd=ernOZb.lshift;

@@ -91,7 +91,7 @@ for _, key in ipairs({
     "proto_chain", "payload_frames", "layers", "junk_protos", "junk_count",
     "vm_strings", "string_cache", "code_cache", "mangle_numbers", "shuffle_blocks",
     "encrypt_strings", "rename_locals", "superops", "hide_runtime", "string_cipher",
-    "string_literal",
+    "string_literal", "ai_decoys", "ai_plain", "ai_mark",
     "obfuscate_loader", "debug_symbols", "anti_debug", "anti_emulator", "flow",
     "strings", "seed", "max_steps", "dynamic_compiler", "bind_probe", "bind_expect",
     "bind_auto", "bind_roots", "bind_tolerate", "native_lib", "native_secret",
@@ -270,6 +270,17 @@ local function resolve_options(options)
         local allowed = { auto = true, chacha = true, xtea = true }
         if not allowed[resolved.string_cipher] then
             error("string_cipher must be 'auto', 'chacha' or 'xtea'", 2)
+        end
+    end
+    if resolved.ai_decoys ~= nil then
+        local count = tonumber(resolved.ai_decoys)
+        if not count or count < 0 or count > 32 or count % 1 ~= 0 then
+            error("ai_decoys must be an integer between 0 and 32", 2)
+        end
+    end
+    if resolved.ai_mark ~= nil then
+        if type(resolved.ai_mark) ~= "string" or not resolved.ai_mark:match("^%x%x%x%x%x%x%x%x%x%x%x%x$") then
+            error("ai_mark must be twelve hex digits", 2)
         end
     end
     if resolved.string_literal ~= nil then
@@ -519,6 +530,60 @@ local function module_expires(path)
     return value
 end
 
+-- Build mark: twelve hex digits that identify this build, derived from the
+-- source, the seed and the mode. Reproducible from the same inputs, distinct
+-- between releases. It travels in the decoy manifest (see tools/ai.lua) and in
+-- the zero width mark, so a leaked paste says which build it came from.
+local function build_mark(seed, source, mode)
+    local a, b = 2166136261, 2654435761
+    local function mix(byte)
+        a = (a * 16777619) % 4294967296
+        a = (a + byte) % 4294967296
+        b = (b * 16777619 + byte * 7) % 4294967296
+    end
+    mix(#source % 251)
+    for i = 1, #source do mix(source:byte(i)) end
+    mix((seed or 0) % 251)
+    for i = 1, #mode do mix(mode:byte(i)) end
+    return string.format("%08x%04x", a, math.floor(b / 65536))
+end
+M.build_mark = build_mark
+
+local function decoy_count(resolved, mode)
+    -- VM builds get two manifests unless told otherwise: a release is what an
+    -- automated reader is pointed at, and the block is cheap there. Source
+    -- builds stay clean by default because they are the debugging form.
+    local asked = resolved.ai_decoys
+    if asked == nil then return mode == "vm" and 2 or 0 end
+    return tonumber(asked) or 0
+end
+
+-- Decoy manifest for automated readers: comments only, so nothing in the
+-- artifact's behaviour changes. `--ai-decoys N` prints N plausible build
+-- manifests next to each other; the contradictions between them are the point
+-- (see tools/ai.lua for what this does and does not do).
+local function decoy_prefix(output, resolved, source, mode)
+    local count = decoy_count(resolved, mode)
+    if count <= 0 then return output end
+    local ai = require("tools.ai")
+    local mark = resolved.ai_mark or build_mark(resolved.seed, source, mode)
+    -- Everything below is salted with the mark, so two programs built with the
+    -- same seed do not share a decoy: the text a reader sees is per build, not
+    -- per seed.
+    local salt = tonumber(mark:sub(1, 8), 16) % 1048576
+    local blocks = {}
+    for index = 1, count do
+        blocks[index] = ai.manifest({
+            id = mark,
+            seed = (resolved.seed or 0) + index * 7919 + salt,
+            count = (index % 2 == 0) and 1 or 2,
+            unicode = resolved.ai_plain ~= true,
+        })
+    end
+    local dead = ai.dead_code({ seed = (resolved.seed or 0) + 104729 + salt, count = count })
+    return table.concat(blocks, "\n") .. "\n" .. dead .. "\n" .. output
+end
+
 function M.protect(source, options)
     assert(type(source) == "string", "source must be a string")
     local resolved = resolve_options(options)
@@ -671,6 +736,7 @@ function M.protect(source, options)
         -- cost: __getconst memoizes the result anyway. Force lazy there.
         local output, info = build(source, resolved, true, dynamic_compiler, "lazy")
         if output then
+            output = decoy_prefix(output, resolved, source, "vm")
             return output, {
                 mode = "vm",
                 string_mode = info.string_mode,
@@ -687,6 +753,9 @@ function M.protect(source, options)
                 anti_emulator = resolved.anti_emulator,
                 native = native,
                 fallback = nil,
+                ai_decoys = decoy_count(resolved, "vm"),
+                ai_mark = decoy_count(resolved, "vm") > 0
+                    and (resolved.ai_mark or build_mark(resolved.seed, source, "vm")) or nil,
             }
         end
         fallback = info
@@ -739,6 +808,7 @@ function M.protect(source, options)
     if not output then
         error("obfuscation failed: " .. tostring(info), 2)
     end
+    output = decoy_prefix(output, resolved, source, "source")
     return output, {
         mode = "source",
         string_mode = info.string_mode,
@@ -752,6 +822,9 @@ function M.protect(source, options)
         literal_codes = info.literal_codes,
         fallback = fallback,
         native_key = resolved.native_key and resolved.native_key.lib or nil,
+        ai_decoys = decoy_count(resolved, "source"),
+        ai_mark = decoy_count(resolved, "source") > 0
+            and (resolved.ai_mark or build_mark(resolved.seed, source, "source")) or nil,
     }
 end
 
@@ -775,6 +848,13 @@ Usage: luajit tools/luaprotect.lua <input.lua> [-o output.lua] [options]
   --name NAME                 source name embedded in runtime errors
   --string-cipher NAME       stream cipher for the artifact's string decoder:
                              auto (default, drawn per build), chacha or xtea
+  --ai-decoys N               prepend N decoy build manifests (comments) and a
+                             per-build mark; default 2 in VM mode, 0 for
+                             source builds (docs/anti-ai.md)
+  --ai-mark HEX              force the twelve hex digit build id (default: from
+                             the build inputs)
+  --no-ai-decoys              same as --ai-decoys 0
+  --ai-plain                  keep those manifests pure ASCII (no lookalikes)
   --string-literal NAME      how ciphertext is written as a Lua literal:
                              auto (default, drawn per build), esc (\ddd), raw,
                              split (chunks joined with ..) or mixed
@@ -895,6 +975,12 @@ if ... ~= "tools.luaprotect" then
             opts.string_cipher = need_value(i, a); i = i + 1
         elseif a == "--string-literal" then
             opts.string_literal = need_value(i, a); i = i + 1
+        elseif a == "--ai-decoys" then
+            opts.ai_decoys = tonumber(need_value(i, a)); i = i + 1
+        elseif a == "--ai-mark" then
+            opts.ai_mark = need_value(i, a); i = i + 1
+        elseif a == "--no-ai-decoys" then opts.ai_decoys = 0
+        elseif a == "--ai-plain" then opts.ai_plain = true
         elseif a == "--no-encrypt-strings" then opts.encrypt_strings = false
         elseif a == "--no-rename-locals" then opts.rename_locals = false
         elseif a == "--no-mangle-numbers" then opts.mangle_numbers = false
@@ -1033,6 +1119,11 @@ if ... ~= "tools.luaprotect" then
                 summary = summary .. string.format("\nluaprotect: build lease ends %s",
                     os.date("%Y-%m-%d %H:%M", info.native.expires))
             end
+        end
+        if info.ai_decoys and info.ai_decoys > 0 then
+            summary = summary .. string.format(
+                "\nluaprotect: %d decoy build manifest(s), build mark %s (see docs/anti-ai.md)",
+                info.ai_decoys, tostring(info.ai_mark))
         end
         if info.literal_codes then
             summary = summary .. string.format(

@@ -12,11 +12,12 @@ NATIVE_LIB ?= $(NATIVE_DIR)/libox.so
 
 .PHONY: test lint check native native-secret native-test
 
-test: ## Прогнать smoke-, VM-, обфускатор-, release-builder-, сигнатурные и нативные тесты
+test: ## Прогнать smoke-, VM-, обфускатор-, release-builder-, decoy-, сигнатурные и нативные тесты
 	$(LUAJIT) tests/smoke.lua
 	$(LUAJIT) tests/luavm.lua
 	$(LUAJIT) tests/luaobfuscator.lua
 	$(LUAJIT) tests/luaprotect.lua
+	$(LUAJIT) tests/ai.lua
 	$(LUAJIT) tests/signatures.lua
 	$(LUAJIT) tests/native.lua
 

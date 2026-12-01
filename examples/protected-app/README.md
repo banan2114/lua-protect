@@ -9,8 +9,8 @@ build.lua            пересборка dist/ из app.lua (нужен реп�
 check.lua            самопроверка: гоняет dist/ и печатает ok/FAIL
 dist/app.plain.lua   незащищённый эталон
 dist/app.fast.lua    source-режим, кэш строк            (×2.2 к размеру)
-dist/app.balanced.lua  VM + ленивые строки              (×13.4)
-dist/app.max.lua     VM + inline строки + anti-debug     (×15.4)
+dist/app.balanced.lua  VM + ленивые строки              (×19.6)
+dist/app.max.lua     VM + inline строки + anti-debug     (×22.3)
 dist/app.source.lua  принудительный source-режим, без VM (×3.1)
 ```
 
@@ -34,6 +34,11 @@ luajit check.lua
 ```
 
 Код возврата — 0, если всё сошлось.
+
+VM-сборки (`balanced`, `max`) начинаются с decoy build-манифеста и несут
+невидимую метку сборки (см. [`../../docs/anti-ai.md`](../../docs/anti-ai.md)):
+это комментарии и мёртвый код, поведение `app.lua` не меняется, поэтому
+`check.lua` для них тот же.
 
 ## Что именно проверяется (19 проверок)
 

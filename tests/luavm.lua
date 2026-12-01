@@ -844,7 +844,6 @@ test("the two dispatchers agree on every fixture", function()
         "local t={a=1,b=2} local n=0 for k,v in pairs(t) do n=n+v end return n",
         "local ok,err=pcall(function() error('boom') end) return tostring(err):find('boom') and 1 or 0",
     }
-    local opts = { seed = 508 }
     for i, source in ipairs(fixtures) do
         local tree = run(source, { seed = 508, dispatch = "tree" })
         local chain = run(source, { seed = 508, dispatch = "chain" })

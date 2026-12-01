@@ -50,7 +50,7 @@
 extern "C" {
 #endif
 
-#define OX_ABI 0x00020008u
+#define OX_ABI 0x00020009u
 #define OX_MOD 2147483647u
 
 /* Offline lease: a build can be told to stop working after a moment in time.
@@ -288,6 +288,7 @@ static void hmac_sha256(const unsigned char *key, size_t key_len,
 
 static int g_license = 0;         /* 0 = no token seen, 1 = valid, -1 = failed */
 static uint32_t g_last_seen = 0;  /* highest wall clock seen by ox_beat */
+static uint32_t g_stall_cpu = 0;  /* CPU seconds when the wall clock stopped */
 static uint32_t g_expiry = 0;     /* expiry of the accepted token, 0 = never */
 static uint32_t g_ticket = 0;     /* secret-derived token ticket, see ox_check() */
 static uint32_t g_step_key = 0;   /* per-release step base, see ox_step() */
@@ -630,28 +631,61 @@ OX_API int ox_check(const unsigned char *token, size_t n,
     return rc;
 }
 
+/* Seconds of CPU this process has burned, from clock(), which does not care
+ * what the wall clock says. Used by ox_beat() to tell "the script is idle" from
+ * "the wall clock has been frozen": a beat is not a timer, it is a checkpoint. */
+static uint32_t cpu_seconds(void)
+{
+    clock_t now = clock();
+    if (now == (clock_t)-1) return 0;
+    return (uint32_t)(now / (clock_t)CLOCKS_PER_SEC) + 1u;
+}
+
 /*
- * Runtime heartbeat: refuses a license that expired while the process was
- * running and notices a clock rolled back by more than five minutes. A failed
- * beat poisons the key state, so any later ox_open() returns garbage.
+ * Runtime heartbeat. Three things are checked, all of them cheap:
+ *
+ *   - the lease: a token that expires while the process runs kills the run;
+ *   - the delta: the wall clock may not go backwards between two beats. The
+ *     old rule allowed five minutes, which is enough to walk around a lease
+ *     check; anything beyond a couple of seconds is not a clock adjustment but
+ *     a patched clock;
+ *   - the freeze: if CPU time keeps advancing while the wall clock stands
+ *     still, the wall clock has been stopped. Two clocks are compared, so
+ *     freezing one does not freeze the other.
+ *
+ * A failed beat poisons the key state (g_license = -1), so later ox_open()
+ * calls return garbage rather than a usable key: the failure stays silent, as
+ * everywhere else in this module.
  */
+#define OX_BEAT_ROLLBACK 5u     /* seconds a clock may step back */
+#define OX_BEAT_FREEZE   2u     /* CPU seconds with a frozen clock */
+
 OX_API int ox_beat(uint32_t now)
 {
     if (g_guard < 0) return -1;
     if (g_license < 0) return -1;
-    if (g_license == 0) return 0;   /* build without a licence token */
-    if (now != 0 && g_expiry != 0 && now > g_expiry) {
+    if (now == 0) return 0;
+    if (g_license != 0 && g_expiry != 0 && now > g_expiry) {
         /* The licence ran out while the script was running. */
         g_license = -1;
         return -3;
     }
-    if (now != 0) {
-        if (g_last_seen != 0 && now + 300u < g_last_seen) {
-            g_license = -1;
-            return -2;
-        }
-        if (now > g_last_seen) g_last_seen = now;
+    if (g_last_seen != 0 && now + OX_BEAT_ROLLBACK < g_last_seen) {
+        g_license = -1;
+        return -2;
     }
+    if (g_last_seen != 0 && now <= g_last_seen) {
+        uint32_t cpu = cpu_seconds();
+        if (g_stall_cpu == 0) g_stall_cpu = cpu;
+        else if (cpu >= g_stall_cpu + OX_BEAT_FREEZE) {
+            g_license = -1;
+            return -4;
+        }
+    } else {
+        g_stall_cpu = 0;
+        g_last_seen = now;
+    }
+    if (g_license == 0) return 0;   /* build without a licence token */
     return 0;
 }
 
@@ -751,6 +785,12 @@ static size_t ox_lzss_size(const unsigned char *in, size_t n)
     return out;
 }
 
+static unsigned char ox_lower(unsigned char ch)
+{
+    if (ch >= 'A' && ch <= 'Z') return (unsigned char)(ch - 'A' + 'a');
+    return ch;
+}
+
 OX_API int ox_unpack(const unsigned char *blob, size_t blob_len,
                      const uint32_t *sizes, size_t frames,
                      const uint32_t *digests,
@@ -776,8 +816,18 @@ OX_API int ox_unpack(const unsigned char *blob, size_t blob_len,
         return 1;
     }
 
+    /* Base32 text carries its case as decoration: the builder drops a lowercase
+       letter into every run to break "[A-Z2-9]{16}" signatures, so the map is
+       keyed and looked up in lower case. */
     memset(map, -1, sizeof(map));
-    for (i = 0; i < 32; ++i) map[(unsigned char)alphabet[i]] = (signed char)i;
+    for (i = 0; i < 32; ++i) {
+        unsigned char key = ox_lower((unsigned char)alphabet[i]);
+        /* Case carries no information, so two symbols that differ only in case
+           would be the same symbol: reject such an alphabet instead of decoding
+           it into garbage. */
+        if (map[key] != -1) return -1;
+        map[key] = (signed char)i;
+    }
 
     for (i = 0; i < frames; ++i) {
         size_t want = (size_t)sizes[i];
@@ -789,7 +839,7 @@ OX_API int ox_unpack(const unsigned char *blob, size_t blob_len,
             unsigned char bytes[5];
             size_t c;
             for (c = 0; c < 8; ++c) {
-                signed char d = map[blob[pos + g * 8 + c]];
+                signed char d = map[ox_lower(blob[pos + g * 8 + c])];
                 if (d < 0) return 1;
                 v = v * 32u + (uint64_t)d;
             }
@@ -870,6 +920,43 @@ OX_API int ox_step(uint32_t index, uint32_t *out)
     return 0;
 }
 
+#if defined(_WIN32)
+/*
+ * Erase the PE headers of the host image after the guard has passed.
+ *
+ * The headers are the first thing a static reader gets: "This program cannot be
+ * run in DOS mode", the section table, the import directory (which names the
+ * Lua library and everything else the host pulls in) and often the PDB path. The
+ * loader has already mapped the image by then and does not read them again, so
+ * zeroing them costs nothing at run time and leaves the file on disk untouched
+ * (it does not help against a copy of the disk image, only against a dump of a
+ * running process, which is the case this defends).
+ *
+ * Only the first page is touched: `e_lfanew + sizeof(IMAGE_NT_HEADERS)` is far
+ * below 0x1000 for every normal build, and the first section starts after it.
+ * The page is made writable with VirtualProtect and restored afterwards, so the
+ * change looks like ordinary initialisation rather than a mapping primitive.
+ */
+static void erase_host_headers(void)
+{
+    HMODULE host = GetModuleHandleA(NULL);
+    IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)host;
+    IMAGE_NT_HEADERS *nt;
+    SIZE_T size;
+    DWORD old = 0;
+
+    if (!host || dos->e_magic != IMAGE_DOS_SIGNATURE) return;
+    nt = (IMAGE_NT_HEADERS *)((unsigned char *)host + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return;
+    size = (SIZE_T)dos->e_lfanew + sizeof(IMAGE_NT_HEADERS);
+    if (size > 0x1000u) size = 0x1000u;        /* never touch the first section */
+    if (!VirtualProtect(host, size, PAGE_READWRITE, &old)) return;
+    memset(host, 0, size);
+    VirtualProtect(host, size, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), host, size);
+}
+#endif
+
 /*
  * Run the anti-debug checks. 0 = clean. Anything else also poisons the key
  * derivation, so the payload stops opening without pointing at the guard.
@@ -908,6 +995,8 @@ OX_API int ox_guard(void)
         if (injected_libraries()) { g_guard = -1; return -4; }
         if (!g_dumpable_dropped) { drop_dumpable(); g_dumpable_dropped = 1; }
     }
+#else
+    if (g_guard_calls == 0) erase_host_headers();
 #endif
     ++g_guard_calls;
 

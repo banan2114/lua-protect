@@ -91,6 +91,7 @@ for _, key in ipairs({
     "proto_chain", "payload_frames", "layers", "junk_protos", "junk_count",
     "vm_strings", "string_cache", "code_cache", "mangle_numbers", "shuffle_blocks",
     "encrypt_strings", "rename_locals", "superops", "hide_runtime", "string_cipher",
+    "string_literal",
     "obfuscate_loader", "debug_symbols", "anti_debug", "anti_emulator", "flow",
     "strings", "seed", "max_steps", "dynamic_compiler", "bind_probe", "bind_expect",
     "bind_auto", "bind_roots", "bind_tolerate", "native_lib", "native_secret",
@@ -269,6 +270,12 @@ local function resolve_options(options)
         local allowed = { auto = true, chacha = true, xtea = true }
         if not allowed[resolved.string_cipher] then
             error("string_cipher must be 'auto', 'chacha' or 'xtea'", 2)
+        end
+    end
+    if resolved.string_literal ~= nil then
+        local allowed = { auto = true, esc = true, raw = true, split = true, mixed = true }
+        if not allowed[resolved.string_literal] then
+            error("string_literal must be 'auto', 'esc', 'raw', 'split' or 'mixed'", 2)
         end
     end
     if resolved.native_strings ~= nil and type(resolved.native_strings) ~= "boolean" then
@@ -463,6 +470,7 @@ local function obfuscate_options(resolved, flow, dynamic_compiler, string_mode)
         string_cache = resolved.string_cache,
         strings = resolved.vm_strings,
         string_cipher = resolved.string_cipher,
+        string_literal = resolved.string_literal,
         junk_protos = resolved.junk_protos,
         layers = resolved.layers,
         obfuscate_loader = resolved.obfuscate_loader,
@@ -667,6 +675,8 @@ function M.protect(source, options)
                 mode = "vm",
                 string_mode = info.string_mode,
                 vm_strings = resolved.vm_strings or "vm",
+                cipher = info.cipher,
+                literal_codes = info.literal_codes,
                 seed = info.seed,
                 strings = info.strings,
                 bytes = #output,
@@ -738,6 +748,8 @@ function M.protect(source, options)
         source_bytes = #source,
         bind_roots = bind_roots,
         bind_tolerate = resolved.bind_tolerate or 0,
+        cipher = info.cipher,
+        literal_codes = info.literal_codes,
         fallback = fallback,
         native_key = resolved.native_key and resolved.native_key.lib or nil,
     }
@@ -763,6 +775,9 @@ Usage: luajit tools/luaprotect.lua <input.lua> [-o output.lua] [options]
   --name NAME                 source name embedded in runtime errors
   --string-cipher NAME       stream cipher for the artifact's string decoder:
                              auto (default, drawn per build), chacha or xtea
+  --string-literal NAME      how ciphertext is written as a Lua literal:
+                             auto (default, drawn per build), esc (\ddd), raw,
+                             split (chunks joined with ..) or mixed
   --no-encrypt-strings        keep string literals in clear text
   --no-rename-locals          keep local/parameter names
   --no-mangle-numbers         keep integer literals as-is
@@ -878,6 +893,8 @@ if ... ~= "tools.luaprotect" then
             opts.name = need_value(i, a); i = i + 1
         elseif a == "--string-cipher" then
             opts.string_cipher = need_value(i, a); i = i + 1
+        elseif a == "--string-literal" then
+            opts.string_literal = need_value(i, a); i = i + 1
         elseif a == "--no-encrypt-strings" then opts.encrypt_strings = false
         elseif a == "--no-rename-locals" then opts.rename_locals = false
         elseif a == "--no-mangle-numbers" then opts.mangle_numbers = false
@@ -1016,6 +1033,10 @@ if ... ~= "tools.luaprotect" then
                 summary = summary .. string.format("\nluaprotect: build lease ends %s",
                     os.date("%Y-%m-%d %H:%M", info.native.expires))
             end
+        end
+        if info.literal_codes then
+            summary = summary .. string.format(
+                "\nluaprotect: ciphertext written as %s literals, drawn per build", info.literal_codes)
         end
         if info.vm_strings == "const" then
             summary = summary .. "\nluaprotect: --vm-strings const is a debug layout: " ..

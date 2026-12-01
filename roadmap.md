@@ -340,11 +340,46 @@
   choice to build scripts. A test checks both the field and the warning text.
   (The artifact text does not contain the literal even then -- the payload is
   packed -- so the warning is about what unpacking it gives you.)
-- [ ] Literal coding is uniform (`\ddd` everywhere). Mixing forms and splitting
-  long literals would break both `\ddd` extractors and the "base32 run" rule
-  (14/14 today), but costs ~10% of artifact size, so it is its own step.
-- [ ] Signatures follow-up, in order of measured effect: (1) break the base32-run
-  and `while true do` shapes; (2) `string.dump` via a computed name.
+- [ ] Signatures follow-up: the base32-run shape is gone (see above),
+  `while true do` is not; next in measured effect is `string.dump` via a
+  computed name.
+- [x] Literal coding is mixed (`--string-literal auto|esc|raw|split|mixed`,
+  tools/literals.lua): four ways to write the same ciphertext bytes, two drawn
+  per build, the second one on about a third of the literals -- all print bytes
+  verbatim, the rest as `\ddd`, the same bytes in chunks joined with `..`. The
+  decoder does not change; a `\ddd` extractor no longer recovers the table and
+  two releases do not share its shape. Cost: +1.1% over six VM builds of the
+  demo (277 121 -> 280 194 B); source builds sometimes shrink (a printable byte
+  is one character instead of four). The piece count is bounded, not the piece
+  length: LuaJIT counts a syntax level per `..` and gives up long before 300.
+  Lua 5.1 syntax only -- `\xNN` is not used, because a host that is not LuaJIT
+  would read it as four characters. Honest scope: this defeats canned
+  extractors, not a debugger.
+- [x] Base32 text is no longer upper case: the encoder lowers a letter into
+  every run (once 4..8 characters pass without a lower-case one), and both
+  decoders -- the Lua one and `ox_unpack()` in C -- look symbols up without
+  case. That kills the `[A-Z2-9]{16}` rule (14/14 -> 0/14) at zero size cost.
+  Honest counterpart: the text is still base32, and a case-insensitive rule
+  matches it 14/14 -- that row is in the report so the state is not oversold.
+  An alphabet whose symbols differ only in case is now rejected instead of
+  decoded into garbage. ABI 0x00020009.
+- [x] `loadstring`, `load`, `getfenv` and `setfenv` are read from the
+  environment under names assembled from bytes, and `getfenv(1)`/`getfenv(0)`
+  became `_G`: the identifiers are gone from the text, so the `getfenv` rule
+  (14/14) and a `loadstring` rule both read 0/14. The anti-wrapper checks still
+  work because the values are the same functions.
+- [x] `ox_beat` compares two clocks: the caller's `os.time()` and `clock()`
+  (CPU seconds) inside the module. A rollback beyond 5 seconds between beats
+  poisons the key (the old limit was five minutes, enough to walk around a lease
+  check), and so does two seconds of CPU time with the wall clock standing still
+  -- freezing one counter does not freeze the other. Tested by burning 2.6 s of
+  CPU with a fixed `now`, plus a control that a moving clock is not punished.
+- [x] Windows: after the first clean guard the PE headers of the host image are
+  erased (`VirtualProtect` -> zeros over `e_lfanew + sizeof(IMAGE_NT_HEADERS)`
+  in the first page -> restore -> `FlushInstructionCache`), so a memory dump no
+  longer carries the DOS header, the section table, the import directory or the
+  PDB path. The on-disk file is untouched, and our own module is left alone
+  because symbols resolve lazily. Built but not run in CI: no Windows runner.
 - [ ] `goto`/labels in the VM compiler. Today the parser rejects `::label::`
   and `goto`, so `vm = "auto"` falls back to source-level obfuscation for any
   script that uses the idiom — a silent downgrade of the strongest mode (the

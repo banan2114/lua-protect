@@ -279,5 +279,80 @@ test("escaped CRLF continuation in short strings is preserved", function()
         "encryption changed CRLF string continuation")
 end)
 
+-- Source-level dirt: helpers and entangled constants that end up inside the
+-- payload instead of next to it.
+local dirt = require("tools.luaobfuscator.dirt")
+
+local DIRT_FIXTURES = {
+    "local t={} for i=1,20 do t[i]=i*3 end local s=0 for i=1,20 do s=s+t[i] end return s",
+    "local a,b=7,5 return a*b+a-b, (a%b)+1",
+    "local function f(n) if n<2 then return n end return f(n-1)+f(n-2) end return f(10)",
+}
+
+test("dirt is off by default and by request", function()
+    local source = DIRT_FIXTURES[1]
+    assert(dirt.apply(source, 5, "off") == source, "off changed the source")
+    assert(dirt.apply(source, 5, nil) == source, "nil level changed the source")
+end)
+
+test("dirt keeps behaviour at both levels", function()
+    for _, source in ipairs(DIRT_FIXTURES) do
+        local expected = pack(evaluate(source))
+        for _, level in ipairs({ "light", "heavy" }) do
+            local dirty = dirt.apply(source, 77, level)
+            assert(dirty ~= source, level .. " injected nothing")
+            assert(dirty:find("__", 1, true), level .. " output has no helpers")
+            local got = pack(evaluate(dirty))
+            same_results(expected, got)
+        end
+    end
+end)
+
+test("dirt really entangles literals", function()
+    local source = "local t={} for i=1,9 do t[i]=i*2 end return t[9]+t[1]"
+    dirt.apply(source, 91, "light")
+    local info = dirt.last
+    assert(info and info.sites > 0, "no literal was entangled")
+    local dirty = dirt.apply(source, 91, "light")
+    -- A site reads `(L+__z)`, and __z is a local from the prelude: the reader
+    -- cannot fold the constant without resolving that helper pair first.
+    assert(dirty:find("%(%d+%+__%w+%)"), "entangled site has the wrong shape")
+end)
+
+test("deleting the infected prelude breaks the program", function()
+    local source = DIRT_FIXTURES[1]
+    local dirty = dirt.apply(source, 13, "light")
+    local prelude = assert(dirt.last.prelude, "prelude not reported")
+    assert(dirty:sub(1, #prelude) == prelude, "prelude is not at the front")
+    -- What a reader does first: throw away the block that looks like filler.
+    local cleaned = dirty:sub(#prelude + 1)
+    local chunk = loadstring(cleaned)
+    assert(chunk, "the cleaned chunk does not even compile")
+    local ok, err = pcall(chunk)
+    assert(not ok, "the program still ran after the helpers were deleted")
+    assert(tostring(err):find("nil value", 1, true), "unexpected failure mode: " .. tostring(err))
+end)
+
+test("helpers are all referenced, none is dead weight", function()
+    local source = DIRT_FIXTURES[2]
+    local dirty = dirt.apply(source, 21, "heavy")
+    local prelude = dirt.last.prelude
+    local count, orphans = 0, {}
+    for name in prelude:gmatch("local function (__%w+)%(") do
+        count = count + 1
+        local _, uses = dirty:gsub(name, "")
+        if uses < 2 then orphans[#orphans + 1] = name end
+    end
+    assert(count > 0, "no helpers were defined")
+    assert(#orphans == 0, "helpers nothing calls: " .. table.concat(orphans, ", "))
+end)
+
+test("dirt never touches a shebang or hex literals", function()
+    local shebang = "#!/usr/bin/env luajit\nreturn 0x10+2"
+    assert(dirt.apply(shebang, 5, "heavy") == shebang, "shebang input was rewritten")
+    local dirty = dirt.apply("return 0x10", 5, "heavy")
+    assert(dirty:find("0x10", 1, true), "hex literal was rewritten or lost")
+end)
+
 print(string.format("\n%d/%d obfuscator tests passed", total - failed, total))
 if failed > 0 then os.exit(1) end

@@ -211,6 +211,9 @@ function M.obfuscate(source, options)
     end
 
     if options.flow then
+        -- Dirt goes in before compilation, so it ends up inside the payload
+        -- instead of next to it in the wrapper.
+        source = require("tools.luaobfuscator.dirt").apply(source, seed, options.dirt or "light")
         local vm = require("tools.luavm")
         local program = vm.compile(source)
         source = vm.emit(program, options.name or "=(obfuscated)", {
@@ -367,9 +370,10 @@ if ... ~= "tools.luaobfuscator" then
     local input, output, flow, seed, max_steps
     local encrypt_strings, junk_count, rename_locals = true, 8, true
     local string_mode = "lazy"
+    local dirt_level
     local debug_symbols, dynamic_compiler, mangle_numbers, shuffle_blocks = false, true, true, true
     local function usage()
-        io.stderr:write("Usage: luajit tools/luaobfuscator.lua <input.lua> [-o output.lua] [--seed N] [--junk N] [--flow] [--max-steps N] [--debug-symbols] [--no-dynamic-compiler] [--no-shuffle-blocks] [--no-mangle-numbers] [--string-mode lazy|inline|cache] [--no-encrypt-strings] [--no-rename-locals]\n")
+        io.stderr:write("Usage: luajit tools/luaobfuscator.lua <input.lua> [-o output.lua] [--seed N] [--junk N] [--flow] [--max-steps N] [--debug-symbols] [--no-dynamic-compiler] [--no-shuffle-blocks] [--no-mangle-numbers] [--string-mode lazy|inline|cache] [--dirt off|light|heavy] [--no-encrypt-strings] [--no-rename-locals]\n")
     end
     local i = 1
     while i <= #arg do
@@ -382,6 +386,10 @@ if ... ~= "tools.luaobfuscator" then
             elseif a == "--junk" then junk_count = tonumber(arg[i]); if not junk_count then usage(); os.exit(2) end
             else max_steps = tonumber(arg[i]); if not max_steps then usage(); os.exit(2) end end
         elseif a == "--flow" then flow = true
+        elseif a == "--dirt" then
+            i = i + 1
+            if arg[i] ~= "off" and arg[i] ~= "light" and arg[i] ~= "heavy" then usage(); os.exit(2) end
+            dirt_level = arg[i]
         elseif a == "--debug-symbols" then debug_symbols = true
         elseif a == "--no-dynamic-compiler" then dynamic_compiler = false
         elseif a == "--no-shuffle-blocks" then shuffle_blocks = false
@@ -414,6 +422,7 @@ if ... ~= "tools.luaobfuscator" then
         string_mode = string_mode,
         rename_locals = rename_locals,
         junk_count = junk_count,
+        dirt = dirt_level,
         flow = flow,
         seed = seed,
         max_steps = max_steps,

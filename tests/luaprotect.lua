@@ -352,6 +352,35 @@ test("anti-emulator options are validated", function()
         "source mode accepted anti-emulator: " .. tostring(err3))
 end)
 
+test("dirt is validated and needs VM mode", function()
+    local ok, err = pcall(protect.protect, "return 1", { preset = "max", dirt = "nope" })
+    assert(not ok and tostring(err):find("dirt must be", 1, true),
+        "unknown dirt level accepted: " .. tostring(err))
+
+    local ok2, err2 = pcall(protect.protect, "return 1", { preset = "fast", dirt = "light" })
+    assert(not ok2 and tostring(err2):find("VM mode", 1, true),
+        "dirt without VM mode accepted: " .. tostring(err2))
+end)
+
+test("dirt ends up inside the payload", function()
+    local source = "local s=0 for i=1,20 do s=s+i*3 end return s"
+    local dirt = require("tools.luaobfuscator.dirt")
+    local plain = protect.protect(source, { preset = "max", vm = "on", seed = 5, dirt = "off" })
+    local light = protect.protect(source, { preset = "max", vm = "on", seed = 5, dirt = "light" })
+    local heavy = protect.protect(source, { preset = "max", vm = "on", seed = 5, dirt = "heavy" })
+    assert(plain and light and heavy, "a build failed")
+    assert(plain ~= light and light ~= heavy, "dirt changed nothing in the artifact")
+    -- Artifact size is not a usable signal here: the payload is cut into
+    -- frames and each frame is compressed on its own, so a few extra bytes of
+    -- program can land on a better boundary and shrink the file. Check the
+    -- module's own report instead, and that behaviour survives.
+    assert(dirt.last and dirt.last.sites > 0, "the dirt pass did not engage")
+    for _, artifact in ipairs({ plain, light, heavy }) do
+        local chunk = assert(loadstring(artifact))
+        assert(chunk() == 630, "dirt changed the result")
+    end
+end)
+
 test("dispatch mode is validated", function()
     local ok, err = pcall(protect.protect, "return 1", { preset = "max", dispatch = "nope" })
     assert(not ok and tostring(err):find("dispatch must be", 1, true),

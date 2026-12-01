@@ -177,6 +177,17 @@
   an operand nor a stack slot, so a stack-only decompiler loses the data
   flow. Hoisting is refused across branches and across anything that could
   change the value or the register.
+- [x] Dirt inside the payload (`--dirt off|light|heavy`): junk and constant
+  entanglement injected into the program *before* compilation, so a lift has to
+  deal with it. Small numeric helpers, chained to each other so nothing is an
+  unreferenced function, plus `(L + __z)` sites where `__z = a(k) - b(k)` for two
+  helpers that compute the same value by different routes (checked by running
+  both at build time; a disagreeing pair is dropped). Deleting a helper turns
+  numbers into `nil` arithmetic, so the junk cannot simply be cut out. Cost:
+  +5.7% artifact for `light`, +12.8% for `heavy` on the demo app; every helper is
+  real VM code, so it also costs payload instructions. What it does not do: a
+  reader who is willing to execute the helpers learns `__z == 0` and folds them,
+  so this buys analysis work, not secrecy — the same honest caveat as the rest.
 - [x] Dispatcher tree (D): the switch is a balanced comparison tree over wide
   slot keys instead of a flat `== 1`, `== 2`, ... chain. The keys come from the
   load-time map (stride 7..41 plus a seed offset, nothing extra drawn from the

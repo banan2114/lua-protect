@@ -19,7 +19,22 @@ Options:
   256-bit key and per-literal nonces from the OS CSPRNG.
 - `--junk N` inserts `N` decoy blocks (`0`–`100`; default `8`). They run a small
   local state machine whose branch path depends on the chunk's first argument;
-  generated values never escape the junk scope.
+  generated values never escape the junk scope. These blocks land in the
+  *wrapper*, next to the payload — see `--dirt` for junk that gets compiled in.
+- `--dirt off|light|heavy` (VM/`--flow` mode only) injects junk into the program
+  itself, before it is compiled, so it becomes instructions in the payload
+  rather than text a reader can throw away without looking. Two things go in:
+  small numeric helpers, chained so none of them is an unreferenced function,
+  and entanglement — a share of the integer literals becomes `(L + __z)`, where
+  `__z` is `a(k) - b(k)` for two helpers that compute the same value by
+  different routes. `__z` is zero, so behaviour is unchanged, but the reader has
+  to run or prove both helpers before knowing that, and deleting either one
+  turns a number into a call to `nil`. Each pair is executed at build time and
+  dropped if the two routes ever disagree, so entanglement cannot change
+  behaviour. Cost on the demo app: +5.7% artifact for `light` (one pair, two
+  helpers, eight sites), +12.8% for `heavy` (three pairs, four helpers,
+  twenty-four sites). Default is `light` whenever the VM runs; `off` keeps the
+  old output byte for byte.
 - `--no-rename-locals` disables lexical renaming (enabled by default in the CLI).
   The renamer resolves local declarations, parameters, loop variables, shadowing,
   and upvalue references; it leaves globals, labels, table keys, field names, and

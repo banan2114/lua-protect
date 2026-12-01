@@ -238,6 +238,7 @@ function M.obfuscate(source, options)
             native = options.native,
             superops = options.superops,
             dispatch = options.dispatch,
+            self_hash = options.self_hash,
             carry_pct = options.carry_pct,
             carry_hoist = options.carry_hoist,
         })

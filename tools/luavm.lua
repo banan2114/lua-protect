@@ -1139,6 +1139,11 @@ local function emit(program, source_name, options)
     -- constant baked into the runtime must be zero: the file adds nothing.
     -- Per-prototype key schedule (native builds only). Declared here because the
     -- runtime source below bakes in whether prototypes are encrypted.
+    -- Self-hash: how often (in VM instructions) the runtime re-dumps its own
+    -- dispatch loop and checks one slice of the dump. 0 disables the check.
+    local self_hash_steps = tonumber(options.self_hash) or 0
+    if self_hash_steps < 0 then self_hash_steps = 0 end
+    local self_hash_key = rand(2147483646)
     local code_cache_limit = tonumber(options.code_cache) or 256
     local string_cache_limit = tonumber(options.string_cache) or 64
     if string_cache_limit < 0 then string_cache_limit = 0 end
@@ -1349,6 +1354,31 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
         "local __calls=0\n",
         "local function __guard_sampled() if __calls%32==0 then __guard() end __calls=__calls+1 end\n",
         "local function __guard_core() if __wrapped() then error(__guard_msg,0) end end\n",
+        -- Self-hash in slices. Patching a handler used to be invisible: the
+        -- guard looked at debug hooks and at foreign wrappers, never at its own
+        -- code. Here the loop dumps its own bytecode once, remembers one digest
+        -- per slice, and re-dumps one slice at a time: a patched handler is
+        -- caught within `slices` checks, while the cost per check stays one
+        -- dump plus one small digest.
+        "local __self_every=", tostring(math.floor(self_hash_steps)), "\n",
+        "local __self_key=", tostring(self_hash_key), "\n",
+        "local __self_slices,__self_len,__self_turn\n",
+        "local function __self_check(__lp)\n",
+        " if __self_every<=0 then return end\n",
+        " if type(__host_dump)~='function' then __self_every=0 return end\n",
+        " local ok,text=__host_pcall(__host_dump,__lp,true)\n",
+        " if not ok or type(text)~='string' or #text<64 then __self_every=0 return end\n",
+        " local n=8\n",
+        " local size=math.ceil(#text/n)\n",
+        " if not __self_slices then\n",
+        "  __self_len=#text __self_slices={}\n",
+        "  for i=1,n do __self_slices[i]=__dig(text:sub((i-1)*size+1,math.min(i*size,#text)),__self_key+i) end\n",
+        "  return\n",
+        " end\n",
+        " __self_turn=(__self_turn or 0)%n+1\n",
+        " local i=__self_turn\n",
+        " if #text~=__self_len or __dig(text:sub((i-1)*size+1,math.min(i*size,__self_len)),__self_key+i)~=__self_slices[i] then error(__guard_msg,0) end\n",
+        "end\n",
         "local __run,__make_closure\n",
         "__run=function(__proto_id,__env,__up,__args,__budget,__fn,__state)\n",
         " if __anti then __guard_sampled() end\n",
@@ -1374,14 +1404,19 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
         " local function __iternf(n,f,s,c,slots) local fn,state,ctrl=__locals[f].v,__locals[s].v,__locals[c].v; local r=__pack(fn(state,ctrl)); if r[1]==nil then return false end; __locals[c].v=r[1]; for i=1,n do __locals[slots[i]]={v=r[i]} end; return true end\n",
         " local function __return(n) local r=values(n); return __unpack(r,1,r.n) end\n",
         " local __prefix=",quote(error_prefix),"\n",
-        " local __result=__pack(__host_pcall(function() while true do\n",
+        -- Declared first and assigned second: `local f = function() ... f ... end`
+        -- would not see `f` inside the body (its scope starts after the
+        -- statement), and the self-hash would dump a nil.
+        " local __loop\n __loop=function() while true do\n",
         "  local pc=__pc; local ins=__cache[pc]; if not ins then local __o,__a=__decode(__proto,pc,__code); if not __o then return nil end; __o=(__o-1+__delta+(pc*((__delta*7+(__proto.__F_id or 1)*13)%__nops))%__nops)%__nops+1; local __sp=__map[__o]; if not __sp then __bad(__o) end; ins={__sp,__a}; local __cn=__cache[true] or 0; if __cn>=__INS_LIMIT then __cache={}; __ins_cache[__proto]=__cache; __cn=0 end; __cache[pc]=ins; __cache[true]=__cn+1 end; local __sp=ins[1]; local args=ins[2]; local a,b,c,d,e,f=args[1],args[2],args[3],args[4],args[5],args[6]; __frame.pc=pc; __frame.line=__proto.__F_lines[pc] or 0; __pc=__next[pc]\n",
         (emitted_line_tracking or "  __frame.pc=pc"),
         "  __budget.steps=__budget.steps+1; if __max_steps>0 and __budget.steps>__max_steps then error('instruction limit exceeded') end; if __anti and __budget.steps%8192==0 then __guard() if __budget.steps%65536==0 then __guard_core() end end",
         (options.native and options.native.beat and "; if __BEAT and __budget.steps%131072==0 then __BEAT() end" or ""),
+        (self_hash_steps > 0 and "; if __budget.steps%__self_every==0 then __self_check(__loop) end" or ""),
         "\n",
         "  ",dispatch,"\n",
-        " end end))\n",
+        " end end\n",
+        " local __result=__pack(__host_pcall(__loop))\n",
         " __frames[#__frames]=nil\n",
         " if not __result[1] then local err=__result[2]; if type(err)~='string' then __host_error(err,0) end; if __self_name~='' and err:sub(1,#__self_name+1)==__self_name..':' then err=err:sub(#__self_name+2):gsub('^%d+: ','',1); local ln=__proto.__F_lines[__frame.pc or 1] or 1; err=(__proto.__F_name or 'source')..':'..ln..': '..err end; if not __debug_symbols then err=err:gsub([[attempt to index local '[^']*' %((.-)%)]],[[attempt to index %1]]):gsub([[attempt to call local '[^']*' %((.-)%)]],[[attempt to call %1]]):gsub([[attempt to perform arithmetic on local '[^']*' %((.-)%)]],[[attempt to perform arithmetic on %1]]) end; __host_error(err,0) end\n",
         " return __unpack(__result,2,__result.n)\nend\n",

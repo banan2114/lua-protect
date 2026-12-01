@@ -94,7 +94,9 @@ end
 -- Random identifier factory for generated helpers. Names carry no fixed
 -- prefix: a stable `__obf_*` marker would be a free signature for analysts and
 -- pattern-matching tools.
-local function name_factory(seed, used)
+local function name_factory(seed, used, min_length, spread)
+    min_length = min_length or 4
+    spread = spread or 5
     local state = math.floor(math.abs(seed)) % 2147483647
     if state == 0 then state = 1 end
     local alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
@@ -105,7 +107,7 @@ local function name_factory(seed, used)
     end
     return function()
         while true do
-            local length = 4 + state % 5
+            local length = min_length + state % spread
             local chars = {}
             for i = 1, length do chars[i] = next_char() end
             local name = table.concat(chars)
@@ -117,38 +119,208 @@ local function name_factory(seed, used)
     end
 end
 
-local function string_decoder(names, key)
-    local key_values = {}
-    for i = 1, #key do key_values[i] = tostring(key[i]) end
+-- The string decoder cannot ride in a blob -- it is what opens the blobs -- so
+-- instead its *text* is generated fresh for every build: all local names, the
+-- spacing, the order of the quarter-rounds, the loop shapes and the ChaCha
+-- sigma words (written as arithmetic, never as `0x61707865`) come from the
+-- build seed. Two releases share no readable decoder template, and the
+-- algorithm's constants cannot be grepped for.
+local function string_decoder(names, key, seed)
+    local state = math.floor(math.abs(seed or 1)) % 2147483647
+    if state == 0 then state = 1 end
+    local function rand(limit)
+        state = (state * 48271) % 2147483647
+        return state % limit + 1
+    end
+    local function pick(list) return list[rand(#list)] end
+    local function gap() return pick({ "", " ", "  ", "\n", "\n  ", " " }) end
+    -- Some joins need at least one space, otherwise `repeat` glues itself to the
+    -- next statement and `return x` to the closing `end`.
+    local function space() return pick({ " ", "  ", "\n", "\n  " }) end
+    local function stop() return pick({ ";", "; ", ";\n", "; " }) end
+    local function step(text) return text .. stop() .. gap() end
+    local function shuffled(list)
+        local copy = {}
+        for i = 1, #list do copy[i] = list[i] end
+        for i = #copy, 2, -1 do
+            local j = rand(i)
+            copy[i], copy[j] = copy[j], copy[i]
+        end
+        return copy
+    end
+    -- A number spelled as an expression with per-build factors, so that no
+    -- decimal or hexadecimal constant of the algorithm reaches the artifact.
+    local function const(value)
+        local factor = rand(900) + 3
+        local scale = math.floor(value / factor)
+        return string.format("(%d*%d+%d)", factor, scale, value - factor * scale)
+    end
+
     local b, c = names.bit, names.char
-    return table.concat({
-        "local ", c, ",", names.concat, "=string.char,table.concat;local ", b, "=bit;",
-        "local ", names.band, ",", names.bxor, ",", names.rol, ",", names.rshift,
-        "=", b, ".band,", b, ".bxor,", b, ".rol,", b, ".rshift;",
-        "local ", names.key, "={", table.concat(key_values, ","), "};",
-        "local function ", names.qr, "(s,a,b,c,d)",
-        "s[a]=", b, ".tobit(s[a]+s[b]);s[d]=", names.rol, "(", names.bxor, "(s[d],s[a]),16);",
-        "s[c]=", b, ".tobit(s[c]+s[d]);s[b]=", names.rol, "(", names.bxor, "(s[b],s[c]),12);",
-        "s[a]=", b, ".tobit(s[a]+s[b]);s[d]=", names.rol, "(", names.bxor, "(s[d],s[a]),8);",
-        "s[c]=", b, ".tobit(s[c]+s[d]);s[b]=", names.rol, "(", names.bxor, "(s[b],s[c]),7) end;",
-        "local function ", names.block, "(n0,n1,n2,counter)",
-        "local x={0x61707865,0x3320646e,0x79622d32,0x6b206574,",
-        names.key, "[1],", names.key, "[2],", names.key, "[3],", names.key, "[4],",
-        names.key, "[5],", names.key, "[6],", names.key, "[7],", names.key, "[8],counter,n0,n1,n2};",
-        "local s={};for i=1,16 do s[i]=", b, ".tobit(x[i]) end;",
-        "for _=1,10 do ", names.qr, "(s,1,5,9,13);", names.qr, "(s,2,6,10,14);",
-        names.qr, "(s,3,7,11,15);", names.qr, "(s,4,8,12,16);",
-        names.qr, "(s,1,6,11,16);", names.qr, "(s,2,7,12,13);",
-        names.qr, "(s,3,8,9,14);", names.qr, "(s,4,5,10,15) end;",
-        "local out={};for i=1,16 do local w=", b, ".tobit(s[i]+", b, ".tobit(x[i]));",
-        "for j=0,3 do out[(i-1)*4+j+1]=", names.band, "(", names.rshift, "(w,j*8),255) end end;return out end;",
-        -- decode(e): e = {nonce0, nonce1, nonce2, ciphertext}
-        "local function ", names.decode, "(e)local data=e[4];local n0,n1,n2=e[1],e[2],e[3];",
-        "local out,pos,counter={},1,0;while pos<=#data do local stream=",
-        names.block, "(n0,n1,n2,counter);for i=1,64 do if pos>#data then break end;",
-        "out[pos]=", c, "(", names.bxor, "(data:byte(pos),stream[i]));pos=pos+1 end;",
-        "counter=counter+1 end;return ", names.concat, "(out) end;",
-    })
+    local s, x = names.state, names.words
+    local pos, ctr, stream, round = names.pos, names.ctr, names.stream, names.round
+    local n0, n1, n2 = names.n0, names.n1, names.n2
+    local entry, data, result = names.entry, names.payload, names.bytes
+    local index, word = names.index, names.word
+    local out = {}
+    local function add(text) out[#out + 1] = text end
+
+    add("local " .. c .. "," .. names.concat .. "=string.char,table.concat" .. stop() .. gap())
+    add("local " .. b .. "=bit" .. stop() .. gap())
+    add("local " .. names.band .. "," .. names.bxor .. "," .. names.rol .. "," .. names.rshift ..
+        "=" .. b .. ".band," .. b .. ".bxor," .. b .. ".rol," .. b .. ".rshift" .. stop() .. gap())
+    local key_values = {}
+    for i = 1, #key do key_values[i] = const(key[i]) end
+    add("local " .. names.key .. "={" .. table.concat(key_values, ",") .. "}" .. stop() .. gap())
+
+    -- Quarter round: the four add/xor/rotate steps, with the rotations spelled
+    -- differently in every build.
+    local rotations = {
+        { "16", "2^4", "4*4", "0x10" },
+        { "12", "3*4", "0x0c", "16-4" },
+        { "8", "2^3", "4*2", "0x08" },
+        { "7", "3+4", "0x07", "14/2" },
+    }
+    local qa, qb, qc, qd = names.qa, names.qb, names.qc, names.qd
+    local function add_step(target, delta)
+        return s .. "[" .. target .. "]=" .. b .. ".tobit(" .. s .. "[" .. target .. "]+" ..
+            s .. "[" .. delta .. "])"
+    end
+    local function xor_step(target, source, rotation)
+        return s .. "[" .. target .. "]=" .. names.rol .. "(" .. names.bxor .. "(" ..
+            s .. "[" .. target .. "]," .. s .. "[" .. source .. "])," .. rotation .. ")"
+    end
+    add("local function " .. names.qr .. "(" .. s .. "," .. qa .. "," .. qb .. "," .. qc .. "," ..
+        qd .. ")" .. gap())
+    add(step(add_step(qa, qb)))
+    add(step(xor_step(qd, qa, pick(rotations[1]))))
+    add(step(add_step(qc, qd)))
+    add(step(xor_step(qb, qc, pick(rotations[2]))))
+    add(step(add_step(qa, qb)))
+    add(step(xor_step(qd, qa, pick(rotations[3]))))
+    add(step(add_step(qc, qd)))
+    add(xor_step(qb, qc, pick(rotations[4])) .. gap() .. "end" .. stop() .. gap())
+
+    -- One ChaCha20 block: state words, twenty rounds, little-endian output.
+    local b0, b1, b2, bctr = names.b0, names.b1, names.b2, names.bctr
+    -- 0x61707865, 0x3320646e, 0x79622d32, 0x6b206574 ("expand 32-byte k")
+    local sigma = { 1634760805, 857760878, 2036477234, 1797285236 }
+    add("local function " .. names.block .. "(" .. b0 .. "," .. b1 .. "," .. b2 .. "," .. bctr .. ")" ..
+        gap())
+    local words = {}
+    for i = 1, 4 do words[i] = const(sigma[i]) end
+    for i = 1, #key do words[#words + 1] = names.key .. "[" .. i .. "]" end
+    words[#words + 1] = bctr
+    words[#words + 1] = b0
+    words[#words + 1] = b1
+    words[#words + 1] = b2
+    if pick({ 1, 2 }) == 1 then
+        add("local " .. x .. "={" .. table.concat(words, ",") .. "}" .. stop() .. gap())
+    else
+        add("local " .. x .. "={}" .. stop() .. gap())
+        for _, at in ipairs(shuffled({ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 })) do
+            add(x .. "[" .. at .. "]=" .. words[at] .. stop() .. gap())
+        end
+    end
+    add("local " .. s .. "={}" .. stop() .. gap())
+    add("for " .. index .. "=1,16 do " .. s .. "[" .. index .. "]=" .. b .. ".tobit(" .. x ..
+        "[" .. index .. "]) end" .. stop() .. gap())
+
+    -- Column and diagonal quarter-rounds touch disjoint state slots, so their
+    -- order can be shuffled per build without changing the result.
+    local columns = { { 1, 5, 9, 13 }, { 2, 6, 10, 14 }, { 3, 7, 11, 15 }, { 4, 8, 12, 16 } }
+    local diagonals = { { 1, 6, 11, 16 }, { 2, 7, 12, 13 }, { 3, 8, 9, 14 }, { 4, 5, 10, 15 } }
+    local function quarter_rounds()
+        local parts = {}
+        for _, set in ipairs(shuffled(columns)) do
+            parts[#parts + 1] = names.qr .. "(" .. s .. "," .. set[1] .. "," .. set[2] .. "," ..
+                set[3] .. "," .. set[4] .. ")"
+        end
+        for _, set in ipairs(shuffled(diagonals)) do
+            parts[#parts + 1] = names.qr .. "(" .. s .. "," .. set[1] .. "," .. set[2] .. "," ..
+                set[3] .. "," .. set[4] .. ")"
+        end
+        return table.concat(parts, pick({ ";", "; ", ";" }))
+    end
+    local rounds = pick({ 1, 2, 3 })
+    if rounds == 1 then
+        add("for " .. round .. "=1,10 do " .. quarter_rounds() .. " end" .. stop() .. gap())
+    elseif rounds == 2 then
+        add("local " .. round .. "=10" .. stop() .. gap())
+        add("while " .. round .. ">0 do " .. round .. "=" .. round .. "-1" .. stop() .. gap() ..
+            quarter_rounds() .. gap() .. "end" .. stop() .. gap())
+    else
+        add("for " .. round .. "=0,9 do " .. quarter_rounds() .. " end" .. stop() .. gap())
+    end
+
+    if pick({ 1, 2 }) == 1 then
+        add("local " .. result .. "={}" .. stop() .. gap())
+        add("for " .. index .. "=1,16 do local " .. word .. "=" .. b .. ".tobit(" .. s .. "[" .. index ..
+            "]+" .. b .. ".tobit(" .. x .. "[" .. index .. "]))" .. stop() .. gap())
+        add("for " .. names.j .. "=0,3 do " .. result .. "[(" .. index .. "-1)*4+" .. names.j .. "+1]=" ..
+            names.band .. "(" .. names.rshift .. "(" .. word .. "," .. names.j .. "*8),255) end" ..
+            stop() .. gap() .. "end" .. stop() .. gap())
+    else
+        add("local " .. result .. "={}" .. stop() .. gap())
+        add("for " .. index .. "=1,16 do local " .. word .. "=" .. b .. ".tobit(" .. s .. "[" .. index ..
+            "]+" .. b .. ".tobit(" .. x .. "[" .. index .. "]))" .. stop() .. gap())
+        for shift = 0, 3 do
+            add(result .. "[#" .. result .. "+1]=" .. names.band .. "(" ..
+                (shift == 0 and word or (names.rshift .. "(" .. word .. "," .. shift * 8 .. ")")) ..
+                ",255)" .. stop() .. gap())
+        end
+        add("end" .. stop() .. gap())
+    end
+    add("return " .. result .. space() .. "end" .. stop() .. gap())
+
+    -- decode(e): e = {nonce0, nonce1, nonce2, ciphertext}
+    add("local function " .. names.decode .. "(" .. entry .. ")" .. gap())
+    local layout = pick({ 1, 2, 3 })
+    if layout == 1 then
+        add("local " .. data .. "=" .. entry .. "[4]" .. stop() .. gap())
+        add("local " .. n0 .. "," .. n1 .. "," .. n2 .. "=" .. entry .. "[1]," .. entry .. "[2]," ..
+            entry .. "[3]" .. stop() .. gap())
+    elseif layout == 2 then
+        add("local " .. data .. "," .. n0 .. "," .. n1 .. "," .. n2 .. "=" .. entry .. "[4]," ..
+            entry .. "[1]," .. entry .. "[2]," .. entry .. "[3]" .. stop() .. gap())
+    else
+        add("local " .. n0 .. "=" .. entry .. "[1]" .. stop() .. gap())
+        add("local " .. data .. "=" .. entry .. "[4]" .. stop() .. gap())
+        add("local " .. n2 .. "=" .. entry .. "[3]" .. stop() .. gap())
+        add("local " .. n1 .. "=" .. entry .. "[2]" .. stop() .. gap())
+    end
+    add("local " .. result .. "," .. pos .. "," .. ctr .. "={},1,0" .. stop() .. gap())
+    local inner = pick({ 1, 2 })
+    local function keystream()
+        local parts = { "local " .. stream .. "=" .. names.block .. "(" .. n0 .. "," .. n1 .. "," .. n2 ..
+            "," .. ctr .. ")" .. stop() .. gap() }
+        if inner == 1 then
+            parts[#parts + 1] = "for " .. index .. "=1,64 do if " .. pos .. ">#" .. data ..
+                " then break end" .. stop() .. gap()
+            parts[#parts + 1] = result .. "[" .. pos .. "]=" .. c .. "(" .. names.bxor .. "(" .. data ..
+                ":byte(" .. pos .. ")," .. stream .. "[" .. index .. "]))" .. stop() .. gap()
+            parts[#parts + 1] = pos .. "=" .. pos .. "+1 end" .. stop()
+        else
+            local count = names.count
+            parts[#parts + 1] = "local " .. count .. "=#" .. data .. "-" .. pos .. "+1" .. stop() .. gap()
+            parts[#parts + 1] = "if " .. count .. ">64 then " .. count .. "=64 end" .. stop() .. gap()
+            parts[#parts + 1] = "for " .. index .. "=1," .. count .. " do " .. result .. "[" .. pos .. "]=" ..
+                c .. "(" .. names.bxor .. "(" .. data .. ":byte(" .. pos .. ")," .. stream .. "[" ..
+                index .. "]))" .. stop() .. gap()
+            parts[#parts + 1] = pos .. "=" .. pos .. "+1 end" .. stop()
+        end
+        return table.concat(parts)
+    end
+    local bump = ctr .. "=" .. ctr .. "+1" .. stop()
+    if pick({ 1, 2 }) == 1 then
+        add("while " .. pos .. "<=#" .. data .. " do" .. space() .. keystream() .. gap() .. bump ..
+            gap() .. "end" .. stop() .. gap())
+    else
+        add("repeat" .. space() .. keystream() .. gap() .. bump .. gap() .. "until " .. pos .. ">#" ..
+            data .. stop() .. gap())
+    end
+    add("return " .. names.concat .. "(" .. result .. ") end" .. stop() .. gap())
+    return table.concat(out)
 end
 
 -- Ciphertext is stored as a decimal-escaped string literal: compact, and it
@@ -306,17 +478,31 @@ function M.obfuscate(source, options)
             if not random_nonces then error("secure random source unavailable for ChaCha20 nonces", 2) end
         end
         local new_name = name_factory(cosmetic_seed, used)
+        local short_name = name_factory(cosmetic_seed + 17, used, 2, 3)
+        -- The decoder's own locals are used many times each, so they get short
+        -- names (still drawn per build); the rest of the wrapper keeps longer
+        -- ones. Both factories share `used`, so nothing can collide.
         names = {
             char = new_name(), concat = new_name(), bit = new_name(), band = new_name(),
             bxor = new_name(), rol = new_name(), rshift = new_name(), key = new_name(),
             cache = new_name(), qr = new_name(), block = new_name(), decode = new_name(),
             data = new_name(), get = new_name(),
+            -- locals of the generated decoder body (short names, see above)
+            state = short_name(), words = short_name(), bytes = short_name(),
+            pos = short_name(), ctr = short_name(),
+            stream = short_name(), word = short_name(), round = short_name(),
+            index = short_name(), j = short_name(), count = short_name(),
+            n0 = short_name(), n1 = short_name(), n2 = short_name(),
+            entry = short_name(), payload = short_name(), qa = short_name(),
+            qb = short_name(), qc = short_name(), qd = short_name(),
+            b0 = short_name(), b1 = short_name(), b2 = short_name(),
+            bctr = short_name(),
         }
     end
 
     local out, previous = {}, nil
     if names then
-        out[#out + 1] = string_decoder(names, key)
+        out[#out + 1] = string_decoder(names, key, cosmetic_seed + 7)
         local entries = {}
         for id, value in ipairs(values) do
             local nonce

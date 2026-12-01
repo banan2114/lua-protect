@@ -349,6 +349,55 @@ else
     end
 end
 
+-- ------------------------------------------------------------ names row
+-- --native-names: the export table is drawn per build and compiled in, so the
+-- module carries none of the ordinary names and the artifact knows only the
+-- aliases. Checked from the outside: the header names the symbols, the module
+-- has them, the artifact does not spell ox_open anywhere.
+if not COMPILER then
+    print("skip - names row (no C compiler)")
+else
+    print("== names row")
+    local dir = DIR .. "/names"
+    sh("mkdir -p '" .. dir .. "'")
+    write_file(dir .. "/ox.c", read_file("native/ox.c"))
+    write_file(dir .. "/ox_secret.h", require("tools.native").header(assert(read_file(secret_path))))
+    local built, output, info = pcall(protect.protect, SOURCE, {
+        preset = "max", seed = 937, native_lib = dir .. "/libox.so",
+        native_secret = secret_path, native_names = true,
+        native_names_header = dir .. "/ox_names.h",
+        native_cc = COMPILER .. " -O2 -fPIC -shared -o '" .. dir ..
+            "/libox.so' '" .. dir .. "/ox.c'",
+    })
+    if not built then
+        bad("native/lib+names", "build failed: " .. tostring(output))
+    else
+        local header = read_file(dir .. "/ox_names.h") or ""
+        local alias = header:match("#define%s+ox_open%s+(lp%x+)")
+        local module = read_file(dir .. "/libox.so") or ""
+        local run_dir = DIR .. "/run-names"
+        sh("mkdir -p '" .. run_dir .. "' && rm -f '" .. run_dir ..
+            "/*.lua' '" .. run_dir .. "/libox.so'")
+        write_file(run_dir .. "/app.lua", output)
+        sh("cp '" .. dir .. "/libox.so' '" .. run_dir .. "/libox.so'")
+        local text = run(run_dir .. "/app.lua")
+        if not alias then
+            bad("native/lib+names", "no alias for ox_open in the header")
+        elseif not module:find(alias, 1, true) then
+            bad("native/lib+names", "the module does not export " .. alias)
+        elseif module:find("ox_open", 1, true) then
+            bad("native/lib+names", "the module still exports ox_open")
+        elseif output:find("ox_open", 1, true) or output:find("ox_vstr", 1, true) then
+            bad("native/lib+names", "the artifact still spells the old names")
+        elseif text ~= EXPECTED then
+            bad("native/lib+names", "the artifact prints something else: " ..
+                text:gsub("\n", " / "))
+        else
+            ok("native/lib+names (" .. #output .. " B)")
+        end
+    end
+end
+
 -- ------------------------------------------------------------- activation rows
 if not COMPILER then
     print("skip - activation rows (no C compiler)")

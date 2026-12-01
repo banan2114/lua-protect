@@ -49,6 +49,12 @@ luajit tools/luaprotect.lua app.lua -o dist/app.lua --preset max \
 make native-secret            # native/secret.key — 32 случайных байта (не в git)
 make native                   # native/libox.so (Linux/macOS)
 
+# Модуль собран с -fvisibility=hidden -s: символов в файле нет; чтобы не
+# осталось и имён экспортов, сборка артефакта берёт --native-names (пишет
+# native/ox_names.h, по умолчанию в этот каталог, в git не попадает), а
+# `make native` первым делом удаляет этот заголовок — иначе следующий обычный
+# модуль соберётся с чужими именами.
+
 # Windows, MSVC (x64 Native Tools Command Prompt):
 cd native
 luajit ..\tools\native.lua header secret.key ox_secret.h
@@ -107,7 +113,9 @@ luajit tools/luaprotect.lua game/script.lua -o dist/script.lua --preset max \
 | `--native-runtime` | держать в модуле сам интерпретатор: артефакт несёт только payload и зовёт `ox_runtime()` (см. раздел выше) |
 | `--native-inc PATH` | куда писать заголовок с интерпретатором (по умолчанию `native/ox_rt.inc`, рядом с `ox.c`) |
 | `--activate-url URL` | онлайн-активация: сборщик пишет `native/ox_build.inc` (затвор `OX_REQUIRE_ACTIVATION`, грейс, тег, отпечаток сборки) и пересобирает модуль, так что без принятого лиза `ox_open()` не выдаёт ключ. Контракт — `docs/activation.md` |
-| `--native-cc COMMAND` | пересобрать модуль после записи заголовка, например `--native-cc "make native"`; обязателен вместе с `--native-embed` |
+| `--native-cc COMMAND` | пересобрать модуль после записи заголовка, например `--native-cc "make native"`; обязателен вместе с `--native-embed` и с `--native-names` |
+| `--native-names` | имена экспортов на сборку: пишется `native/ox_names.h` (27 `#define`, `ox_open` → `lp<12 hex>`), модуль пересобирается через `--native-cc`, артефакт зовёт псевдонимы. `ox_abi` остаётся собой, поэтому модуль без этой карты даёт `native module mismatch`, а не `nil`. Нужен `--native-lib` и VM-режим, не совмещается с `--native-embed`; путь — `--native-names-header PATH` |
+| `--native-names-header PATH` | куда писать карту имён (по умолчанию `native/ox_names.h`, рядом с `ox.c`) |
 
 ## Как это работает в артефакте
 

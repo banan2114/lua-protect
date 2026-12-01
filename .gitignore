@@ -25,6 +25,8 @@ native/ox_rt.inc
 # --native-payload: payload одной сборки, вшиваемый в модуль
 native/ox_payload.inc
 native/ox_build.inc
+# --native-names: экспорты одной сборки, вшиваемые в модуль
+native/ox_names.h
 native/*.so
 native/*.dll
 native/*.dylib

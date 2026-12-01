@@ -98,7 +98,8 @@ for _, key in ipairs({
     "native_embed", "native_guard", "native_loader", "native_strings", "native", "native_key",
     "anti_reader",
     "native_runtime", "native_payload", "native_inc", "native_payload_inc",
-    "native_secret_header", "native_cc", "entropy_keys",
+    "native_secret_header", "native_names", "native_names_header",
+    "native_cc", "entropy_keys",
     "license",
     "license_tag", "activate_url", "activate_grace", "activate_cache", "activate_offline",
     "activate_transport", "activate_bind", "activate_inc",
@@ -250,6 +251,30 @@ local function resolve_options(options)
         if resolved.native_secret ~= "auto" then
             error("native_secret_header only applies with native_secret \"auto\": " ..
                 "there is no generated header otherwise", 2)
+        end
+    end
+    if resolved.native_names ~= nil and type(resolved.native_names) ~= "boolean" then
+        error("native_names must be a boolean", 2)
+    end
+    if resolved.native_names and resolved.native_lib == nil then
+        error("native_names needs native_lib: the names are the module's exports", 2)
+    end
+    if resolved.native_names and resolved.native_embed then
+        error("native_names cannot be combined with native_embed: the module is copied " ..
+            "into the artifact while it is being built, before it is rebuilt with the " ..
+            "new names, so the embedded copy would export the old ones", 2)
+    end
+    if resolved.native_names and not resolved.native_cc then
+        error("native_names needs native_cc: the module is rebuilt with the generated " ..
+            "header, and a module without it still exports the old names", 2)
+    end
+    if resolved.native_names_header ~= nil then
+        if type(resolved.native_names_header) ~= "string" or resolved.native_names_header == "" then
+            error("native_names_header must be a path", 2)
+        end
+        if not resolved.native_names then
+            error("native_names_header only applies with native_names: the header is " ..
+                "generated there", 2)
         end
     end
     if resolved.native_secret == "auto" and not resolved.native_cc then
@@ -663,24 +688,32 @@ end
 
 --- Protect a Lua source string.
 ---@param source string
----@param options table|nil
----@return string output
----@return table info  { mode, string_mode, seed, strings, bytes, fallback }
+-- One export of the module, asked by the name this build gave it. The export
+-- table can be per build (--native-names), and a probe that spells ox_has_payload
+-- into a module whose exports are lp<hex> would answer "the module has none" --
+-- the opposite of the truth. Returns nil and the reason when nothing could be
+-- read: "ffi" (plain Lua builder), "load" (another OS) or "abi" (loaded, but
+-- does not answer).
+local function module_symbol(path, names, ctype, name)
+    local ok, ffi = pcall(require, "ffi")
+    if not ok or type(ffi) ~= "table" then return nil, "ffi" end
+    local symbol = (names and names[name]) or name
+    pcall(ffi.cdef, ctype .. " " .. symbol .. "(void);")
+    local loaded, lib = pcall(ffi.load, path)
+    if not loaded then return nil, "load" end
+    local got, value = pcall(function() return tonumber(lib[symbol]()) end)
+    if not got or not value then return nil, "abi" end
+    return value
+end
+
 -- Offline lease compiled into the module (ox_build_expires()). Returns the
 -- value and, when nothing could be read, why: "ffi" (the builder runs plain Lua,
 -- so there is no module to ask -- best effort by definition), "load" (the
 -- module is resolved at run time relative to the chunk, so this is not fatal
 -- here) or "abi" (the module loaded but does not answer, which means it is not
 -- the module this tool expects: that one is an error, not a silent skip).
-local function module_expires(path)
-    local ok, ffi = pcall(require, "ffi")
-    if not ok or type(ffi) ~= "table" then return nil, "ffi" end
-    pcall(ffi.cdef, "uint32_t ox_build_expires(void);")
-    local loaded, lib = pcall(ffi.load, path)
-    if not loaded then return nil, "load" end
-    local got, value = pcall(function() return tonumber(lib.ox_build_expires()) end)
-    if not got or not value then return nil, "abi" end
-    return value
+local function module_expires(path, names)
+    return module_symbol(path, names, "uint32_t", "ox_build_expires")
 end
 
 -- The ABI the artifact is compiled against is a constant in tools/luavm.lua, so
@@ -702,29 +735,15 @@ end
 -- Whether the module carries a payload (--native-payload compiled into
 -- ox_payload.inc). nil means "cannot tell": a module for another OS, or a
 -- builder without ffi -- in that case the artifact's own check decides.
-local function module_has_payload(path)
-    local ok, ffi = pcall(require, "ffi")
-    if not ok or type(ffi) ~= "table" then return nil end
-    pcall(ffi.cdef, "int ox_has_payload(void);")
-    local loaded, lib = pcall(ffi.load, path)
-    if not loaded then return nil end
-    local got, value = pcall(function() return tonumber(lib.ox_has_payload()) end)
-    if not got then return nil end
-    return value
+local function module_has_payload(path, names)
+    return (module_symbol(path, names, "int", "ox_has_payload"))
 end
 
 -- Whether the module insists on a lease (OX_REQUIRE_ACTIVATION compiled into
 -- ox_build.inc). Nothing else tells the two kinds apart: they have the same ABI
 -- and the same exports, and a mismatch shows up as "bad payload" with no clue.
-local function module_activation(path)
-    local ok, ffi = pcall(require, "ffi")
-    if not ok or type(ffi) ~= "table" then return nil end
-    pcall(ffi.cdef, "int ox_require_activation(void);")
-    local loaded, lib = pcall(ffi.load, path)
-    if not loaded then return nil end
-    local got, value = pcall(function() return tonumber(lib.ox_require_activation()) end)
-    if not got then return nil end
-    return value
+local function module_activation(path, names)
+    return (module_symbol(path, names, "int", "ox_require_activation"))
 end
 
 -- The numbers the module was compiled with (grace, offline cap). They live in
@@ -732,15 +751,10 @@ end
 -- --activate-grace/--activate-offline says nothing and does nothing: it would
 -- accept the cache forever while the build summary claims a cap. Returns nil for
 -- "cannot tell" -- a module for another OS, or a builder without ffi.
-local function module_activation_numbers(path)
-    local ok, ffi = pcall(require, "ffi")
-    if not ok or type(ffi) ~= "table" then return nil end
-    pcall(ffi.cdef, "uint32_t ox_activation_grace(void); uint32_t ox_offline_limit(void);")
-    local loaded, lib = pcall(ffi.load, path)
-    if not loaded then return nil end
-    local got_g, grace = pcall(function() return tonumber(lib.ox_activation_grace()) end)
-    local got_l, limit = pcall(function() return tonumber(lib.ox_offline_limit()) end)
-    if not got_g or not got_l or not grace or not limit then return nil end
+local function module_activation_numbers(path, names)
+    local grace = module_symbol(path, names, "uint32_t", "ox_activation_grace")
+    local limit = module_symbol(path, names, "uint32_t", "ox_offline_limit")
+    if not grace or not limit then return nil end
     return grace, limit
 end
 
@@ -919,7 +933,7 @@ local function apply_native_activation(resolved, native)
     -- The rebuild has to consume the header just written: a command that builds
     -- some other module (or nothing) leaves the artifact gated in Lua only,
     -- which is exactly the fail-open this whole path exists to prevent.
-    if module_activation(resolved.native_lib) ~= 1 then
+    if module_activation(resolved.native_lib, resolved.native_names_map) ~= 1 then
         error("activate: `" .. resolved.native_cc .. "` did not produce a module that " ..
             "requires activation: rebuild " .. tostring(resolved.native_lib) ..
             " from " .. path .. " (the header must sit next to native/ox.c)", 2)
@@ -953,7 +967,7 @@ local function apply_native_runtime(resolved, native, info)
         -- The module the artifact will talk to is the one just built: a lease
         -- that ran out in the tree would only show up as "damaged payload" on
         -- the target, so it is refused here instead.
-        local expires = module_expires(resolved.native_lib)
+        local expires = module_expires(resolved.native_lib, resolved.native_names_map)
         if expires and expires ~= 0 and expires <= os.time() then
             error("native_runtime: the module rebuilt by `" .. resolved.native_cc ..
                 "` is already expired (check the build lease in your command)", 2)
@@ -1005,7 +1019,7 @@ local function apply_native_payload(resolved, native, info)
         -- The rebuild has to consume the header: a command that builds some
         -- other module leaves every start of this artifact at "native module has
         -- no payload", which is exactly what the flag promises to avoid.
-        if module_has_payload(resolved.native_lib) == false then
+        if module_has_payload(resolved.native_lib, resolved.native_names_map) == false then
             error("native_payload: `" .. resolved.native_cc ..
                 "` produced a module without the payload; rebuild " ..
                 tostring(resolved.native_lib) .. " from " .. path, 2)
@@ -1053,7 +1067,7 @@ local function resolve_secret(resolved, warnings)
     return secret
 end
 
-function M.protect(source, options)
+local function protect_impl(source, options)
     assert(type(source) == "string", "source must be a string")
     local resolved = resolve_options(options)
     -- Things the build can tell the human but not refuse (see below).
@@ -1090,6 +1104,9 @@ function M.protect(source, options)
         end
         if resolved.native_payload then
             error("native_payload needs VM mode: there is no payload to move", 2)
+        end
+        if resolved.native_names then
+            error("native_names needs VM mode: the renamed calls live in the VM loader", 2)
         end
         if resolved.native_embed then
             error("native_embed needs VM mode: the loader that unpacks the module " ..
@@ -1128,6 +1145,23 @@ function M.protect(source, options)
             -- ox_step(); deleting that call leaves ciphertext behind.
             step_base = native_mod.step_base(secret, salt),
         }
+        if resolved.native_names then
+            -- The map is drawn before anything asks the module a question: every
+            -- probe below (payload? lease? which numbers?) and every rebuild in
+            -- this build has to speak the names this module will export.
+            native.names = native_mod.export_names()
+            local path = resolved.native_names_header or "native/ox_names.h"
+            local file, err = io.open(path, "wb")
+            if not file then
+                error("native_names: cannot write " .. path .. ": " .. tostring(err) ..
+                    "\n(the header goes next to native/ox.c, so that directory must exist)", 2)
+            end
+            file:write(native_mod.names_header(native.names))
+            file:close()
+            -- Probes and the activation gate read the map off `resolved`: they
+            -- run in helper functions that only get that table.
+            resolved.native_names_map = native.names
+        end
         if resolved.activate_url then
             local tag = native_mod.tag_for(resolved.license_tag or "default")
             local bind = resolved.activate_bind or "build"
@@ -1165,8 +1199,13 @@ function M.protect(source, options)
                     "` failed, so the module was not rebuilt before the build", 2)
             end
         end
-        local expires, why = module_expires(resolved.native_lib)
-        if why == "abi" then
+        local expires, why = module_expires(resolved.native_lib, resolved.native_names_map)
+        -- With --native-names the module on disk still has last build's export
+        -- table (the rebuild happens at the end, once every header exists), so
+        -- asking it by this build's name says nothing yet. The question is asked
+        -- again by the wrapper, after the rebuild.
+        local renamed = resolved.native_names and resolved.native_cc
+        if why == "abi" and not renamed then
             error(string.format(
                 "native module %s does not report a build lease (ox_build_expires): " ..
                 "rebuild it from this tree (make native)", tostring(resolved.native_lib)), 2)
@@ -1189,15 +1228,20 @@ function M.protect(source, options)
         -- line for builds whose module cannot be loaded here (another OS).
         local abi, abi_why = module_abi(resolved.native_lib)
         local wanted_abi = require("tools.luavm").NATIVE_ABI
+        -- With --native-names the module is rebuilt at the end of this build
+        -- anyway, so whatever sits at that path now says nothing about what the
+        -- artifact will get: the check runs again right after the rebuild.
+        local rebuilt_here = resolved.native_cc and
+            (resolved.native_runtime or resolved.native_names)
         if abi then
-            if abi ~= wanted_abi and not (resolved.native_cc and resolved.native_runtime) then
+            if abi ~= wanted_abi and not rebuilt_here then
                 error(string.format(
                     "native module %s is ABI 0x%08x, this builder needs 0x%08x: rebuild " ..
                     "it from this tree (make native; on Windows native\\build-windows.bat) " ..
                     "-- otherwise the artifact dies at start with \"native module mismatch\"",
                     tostring(resolved.native_lib), abi, wanted_abi), 2)
             end
-        elseif abi_why ~= "no ffi in this builder" then
+        elseif abi_why ~= "no ffi in this builder" and not rebuilt_here then
             warnings[#warnings + 1] = "cannot check the ABI of " .. tostring(resolved.native_lib) ..
                 " (" .. tostring(abi_why) .. "): a stale module would only fail on the " ..
                 "target, as \"native module mismatch\""
@@ -1207,7 +1251,8 @@ function M.protect(source, options)
             -- says what the run time expects, the module says what it will do. A
             -- module that was not rebuilt after --activate-grace/--activate-offline
             -- silently has neither, while the summary would claim both.
-            local grace, limit = module_activation_numbers(resolved.native_lib)
+            local grace, limit = module_activation_numbers(resolved.native_lib,
+                resolved.native_names_map)
             local want_grace = math.floor(tonumber(resolved.activate_grace) or 0)
             local want_limit = math.floor(tonumber(resolved.activate_offline) or 0)
             if grace and limit and (grace ~= want_grace or limit ~= want_limit) then
@@ -1220,7 +1265,8 @@ function M.protect(source, options)
                     tostring(resolved.native_lib)), 2)
             end
         end
-        if module_activation(resolved.native_lib) == 1 and not resolved.activate_url then
+        if module_activation(resolved.native_lib, resolved.native_names_map) == 1
+            and not resolved.activate_url then
             -- The gate is inside the module, so this artifact dies at start with
             -- "bad payload" -- the exact symptom of a native/libox.so left over
             -- from an activation build (`make native` does not know the header
@@ -1477,6 +1523,9 @@ function M.protect(source, options)
         if resolved.native_payload then
             error("native_payload needs VM mode: there is no payload to move", 2)
         end
+        if resolved.native_names then
+            error("native_names needs VM mode: the renamed calls live in the VM loader", 2)
+        end
         if resolved.native_embed then
             error("native_embed needs VM mode: the loader that unpacks the module " ..
                 "is part of a VM build", 2)
@@ -1525,6 +1574,58 @@ function M.protect(source, options)
         shape = shape_info,
         warnings = warnings,
     }
+end
+
+-- --native-names ends with a rebuild of the module, not with the header. The
+-- artifact is built first (--native-runtime and --native-payload write their own
+-- headers on the way, and ox.c picks up every header that sits next to it), so
+-- the module is compiled once, at the end, with the names and the rest of the
+-- build in it. Rebuilding at the top instead left the module without the
+-- interpreter it had just been given.
+-- The public entry point: the same build, plus the one step that has to run
+-- after it (see below).
+---@param options table|nil
+---@return string output
+---@return table info  { mode, string_mode, seed, strings, bytes, fallback }
+function M.protect(source, options)
+    local output, info = protect_impl(source, options)
+    local names = info and info.native and info.native.names
+    if names then
+        local cc = type(options) == "table" and options.native_cc or nil
+        local lib = type(options) == "table" and options.native_lib or nil
+        info.warnings = info.warnings or {}
+        local function warn(text) info.warnings[#info.warnings + 1] = text end
+        local ok = os.execute(cc)
+        if not (ok == 0 or ok == true) then
+            error("native_names: `" .. tostring(cc) .. "` failed, so " .. tostring(lib) ..
+                " does not export the names this artifact calls (ox_abi still answers, " ..
+                "so the artifact would fail on a missing symbol rather than on a version)", 2)
+        end
+        local abi, abi_why = module_abi(lib)
+        local wanted = require("tools.luavm").NATIVE_ABI
+        if abi then
+            if abi ~= wanted then
+                error(string.format(
+                    "native_names: the module rebuilt by `%s` is ABI 0x%08x, this builder " ..
+                    "needs 0x%08x: is %s built from this tree?", tostring(cc), abi, wanted,
+                    tostring(lib)), 2)
+            end
+        elseif abi_why ~= "no ffi in this builder" then
+            warn("native_names: the header was written and the module rebuilt, but its " ..
+                "ABI cannot be checked here (" .. tostring(abi_why) .. "): a module from " ..
+                "another tree would only fail on the target, as \"native module mismatch\"")
+        end
+        -- The lease question was skipped before the build on purpose (the module
+        -- still had the old export table then), so it is asked now, of the module
+        -- this build actually produced.
+        local _, why = module_expires(lib, names)
+        if why == "abi" then
+            warn("native_names: " .. tostring(lib) .. " does not answer ox_build_expires " ..
+                "after the rebuild (built without -DOX_BUILD_EXPIRES?), so an expired " ..
+                "module would not refuse to open")
+        end
+    end
+    return output, info
 end
 
 local function usage()
@@ -1621,6 +1722,12 @@ Usage: luajit tools/luaprotect.lua <input.lua> [-o output.lua] [options]
   --native-lib PATH            native key holder (ox.so/ox.dll); the payload key
                              lives there, not in the artifact. With --vm off it
                              holds the string decoder's key instead
+  --native-names              draw the module's export names per build and
+                             compile them in (needs --native-cc): the .so stops
+                             saying ox_open/ox_step, and two builds have nothing
+                             in common to match on. ox_abi keeps its name
+  --native-names-header PATH  where --native-names writes that header
+                             (default: native/ox_names.h, next to ox.c)
   --native-secret PATH|auto    build-time secret (default: native/secret.key);
                              `auto` draws a fresh key per build and rebuilds the
                              module with it (needs --native-cc): a leaked module
@@ -1823,10 +1930,15 @@ if ... ~= "tools.luaprotect" then
             opts.native_secret = need_value(i, a); i = i + 1
         elseif a == "--native-secret-header" then
             opts.native_secret_header = need_value(i, a); i = i + 1
+        elseif a == "--native-names" then opts.native_names = true
+        elseif a == "--native-names-header" then
+            opts.native_names_header = need_value(i, a); i = i + 1
         elseif a == "--native-embed" then opts.native_embed = true
         elseif a == "--native-loader" then opts.native_loader = true
         elseif a == "--native-runtime" then opts.native_runtime = true
         elseif a == "--native-payload" then opts.native_payload = true
+        elseif a == "--native-payload-inc" then
+            opts.native_payload_inc = need_value(i, a); i = i + 1
         elseif a == "--native-inc" then
             opts.native_inc = need_value(i, a); i = i + 1
         elseif a == "--native-cc" then

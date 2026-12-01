@@ -58,7 +58,7 @@ end
 
 local COMPILER = have_compiler() and (sh("cc --version >/dev/null 2>&1") and "cc" or "gcc") or nil
 
-local function build_module(out_path, secret_path, define, inc, payload_inc)
+local function build_module(out_path, secret_path, define, inc, payload_inc, names)
     -- The headers must sit next to the .c file: both are quoted includes.
     local work = DIR .. "/build"
     local key = read_file(secret_path)
@@ -70,6 +70,8 @@ local function build_module(out_path, secret_path, define, inc, payload_inc)
     -- exactly the header this build generated.
     os.remove(work .. "/ox_rt.inc")
     os.remove(work .. "/ox_payload.inc")
+    os.remove(work .. "/ox_names.h")
+    if names then write_file(work .. "/ox_names.h", names) end
     if inc then write_file(work .. "/ox_rt.inc", inc) end
     if payload_inc then write_file(work .. "/ox_payload.inc", payload_inc) end
     assert(sh(COMPILER .. " -O2 -fPIC -shared " .. (define or "") .. " -o '" .. out_path ..
@@ -1572,6 +1574,148 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
             assert(code ~= 0, "a module from an older build served a newer artifact: " .. output)
             assert(output:find("damaged payload", 1, true),
                 "expected a damaged payload, got: " .. output)
+        end)
+    end
+
+    -- --native-names: the module's export table is drawn per build and compiled
+    -- in, so the .so stops carrying "ox_open/ox_step/ox_vstr" in its dynamic
+    -- strings (that list alone says what the module is and what API to call).
+    -- ox_abi keeps its name: it is the handshake behind a clean mismatch.
+    do
+        local dir = DIR .. "/names"
+        sh("mkdir -p '" .. dir .. "'")
+        local SOURCE = 'local n=0 for i=1,10 do n=n+i end print("sum", n)'
+
+        local function names_build(name, adjust)
+            local where = dir .. "/" .. name
+            sh("mkdir -p '" .. where .. "'")
+            write_file(where .. "/ox.c", assert(read_file("native/ox.c")))
+            write_file(where .. "/ox_secret.h", native.header(assert(read_file(SECRET))))
+            local options = {
+                preset = "max", seed = 73, anti_debug = false,
+                native_lib = where .. "/libox.so",
+                native_secret = SECRET,
+                native_runtime = true,
+                native_inc = where .. "/ox_rt.inc",
+                native_names = true,
+                native_names_header = where .. "/ox_names.h",
+                native_cc = COMPILER .. " -O2 -fPIC -shared -o '" .. where ..
+                    "/libox.so' '" .. where .. "/ox.c'",
+            }
+            if adjust then adjust(options, where) end
+            local artifact = where .. "/app.lua"
+            write_file(artifact, protect.protect(SOURCE, options))
+            return artifact, where
+        end
+
+        test("the export names are drawn per build and compiled into the module", function()
+            local artifact, where = names_build("match")
+            local header = assert(read_file(where .. "/ox_names.h"), "no header was written")
+            local map = {}
+            for name, alias in header:gmatch("#define%s+(ox_%w+)%s+(lp%x+)") do map[name] = alias end
+            assert(map.ox_open and map.ox_vstr and map.ox_step, "the header is missing exports")
+            assert(not map.ox_abi, "ox_abi was renamed: the ABI handshake has to keep its name")
+            assert(#header:gsub("[^\n]", "") >= 30, "the header is too short to be the export table")
+
+            local module = assert(read_file(where .. "/libox.so"))
+            assert(not module:find("ox_open", 1, true), "the module still exports ox_open")
+            assert(not module:find("ox_vstr", 1, true), "the module still exports ox_vstr")
+            assert(module:find(map.ox_open, 1, true), "the alias is not in the module")
+            assert(module:find("ox_abi", 1, true), "the ABI symbol is gone")
+
+            local text = assert(read_file(artifact))
+            for _, name in ipairs({ "ox_open", "ox_step", "ox_vstr", "ox_unpack" }) do
+                assert(not text:find(name, 1, true),
+                    "the artifact still names " .. name .. " in clear form")
+            end
+            assert(text:find("ox_abi", 1, true), "the artifact lost its ABI handshake")
+
+            local code, output = run(artifact)
+            assert(code == 0, "the artifact with its own names failed: " .. output)
+            assert(output:find("sum%s+55"), "wrong output: " .. output)
+        end)
+
+        test("names alone are enough: no loader, no payload", function()
+            -- The plainest build there is: the module is asked for the string key
+            -- and nothing else. The mismatch probe has to see the load that came
+            -- before it, and the artifact has to run.
+            local artifact, where = names_build("plain", function(options)
+                options.native_runtime = false
+                options.native_inc = nil
+            end)
+            local header = assert(read_file(where .. "/ox_names.h"))
+            assert(header:find("ox_open", 1, true), "the map has no entry for ox_open")
+            local code, output = run(artifact)
+            assert(code == 0, "the plain names build failed: " .. output)
+            assert(output:find("sum%s+55"), "wrong output: " .. output)
+        end)
+
+        test("the names reach a module that is rebuilt late", function()
+            -- --native-payload writes ox_payload.inc after the artifact exists,
+            -- so the module is rebuilt at the very end of the build. The names
+            -- have to be in that rebuild, and the payload has to open.
+            local artifact, where = names_build("payload", function(options, dir)
+                options.native_runtime = false
+                options.native_loader = true
+                options.native_payload = true
+                options.native_payload_inc = dir .. "/ox_payload.inc"
+                options.native_inc = nil
+            end)
+            local header = assert(read_file(where .. "/ox_names.h"))
+            local map = {}
+            for name, alias in header:gmatch("#define%s+(ox_%w+)%s+(lp%x+)") do map[name] = alias end
+            local module = assert(read_file(where .. "/libox.so"))
+            assert(module:find(map.ox_payload, 1, true), "the module does not export the alias")
+            assert(not module:find("ox_payload", 1, true), "the module still exports ox_payload")
+            local text = assert(read_file(artifact))
+            assert(not text:find("ox_payload", 1, true) and not text:find("ox_open", 1, true),
+                "the artifact names the old exports")
+            local code, output = run(artifact)
+            assert(code == 0, "the payload build failed: " .. output)
+            assert(output:find("sum%s+55"), "wrong output: " .. output)
+        end)
+
+        test("two builds share no export name", function()
+            local _, a = names_build("pair_a")
+            local _, b = names_build("pair_b")
+            local first = assert(read_file(a .. "/ox_names.h"))
+            local second = assert(read_file(b .. "/ox_names.h"))
+            assert(first ~= second, "two builds got the same export table")
+            -- And the modules really differ: a name from one is not a symbol of
+            -- the other, so an artifact and a module from different builds have
+            -- nothing to match on but the ABI number.
+            local alias = first:match("#define%s+ox_open%s+(lp%x+)")
+            assert(alias and not assert(read_file(b .. "/libox.so")):find(alias, 1, true),
+                "the other build exports the same alias")
+        end)
+
+        test("a module without the header is refused as a mismatch, not as a crash", function()
+            local artifact, where = names_build("noheader")
+            -- The usual mistake: the artifact was built with --native-names and
+            -- the module was rebuilt by plain cc, without ox_names.h.
+            os.remove(where .. "/ox_names.h")
+            build_module(where .. "/libox.so", SECRET, "", assert(read_file(where .. "/ox_rt.inc")))
+            local code, output = run(artifact)
+            assert(code ~= 0, "a module with the old names served the artifact: " .. output)
+            assert(output:find("native module mismatch", 1, true),
+                "expected the ABI message, got: " .. output)
+        end)
+
+        test("native_names refuses the combinations that cannot work", function()
+            local function fails(options, pattern)
+                local ok, err = pcall(protect.protect, "return 1", options)
+                assert(not ok, "build was accepted: " .. pattern)
+                assert(tostring(err):find(pattern, 1, true), "wrong error: " .. tostring(err))
+            end
+            fails({ native_names = true }, "needs native_lib")
+            fails({ native_names = true, native_lib = "ox.so" }, "needs native_cc")
+            fails({ native_names = true, native_cc = "cc", native_embed = true, native_lib = "ox.so" },
+                "cannot be combined with native_embed")
+            fails({ native_names = true, native_cc = "cc", native_lib = "ox.so", vm = "off" },
+                "needs VM mode")
+            fails({ native_names = "yes", native_lib = "ox.so", native_cc = "cc" },
+                "must be a boolean")
+            fails({ native_names_header = "x.h" }, "only applies with native_names")
         end)
     end
 

@@ -78,6 +78,25 @@ end
 
 local SECRET = DIR .. "/secret.key"
 local OTHER_KEY = DIR .. "/other.key"
+-- The same module, but compiled with another OX_ABI: that is what a
+-- native\ox.dll left from an older checkout looks like to the builder.
+local function build_module_with_abi(out_path, abi)
+    local work = DIR .. "/build-abi"
+    local key = read_file(SECRET)
+    assert(key and #key == 32, "secret missing")
+    sh("mkdir -p '" .. work .. "'")
+    write_file(work .. "/ox_secret.h", native.header(key))
+    local text = assert(read_file("native/ox.c"):gsub("(#define%s+OX_ABI%s+)0x%x+u",
+        "%1" .. abi .. "u", 1))
+    assert(text:find(abi .. "u", 1, true), "the ABI define was not found in native/ox.c")
+    write_file(work .. "/ox.c", text)
+    os.remove(work .. "/ox_rt.inc")
+    os.remove(work .. "/ox_build.inc")
+    assert(sh(COMPILER .. " -O2 -fPIC -shared -o '" .. out_path .. "' '" .. work .. "/ox.c'"),
+        "compiler failed for " .. out_path)
+    return out_path
+end
+
 do
     local secret = native.write_secret(SECRET)
     assert(secret and #secret == 32)
@@ -568,6 +587,33 @@ else
         assert(live.ox_guard() == 0, "clean process failed the guard")
         assert(live.ox_open(salt, 16, extra, out) == 0)
         assert(tonumber(out[0]) == honest, "a live lease must keep the honest key")
+    end)
+
+    test("the builder refuses a module built for another ABI", function()
+        -- A stale native\ox.dll (the Windows script used to keep one) packages
+        -- fine and then dies on the target with "native module mismatch", after
+        -- shipping. The build has to say it instead.
+        local stale = DIR .. "/libox_stale_abi.so"
+        build_module_with_abi(stale, "0x0002000d")
+        for _, embed in ipairs({ false, true }) do
+            local ok, err = pcall(protect.protect, "return 6 * 7", {
+                preset = "max", seed = 43, native_lib = stale, native_secret = SECRET,
+                native_embed = embed,
+            })
+            assert(not ok, "a module with another ABI was packaged (embed=" .. tostring(embed) .. ")")
+            err = tostring(err)
+            assert(err:find("ABI", 1, true), "wrong message: " .. err)
+            assert(err:find("0x0002000d", 1, true) and err:find("0x0002000e", 1, true),
+                "the message does not name both ABIs: " .. err)
+            assert(err:find("rebuild", 1, true), "the message does not say what to do: " .. err)
+        end
+        -- The control: the module from this tree still builds.
+        local fresh = DIR .. "/libox_abi_ok.so"
+        build_module(fresh, SECRET)
+        local ok = pcall(protect.protect, "return 6 * 7", {
+            preset = "max", seed = 43, native_lib = fresh, native_secret = SECRET,
+        })
+        assert(ok, "a module with the current ABI was refused")
     end)
 
     test("the builder refuses a module whose lease is already over", function()

@@ -293,6 +293,16 @@
   answers `LPACT1 error=replay`, so a captured request/reply pair buys not even
   the one run it used to; `protect` now returns `info.warnings` and the CLI
   prints them, the first user being a cache directory that cannot be written.
+- [x] A stale module is a build error, not a run-time surprise: the builder asks
+  the module's `ox_abi()` and refuses another ABI with both numbers (a
+  `native\ox.dll` kept from an older checkout used to package fine and die on the
+  target with `native module mismatch` -- that is how the first real Windows run
+  ended). Same for the gate: a gated `native/libox.so` in a plain build warns and
+  names `make native-force`, and a `--native-cc` command that produces an ungated
+  module is refused. `build-win.bat` now always rebuilds the DLL.
+- [x] Windows embed branch ran for the first time on a real machine (single-file
+  artifact with `--native-embed` starts and restarts); `%TEMP%` leftovers and
+  MSVC-vs-MinGW remain manual checks.
 - [x] Constant-time MAC compare measured, not added: LuaJIT interns strings up to
   40 bytes and hashes a fresh string over all its bytes, so `==` on a 32-byte
   MAC is a pointer/hash compare with no early-exit signal (160 000 comparisons:

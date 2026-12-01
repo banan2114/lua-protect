@@ -528,6 +528,55 @@ else
         assert(plain_ok, "a gateless fallback was refused")
     end)
 
+    test("a gated module in a build that never asks for a lease is called out", function()
+        -- native/libox.so left over from an --activate-url build keeps
+        -- OX_REQUIRE_ACTIVATION=1. Every later plain build then packages an
+        -- artifact that dies at start with "bad payload", and nothing in the
+        -- build says why: `make native` cannot see that a header was deleted.
+        local gated = DIR .. "/gated_copy.so"
+        build_module(gated, SECRET_PATH, nil, "#define OX_REQUIRE_ACTIVATION 1\n")
+        local _, info = luaprotect.protect(read_file(ART), {
+            preset = "balanced", seed = 7,
+            native_lib = gated, native_secret = SECRET_PATH,
+            -- A header path that does not exist yet, so the build leaves the
+            -- module alone instead of rebuilding it.
+            activate_inc = DIR .. "/build/absent.inc",
+        })
+        local found
+        for _, warning in ipairs(info.warnings or {}) do
+            if warning:find("requires activation", 1, true) then found = warning end
+        end
+        assert(found, "a gated module in a plain build produced no warning")
+        assert(found:find("native-force", 1, true),
+            "the warning does not say how to fix it: " .. found)
+    end)
+
+    test("a rebuild that drops the gate is refused instead of shipped", function()
+        -- The other direction: --activate-url rebuilds the module through
+        -- --native-cc. A command that compiles a tree without ox_build.inc
+        -- produces a module with no gate at all, and the artifact would then be
+        -- gated in Lua only -- exactly the fail-open this path exists to stop.
+        local plain_dir = DIR .. "/plainbuild"
+        sh("mkdir -p '" .. plain_dir .. "'")
+        write_file(plain_dir .. "/ox_secret.h",
+            native.header(assert(native.read_secret(SECRET_PATH))))
+        write_file(plain_dir .. "/ox.c", read_file("native/ox.c"))
+        os.remove(plain_dir .. "/ox_build.inc")
+        os.remove(plain_dir .. "/ox_rt.inc")
+        local target = DIR .. "/shipped-plain.so"
+        local command = COMPILER .. " -O2 -fPIC -shared -o '" .. target .. "' '" ..
+            plain_dir .. "/ox.c'"
+        local ok, err = pcall(luaprotect.protect, read_file(ART), {
+            preset = "balanced", seed = 7,
+            native_lib = target, native_secret = SECRET_PATH, native_cc = command,
+            activate_inc = DIR .. "/build/gate.inc",
+            activate_url = "http://127.0.0.1:9/activate",
+        })
+        assert(not ok, "a module without the gate was accepted for an activation build")
+        assert(tostring(err):find("did not produce a module that requires activation", 1, true),
+            "wrong message: " .. tostring(err))
+    end)
+
     if jit and jit.os == "Linux" then
         local BIN = DIR .. "/bin"
         local FAKE = DIR .. "/fake"

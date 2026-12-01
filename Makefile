@@ -10,7 +10,7 @@ EXPIRES ?= 0
 NATIVE_DIR ?= native
 NATIVE_LIB ?= $(NATIVE_DIR)/libox.so
 
-.PHONY: test lint check native native-secret native-test
+.PHONY: test lint check native native-force native-secret native-test
 
 test: ## Прогнать smoke-, VM-, обфускатор-, release-builder-, decoy-, сигнатурные, embed- и нативные тесты
 	$(LUAJIT) tests/smoke.lua
@@ -34,6 +34,15 @@ lint: ## Статический анализ (требуется luacheck)
 check: test lint ## test + lint
 
 native: $(NATIVE_LIB) ## Собрать нативный модуль (ключ внутри .so/.dll)
+
+# После сборки с --activate-url модуль остаётся гейтованным (OX_REQUIRE_ACTIVATION
+# в native/ox_build.inc). Если заголовок потом убрать руками, make этого не
+# заметит -- файл исчез, а не изменился, -- и оставит гейтованный модуль, с
+# которым каждая обычная сборка падает в "bad payload". Эта цель пересобирает
+# модуль принудительно, не трогая секрет (make -B пересоздал бы и его).
+native-force: ## Пересобрать модуль, даже если файлы выглядят свежими
+	rm -f $(NATIVE_LIB)
+	$(MAKE) native
 
 $(NATIVE_DIR)/secret.key:
 	$(LUAJIT) tools/native.lua gen $@

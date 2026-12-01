@@ -1818,6 +1818,83 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
         end)
     end
 
+    -- --native-junk: bytes that decide nothing, so that no two builds of the
+    -- module are the same file. A hash, a YARA rule or an AV signature written
+    -- against one build stops matching the next.
+    do
+        local dir = DIR .. "/junk"
+        sh("mkdir -p '" .. dir .. "'")
+        local SOURCE = 'local n=0 for i=1,10 do n=n+i end print("sum", n)'
+
+        local function junk_build(name, extra)
+            local where = dir .. "/" .. name
+            sh("mkdir -p '" .. where .. "'")
+            write_file(where .. "/ox.c", assert(read_file("native/ox.c")))
+            write_file(where .. "/ox_secret.h", native.header(assert(read_file(SECRET))))
+            local options = {
+                preset = "max", seed = 83, anti_debug = false,
+                native_lib = where .. "/libox.so",
+                native_secret = SECRET,
+                native_junk = true,
+                native_junk_header = where .. "/ox_junk.h",
+                native_cc = COMPILER .. " -O2 -fPIC -shared -o '" .. where ..
+                    "/libox.so' '" .. where .. "/ox.c'",
+            }
+            for key, value in pairs(extra or {}) do options[key] = value end
+            local artifact = where .. "/app.lua"
+            write_file(artifact, protect.protect(SOURCE, options))
+            return artifact, where
+        end
+
+        test("the junk lands in the module and changes nothing", function()
+            local artifact, where = junk_build("match")
+            local header = assert(read_file(where .. "/ox_junk.h"), "no junk header")
+            local len = tonumber(header:match("#define OX_JUNK_LEN (%d+)"))
+            assert(len and len >= 256, "the junk table is missing or too small")
+            -- The bytes have to be in the file, otherwise nothing changed.
+            local bytes = {}
+            for hex in header:gmatch("0x(%x%x),") do bytes[#bytes + 1] = string.char(tonumber(hex, 16)) end
+            assert(#bytes == len, "the header is not self-consistent")
+            local module = assert(read_file(where .. "/libox.so"))
+            assert(module:find(table.concat(bytes), 1, true),
+                "the junk table did not reach the module")
+            local code, output = run(artifact)
+            assert(code == 0, "the junk build failed: " .. output)
+            assert(output:find("sum%s+55"), "wrong output: " .. output)
+        end)
+
+        test("two builds with junk are different files", function()
+            local _, a = junk_build("pair_a")
+            local _, b = junk_build("pair_b")
+            local one = assert(read_file(a .. "/libox.so"))
+            local two = assert(read_file(b .. "/libox.so"))
+            assert(one ~= two, "two builds produced the same module file")
+            -- The seed also becomes the guard's scan stride, so the code is not
+            -- byte-identical either, not just the data.
+            local differences = 0
+            for i = 1, math.min(#one, #two) do
+                if one:byte(i) ~= two:byte(i) then differences = differences + 1 end
+            end
+            assert(differences > 512,
+                "only " .. differences .. " bytes differ: the build is nearly the same file")
+        end)
+
+        test("native_junk refuses what cannot work", function()
+            local function fails(options, pattern)
+                local ok, err = pcall(protect.protect, "return 1", options)
+                assert(not ok, "build was accepted: " .. pattern)
+                assert(tostring(err):find(pattern, 1, true), "wrong error: " .. tostring(err))
+            end
+            fails({ native_junk = true }, "needs native_lib")
+            fails({ native_junk = true, native_lib = "ox.so" }, "needs native_cc")
+            fails({ native_junk = "yes", native_lib = "ox.so", native_cc = "cc" },
+                "must be a boolean")
+            fails({ native_junk_header = "x.h" }, "only applies with native_junk")
+            fails({ native_junk = true, native_lib = "ox.so", native_cc = "cc", vm = "off" },
+                "needs VM mode")
+        end)
+    end
+
     -- --native-payload: the packed payload moves into the module as well, so a
     -- leaked .lua keeps the numbers it pairs with and the call, nothing to copy.
     -- What it does not do is change who can ask the module for the bytes: the

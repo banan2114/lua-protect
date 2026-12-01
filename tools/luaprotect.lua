@@ -99,7 +99,7 @@ for _, key in ipairs({
     "anti_reader",
     "native_runtime", "native_payload", "native_inc", "native_payload_inc",
     "native_secret_header", "native_names", "native_names_header",
-    "native_marks", "native_marks_header",
+    "native_marks", "native_marks_header", "native_junk", "native_junk_header",
     "native_cc", "entropy_keys",
     "license",
     "license_tag", "activate_url", "activate_grace", "activate_cache", "activate_offline",
@@ -270,6 +270,24 @@ local function resolve_options(options)
     end
     if resolved.native_marks and resolved.native_lib == nil then
         error("native_marks needs native_lib: the marks live in the module", 2)
+    end
+    if resolved.native_junk ~= nil and type(resolved.native_junk) ~= "boolean" then
+        error("native_junk must be a boolean", 2)
+    end
+    if resolved.native_junk and resolved.native_lib == nil then
+        error("native_junk needs native_lib: the bytes go into the module", 2)
+    end
+    if resolved.native_junk and not resolved.native_cc then
+        error("native_junk needs native_cc: the module is rebuilt with the bytes", 2)
+    end
+    if resolved.native_junk_header ~= nil then
+        if type(resolved.native_junk_header) ~= "string" or resolved.native_junk_header == "" then
+            error("native_junk_header must be a path", 2)
+        end
+        if not resolved.native_junk then
+            error("native_junk_header only applies with native_junk: the bytes are " ..
+                "generated there", 2)
+        end
     end
     if resolved.native_marks and not resolved.native_cc then
         error("native_marks needs native_cc: the module is rebuilt with the mask, " ..
@@ -1132,6 +1150,10 @@ local function protect_impl(source, options)
             error("native_marks needs VM mode: the header is written and the module " ..
                 "rebuilt in the VM path only", 2)
         end
+        if resolved.native_junk then
+            error("native_junk needs VM mode: the header is written and the module " ..
+                "rebuilt in the VM path only", 2)
+        end
         if resolved.native_embed then
             error("native_embed needs VM mode: the loader that unpacks the module " ..
                 "is part of a VM build", 2)
@@ -1169,6 +1191,20 @@ local function protect_impl(source, options)
             -- ox_step(); deleting that call leaves ciphertext behind.
             step_base = native_mod.step_base(secret, salt),
         }
+        if resolved.native_junk then
+            -- Bytes that decide nothing and exist so that no two builds are the
+            -- same file: a hash or a byte-pattern rule for "the module" does not
+            -- survive a rebuild, while the format stays exactly the same.
+            native.junk = true
+            local path = resolved.native_junk_header or "native/ox_junk.h"
+            local file, err = io.open(path, "wb")
+            if not file then
+                error("native_junk: cannot write " .. path .. ": " .. tostring(err) ..
+                    "\n(the header goes next to native/ox.c, so that directory must exist)", 2)
+            end
+            file:write(native_mod.junk_header())
+            file:close()
+        end
         if resolved.native_marks then
             -- Only the mask: the marks themselves stay in ox.c, one character
             -- XORed with this byte each, and the module decodes them into a
@@ -1630,14 +1666,16 @@ function M.protect(source, options)
     local output, info = protect_impl(source, options)
     local names = info and info.native and info.native.names
     local marks = info and info.native and info.native.marks
-    if names or marks then
+    local junk = info and info.native and info.native.junk
+    if names or marks or junk then
         local cc = type(options) == "table" and options.native_cc or nil
         local lib = type(options) == "table" and options.native_lib or nil
         info.warnings = info.warnings or {}
         local function warn(text) info.warnings[#info.warnings + 1] = text end
         local ok = os.execute(cc)
         if not (ok == 0 or ok == true) then
-            error((names and "native_names" or "native_marks") .. ": `" .. tostring(cc) ..
+            error((names and "native_names" or (marks and "native_marks" or "native_junk")) ..
+                ": `" .. tostring(cc) ..
                 "` failed, so " .. tostring(lib) .. (names and
                     " does not export the names this artifact calls (ox_abi still answers, " ..
                     "so the artifact would fail on a missing symbol rather than on a version)"
@@ -1764,6 +1802,11 @@ Usage: luajit tools/luaprotect.lua <input.lua> [-o output.lua] [options]
   --native-lib PATH            native key holder (ox.so/ox.dll); the payload key
                              lives there, not in the artifact. With --vm off it
                              holds the string decoder's key instead
+  --native-junk               write random bytes into the module (native/ox_junk.h,
+                             needs --native-cc): no two builds are the same file,
+                             so a hash or a byte-pattern rule stops matching
+  --native-junk-header PATH   where --native-junk writes them
+                             (default: native/ox_junk.h, next to ox.c)
   --native-marks              store the module's protocol marks and anti-debug
                              needles under a mask drawn per build
                              (native/ox_marks.h, needs --native-cc): `strings`
@@ -1978,6 +2021,9 @@ if ... ~= "tools.luaprotect" then
             opts.native_secret = need_value(i, a); i = i + 1
         elseif a == "--native-secret-header" then
             opts.native_secret_header = need_value(i, a); i = i + 1
+        elseif a == "--native-junk" then opts.native_junk = true
+        elseif a == "--native-junk-header" then
+            opts.native_junk_header = need_value(i, a); i = i + 1
         elseif a == "--native-marks" then opts.native_marks = true
         elseif a == "--native-marks-header" then
             opts.native_marks_header = need_value(i, a); i = i + 1

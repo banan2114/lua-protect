@@ -369,8 +369,12 @@
   token magic, the anti-debug needle list and `TracerPid:` are stored XORed with
   a per-build byte and decoded once into a private buffer, so `strings` prints
   none of them (14 -> 0) at +947 B of content and +2% on `ox_guard`; the format
-  and the HMAC labels did not change. Open: build-time junk, CFF/MBA with a
-  measurement, lazy handler delivery, live decoys.
+  and the HMAC labels did not change. Build-time junk closed the last cheap item
+  (`docs/audit.md`, round 10): two builds used to produce a byte-identical
+  `.text` (0 differing bytes), and `--native-junk` puts a per-build table and a
+  per-build guard stride in, so the same measurement reads 6 943 differing bytes.
+  Open: CFF/MBA with a measurement, lazy handler delivery, live decoys, random
+  per-build code paths (rejected for now: unverifiable branching in the crypto).
 - [x] Reader detection (`--anti-reader`): the artifact wraps `string.dump`,
   `debug.getupvalue/setupvalue/getlocal/setlocal/getinfo`, `debug.sethook` and
   `jit.util.funcbc/funcinfo`; pointing any of them at the runtime raises the

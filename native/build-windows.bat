@@ -44,7 +44,7 @@ goto :mingw
 rem -static-libgcc keeps libgcc out of the imports: the artifact writes this DLL
 rem to %TEMP% and loads it there, and Windows looks for dependencies next to the
 rem DLL, not next to gcc.
-gcc -shared -O2 -static-libgcc -DOX_BUILD_EXPIRES=%EXPIRES% -o ox.dll ox.c || goto :error
+gcc -shared -O2 -fvisibility=hidden -static-libgcc -DOX_BUILD_EXPIRES=%EXPIRES% -o ox.dll ox.c || goto :error
 echo built native\ox.dll with MinGW
 exit /b 0
 

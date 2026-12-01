@@ -58,7 +58,12 @@ $(NATIVE_DIR)/ox_secret.h: $(NATIVE_DIR)/secret.key
 # модуля): если файл есть, модуль обязан пересобраться после его обновления.
 # ox_build.inc turns the module into an activation gate (--activate-url); a stale
 # one silently changes what the artifact requires, so it is a prerequisite too.
+# ox_names.h (--native-names) is removed first and on purpose: a module built by
+# `make native` is the plain one every artifact without --native-names expects.
+# A leftover header here would rename every export of the module the next build
+# gets, and every old artifact would die with "native module mismatch".
 $(NATIVE_LIB): $(NATIVE_DIR)/ox.c $(NATIVE_DIR)/ox_secret.h $(wildcard $(NATIVE_DIR)/ox_rt.inc) $(wildcard $(NATIVE_DIR)/ox_build.inc) $(wildcard $(NATIVE_DIR)/ox_payload.inc)
-	$(CC) -O2 -fPIC -shared -DOX_BUILD_EXPIRES=$(EXPIRES) -o $@ $(NATIVE_DIR)/ox.c
+	rm -f $(NATIVE_DIR)/ox_names.h
+	$(CC) -O2 -fPIC -shared -fvisibility=hidden -s -DOX_BUILD_EXPIRES=$(EXPIRES) -o $@ $(NATIVE_DIR)/ox.c
 
 native-secret: $(NATIVE_DIR)/secret.key ## Только сгенерировать секрет

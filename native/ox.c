@@ -141,6 +141,17 @@ static void ox_secret_wipe(void)
 #  endif
 #endif
 
+/* --native-names: the export table of one build. The header is a list of
+ * #defines (ox_open -> lp<hex12>), so the names below never enter the module's
+ * symbol table as themselves and two builds have nothing in common to match on.
+ * ox_abi is left alone on purpose: it is the handshake behind the clean
+ * "native module mismatch" message. Optional, like the other generated headers. */
+#if defined(__has_include)
+#  if __has_include("ox_names.h")
+#    include "ox_names.h"
+#  endif
+#endif
+
 /* The builder writes ox_build.inc for artifacts that use --activate: it tells
  * this module to withhold every payload key until a lease has been accepted,
  * and pins the tag/fingerprint that lease has to name. Compiled in, so deleting

@@ -587,6 +587,23 @@ local STR_BODY_TRANSIENT = "local d=__vdesc[a] local sel=d%256 local q=(d-sel)/2
 -- literal. string.char/string.byte/table.concat stay untouched, so the usual
 -- dumper hooks find nothing to log. The mask is public; what changes is who
 -- builds the string. One shared decode step keeps the text variants in step.
+-- Every piece of generated code that talks to the module goes through here when
+-- --native-names is on: the loader, and the interpreter that may be packed into
+-- the module. A call left under the old name is not a crash to explain later --
+-- ffi raises "missing declaration" the moment it runs.
+local function rename_native_calls(text, names)
+    if not names then return text end
+    -- Any receiver, not just __nx: the interpreter hands the module to its own
+    -- chunk under a local whose name the renaming pass has already randomised.
+    -- A name the map does not have (ox_abi) is left alone.
+    -- %w has no underscore in it: "ox_%w+" stops at the first "_" and matches
+    -- nothing, which is why this is spelled out as [%w_].
+    return (text:gsub("%.(ox_[%w_]+)%(", function(field)
+        local alias = names[field]
+        return alias and ("." .. alias .. "(") or nil
+    end))
+end
+
 local STR_NATIVE_DECODE = "local sel=d%256 local q=(d-sel)/256 local ln=q%8192 local off=(q-ln)/8192 " ..
     "if __vcap==nil or __vcap<ln then __vcap=ln>0 and ln or 1 __vbuf=__ffi.new('uint8_t[?]',__vcap) " ..
     "__vlen=__ffi.new('size_t[1]') end " ..
@@ -2033,6 +2050,7 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
     local layers = tonumber(options.layers) or 3
     layers = math.floor(layers)
     if layers < 1 then layers = 1 elseif layers > 8 then layers = 8 end
+    runtime = rename_native_calls(runtime, options.native and options.native.names)
     local runtime_packed = pack_blob(runtime)
     local part_len = math.ceil(#runtime_packed / layers)
     -- --native-runtime: the interpreter itself is baked into the module (the
@@ -2212,6 +2230,18 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
         if native.payload then
             cdef[#cdef + 1] = "int ox_payload(uint8_t*,size_t,size_t*,uint32_t*);"
         end
+        if native.names then
+            -- The module exports the names from ox_names.h, not ox_open & co. The
+            -- same map renames these declarations and the calls in the loader, so
+            -- the artifact and the module cannot drift apart; a module built
+            -- without the header fails the probe below with the same message as
+            -- an ABI clash.
+            for i = 1, #cdef do
+                for name, alias in pairs(native.names) do
+                    cdef[i] = (cdef[i]:gsub("%f[%w_]" .. name .. "%f[^%w_]", alias))
+                end
+            end
+        end
         native_setup[#native_setup + 1] = table.concat({
             "__ff=require('ffi') if type(__ff)~='table' then error('native module required') end",
             " pcall(__ff.cdef,[[", table.concat(cdef, " "), "]])",
@@ -2293,6 +2323,16 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
                 " if __nx.ox_abi()~=", tostring(NATIVE_ABI), " then error('native module mismatch') end end",
             })
         end
+    end
+
+    if native and native.names then
+        -- A module built without ox_names.h has the old exports and the same ABI,
+        -- so the version check cannot catch it. One lookup of a name only this
+        -- build has turns that into the same clean message rather than a nil call
+        -- three steps later.
+        native_setup[#native_setup + 1] = " if not __nx then error('native module not found') end" ..
+            " if not pcall(function() return __nx." .. native.names.ox_open ..
+            " end) then error('native module mismatch') end"
     end
 
     if native_runtime then
@@ -2652,6 +2692,12 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
         loader = loader .. table.concat(loader_stmts, "\n") .. "\n" .. loader_tail
     else
         loader = loader .. flatten_loader(loader_stmts) .. loader_tail
+    end
+    if native and native.names then
+        -- The module's exports are this build's secret names, so the calls the
+        -- loader emits have to be spelled the same way. Before the renaming pass
+        -- below, so it sees the final text.
+        loader = rename_native_calls(loader, native.names)
     end
     -- Renaming the runtime and rewriting its integer literals used to be two
     -- separate lex/rewrite/unlex cycles over the same ~20 KB of loader text.

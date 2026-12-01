@@ -359,9 +359,14 @@
   load, wiped, and locked out of core dumps, and `--native-secret auto` gives
   every build its own key and module, so a leaked module opens one artifact
   (`docs/audit.md`, round 7: 25/25 -> 0/25 eight-byte chunks, ABI `0x00020012`).
-  Open: lazy handler delivery from the module, live decoys, MBA with a
-  measurement, and the rest of the module hardening (stripped symbols, per-build
-  export names, CFF in the KDF).
+  The file itself was next, and the two cheap halves are done (`docs/audit.md`,
+  round 8): `-fvisibility=hidden -s` leaves **no** symbols at all (106 -> 0,
+  55 776 -> 51 448 B) and `--native-names` draws the export table per build
+  (`lp` + 12 hex, compiled in through `native/ox_names.h`), so the module names
+  27 -> **1** `ox_*` (`ox_abi`, the handshake) and the artifact 6 -> 1; a module
+  with the wrong map still answers the clean `native module mismatch`. Open: the
+  remaining talking strings (`LP1`, `OXTK`, `OXSTEP`), build-time junk, CFF/MBA
+  with a measurement, lazy handler delivery, live decoys.
 - [x] Reader detection (`--anti-reader`): the artifact wraps `string.dump`,
   `debug.getupvalue/setupvalue/getlocal/setlocal/getinfo`, `debug.sethook` and
   `jit.util.funcbc/funcinfo`; pointing any of them at the runtime raises the

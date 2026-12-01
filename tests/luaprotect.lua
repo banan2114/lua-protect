@@ -476,5 +476,45 @@ test("native loader needs the module and a boolean flag", function()
         "bad loader flag accepted: " .. tostring(err2))
 end)
 
+test("prototype keys are chained in max and keep behaviour elsewhere", function()
+    -- main() opens the last prototype first, so on-demand decoding would skip
+    -- the links between it and the chunk.
+    local source = [[
+local function f3(x) return x * 3 end
+local function f2(x) return f3(x) + 1 end
+local function f4(x) return x - 7 end
+local function f5(x) return f2(x) * f4(x) end
+local function f6(n) local s = 0 for i = 1, n do s = s + f5(i) end return s end
+return f6(9)
+]]
+    local expected = assert(loadstring(source))()
+    local function build(extra)
+        return assert(protect.protect(source, {
+            preset = "max", vm = "on", seed = 8, proto_chain = extra }))
+    end
+    local on = build(true)
+    local off = build(false)
+    assert(on ~= off, "proto_chain changed nothing in the artifact")
+    assert(assert(loadstring(on))() == expected, "the chained build changed the result")
+    assert(assert(loadstring(off))() == expected, "the flat build changed the result")
+
+    -- max turns it on by default, balanced leaves it off unless asked.
+    local max_default = assert(protect.protect(source,
+        { preset = "max", vm = "on", seed = 8 }))
+    assert(max_default == on, "max does not enable the chain by default")
+    local balanced = assert(protect.protect(source,
+        { preset = "balanced", vm = "on", seed = 8 }))
+    local balanced_on = assert(protect.protect(source,
+        { preset = "balanced", vm = "on", seed = 8, proto_chain = true }))
+    assert(balanced ~= balanced_on, "balanced ignores proto_chain")
+    assert(assert(loadstring(balanced_on))() == expected, "balanced changed the result")
+end)
+
+test("proto_chain option is validated", function()
+    local ok, err = pcall(protect.protect, "return 1", { preset = "max", proto_chain = "yes" })
+    assert(not ok and tostring(err):find("proto_chain", 1, true),
+        "a non-boolean chain flag was accepted: " .. tostring(err))
+end)
+
 print(string.format("\n%d/%d luaprotect tests passed", total - failed, total))
 if failed > 0 then os.exit(1) end

@@ -867,6 +867,28 @@ local function emit(program, source_name, options)
 
     local prototypes={}
     local raw_code_of={}
+    -- Cross-key chain. Prototype i is encrypted under a key derived from the
+    -- *plaintext* of prototype i-1, and the runtime can only move forward: to
+    -- decode id N it must have decoded 1..N-1 first. A dump of one prototype's
+    -- ciphertext is therefore useless on its own, and decryption has to walk
+    -- the whole program in order instead of jumping to the code that matters.
+    -- `chain_base` is drawn unconditionally, so turning the chain off does not
+    -- shift the random stream and builds stay comparable.
+    local proto_chain = options.proto_chain and true or false
+    local chain_base = rand(2147483646)
+    if chain_base == 0 then chain_base = 1 end
+    local chain_key = chain_base
+    local function chain_seal(records, count)
+        local text = {}
+        for token = 1, count do text[token] = records[token] end
+        local digest = payload_digest(table.concat(text), chain_key)
+        for token = 1, count do
+            records[token] = xor_stream(records[token], (chain_key + token * 2654435761) % 2147483647)
+        end
+        chain_key = (chain_key * 31 + digest) % 2147483647
+        if chain_key == 0 then chain_key = 1 end
+    end
+
     for pi,original_proto in ipairs(program.protos) do
         local proto = shuffled_proto(original_proto, fused_protos[pi], pi)
         local count = #proto.code
@@ -968,6 +990,7 @@ local function emit(program, source_name, options)
             end
             records[victim] = records[victim] .. table.concat(extra)
         end
+        if proto_chain then chain_seal(records, count) end
         local up={}; for i,d in ipairs(proto.upvalues) do up[i]={d.kind=="local" and 1 or 2,d.index,debug_symbols and d.name or "(stripped)"} end
         local local_names=proto.local_names or {}
         if not debug_symbols then
@@ -1003,7 +1026,11 @@ local function emit(program, source_name, options)
         local raw = raw_code_of[from.id]
         local code = {}
         if raw then
-            for token = 1, #raw do code[token] = encode_record(raw[token], id, token) end
+            for token = 1, #raw do code[token] = raw[token] end
+            -- Decoys sit between real ids, and the runtime walks ids in order,
+            -- so a decoy has to decrypt like a real prototype.
+            if proto_chain then chain_seal(code, #code) end
+            for token = 1, #code do code[token] = encode_record(code[token], id, token) end
         else
             code = from.code
         end
@@ -1217,6 +1244,17 @@ local function emit(program, source_name, options)
         dispatch=node(1,nops,1)
     end
     local id_table="local __ids={"..table.concat(id_list,",").."}\nlocal __keys={"..table.concat(key_list,",").."}\nlocal __nops="..nops.."\nlocal __map={}\nfor i=1,__nops do __map[__ids[i]]=__keys[i] end\n"
+    -- Chain machinery is emitted only when it is on: a flat build must not
+    -- carry dead code that maps out the schema it no longer uses.
+    local chain_state, chain_walk, chain_get, chain_unseal, chain_advance, chain_hook = "", "", "", "", "", ""
+    if proto_chain then
+        chain_state = "local __ck={[1]=" .. tostring(chain_base) .. "}; local __ck_ready=1; local __NPROTOS=" .. tostring(#prototypes) .. "; "
+        chain_get = "if not proto.__F_dyn then ck=__ck[id]; if not ck then error('damaged payload') end end; "
+        chain_unseal = "if ck then one=__xor_stream(one,(ck+k*2654435761)%2147483647); for j=1,#one do h=(h*31+one:byte(j)+ck)%2147483647 end end; "
+        chain_advance = "if ck then __ck[id+1]=(ck*31+h)%2147483647; if __ck[id+1]==0 then __ck[id+1]=1 end end; "
+        chain_walk = "local function __chain_to(id) if id>__NPROTOS then id=__NPROTOS end; while __ck_ready<id do local p=__protos[__ck_ready]; if p and not __code_cache[p] then __decode_core(p) end; __ck_ready=__ck_ready+1 end end "
+        chain_hook = "if not proto.__F_dyn then __chain_to(proto.__F_id) end; "
+    end
     local runtime=table.concat({
         "return function(__PB,__RD,__PS,__PD,__ENV,__CHUNK,__BEAT,__STEP)\nlocal __blob,__blob_alpha=__PB,",
         quote(b32_alphabet),
@@ -1224,7 +1262,7 @@ local function emit(program, source_name, options)
         "local __need_step=", tostring(step_base and true or false), "\nlocal __max_steps=", tostring(math.floor(max_steps)), "\nlocal __seed=", tostring(seed), "\nlocal __debug_symbols=", tostring(debug_symbols), "\nlocal __anti=", tostring(options.anti_debug and true or false), "\n",
         "local function __mkconst(v,i) local key=(__seed+i*37)%251+1; local o={} for j=1,#v do o[j]=string.char((v:byte(j)+key+(j*11)%256)%256) end; return table.concat(o) end\n",
         "local function __unmask(v,i) local key=(__seed+i*37)%251+1; local o={} for j=1,#v do o[j]=string.char((v:byte(j)-key-(j*11)%256)%256) end; return table.concat(o) end\n",
-        DECODE_SOURCE, (step_base and STEP_XOR_SOURCE or ""),
+        DECODE_SOURCE, ((step_base or proto_chain) and STEP_XOR_SOURCE or ""),
         [[if __dig(__blob,__dig_key)~=__blob_digest then error('damaged payload') end
 local function __u(s,p) local v,m=0,1; while true do local b=s:byte(p); if not b then error('bad payload') end; p=p+1; v=v+(b%128)*m; if b<128 then return v,p end; m=m*128; if m>2147483648 then error('bad payload') end end end
 local function __str(s,p) local n; n,p=__u(s,p); return s:sub(p,p+n-1),p+n end
@@ -1300,16 +1338,20 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
         "local function __decode(proto,pc,code) local s=code[pc]; if not s then return nil end; local op,n=string.byte(s,1,2); local p=3; n=(n-__ARGB)%256; local a={}; for i=1,n do local tag=string.byte(s,p); p=p+1; if tag==__TAG_NUM then a[i],p=__readu(s,p) elseif tag==__TAG_TAB then local len; len,p=__readu(s,p); local xs={}; for j=1,len do xs[j],p=__readu(s,p) end; a[i]=xs else error('bad bytecode operand') end end; return op,a end\n",
         "local __code_cache=setmetatable({}, {__mode='k'}); local __code_order={}; local __code_used={}; "
         .. "local __CODE_LIMIT=" .. tostring(code_cache_limit) .. "; "
-        .. "local function __code_of(proto) local cached=__code_cache[proto]; "
-        .. "if cached then if __need_step then __code_used[proto]=true end return cached end; "
-        .. "local s=proto.__F_code; local id=proto.__F_id; local key; "
+        .. chain_state
+        .. "local function __decode_core(proto) local s=proto.__F_code; local id=proto.__F_id; local key,ck; "
         .. "if __need_step and not proto.__F_dyn then key=__STEP(id) end; "
+        .. chain_get
         .. "if not __need_step then proto.__F_code=nil end; "
-        .. "local raw={}; for k=1,#s do local rec=s[k]; "
+        .. "local raw={}; local h=5381; "
+        .. "for k=1,#s do local rec=s[k]; "
         .. "if key then rec=__xor_stream(rec,(key+k*2654435761)%2147483647) end; "
         .. "local o={}; for j=1,#rec do o[j]=string.char((rec:byte(j)-((__seed+id*__MIX_ID+k*__MIX_I+j*__MIX_OFF)%256))%256) end; "
-        .. "raw[k]=table.concat(o) end; "
-        .. "cached=raw; __code_cache[proto]=cached; "
+        .. "local one=table.concat(o); "
+        .. chain_unseal
+        .. "raw[k]=one end; "
+        .. chain_advance
+        .. "local cached=raw; __code_cache[proto]=cached; "
         .. "if __need_step and __CODE_LIMIT>0 then "
         .. "__code_order[#__code_order+1]=proto; local tries=0; "
         .. "while #__code_order>__CODE_LIMIT and tries<8 do "
@@ -1317,7 +1359,12 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
         .. "if __code_used[old] then __code_used[old]=nil; __code_order[#__code_order+1]=old "
         .. "elseif old~=proto then __code_cache[old]=nil end end; "
         .. "if #__code_order>__CODE_LIMIT then local old=table.remove(__code_order,1); if old~=proto then __code_cache[old]=nil end end end; "
-        .. "return cached end\n",
+        .. "return cached end "
+        .. chain_walk
+        .. "local function __code_of(proto) local cached=__code_cache[proto]; "
+        .. "if cached then if __need_step then __code_used[proto]=true end return cached end; "
+        .. chain_hook
+        .. "return __decode_core(proto) end\n",
         "local __ins_cache=setmetatable({}, {__mode='k'}); local __INS_LIMIT=64\n",
         "local __vcache={} local __vq={} local __VLIMIT=" .. tostring(string_cache_limit) .. "\n",
         "local __main_frames,__frame_map,__vm_functions={},setmetatable({}, {__mode='k'}),setmetatable({}, {__mode='k'}); local __host_pcall,__host_error=pcall,error; local __self_name=",quote(runtime_chunk_name:sub(2)),"; local __host_getfenv,__host_setfenv=getfenv,setfenv; local __host_loadstring,__host_load,__host_loadfile=loadstring,load,loadfile; local __vm_loadstring,__vm_load,__vm_loadfile,__debug_proxy; local __host_debug=debug; local __global_env=getfenv(0)\n",

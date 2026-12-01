@@ -618,6 +618,36 @@ local function module_expires(path)
     return value
 end
 
+-- The ABI the artifact is compiled against is a constant in tools/luavm.lua, so
+-- a stale module is only discovered at run time -- as "native module mismatch",
+-- on the target machine, after the artifact has shipped. Ask the module here,
+-- while it is still a build error. Returned nil means "cannot tell" (a module
+-- for another OS, a builder without ffi): the artifact checks ox_abi() itself.
+local function module_abi(path)
+    local ok, ffi = pcall(require, "ffi")
+    if not ok or type(ffi) ~= "table" then return nil, "no ffi in this builder" end
+    pcall(ffi.cdef, "uint32_t ox_abi(void);")
+    local loaded, lib = pcall(ffi.load, path)
+    if not loaded then return nil, tostring(lib) end
+    local got, value = pcall(function() return tonumber(lib.ox_abi()) end)
+    if not got then return nil, tostring(value) end
+    return value
+end
+
+-- Whether the module insists on a lease (OX_REQUIRE_ACTIVATION compiled into
+-- ox_build.inc). Nothing else tells the two kinds apart: they have the same ABI
+-- and the same exports, and a mismatch shows up as "bad payload" with no clue.
+local function module_activation(path)
+    local ok, ffi = pcall(require, "ffi")
+    if not ok or type(ffi) ~= "table" then return nil end
+    pcall(ffi.cdef, "int ox_require_activation(void);")
+    local loaded, lib = pcall(ffi.load, path)
+    if not loaded then return nil end
+    local got, value = pcall(function() return tonumber(lib.ox_require_activation()) end)
+    if not got then return nil end
+    return value
+end
+
 -- Build mark: twelve hex digits that identify this build, derived from the
 -- source, the seed and the mode. Reproducible from the same inputs, distinct
 -- between releases. It travels in the decoy manifest (see tools/ai.lua) and in
@@ -787,6 +817,14 @@ local function apply_native_activation(resolved, native)
         error("activate: `" .. resolved.native_cc .. "` failed, so the module was not " ..
             "rebuilt from " .. path, 2)
     end
+    -- The rebuild has to consume the header just written: a command that builds
+    -- some other module (or nothing) leaves the artifact gated in Lua only,
+    -- which is exactly the fail-open this whole path exists to prevent.
+    if module_activation(resolved.native_lib) ~= 1 then
+        error("activate: `" .. resolved.native_cc .. "` did not produce a module that " ..
+            "requires activation: rebuild " .. tostring(resolved.native_lib) ..
+            " from " .. path .. " (the header must sit next to native/ox.c)", 2)
+    end
     return path
 end
 
@@ -821,6 +859,14 @@ local function apply_native_runtime(resolved, native, info)
             error("native_runtime: the module rebuilt by `" .. resolved.native_cc ..
                 "` is already expired (check the build lease in your command)", 2)
         end
+        local abi = module_abi(resolved.native_lib)
+        local wanted_abi = require("tools.luavm").NATIVE_ABI
+        if abi and abi ~= wanted_abi then
+            error(string.format(
+                "native_runtime: the module rebuilt by `%s` is ABI 0x%08x, expected " ..
+                "0x%08x (is %s built from this tree?)", resolved.native_cc, abi, wanted_abi,
+                tostring(resolved.native_lib)), 2)
+        end
     end
     return path, inc
 end
@@ -828,6 +874,8 @@ end
 function M.protect(source, options)
     assert(type(source) == "string", "source must be a string")
     local resolved = resolve_options(options)
+    -- Things the build can tell the human but not refuse (see below).
+    local warnings = {}
 
     -- Syntax errors have to point at the file the author wrote. The pipeline
     -- rewrites the source (junk blocks, number mangling, dirt) before the VM
@@ -954,6 +1002,37 @@ function M.protect(source, options)
             end
             native.expires = expires
         end
+        -- A module from an older tree packages fine and then dies on the target
+        -- with "native module mismatch" -- the one machine nobody can fix.
+        -- `build-win.bat` used to keep an existing native\ox.dll, so this is the
+        -- common way to get there; the artifact's own check stays as the last
+        -- line for builds whose module cannot be loaded here (another OS).
+        local abi, abi_why = module_abi(resolved.native_lib)
+        local wanted_abi = require("tools.luavm").NATIVE_ABI
+        if abi then
+            if abi ~= wanted_abi and not (resolved.native_cc and resolved.native_runtime) then
+                error(string.format(
+                    "native module %s is ABI 0x%08x, this builder needs 0x%08x: rebuild " ..
+                    "it from this tree (make native; on Windows native\\build-windows.bat) " ..
+                    "-- otherwise the artifact dies at start with \"native module mismatch\"",
+                    tostring(resolved.native_lib), abi, wanted_abi), 2)
+            end
+        elseif abi_why ~= "no ffi in this builder" then
+            warnings[#warnings + 1] = "cannot check the ABI of " .. tostring(resolved.native_lib) ..
+                " (" .. tostring(abi_why) .. "): a stale module would only fail on the " ..
+                "target, as \"native module mismatch\""
+        end
+        if module_activation(resolved.native_lib) == 1 and not resolved.activate_url then
+            -- The gate is inside the module, so this artifact dies at start with
+            -- "bad payload" -- the exact symptom of a native/libox.so left over
+            -- from an activation build (`make native` does not know the header
+            -- was deleted, so it keeps the gated library).
+            warnings[#warnings + 1] = "native module " .. tostring(resolved.native_lib) ..
+                " requires activation (OX_REQUIRE_ACTIVATION=1) and this build does not " ..
+                "ask for a lease: every start will end with \"bad payload\" unless that " ..
+                "is intended. Rebuild it: make native-force (or delete " ..
+                tostring(resolved.native_lib) .. " and run make native)"
+        end
         if resolved.native_loader then
             -- The base32/xor/LZSS/digest layer is decoded by the module, so the
             -- artifact ships no decoder to read.
@@ -1052,10 +1131,9 @@ function M.protect(source, options)
         resolved.bind_probe, resolved.bind_expect = M.bind_expression(bind_roots, tolerate)
     end
 
-    -- Things the build can tell the human but not refuse: a cache path that
-    -- cannot work here is usually a typo, yet the same build may be made on a
-    -- host where an installer creates that directory on the target machine.
-    local warnings = {}
+    -- A cache path that cannot work here is usually a typo, yet the same build
+    -- may be made on a host where an installer creates that directory on the
+    -- target machine: warn, do not refuse.
     if resolved.activate_cache then
         local dir = resolved.activate_cache:match("^(.*)[/\\][^/\\]*$") or "."
         local probe = (dir == "" and "/" or dir) .. "/.lua-protect-probe"

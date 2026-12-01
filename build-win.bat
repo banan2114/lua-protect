@@ -23,16 +23,15 @@ if errorlevel 1 goto :no_luajit
 if not exist "%SRC%" goto :no_source
 if not exist out mkdir out
 
-if exist native\ox.dll goto :have_dll
+rem Always rebuild: a native\ox.dll left from an earlier checkout has another
+rem ABI, and the artifact built with it dies at start with "native module
+rem mismatch". The build is a second, so there is nothing to save here.
 echo [1/2] building native\ox.dll
 call native\build-windows.bat
 if errorlevel 1 goto :dll_failed
 rem The called script does its own cd; come back to the repository root.
 cd /d "%~dp0"
 goto :protect
-
-:have_dll
-echo [1/2] native\ox.dll exists, skipping the build
 
 :protect
 echo [2/2] %SRC% -^> %OUT%

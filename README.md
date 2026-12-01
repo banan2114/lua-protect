@@ -28,7 +28,7 @@
 | `tools/luaprotect.lua` | **Release-сборка скрипта**: пресеты, VM + авто-fallback, шифрование строк, обфускация (см. ниже) |
 | `tools/lexer.lua`, `tools/chacha.lua`, `tools/xtea.lua` | Общий token-aware лексер и потоковые примитивы (ChaCha20 и XTEA-CTR) для инструментов |
 | `tools/luavm/antiemu.lua`, `tools/hostcheck.lua` | Батарея проверок «настоящий ли это LuaJIT» для `--anti-emulator` и self-test хоста |
-| `native/ox.c`, `tools/native.lua` | Нативный держатель ключа: `.so`/`.dll` с секретом внутри, KDF, ключ строк для source-сборок (`ox_strkey`), лицензии (HMAC-токены, срок, HWID, heartbeat) и сборка (`make native`) |
+| `native/ox.c`, `tools/native.lua` | Нативный держатель ключа: `.so`/`.dll` с секретом внутри, KDF, ключ строк для source-сборок (`ox_strkey`), лицензии (HMAC-токены, срок, HWID, heartbeat) и сборка (`make native`). Сборщик сверяет ABI модуля со своим (`ox_abi()`), поэтому модуль от старого чекаута — ошибка сборки, а не `native module mismatch` у получателя |
 | `tools/sha256.lua`, `tools/hwid.lua`, `tools/hostcheck.lua` | SHA-256/HMAC для подписи токенов, печать id машины, self-test хоста |
 | `docs/native-module.md` | План выноса ключевого материала и проверок в нативный модуль: что даёт, что нет, этапы и оценки |
 | `docs/host-binding.md` | Как работает `--bind-auto`/`--bind-probe`, где привязка ломается и чем закрывается по-настоящему |
@@ -37,7 +37,7 @@
 | `tools/signatures.lua`, `docs/signatures.md` | Отчёт о статических сигнатурах релиза: доля блобов, что переживает смену seed, похожесть двух сборок, что достаёт `luajit -bl` |
 | `tools/ai.lua`, `docs/anti-ai.md` | Слой против автоматических читателей: пять видов фейковой документации с числовыми противоречиями (манифест, release notes, QA-отчёт, changelog, лицензионные условия), три невидимые метки сборки (build/batch/source), гомоглифы в комментариях, мёртвый «защитный» код (`--ai-decoys`) |
 | `tools/shape.lua`, `docs/shape.md` | Форма артефакта (`--stego shape`): отступы, переносы, длинные литералы строками по 200 Б, рамка модуля с одной точкой входа. Только раскладка, байткод тот же; +8…14% размера, +0.04 мс на разбор |
-| `tests/luaobfuscator.lua`, `tests/luavm.lua`, `tests/luaprotect.lua`, `tests/ai.lua`, `tests/signatures.lua`, `tests/activation.lua`, `tests/libs.lua`, `tests/shape.lua`, `tests/embed.lua` | Тесты обфускатора, VM, release-сборки, decoy-слоя, статических сигнатур, онлайн-активации и хостового слоя `libs/*` (всего 317 проверок, `make test`) |
+| `tests/luaobfuscator.lua`, `tests/luavm.lua`, `tests/luaprotect.lua`, `tests/ai.lua`, `tests/signatures.lua`, `tests/activation.lua`, `tests/libs.lua`, `tests/shape.lua`, `tests/embed.lua` | Тесты обфускатора, VM, release-сборки, decoy-слоя, статических сигнатур, онлайн-активации и хостового слоя `libs/*` (всего 320 проверок, `make test`) |
 
 ## Защита Lua-скриптов (release-сборка)
 
@@ -72,7 +72,9 @@ luajit tools/luaprotect.lua game/script.lua -o dist/script.lua --preset max \
 
 # нативный держатель ключа: в артефакте нет ключа вообще, он выводится
 # внутри ox.dll/ox.so из секрета, скомпилированного в бинарник
-make native-secret && make native
+make native-secret && make native        # make native-force — пересобрать модуль
+                                         # принудительно (после --activate-url он
+                                         # остаётся гейтованным)
 luajit tools/luaprotect.lua game/script.lua -o dist/script.lua --preset max \
     --native-lib native/libox.so
 
@@ -473,7 +475,7 @@ make check         # test + lint
 Все наборы — обычные Lua-скрипты под LuaJIT, без зависимостей и сети:
 `tests/smoke.lua` (37), `tests/luavm.lua` (78), `tests/luaobfuscator.lua` (33),
 `tests/luaprotect.lua` (38), `tests/ai.lua` (19), `tests/signatures.lua` (9),
-`tests/native.lua` (43), `tests/activation.lua` (19), `tests/libs.lua` (17), `tests/shape.lua` (18) и `tests/embed.lua` (6) — 317 проверок.
+`tests/native.lua` (44), `tests/activation.lua` (21), `tests/libs.lua` (17), `tests/shape.lua` (18) и `tests/embed.lua` (6) — 320 проверок.
 Windows не требуется: Windows-only части загейчены
 по `ffi.os`. GitHub Actions из репозитория убран — запускайте `make test` локально
 (или в своём раннере с LuaJIT 2.1).

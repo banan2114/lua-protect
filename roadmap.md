@@ -291,6 +291,22 @@
   The measuring tool got honest too: numeric rules run on code with strings
   stripped and on token boundaries, so `5381` inside a base32 blob no longer
   counts as a constant in the code.
+- [x] String literals are rebuilt inside the native module (`ox_vstr`,
+  `--native-strings`, on by default with `--native-lib`): the `STR` handler hands
+  the module `(pool, offset, length, selector)` and gets the bytes back, so the
+  dumper recipe -- wrap `string.char`/`table.concat`, run the artifact, read the
+  literals -- sees only the artifact's own error text. Constant-table strings go
+  through the same call (`off = 0`, `sel = key`). Scope: the virtualised pool
+  only -- the debug layout `--vm-strings const` keeps literals in the payload as
+  plain text (the hook finds them before any rebuild), and source mode has no
+  native path. Test wraps both functions and demands an empty capture, with a
+  `--no-native-strings` control build that must leak. Cost: +0.8% artifact (a
+  2.3 KB demo goes 50 135 -> 50 533 B); a literal rebuilt every iteration
+  (`--string-cache 0`) measured -11% on one micro-benchmark and +9% on another,
+  i.e. no systematic cost, and the default cache shows none (0.357 vs 0.358 s). Honest limits: the pool mask is public (this moves where
+  the string is built, not the key), the literal still exists in memory after
+  first use, `ffi.string` can be wrapped instead, and source mode has no native
+  path at all.
 - [ ] Signatures follow-up, in order of measured effect: (1) break the base32-run
   and `while true do` shapes; (2) `string.dump` via a computed name.
 - [ ] `goto`/labels in the VM compiler. Today the parser rejects `::label::`

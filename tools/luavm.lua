@@ -26,7 +26,7 @@ local B32_POOL = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
 -- ABI version exported by native/ox.c (ox_abi()). Bump both together when the
 -- exports or the KDF change: a stale module must be rejected, not misread.
-local NATIVE_ABI = 0x00020006
+local NATIVE_ABI = 0x00020007
 
 -- Varints are unsigned and must stay inside the exact-integer range; a negative
 -- or fractional value used to encode garbage (or spin forever) instead of
@@ -378,6 +378,39 @@ local STR_BODY_TRANSIENT = "local d=__vdesc[a] local sel=d%256 local q=(d-sel)/2
     "for j=1,ln do t[j]=string.char((s:byte(j)-sel-((off+j)*11)%256)%256) end " ..
     "push(table.concat(t))"
 
+-- With the native module the same rebuild happens in C: the pool slice and the
+-- selector go down, the bytes come back, and Lua only ever sees the finished
+-- literal. string.char/string.byte/table.concat stay untouched, so the usual
+-- dumper hooks find nothing to log. The mask is public; what changes is who
+-- builds the string. One shared decode step keeps the text variants in step.
+local STR_NATIVE_DECODE = "local sel=d%256 local q=(d-sel)/256 local ln=q%8192 local off=(q-ln)/8192 " ..
+    "if __vcap==nil or __vcap<ln then __vcap=ln>0 and ln or 1 __vbuf=__ffi.new('uint8_t[?]',__vcap) " ..
+    "__vlen=__ffi.new('size_t[1]') end " ..
+    "if __nx.ox_vstr(__vpool,#__vpool,off,ln,sel,__vbuf,__vcap,__vlen)~=0 then error('damaged payload') end "
+
+local STR_CACHE_TAIL = "__vcache[a]=c __vq[#__vq+1]=a " ..
+    "if #__vq>__VLIMIT then __vcache[table.remove(__vq,1)]=nil end end push(c)"
+
+local STR_BODY_NATIVE = "local d=__vdesc[a] local c=__vcache[a] if c==nil then " ..
+    STR_NATIVE_DECODE .. "c=__ffi.string(__vbuf,tonumber(__vlen[0])) " .. STR_CACHE_TAIL
+
+local STR_BODY_NATIVE_CACHE = "local c=__vcache[a] local d=__vdesc[a] if c==nil then " ..
+    STR_NATIVE_DECODE .. "c=__ffi.string(__vbuf,tonumber(__vlen[0])) " .. STR_CACHE_TAIL
+
+local STR_BODY_NATIVE_TRANSIENT = "local d=__vdesc[a] " .. STR_NATIVE_DECODE ..
+    "push(__ffi.string(__vbuf,tonumber(__vlen[0])))"
+
+-- Constant-table strings use a per-index key instead of a selector; ox_vstr()
+-- takes it as `sel` with offset 0, so one C entry point covers both pools.
+local GETCONST_LUA = "local function __getconst(i) local v=__constants[i]; if type(v)=='table' then local raw=v[1]; local key=(__seed+i*37)%251+1; local o={} for j=1,#raw do o[j]=string.char((raw:byte(j)-key-(j*11)%256)%256) end; v=table.concat(o); __constants[i]=v end; return v end\n"
+
+local GETCONST_NATIVE = "local function __getconst(i) local v=__constants[i] " ..
+    "if type(v)=='table' then local raw=v[1] local key=(__seed+i*37)%251+1 local n=#raw " ..
+    "if __vcap==nil or __vcap<n then __vcap=n>0 and n or 1 __vbuf=__ffi.new('uint8_t[?]',__vcap) " ..
+    "__vlen=__ffi.new('size_t[1]') end " ..
+    "if __nx.ox_vstr(raw,n,0,n,key,__vbuf,__vcap,__vlen)~=0 then error('damaged payload') end " ..
+    "v=__ffi.string(__vbuf,tonumber(__vlen[0])) __constants[i]=v end return v end\n"
+
 local base_handlers={
     STR=STR_BODY,
     CONST="push(__getconst(a))", NIL="push(nil)", GETG="push(__getglobal(__frame,__getconst(a)))", SETG="__frame.env[__getconst(a)] = pop()",
@@ -444,6 +477,11 @@ end
 
 local function emit(program, source_name, options)
     options=options or {}
+    -- String literals: with the module present the pool rebuild runs in
+    -- ox_vstr() instead of Lua (see STR_BODY_NATIVE). native.strings = false
+    -- keeps the old Lua path for comparison builds.
+    local native_strings = (options.native and options.native.key_base
+        and options.native.strings ~= false) and true or false
     local debug_symbols=options.debug_symbols and true or false
     local dynamic_compiler=options.dynamic_compiler ~= false
     local seed=tonumber(options.seed)
@@ -514,7 +552,11 @@ local function emit(program, source_name, options)
         name_at[op] = set
     end
     local handlers = {}
-    for name, body in pairs(base_handlers) do handlers[name] = body end
+    local str_body = native_strings and STR_BODY_NATIVE or STR_BODY
+    local getconst_src = native_strings and GETCONST_NATIVE or GETCONST_LUA
+    for name, body in pairs(base_handlers) do
+        handlers[name] = (name == "STR") and str_body or body
+    end
     for name, body in pairs(fuse.handlers) do handlers[name] = body end
 
     -- Instruction format is build-specific: operand tags, the per-proto stream
@@ -784,13 +826,17 @@ local function emit(program, source_name, options)
     variants.NOT = { "push(not pop())", "local x=pop(); push(not x)" }
     variants.LEN = { "push(#pop())", "local x=pop(); push(#x)" }
     variants.CONST = { "push(__getconst(a))", "local c=__getconst(a); push(c)" }
-    variants.STR = { STR_BODY,
-        "local c=__vcache[a] local d=__vdesc[a] " ..
-        "if c==nil then local sel=d%256 local q=(d-sel)/256 local ln=q%8192 local off=(q-ln)/8192 " ..
-        "local s=__vpool:sub(off+1,off+ln) local t={} " ..
-        "for j=1,ln do t[j]=string.char((s:byte(j)-sel-((off+j)*11)%256)%256) end " ..
-        "c=table.concat(t) __vcache[a]=c __vq[#__vq+1]=a " ..
-        "if #__vq>__VLIMIT then __vcache[table.remove(__vq,1)]=nil end end push(c)" }
+    if native_strings then
+        variants.STR = { STR_BODY_NATIVE, STR_BODY_NATIVE_CACHE }
+    else
+        variants.STR = { STR_BODY,
+            "local c=__vcache[a] local d=__vdesc[a] " ..
+            "if c==nil then local sel=d%256 local q=(d-sel)/256 local ln=q%8192 local off=(q-ln)/8192 " ..
+            "local s=__vpool:sub(off+1,off+ln) local t={} " ..
+            "for j=1,ln do t[j]=string.char((s:byte(j)-sel-((off+j)*11)%256)%256) end " ..
+            "c=table.concat(t) __vcache[a]=c __vq[#__vq+1]=a " ..
+            "if #__vq>__VLIMIT then __vcache[table.remove(__vq,1)]=nil end end push(c)" }
+    end
     variants.NIL = { "push(nil)", "local n=nil; push(n)" }
     variants.NEWTABLE = { "push({})", "local t={}; push(t)" }
     variants.DUP = { "push(__stack[__top])", "local v=__stack[__top]; push(v)" }
@@ -800,7 +846,8 @@ local function emit(program, source_name, options)
     variants.SETU = { "__up[a].v = pop()", "local p=pop(); __up[a].v = p" }
     variants.POP = { "pop()", "local _=pop()" }
     if (tonumber(options.string_cache) or 64) <= 0 then
-        variants.STR = { STR_BODY_TRANSIENT, STR_BODY_TRANSIENT }
+        local str_transient = native_strings and STR_BODY_NATIVE_TRANSIENT or STR_BODY_TRANSIENT
+        variants.STR = { str_transient, str_transient }
     end
     local function handler_body(name)
         local list = variants[name]
@@ -1294,13 +1341,14 @@ local function emit(program, source_name, options)
         chain_hook = "if not proto.__F_dyn then __chain_to(proto.__F_id) end; "
     end
     local runtime=table.concat({
-        "return function(__PB,__RD,__PS,__PD,__ENV,__CHUNK,__BEAT,__STEP)\nlocal __blob,__blob_alpha=__PB,",
+        "return function(__PB,__RD,__PS,__PD,__ENV,__CHUNK,__BEAT,__STEP,__nx,__ffi)\nlocal __blob,__blob_alpha=__PB,",
         quote(b32_alphabet),
         "\nlocal __blob_key=(", tostring(runtime_key_base), "+__RD)%2147483647\nif __blob_key==0 then __blob_key=1 end\nlocal __blob_size,__blob_digest=__PS,__PD\nlocal __dig_key=", tostring(payload_digest_key), "\n",
         "local __need_step=", tostring(step_base and true or false), "\nlocal __max_steps=", tostring(math.floor(max_steps)), "\nlocal __seed=", tostring(seed), "\nlocal __debug_symbols=", tostring(debug_symbols), "\nlocal __anti=", tostring(options.anti_debug and true or false), "\n",
         "local function __mkconst(v,i) local key=(__seed+i*37)%251+1; local o={} for j=1,#v do o[j]=string.char((v:byte(j)+key+(j*11)%256)%256) end; return table.concat(o) end\n",
         "local function __unmask(v,i) local key=(__seed+i*37)%251+1; local o={} for j=1,#v do o[j]=string.char((v:byte(j)-key-(j*11)%256)%256) end; return table.concat(o) end\n",
         DECODE_SOURCE, ((step_base or proto_chain) and STEP_XOR_SOURCE or ""),
+        (native_strings and "local __vbuf,__vlen,__vcap\n" or ""),
         [[if __dig(__blob,__dig_key)~=__blob_digest then error('damaged payload') end
 local function __u(s,p) local v,m=0,1; while true do local b=s:byte(p); if not b then error('bad payload') end; p=p+1; v=v+(b%128)*m; if b<128 then return v,p end; m=m*128; if m>2147483648 then error('bad payload') end end end
 local function __str(s,p) local n; n,p=__u(s,p); return s:sub(p,p+n-1),p+n end
@@ -1371,7 +1419,7 @@ local __protos,__constants,__compiler_source,__append_source,__opcodes,__vpool,_
 __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
 ]],
         "local __unpack=unpack\nlocal function __pack(...) return {n=select('#',...),...} end\n",
-        "local function __getconst(i) local v=__constants[i]; if type(v)=='table' then local raw=v[1]; local key=(__seed+i*37)%251+1; local o={} for j=1,#raw do o[j]=string.char((raw:byte(j)-key-(j*11)%256)%256) end; v=table.concat(o); __constants[i]=v end; return v end\n",
+        getconst_src,
         "local function __readu(s,p) local v,m=0,1; while true do local b=string.byte(s,p); if not b then error('truncated bytecode') end; p=p+1; v=v+(b%128)*m; if b<128 then return v,p end; m=m*128; if m>2147483648 then error('bad bytecode integer') end end end\n",
         "local function __decode(proto,pc,code) local s=code[pc]; if not s then return nil end; local op,n=string.byte(s,1,2); local p=3; n=(n-__ARGB)%256; local a={}; for i=1,n do local tag=string.byte(s,p); p=p+1; if tag==__TAG_NUM then a[i],p=__readu(s,p) elseif tag==__TAG_TAB then local len; len,p=__readu(s,p); local xs={}; for j=1,len do xs[j],p=__readu(s,p) end; a[i]=xs else error('bad bytecode operand') end end; return op,a end\n",
         "local __code_cache=setmetatable({}, {__mode='k'}); local __code_order={}; local __code_used={}; "
@@ -1704,6 +1752,7 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
             " pcall(__ff.cdef,[[uint32_t ox_abi(void); int ox_open(const uint8_t*,size_t,uint32_t,uint32_t*);" ..
             " int ox_check(const uint8_t*,size_t,const uint8_t*,size_t); int ox_beat(uint32_t);" ..
             " int ox_guard(void); int ox_step(uint32_t,uint32_t*);" ..
+            " int ox_vstr(const uint8_t*,size_t,uint32_t,uint32_t,uint32_t,uint8_t*,size_t,size_t*);" ..
             " int ox_unpack(const uint8_t*,size_t,const uint32_t*,size_t,const uint32_t*,const char*,size_t," ..
             "uint32_t,uint32_t,uint8_t*,size_t,size_t*,uint32_t*);]])",
             " __ns=", quote(native.salt), " __nk=__ff.new('uint32_t[1]')",
@@ -1865,7 +1914,8 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
         "if type(debug)=='table' and type(debug.getinfo)=='function' then __t=debug.getinfo(1,'f') if __t then __cfn=__t.func end end"
     local loader_tail = "return __mk(" .. quote(payload_blob) .. ",__rd," .. tostring(payload_size) .. "," ..
         tostring(payload_sum) .. ",__env,__cfn," .. ((options.native and options.native.beat) and "__beat" or "nil") ..
-        "," .. (step_base and "__step" or "nil") .. ")(...)\n"
+        "," .. (step_base and "__step" or "nil") ..
+        "," .. (native_strings and "__nx,__ff" or "nil,nil") .. ")(...)\n"
 
     local function flatten_loader(stmts)
         local n = #stmts

@@ -37,7 +37,9 @@ $(NATIVE_DIR)/secret.key:
 $(NATIVE_DIR)/ox_secret.h: $(NATIVE_DIR)/secret.key
 	$(LUAJIT) tools/native.lua header $< $@
 
-$(NATIVE_LIB): $(NATIVE_DIR)/ox.c $(NATIVE_DIR)/ox_secret.h
+# ox_rt.inc появляется только у сборок с --native-runtime (интерпретатор внутри
+# модуля): если файл есть, модуль обязан пересобраться после его обновления.
+$(NATIVE_LIB): $(NATIVE_DIR)/ox.c $(NATIVE_DIR)/ox_secret.h $(wildcard $(NATIVE_DIR)/ox_rt.inc)
 	$(CC) -O2 -fPIC -shared -DOX_BUILD_EXPIRES=$(EXPIRES) -o $@ $(NATIVE_DIR)/ox.c
 
 native-secret: $(NATIVE_DIR)/secret.key ## Только сгенерировать секрет

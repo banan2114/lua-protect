@@ -214,6 +214,16 @@
   `ox_guard()` passed, so deleting the anti-debug call leaves no interpreter
   text at all. Embedded modules keep the base32 helper they need to unpack
   themselves; nothing else does.
+- [x] Interpreter in the module (`--native-runtime`): the VM text itself moves
+  out of the artifact. The builder writes `native/ox_rt.inc` (packed blob, frame
+  sizes, digests, alphabet, salt) and the module hands the text back through
+  `ox_runtime()`; its key is `KDF(secret, salt)` and never leaves the binary.
+  `ox_runtime` returns the poison code until `ox_guard()` passed, so a patched
+  guard leaves even the size hidden. The artifact keeps the program payload and
+  the calls only: demo 57 114 -> 27 957 B (-51%), start 10.95 -> 8.48 ms, and no
+  base32/LZSS decoder for the runtime remains in the text. Honest limit: this is
+  the interpreter *text* in a binary, not a C VM — dumping the module gives it
+  back (that is what M5 would change).
 - [x] Virtualised strings: literals leave the constant table for a masked pool
   with packed `(offset, length, selector)` descriptors and decoy ids, and the
   `STR` handler rebuilds the bytes inside the dispatcher, so there is no

@@ -40,6 +40,17 @@
 
 #include "ox_secret.h"
 
+/* --native-runtime: the interpreter itself, baked into this binary instead of
+ * travelling in the artifact. The builder writes ox_rt.inc (blob, frames,
+ * digests, alphabet, salt) next to this file; the include is optional so a
+ * plain module still builds and simply reports "no interpreter" at run time. */
+#if defined(__has_include)
+#  if __has_include("ox_rt.inc")
+#    define OX_RT_INC 1
+#    include "ox_rt.inc"
+#  endif
+#endif
+
 #if defined(_WIN32)
 #define OX_API __declspec(dllexport)
 #else
@@ -50,7 +61,7 @@
 extern "C" {
 #endif
 
-#define OX_ABI 0x0002000Bu
+#define OX_ABI 0x0002000Cu
 #define OX_MOD 2147483647u
 
 /* Offline lease: a build can be told to stop working after a moment in time.
@@ -797,13 +808,13 @@ static unsigned char ox_lower(unsigned char ch)
     return ch;
 }
 
-OX_API int ox_unpack(const unsigned char *blob, size_t blob_len,
-                     const uint32_t *sizes, size_t frames,
-                     const uint32_t *digests,
-                     const char *alphabet, size_t alphabet_len,
-                     uint32_t key, uint32_t digest_key,
-                     unsigned char *out, size_t out_cap,
-                     size_t *out_len, uint32_t *blob_digest)
+static int unpack_core(const unsigned char *blob, size_t blob_len,
+                       const uint32_t *sizes, size_t frames,
+                       const uint32_t *digests,
+                       const char *alphabet, size_t alphabet_len,
+                       uint32_t key, uint32_t digest_key,
+                       unsigned char *out, size_t out_cap,
+                       size_t *out_len, uint32_t *blob_digest)
 {
     signed char map[256];
     signed char sep = -1;
@@ -913,6 +924,59 @@ OX_API int ox_unpack(const unsigned char *blob, size_t blob_len,
         *out_len = dst;
     }
     return 0;
+}
+
+/* --native-loader: the same decoder, driven by data the artifact hands over. */
+OX_API int ox_unpack(const unsigned char *blob, size_t blob_len,
+                     const uint32_t *sizes, size_t frames,
+                     const uint32_t *digests,
+                     const char *alphabet, size_t alphabet_len,
+                     uint32_t key, uint32_t digest_key,
+                     unsigned char *out, size_t out_cap,
+                     size_t *out_len, uint32_t *blob_digest)
+{
+    return unpack_core(blob, blob_len, sizes, frames, digests, alphabet, alphabet_len,
+                       key, digest_key, out, out_cap, out_len, blob_digest);
+}
+
+/*
+ * --native-runtime: hand back the interpreter this binary was built with.
+ *
+ * The artifact then carries no interpreter blob at all: the program payload,
+ * the module name and a digest -- nothing else. The key of the baked blob is
+ * ox_kdf(salt) with a salt that never leaves this binary, so a dumped module is
+ * the only way in, and ox_guard() has to pass first (a failed guard returns the
+ * poison code without touching the buffer, so even the size stays hidden).
+ *
+ *   out/out_cap — caller buffer, used in place (pass out_cap 0 and out NULL to
+ *                 ask for the size: returns OX_NEED_BUF with *out_len set)
+ *   out_len     — decoded length of the interpreter source
+ *   digest      — digest of the packed blob, the value the payload key is built
+ *                 from; the artifact compares it with its own copy
+ *
+ * Returns 0, OX_NEED_BUF, 1 (guard failed / data did not authenticate), -1 on
+ * bad arguments, -3 when this module was built without an interpreter.
+ */
+OX_API int ox_runtime(unsigned char *out, size_t out_cap, size_t *out_len, uint32_t *digest)
+{
+#if defined(OX_RT_INC) && OX_RT_INC
+    unsigned char dummy = 0;
+    if (!out_len || !digest) return -1;
+    if (g_guard != 1) {
+        if (out && out_cap) memset(out, 0, out_cap < 64 ? out_cap : 64);
+        return 1;
+    }
+    if (!out) out = &dummy;
+    return unpack_core((const unsigned char *)g_rt_blob, sizeof(g_rt_blob) - 1,
+                       g_rt_sizes, (size_t)OX_RT_FRAMES, g_rt_digests,
+                       (const char *)g_rt_alpha, sizeof(g_rt_alpha) - 1,
+                       ox_kdf(g_rt_salt), g_rt_digest_key, out, out_cap, out_len, digest);
+#else
+    (void)out; (void)out_cap;
+    if (out_len) *out_len = 0;
+    if (digest) *digest = 0;
+    return -3;
+#endif
 }
 
 /*

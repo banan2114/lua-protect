@@ -41,6 +41,16 @@ local function non_ascii_count(text)
     return select(2, text:gsub("[\128-\255]", ""))
 end
 
+-- Read a block back as plain Latin: drop the invisible characters and map the
+-- lookalikes to the letters they imitate, so the text can be compared at all.
+local function plain(text)
+    local out = text:gsub(ai.ZERO, ""):gsub(ai.NON_JOINER, "")
+    for latin, glyph in pairs(ai.CONFUSABLE) do
+        out = out:gsub(glyph:gsub("([%%%^%$%(%)%.%[%]%*%+%-%?])", "%%%1"), latin)
+    end
+    return out
+end
+
 -- Everything outside comments, as a crude but sufficient stand-in for "code":
 -- drop `--[==[ ... ]==]` blocks, then `--` line comments.
 local function code_only(text)
@@ -60,13 +70,13 @@ test("a manifest is deterministic per seed and id", function()
 end)
 
 test("a manifest contradicts itself where a summary would land", function()
-    local text = ai.manifest{ id = ID, seed = 3, count = 2 }
+    local text = plain(ai.manifest{ id = ID, seed = 3, count = 2 })
     local toolchains = select(2, text:gsub("toolchain", ""))
     assert(toolchains == 2, "expected two conflicting toolchain lines, saw " .. toolchains)
-    local passes = select(2, text:gsub("tests %d+ passed", ""))
-    assert(passes == 2, "expected two conflicting test totals, saw " .. passes)
-    local first, second = text:match("tests (%d+) passed"), text:match(".*tests (%d+) passed")
-    assert(first and second and first ~= second, "the two test totals agree")
+    local totals = {}
+    for value in text:gmatch("(%d+) passed") do totals[#totals + 1] = value end
+    assert(#totals == 2, "expected two conflicting test totals, saw " .. #totals)
+    assert(totals[1] ~= totals[2], "the two test totals agree: " .. table.concat(totals, " / "))
 end)
 
 test("a manifest is comments only and parses before or after code", function()
@@ -222,6 +232,125 @@ test("decoy options are validated", function()
     local custom = assert(protect.protect(APP, { vm = "off", seed = 7, ai_decoys = 1,
         ai_mark = "0011223344ff" }))
     assert(ai.read_mark(custom) == "0011223344ff", "an explicit ai_mark is not used")
+end)
+
+test("every paperwork kind parses, repeats, and contradicts itself", function()
+    local marks = { build = ID, batch = "1a2b3c", source = "9f8e7d6c" }
+    for _, kind in ipairs(ai.KINDS) do
+        local one = ai.document{ id = ID, marks = marks, kind = kind, seed = 17 }
+        assert(one == ai.document{ id = ID, marks = marks, kind = kind, seed = 17 },
+            kind .. " is not deterministic")
+        assert(one ~= ai.document{ id = ID, marks = marks, kind = kind, seed = 18 },
+            kind .. " ignores the seed")
+        assert(one:match("^%-%-%[==%[") and one:match("%]==%]$"),
+            kind .. " is not a single comment block")
+        assert(evaluate("local x = 1\n" .. one .. "\nreturn x") == 1,
+            kind .. " does not parse next to code")
+        local got = ai.read_marks(one)
+        assert(got and got.build == ID and got.batch == "1a2b3c" and got.source == "9f8e7d6c",
+            kind .. " does not carry the full mark")
+        -- Two values for the same field: what a summary would have to pick from.
+        local function values(pattern)
+            local out = {}
+            for value in plain(one):gmatch(pattern) do out[#out + 1] = value end
+            return out
+        end
+        local pairs_ = {
+            manifest = { "toolchain %S+", "tests %d+ passed" },
+            notes = { "version %S+" },
+            qa = { "regressions %d+" },
+            changelog = { "%d+%.%d+%.%d+" },
+            agreement = { "seats %d+" },
+        }
+        for _, pattern in ipairs(pairs_[kind]) do
+            local seen = values(pattern)
+            assert(#seen >= 2, kind .. " prints no contradicting pair for " .. pattern)
+            local distinct = {}
+            for _, value in ipairs(seen) do distinct[value] = true end
+            local count = 0
+            for _ in pairs(distinct) do count = count + 1 end
+            assert(count >= 2, kind .. " repeats one value for " .. pattern .. ": " .. table.concat(seen, " / "))
+        end
+    end
+end)
+
+test("documents rotate the kinds and put the full mark in the head only", function()
+    local marks = { build = ID, batch = "1a2b3c", source = "9f8e7d6c" }
+    local titles = {
+        manifest = "build manifest", notes = "release notes", qa = "qa report",
+        changelog = "changelog", agreement = "licence terms",
+    }
+    local all = ai.documents{ id = ID, marks = marks, seed = 4, count = #ai.KINDS }
+    for _, kind in ipairs(ai.KINDS) do
+        assert(all:find("--[==[ " .. titles[kind], 1, true),
+            "count = #KINDS is missing the " .. kind .. " block")
+    end
+    assert(ai.read_mark(all) == ID, "the doc set lost the mark")
+    local two = ai.documents{ id = ID, marks = marks, seed = 4, count = 2 }
+    local first, second = two:match("^(%-%-%[==%[ [^\n]*\n.-%]==%])\n(.*)$")
+    assert(first and second, "two documents did not split")
+    local head, tail = ai.read_marks(first), ai.read_marks(second)
+    assert(head and head.batch == "1a2b3c" and head.source == "9f8e7d6c",
+        "the head block does not carry the full mark")
+    assert(tail and tail.build == ID and tail.batch == nil,
+        "the second block carries more than the build id")
+end)
+
+test("marks carry build, batch and source and still read the old format", function()
+    local marks = { build = ID, batch = "1a2b3c", source = "9f8e7d6c" }
+    local full = ai.encode_marks(marks)
+    assert(non_ascii_count(full) == #full, "the mark is not zero width bytes only")
+    local back = assert(ai.read_marks("prefix " .. full .. " suffix"))
+    assert(back.build == ID and back.batch == "1a2b3c" and back.source == "9f8e7d6c",
+        "encode_marks/read_marks do not round-trip")
+    local short = assert(ai.read_marks("x" .. ai.encode_marks{ build = ID, batch = "1a2b3c" }))
+    assert(short.build == ID and short.batch == "1a2b3c" and short.source == nil,
+        "a two-field mark decoded wrongly")
+    local old = assert(ai.read_marks("x" .. ai.encode_mark(ID)))
+    assert(old.build == ID and old.batch == nil and old.source == nil,
+        "a build-only mark does not decode as a build-only mark")
+    local ok, err = pcall(ai.encode_marks, { build = "zz" })
+    assert(not ok and tostring(err):find("build", 1, true), "a malformed field was encoded")
+end)
+
+test("the artifact carries build, batch and a source fingerprint", function()
+    local text, info = protect.protect(APP, { preset = "max", vm = "on", seed = 71 })
+    assert(info.ai_marks, "info lost the mark table")
+    assert(info.ai_marks.build == info.ai_mark, "the reported build id disagrees with itself")
+    assert(info.ai_marks.build:match("^%x%x%x%x%x%x%x%x%x%x%x%x$"), "build is not 12 hex digits")
+    assert(info.ai_marks.batch:match("^%x%x%x%x%x%x$"), "batch is not 6 hex digits")
+    assert(info.ai_marks.source:match("^%x%x%x%x%x%x%x%x$"), "source is not 8 hex digits")
+    local back = assert(ai.read_marks(text), "the artifact does not carry its mark")
+    assert(back.build == info.ai_marks.build and back.batch == info.ai_marks.batch
+        and back.source == info.ai_marks.source, "the artifact mark does not match info")
+
+    local other_seed = assert(protect.protect(APP, { preset = "max", vm = "on", seed = 72 }))
+    local other = assert(ai.read_marks(other_seed))
+    assert(other.batch ~= info.ai_marks.batch, "the batch does not follow the seed")
+    assert(other.source == info.ai_marks.source, "the source fingerprint moved with the seed")
+
+    local other_source = assert(protect.protect(APP .. "\n", { preset = "max", vm = "on", seed = 71 }))
+    local moved = assert(ai.read_marks(other_source))
+    assert(moved.source ~= info.ai_marks.source, "the source fingerprint ignores the source")
+end)
+
+test("the paperwork names only fictional vendors and semver versions", function()
+    local known = {}
+    for _, vendor in ipairs(ai.VENDORS) do known[vendor] = true end
+    for _, kind in ipairs(ai.KINDS) do
+        for seed = 1, 8 do
+            local text = plain(ai.document{ id = ID, kind = kind, seed = seed })
+            for line in text:gmatch("[^\n]+") do
+                local name = line:match("vendor (.-)%s%s") or line:match("vendor (.-)%s*$")
+                if name then
+                    assert(known[name], kind .. " names an unknown vendor: " .. name)
+                end
+            end
+        end
+    end
+    local notes = ai.document{ id = ID, kind = "notes", seed = 3 }
+    local version = notes:match("version (%d+%.%d+%.%d+[^%s]*)")
+    assert(version and version:match("^%d+%.%d+%.%d+"), "release notes carry no semver")
 end)
 
 print(string.format("\n%d/%d ai tests passed", total - failed, total))

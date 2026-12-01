@@ -340,11 +340,18 @@
   the VM text is not in the artifact with `--native-runtime`), one is real and
   demonstrated: a fresh process with only the module and two numbers taken from
   the artifact replayed **every** `ox_step` key without running the artifact.
-  What breaks that is not more polymorphism but releasing key `N+1` only on
-  evidence that prototype `N` executed (`ox_beat`), because then an offline walk
-  stalls at the first prototype and "execute to get the keys" means executing the
-  VM -- behaviour instead of structure. Open: that gate (next), lazy handler
-  delivery from the module, cdef trimming, live decoys.
+  The follow-up -- releasing key `N+1` only on evidence that prototype `N`
+  executed (`ox_beat`) -- was prototyped and measured on 2026-11-29 and is
+  **closed as impossible in that form**: a strict gate breaks honest builds of 60
+  prototypes (`bad bytecode operand`, decoding happens at start-up before the
+  first beat), a loose one (128 steps) hands all 65 keys to a harness that beats
+  once, and the strict variant is bypassed by `ox_beat(os.time())` before each
+  step. A key must be deterministic, so a gate can only refuse; whatever a build
+  does, a harness repeats. `docs/oracle.md` has the table and the commands. The
+  replacement is to stop handing keys out at all (payload decoded in the module);
+  cdef trimming is done (`docs/audit.md`, round 5: 13 -> 6 declarations, -2 870 B
+  on a plain build). Open: lazy handler delivery from the module, payload in the
+  module, live decoys.
 - [x] Reader detection (`--anti-reader`): the artifact wraps `string.dump`,
   `debug.getupvalue/setupvalue/getlocal/setlocal/getinfo`, `debug.sethook` and
   `jit.util.funcbc/funcinfo`; pointing any of them at the runtime raises the

@@ -2150,24 +2150,49 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
             error("native.salt must be 16 bytes", 3)
         end
         native_setup = {}
+        -- The cdef names only the symbols this build calls. The whole API in
+        -- every artifact was a free map: a tracer that dumps the string learns
+        -- which entry points exist and what they take, including features the
+        -- build does not use. Trimming costs nothing at run time and removes
+        -- that map; `ox_lease_until`, which no build called, is gone entirely.
+        local cdef = {
+            "uint32_t ox_abi(void);",
+            "int ox_open(const uint8_t*,size_t,uint32_t,uint32_t*);",
+            "int ox_guard(void);",
+            "int ox_step(uint32_t,uint32_t*);",
+            "int ox_vstr(const uint8_t*,size_t,uint32_t,uint32_t,uint32_t,uint8_t*,size_t,size_t*);",
+            "uint32_t ox_build_expires(void);",
+        }
+        if native.license then
+            cdef[#cdef + 1] = "int ox_check(const uint8_t*,size_t,const uint8_t*,size_t);"
+            cdef[#cdef + 1] = "int ox_beat(uint32_t);"
+        end
+        if native.activate then
+            cdef[#cdef + 1] = "int ox_hwid(uint8_t*);"
+            cdef[#cdef + 1] = "int ox_activation_nonce(uint8_t*);"
+            cdef[#cdef + 1] =
+                "int ox_activate(const uint8_t*,size_t,uint32_t,const uint8_t*,uint32_t*);"
+            cdef[#cdef + 1] =
+                "int ox_activate_cached2(const uint8_t*,size_t,uint32_t,uint32_t,uint32_t," ..
+                "const uint8_t*,uint32_t*);"
+            cdef[#cdef + 1] =
+                "int ox_cache_seal(const uint8_t*,size_t,uint32_t,uint32_t,uint8_t*);"
+        end
+        if native.reader then
+            cdef[#cdef + 1] = "void ox_taint(uint32_t);"
+        end
+        if native_loader then
+            cdef[#cdef + 1] =
+                "int ox_unpack(const uint8_t*,size_t,const uint32_t*,size_t," ..
+                "const uint32_t*,const char*,size_t,uint32_t,uint32_t," ..
+                "uint8_t*,size_t,size_t*,uint32_t*);"
+        end
+        if native_runtime then
+            cdef[#cdef + 1] = "int ox_runtime(uint8_t*,size_t,size_t*,uint32_t*);"
+        end
         native_setup[#native_setup + 1] = table.concat({
             "__ff=require('ffi') if type(__ff)~='table' then error('native module required') end",
-            " pcall(__ff.cdef,[[uint32_t ox_abi(void); int ox_open(const uint8_t*,size_t,uint32_t,uint32_t*);" ..
-            " int ox_check(const uint8_t*,size_t,const uint8_t*,size_t); int ox_beat(uint32_t);" ..
-            " int ox_guard(void); int ox_step(uint32_t,uint32_t*);" ..
-            " int ox_vstr(const uint8_t*,size_t,uint32_t,uint32_t,uint32_t,uint8_t*,size_t,size_t*);" ..
-            " int ox_hwid(uint8_t*);" ..
-            " int ox_activate(const uint8_t*,size_t,uint32_t,const uint8_t*,uint32_t*);" ..
-            " int ox_activate_cached(const uint8_t*,size_t,uint32_t,uint32_t,uint32_t*);" ..
-            " int ox_activate_cached2(const uint8_t*,size_t,uint32_t,uint32_t,uint32_t," ..
-            "const uint8_t*,uint32_t*);" ..
-            " int ox_cache_seal(const uint8_t*,size_t,uint32_t,uint32_t,uint8_t*);" ..
-            " int ox_activation_nonce(uint8_t*); uint32_t ox_lease_until(void);" ..
-            " void ox_taint(uint32_t);" ..
-            " uint32_t ox_build_expires(void);" ..
-            " int ox_unpack(const uint8_t*,size_t,const uint32_t*,size_t,const uint32_t*,const char*,size_t," ..
-            "uint32_t,uint32_t,uint8_t*,size_t,size_t*,uint32_t*);" ..
-            " int ox_runtime(uint8_t*,size_t,size_t*,uint32_t*);]])",
+            " pcall(__ff.cdef,[[", table.concat(cdef, " "), "]])",
             native.embedded and (" pcall(__ff.cdef,[[" .. EMBED_CDEF[1] ..
                 "]]) pcall(__ff.cdef,[[" .. EMBED_CDEF[2] .. "]])") or "",
             " __ns=", quote(native.salt), " __nk=__ff.new('uint32_t[1]')",

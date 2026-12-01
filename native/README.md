@@ -59,16 +59,18 @@ luajit tools/luaprotect.lua game/script.lua -o dist/script.lua --preset max \
 
 ## Как это работает в артефакте
 
-1. загрузчик декодирует рантайм VM (от ключа не зависит);
-2. считает публичную примесь `__rd` (дайджест рантайма, привязка, анти-эмулятор);
-3. грузит модуль через `ffi.load` (сначала рядом со скриптом, потом по имени);
+1. грузит модуль через `ffi.load` (сначала рядом со скриптом, потом по имени);
+2. с `--native-loader` зовёт `ox_unpack(...)`: base32, xor, дайджесты кадров и
+   LZSS считает C, наружу отдаются текст интерпретатора и дайджест блоба
+   (без флага этот шаг делает Lua-декодер внутри артефакта);
+3. считает публичную примесь `__rd` (дайджест рантайма, привязка, анти-эмулятор);
 4. `ox_open(соль, __rd)` возвращает ключ — он живёт только в стеке вызова;
 5. ключ уходит в декодер payload; без модуля шага 4 нет и кадры не открываются.
 
 ## API модуля
 
 ```c
-uint32_t ox_abi(void);                                             /* 0x00020005 */
+uint32_t ox_abi(void);                                             /* 0x00020006 */
 uint32_t ox_build_expires(void);                                   /* срок сборки, 0 = нет */
 int ox_open(const unsigned char *salt, size_t n, uint32_t extra,
             uint32_t *out);                                        /* 0 = успех */
@@ -78,6 +80,12 @@ int ox_beat(uint32_t now);                                         /* 0 = жив
 int ox_guard(void);                                                /* 0 = чисто */
 int ox_step(uint32_t id, uint32_t *out);                           /* ключ прототипа */
 int ox_hwid(unsigned char *out);                                   /* 16 байт id машины */
+int ox_unpack(const unsigned char *blob, size_t blob_len,           /* --native-loader */
+              const uint32_t *sizes, size_t frames,
+              const uint32_t *digests, const char *alphabet, size_t alphabet_len,
+              uint32_t key, uint32_t digest_key,
+              unsigned char *out, size_t out_cap, size_t *out_len,
+              uint32_t *blob_digest);                               /* 0 = успех, 2 = нужен буфер */
 void ox_close(void);                                               /* затирание */
 ```
 
@@ -247,7 +255,10 @@ key(id)   = step_mix(step_base, id)                       // выдаёт ox_ste
 `--native-guard`) и строго до `ox_open()`: `ox_abi → ox_guard → ox_open`.
 Удаление строки `__nx.ox_guard()` из загрузчика даёт `bad payload`, а не
 работающую сборку — это закрывает обход «просто вырезать проверку».
-`OX_ABI` = `0x00020005`: модуль старого ABI даёт `native module mismatch`.
+`OX_ABI` = `0x00020006`: модуль старого ABI даёт `native module mismatch`.
+`ox_unpack()` подчиняется тому же правилу: без пройденного `ox_guard()`
+(`g_guard == 1`) он ничего не декодирует, поэтому снятая проверка не даёт даже
+текста интерпретатора.
 
 В лицензированной или защищённой сборке `ox_guard()` дополнительно вызывается
 из VM раз в 131 072 инструкций, поэтому хук, поставленный после старта, ловится

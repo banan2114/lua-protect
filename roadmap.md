@@ -165,6 +165,14 @@
   extra instructions and the wrong operand count; recovering the program needs
   the reachable-token set and the constant of that particular build. Cost: +4%
   to the artifact, no measurable slowdown.
+- [x] Native loader (`--native-loader`): base32 decode, xor descrambling, the
+  frame digest chain and LZSS move into `ox_unpack()`. The artifact keeps no
+  algorithm to read — a static analyst gets numbers, an alphabet and calls into
+  a binary — and the C decoder is both smaller (~1 KB less text) and faster
+  (~1 ms less on a 90 KB artifact). `ox_unpack` refuses to decode until
+  `ox_guard()` passed, so deleting the anti-debug call leaves no interpreter
+  text at all. Embedded modules keep the base32 helper they need to unpack
+  themselves; nothing else does.
 - [x] Virtualised strings: literals leave the constant table for a masked pool
   with packed `(offset, length, selector)` descriptors and decoy ids, and the
   `STR` handler rebuilds the bytes inside the dispatcher, so there is no

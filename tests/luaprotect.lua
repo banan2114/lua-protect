@@ -380,5 +380,17 @@ test("native guard needs the module and VM mode", function()
         "source mode accepted the guard: " .. tostring(err2))
 end)
 
+test("native loader needs the module and a boolean flag", function()
+    local ok, err = pcall(protect.protect, "return 1", { preset = "max", native_loader = true })
+    assert(not ok and tostring(err):find("native_lib", 1, true),
+        "loader without a module accepted: " .. tostring(err))
+
+    local ok2, err2 = pcall(protect.protect, "return 1", {
+        preset = "max", native_lib = "ox.so", native_loader = "yes",
+    })
+    assert(not ok2 and tostring(err2):find("native_loader must be a boolean", 1, true),
+        "bad loader flag accepted: " .. tostring(err2))
+end)
+
 print(string.format("\n%d/%d luaprotect tests passed", total - failed, total))
 if failed > 0 then os.exit(1) end

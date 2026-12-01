@@ -25,7 +25,7 @@ local B32_POOL = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
 -- ABI version exported by native/ox.c (ox_abi()). Bump both together when the
 -- exports or the KDF change: a stale module must be rejected, not misread.
-local NATIVE_ABI = 0x00020005
+local NATIVE_ABI = 0x00020006
 
 -- Varints are unsigned and must stay inside the exact-integer range; a negative
 -- or fractional value used to encode garbage (or spin forever) instead of
@@ -249,7 +249,7 @@ end
 ]==]
 local xor_stream = assert(loadstring(STEP_XOR_SOURCE .. "\nreturn __xor_stream"))()
 
-local DECODE_SOURCE = [==[
+local B32_SOURCE = [==[
 local function __b32(s,alpha)
   local map={}
   for i=1,32 do map[alpha:sub(i,i)]=i-1 end
@@ -267,6 +267,9 @@ local function __b32(s,alpha)
   end
   return table.concat(out)
 end
+]==]
+
+local DECODE_SOURCE = B32_SOURCE .. [==[
 local function __desc(s,key)
   local out={}
   for i=1,#s do out[i]=string.char((s:byte(i)-key-(i*17)%256)%256) end
@@ -1382,6 +1385,14 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
     -- it goes through the same treatment as the rest: statements are flattened
     -- into a randomised state machine (with unreachable states mixed in), local
     -- names are renamed and every integer literal is rewritten into arithmetic.
+    local native = options.native
+    -- Native loader: base32/xor/LZSS/digest move into ox.dll/libox.so, so the
+    -- artifact keeps no decoder to read. The module is loaded before the digest
+    -- is taken, because that digest comes back from the C call itself.
+    local native_loader = native and native.key_base and native.loader
+    if native_loader and options.hide_runtime == false then
+        error("native loader needs the hidden runtime (drop --no-hide-runtime)", 3)
+    end
     local loader_stmts = {
         "__r={" .. table.concat((function()
             local quoted = {}
@@ -1392,11 +1403,83 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
             " __n={" .. table.concat(runtime_sizes, ",") .. "}" ..
             " __g={" .. table.concat(runtime_digests, ",") .. "}" ..
             " __dk=" .. tostring(runtime_digest_key) .. " __d=" .. tostring(runtime_sum),
-        "__b32,__desc,__dig,__unblob=(function()\n" .. DECODE_SOURCE ..
-            "\nreturn __b32,__desc,__dig,__unblob end)()",
-        "__rd=__dig(table.concat(__r),__dk) if __rd~=__d then error('damaged payload') end",
-        "__ld=loadstring or load if type(__ld)~='function' then error('protected chunk needs loadstring') end",
     }
+    if not (native_loader and not native.embedded) then
+        loader_stmts[#loader_stmts + 1] = native_loader and
+            ("__b32=(function()\n" .. B32_SOURCE .. "\nreturn __b32 end)()") or
+            ("__b32,__desc,__dig,__unblob=(function()\n" .. DECODE_SOURCE ..
+                "\nreturn __b32,__desc,__dig,__unblob end)()")
+    end
+    loader_stmts[#loader_stmts + 1] =
+        "__ld=loadstring or load if type(__ld)~='function' then error('protected chunk needs loadstring') end"
+
+    -- Everything the module needs is loaded here, before the digest is taken:
+    -- with --native-loader the runtime digest comes back from the module.
+    local native_setup = nil
+    if native and native.key_base then
+        if type(native.salt) ~= "string" or #native.salt ~= 16 then
+            error("native.salt must be 16 bytes", 3)
+        end
+        native_setup = {}
+        native_setup[#native_setup + 1] = table.concat({
+            "__ff=require('ffi') if type(__ff)~='table' then error('native module required') end",
+            " pcall(__ff.cdef,[[uint32_t ox_abi(void); int ox_open(const uint8_t*,size_t,uint32_t,uint32_t*);" ..
+            " int ox_check(const uint8_t*,size_t,const uint8_t*,size_t); int ox_beat(uint32_t);" ..
+            " int ox_guard(void); int ox_step(uint32_t,uint32_t*);" ..
+            " int ox_unpack(const uint8_t*,size_t,const uint32_t*,size_t,const uint32_t*,const char*,size_t," ..
+            "uint32_t,uint32_t,uint8_t*,size_t,size_t*,uint32_t*);]])",
+            " __ns=", quote(native.salt), " __nk=__ff.new('uint32_t[1]')",
+        })
+        if native.embedded then
+            local blob = b32_encode(native.embedded, runtime_alphabet)
+            native_setup[#native_setup + 1] = table.concat({
+                "__nb=__b32(", quote(blob), ",__a)",
+                " __nt=(os.getenv('TEMP') or os.getenv('TMP') or os.getenv('TMPDIR') or '/tmp')..",
+                quote("/" .. (native.temp_name or "ox.tmp")),
+                " do local __f=io.open(__nt,'wb') if not __f then error('native module cannot be unpacked') end",
+                " __f:write(__nb) __f:close() end",
+                " local __ok,__lib=pcall(__ff.load,__nt) if not __ok then error('native module cannot be loaded') end",
+                " __nx=__lib pcall(os.remove,__nt)",
+            })
+        else
+            native_setup[#native_setup + 1] = table.concat({
+                "__np=", quote(native.lib or "ox"),
+                " do local __ok,__i=pcall(function() return debug.getinfo(1,'S') end)",
+                " if __ok and type(__i)=='table' and type(__i.source)=='string' and __i.source:sub(1,1)=='@'",
+                " and not __np:find('[/\\]') then local __d=__i.source:sub(2):match('^(.*)[/\\]')",
+                " if __d then pcall(function() __nx=__ff.load(__d..'/'..__np) end) end end end",
+                " if not __nx then local __ok2,__lib=pcall(__ff.load,__np)",
+                " if not __ok2 then error('native module not found') end __nx=__lib end",
+            })
+        end
+    end
+
+    if native_loader then
+        for _, stmt in ipairs(native_setup) do
+            loader_stmts[#loader_stmts + 1] = stmt
+        end
+        -- The guard runs before anything is decoded: a failed check makes
+        -- ox_unpack() refuse, so a tracer gets a "damaged payload" rather than
+        -- the interpreter.
+        loader_stmts[#loader_stmts + 1] = " __nx.ox_guard()"
+        loader_stmts[#loader_stmts + 1] = table.concat({
+            "__bl=table.concat(__r) __r=nil __cnt=#__n",
+            " __sn=__ff.new('uint32_t[?]',__cnt) __sg=__ff.new('uint32_t[?]',__cnt)",
+            " for __i=1,__cnt do __sn[__i-1]=__n[__i] __sg[__i-1]=__g[__i] end",
+            " __cap=0 for __i=1,__cnt do __cap=__cap+__n[__i] end",
+            " __dg=__ff.new('uint32_t[1]') __len=__ff.new('size_t[1]')",
+            " __buf=__ff.new('uint8_t[?]',__cap>0 and __cap or 1)",
+            " __go=function() return __nx.ox_unpack(__bl,#__bl,__sn,__cnt,__sg,__a,32,__k,__dk,__buf,__cap,__len,__dg) end",
+            " __rc=__go() if __rc==2 then __cap=tonumber(__len[0]) __buf=__ff.new('uint8_t[?]',__cap) __rc=__go() end",
+            " if __rc~=0 then error('damaged payload') end",
+            " __rd=tonumber(__dg[0]) if __rd~=__d then error('damaged payload') end",
+            " __rt=__ff.string(__buf,tonumber(__len[0])) __buf=nil __bl=nil __go=nil",
+            " __sn=nil __sg=nil __n=nil __g=nil",
+        })
+    else
+        loader_stmts[#loader_stmts + 1] =
+            "__rd=__dig(table.concat(__r),__dk) if __rd~=__d then error('damaged payload') end"
+    end
     if bind_offset ~= 0 then
         -- The probe runs in the host environment and must produce exactly the
         -- value the build was made for; anything else leaves the frames
@@ -1426,42 +1509,14 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
     -- module name, never the key: ox_open() mixes the module's embedded secret
     -- into __rd, and the payload key is that sum. Without the binary the key
     -- cannot be computed, so nothing decodes.
-    local native = options.native
     if native and native.key_base then
         if options.hide_runtime == false then
             error("native key holder needs the hidden runtime (drop --no-hide-runtime)", 3)
         end
-        if type(native.salt) ~= "string" or #native.salt ~= 16 then
-            error("native.salt must be 16 bytes", 3)
-        end
-        loader_stmts[#loader_stmts + 1] = table.concat({
-            "__ff=require('ffi') if type(__ff)~='table' then error('native module required') end",
-            " pcall(__ff.cdef,[[uint32_t ox_abi(void); int ox_open(const uint8_t*,size_t,uint32_t,uint32_t*);" ..
-            " int ox_check(const uint8_t*,size_t,const uint8_t*,size_t); int ox_beat(uint32_t);" ..
-            " int ox_guard(void); int ox_step(uint32_t,uint32_t*);]])",
-            " __ns=", quote(native.salt), " __nk=__ff.new('uint32_t[1]')",
-        })
-        if native.embedded then
-            local blob = b32_encode(native.embedded, runtime_alphabet)
-            loader_stmts[#loader_stmts + 1] = table.concat({
-                "__nb=__b32(", quote(blob), ",__a)",
-                " __nt=(os.getenv('TEMP') or os.getenv('TMP') or os.getenv('TMPDIR') or '/tmp')..",
-                quote("/" .. (native.temp_name or "ox.tmp")),
-                " do local __f=io.open(__nt,'wb') if not __f then error('native module cannot be unpacked') end",
-                " __f:write(__nb) __f:close() end",
-                " local __ok,__lib=pcall(__ff.load,__nt) if not __ok then error('native module cannot be loaded') end",
-                " __nx=__lib pcall(os.remove,__nt)",
-            })
-        else
-            loader_stmts[#loader_stmts + 1] = table.concat({
-                "__np=", quote(native.lib or "ox"),
-                " do local __ok,__i=pcall(function() return debug.getinfo(1,'S') end)",
-                " if __ok and type(__i)=='table' and type(__i.source)=='string' and __i.source:sub(1,1)=='@'",
-                " and not __np:find('[/\\]') then local __d=__i.source:sub(2):match('^(.*)[/\\]')",
-                " if __d then pcall(function() __nx=__ff.load(__d..'/'..__np) end) end end end",
-                " if not __nx then local __ok2,__lib=pcall(__ff.load,__np)",
-                " if not __ok2 then error('native module not found') end __nx=__lib end",
-            })
+        if not native_loader then
+            for _, stmt in ipairs(native_setup) do
+                loader_stmts[#loader_stmts + 1] = stmt
+            end
         end
         if native.license then
             -- The verdict never reaches Lua as a flag: a rejected token simply
@@ -1515,12 +1570,18 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
             guard_msg, ",0) end end",
         })
     end
-    loader_stmts[#loader_stmts + 1] =
-        "__p={} for __j=1,#__r do local __c=__desc(__b32(__r[__j],__a),__k):sub(1,__n[__j])" ..
-        " if __dig(__c,__dk)~=__g[__j] then error('damaged payload') end" ..
-        " __p[__j]=__c __k=(__k*131+__g[__j])%2147483647 if __k==0 then __k=1 end end" ..
-        " __r=nil __mk=assert(__ld(__unblob(table.concat(__p))," ..
-        quote(runtime_chunk_name) .. "))() __p=nil"
+    if native_loader then
+        -- The interpreter text is already in __rt: the module decoded it.
+        loader_stmts[#loader_stmts + 1] =
+            "__mk=assert(__ld(__rt," .. quote(runtime_chunk_name) .. "))() __rt=nil"
+    else
+        loader_stmts[#loader_stmts + 1] =
+            "__p={} for __j=1,#__r do local __c=__desc(__b32(__r[__j],__a),__k):sub(1,__n[__j])" ..
+            " if __dig(__c,__dk)~=__g[__j] then error('damaged payload') end" ..
+            " __p[__j]=__c __k=(__k*131+__g[__j])%2147483647 if __k==0 then __k=1 end end" ..
+            " __r=nil __mk=assert(__ld(__unblob(table.concat(__p))," ..
+            quote(runtime_chunk_name) .. "))() __p=nil"
+    end
     loader_stmts[#loader_stmts + 1] = "__env=getfenv(1)"
     loader_stmts[#loader_stmts + 1] =
         "if type(debug)=='table' and type(debug.getinfo)=='function' then __t=debug.getinfo(1,'f') if __t then __cfn=__t.func end end"

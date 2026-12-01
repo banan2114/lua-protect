@@ -13,10 +13,12 @@
  *        +-- key goes straight into the payload decoder; it never exists in
  *            Lua source, and without this binary it cannot be computed at all.
  *
- * The module is deliberately tiny: three exported symbols, no Lua headers, no
- * allocator, no I/O. It builds as a plain shared library and is loaded through
- * LuaJIT FFI, so it works with any LuaJIT 2.0/2.1 regardless of how the host
- * was linked.
+ * The module is deliberately tiny: a handful of exported symbols, no Lua
+ * headers, no allocator, no I/O. It builds as a plain shared library and is
+ * loaded through LuaJIT FFI, so it works with any LuaJIT 2.0/2.1 regardless of
+ * how the host was linked. With --native-loader it also decodes the interpreter
+ * blob itself (ox_unpack), which keeps the base32/xor/LZSS layer out of the
+ * artifact text entirely.
  *
  * Build:
  *   make native               # native/libox.so on Linux/macOS
@@ -48,7 +50,7 @@
 extern "C" {
 #endif
 
-#define OX_ABI 0x00020005u
+#define OX_ABI 0x00020006u
 #define OX_MOD 2147483647u
 
 /* Offline lease: a build can be told to stop working after a moment in time.
@@ -688,6 +690,167 @@ OX_API int ox_open(const unsigned char *salt, size_t salt_len,
 
 /* Declared here because ox_step() re-runs it; defined below. */
 OX_API int ox_guard(void);
+
+/* ------------------------------------------------- loader (payload decode) */
+/*
+ * The release artifact used to carry a Lua decoder: base32 with a shuffled
+ * alphabet, a per-frame xor descrambler, a djb2-style digest and an LZSS
+ * unpacker. That was the last readable code in the file and told a static
+ * reader the exact payload schema. With --native-loader the same work happens
+ * here, so the artifact is data, a handful of calls and nothing else.
+ *
+ *   blob    — the runtime layers, base32 text of all frames concatenated
+ *   sizes   — decoded size of every frame (frame i occupies ceil(size/5)*8
+ *             characters of `blob`, exactly like the Lua encoder)
+ *   digests — expected digest of every decoded frame, computed over the
+ *             plaintext with `digest_key`
+ *   key     — start of the chained xor key; part j+1 uses
+ *             key = (key*131 + digests[j]) % 2147483647
+ *   out     — caller-provided buffer, used in place: frames are decoded into
+ *             it first, then the LZSS stream is expanded inside the same
+ *             buffer (expansion only ever writes behind the read cursor)
+ *
+ * Returns 0 on success, OX_NEED_BUF with *out_len set when `out_cap` is too
+ * small (the caller grows the buffer and repeats the call), 1 when the data
+ * does not authenticate or the buffer is garbage, -1 on bad arguments.
+ */
+#define OX_NEED_BUF 2
+
+static uint32_t ox_digest(const unsigned char *p, size_t n, uint32_t key)
+{
+    uint64_t h = 5381u;
+    size_t i;
+    for (i = 0; i < n; ++i)
+        h = (h * 31u + (uint64_t)p[i] + (uint64_t)key) % (uint64_t)OX_MOD;
+    return (uint32_t)h;
+}
+
+/* Size of the LZSS output for `n` input bytes, or (size_t)-1 when the stream
+ * is malformed. Mirrors __lz() in the Lua runtime byte for byte. */
+static size_t ox_lzss_size(const unsigned char *in, size_t n)
+{
+    size_t i = 0, out = 0;
+    while (i < n) {
+        unsigned flags = in[i++];
+        unsigned mask;
+        for (mask = 128u; mask >= 1u && i < n; mask >>= 1) {
+            if (flags >= mask) {
+                flags -= mask;
+                ++i; ++out;                       /* literal */
+            } else {
+                unsigned b2;
+                if (i + 1 >= n) return (size_t)-1;
+                b2 = in[i + 1];
+                i += 2;
+                if (out < (size_t)(in[i - 2] * 16u + (b2 - b2 % 16u) / 16u))
+                    return (size_t)-1;
+                out += (size_t)(b2 % 16u) + 3u;   /* back reference */
+            }
+        }
+    }
+    return out;
+}
+
+OX_API int ox_unpack(const unsigned char *blob, size_t blob_len,
+                     const uint32_t *sizes, size_t frames,
+                     const uint32_t *digests,
+                     const char *alphabet, size_t alphabet_len,
+                     uint32_t key, uint32_t digest_key,
+                     unsigned char *out, size_t out_cap,
+                     size_t *out_len, uint32_t *blob_digest)
+{
+    signed char map[256];
+    size_t i, pos = 0, total = 0, cursor = 0;
+    uint32_t k = key;
+
+    if (!blob || !sizes || !digests || !alphabet || !out_len || !blob_digest)
+        return -1;
+    if (alphabet_len != 32 || frames == 0) return -1;
+
+    for (i = 0; i < frames; ++i) total += (size_t)sizes[i];
+    if (!out || out_cap < total) { *out_len = total; return OX_NEED_BUF; }
+
+    /* A failed guard must not decode anything: same silent poison as ox_open. */
+    if (g_guard != 1) {
+        memset(out, 0, out_cap < 64 ? out_cap : 64);
+        return 1;
+    }
+
+    memset(map, -1, sizeof(map));
+    for (i = 0; i < 32; ++i) map[(unsigned char)alphabet[i]] = (signed char)i;
+
+    for (i = 0; i < frames; ++i) {
+        size_t want = (size_t)sizes[i];
+        size_t groups = (want + 4) / 5;
+        size_t g;
+        if (pos + groups * 8 > blob_len) return 1;
+        for (g = 0; g < groups; ++g) {
+            uint64_t v = 0;
+            unsigned char bytes[5];
+            size_t c;
+            for (c = 0; c < 8; ++c) {
+                signed char d = map[blob[pos + g * 8 + c]];
+                if (d < 0) return 1;
+                v = v * 32u + (uint64_t)d;
+            }
+            for (c = 5; c > 0; --c) { bytes[c - 1] = (unsigned char)(v & 0xFFu); v >>= 8; }
+            for (c = 0; c < 5 && g * 5 + c < want; ++c) {
+                /* xor descramble; the index restarts at 1 for every frame */
+                size_t at = g * 5 + c + 1;
+                int b = ((int)bytes[c] - (int)(k & 0xFFu) - (int)((at * 17u) % 256u)) & 0xFF;
+                out[cursor++] = (unsigned char)b;
+            }
+        }
+        if (ox_digest(out + cursor - want, want, digest_key) != digests[i]) return 1;
+        k = (uint32_t)(((uint64_t)k * 131u + (uint64_t)digests[i]) % (uint64_t)OX_MOD);
+        if (k == 0) k = 1;
+        pos += groups * 8;
+    }
+    total = cursor;
+    *blob_digest = ox_digest(blob, blob_len, digest_key);
+
+    if (total == 0) { *out_len = 0; return 0; }
+    if (out[0] != 1) {                       /* stored as-is: drop the tag */
+        memmove(out, out + 1, total - 1);
+        *out_len = total - 1;
+        return 0;
+    }
+    {
+        /* The LZSS stream expands faster than it is consumed, so writing the
+         * output over the input would overwrite unread bytes. The caller gives
+         * one buffer for both: frames up front, expanded text behind them. */
+        unsigned char *dstp;
+        size_t src = 1, dst = 0;
+        size_t need = ox_lzss_size(out + 1, total - 1);
+        if (need == (size_t)-1) return 1;
+        if (out_cap < total + need) { *out_len = total + need; return OX_NEED_BUF; }
+        dstp = out + total;
+        while (src < total) {
+            unsigned flags = out[src++];
+            unsigned mask;
+            for (mask = 128u; mask >= 1u && src < total; mask >>= 1) {
+                if (flags >= mask) {
+                    flags -= mask;
+                    dstp[dst++] = out[src++];
+                } else {
+                    unsigned b1, b2, len, mv;
+                    size_t off, start;
+                    if (src + 1 >= total) return 1;
+                    b1 = out[src]; b2 = out[src + 1];
+                    src += 2;
+                    off = (size_t)(b1 * 16u + (b2 - b2 % 16u) / 16u);
+                    if (dst < off) return 1;
+                    start = dst - off;
+                    len = (unsigned)(b2 % 16u) + 3u;
+                    for (mv = 0; mv < len; ++mv) dstp[dst++] = dstp[start + mv];
+                }
+            }
+        }
+        memmove(out, dstp, dst);
+        *out_len = dst;
+    }
+    return 0;
+}
 
 /*
  * Key for one prototype's instruction stream. The verdict never reaches Lua:

@@ -102,6 +102,13 @@ local function resolve_options(options)
     if resolved.dispatch ~= nil and resolved.dispatch ~= "tree" and resolved.dispatch ~= "chain" then
         error("dispatch must be 'tree' or 'chain'", 2)
     end
+    if resolved.dirt ~= nil and resolved.dirt ~= "off" and resolved.dirt ~= "light"
+        and resolved.dirt ~= "heavy" then
+        error("dirt must be 'off', 'light' or 'heavy'", 2)
+    end
+    if resolved.dirt and resolved.dirt ~= "off" and resolved.vm == "off" then
+        error("dirt needs VM mode: it is injected into the program, not the wrapper", 2)
+    end
     if resolved.payload_frames ~= nil then
         local frames = resolved.payload_frames
         if type(frames) ~= "number" or frames % 1 ~= 0 or frames < 1 or frames > 32 then
@@ -408,6 +415,7 @@ local function obfuscate_options(resolved, flow, dynamic_compiler, string_mode)
         obfuscate_loader = resolved.obfuscate_loader,
         superops = resolved.superops,
         dispatch = resolved.dispatch,
+        dirt = resolved.dirt,
         bind_probe = resolved.bind_probe,
         bind_expect = resolved.bind_expect,
         anti_emulator = resolved.anti_emulator,
@@ -655,6 +663,9 @@ Usage: luajit tools/luaprotect.lua <input.lua> [-o output.lua] [options]
                              opcodes are on by default)
   --dispatch tree|chain        opcode dispatch: balanced comparison tree over
                              scattered keys (default) or the flat 1..N chain
+  --dirt off|light|heavy       junk and constant entanglement injected into the
+                             program before virtualization, so it survives a
+                             lift (default: light with balanced/max, off with fast)
   --no-dynamic-compiler       drop the embedded dynamic compiler (VM mode)
   --bind-auto                  unknown-host binding: gate the payload on the globals
                              the script itself dereferences (no API names needed)
@@ -751,6 +762,13 @@ if ... ~= "tools.luaprotect" then
         elseif a == "--no-rename-locals" then opts.rename_locals = false
         elseif a == "--no-mangle-numbers" then opts.mangle_numbers = false
         elseif a == "--no-shuffle-blocks" then opts.shuffle_blocks = false
+        elseif a == "--dirt" then
+            local value = arg[i + 1]
+            if value ~= "off" and value ~= "light" and value ~= "heavy" then
+                io.stderr:write("--dirt expects off, light or heavy\n"); os.exit(2)
+            end
+            opts.dirt = value
+            i = i + 1
         elseif a == "--dispatch" then
             local value = arg[i + 1]
             if value ~= "tree" and value ~= "chain" then

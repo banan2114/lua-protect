@@ -1719,6 +1719,105 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
         end)
     end
 
+    -- --native-marks: the strings that name the module and its protocol (the
+    -- signing labels, the token magic, the anti-debug list) are stored XORed with
+    -- a byte the build draws, and decoded once into a private buffer. `strings`
+    -- on the .so then finds neither the project nor the frameworks it looks for.
+    do
+        local dir = DIR .. "/marks"
+        sh("mkdir -p '" .. dir .. "'")
+        local SOURCE = 'local n=0 for i=1,10 do n=n+i end print("sum", n)'
+
+        local function marks_build(name, adjust)
+            local where = dir .. "/" .. name
+            sh("mkdir -p '" .. where .. "'")
+            write_file(where .. "/ox.c", assert(read_file("native/ox.c")))
+            write_file(where .. "/ox_secret.h", native.header(assert(read_file(SECRET))))
+            local options = {
+                preset = "max", seed = 79, anti_debug = false,
+                native_lib = where .. "/libox.so",
+                native_secret = SECRET,
+                native_marks = true,
+                native_marks_header = where .. "/ox_marks.h",
+                native_cc = COMPILER .. " -O2 -fPIC -shared -o '" .. where ..
+                    "/libox.so' '" .. where .. "/ox.c'",
+            }
+            if adjust then adjust(options, where) end
+            local artifact = where .. "/app.lua"
+            write_file(artifact, protect.protect(SOURCE, options))
+            return artifact, where
+        end
+
+        test("the module keeps its marks out of the file", function()
+            local artifact, where = marks_build("match")
+            local header = assert(read_file(where .. "/ox_marks.h"), "no mask was written")
+            local mask = tonumber(header:match("#define OX_MARK_X 0x(%x%x)"), 16)
+            assert(mask and mask ~= 0, "the mask is missing or zero")
+            local module = assert(read_file(where .. "/libox.so"))
+            for _, mark in ipairs({ "LP1", "lua-protect", "OXTK", "OXSTEP",
+                "TracerPid:", "frida", "gum-js", "libpin", "x64dbg", "ida64" }) do
+                assert(not module:find(mark, 1, true),
+                    "the module still carries " .. mark .. " in clear text")
+            end
+            local code, output = run(artifact)
+            assert(code == 0, "the marks build failed: " .. output)
+            assert(output:find("sum%s+55"), "wrong output: " .. output)
+        end)
+
+        test("every build draws its own mask", function()
+            local _, a = marks_build("mask_a")
+            local _, b = marks_build("mask_b")
+            local first = assert(read_file(a .. "/ox_marks.h"))
+            local second = assert(read_file(b .. "/ox_marks.h"))
+            local one = tonumber(first:match("#define OX_MARK_X 0x(%x%x)"), 16)
+            local two = tonumber(second:match("#define OX_MARK_X 0x(%x%x)"), 16)
+            assert(one and two, "a header is missing the mask")
+            assert(one >= 1 and one <= 255 and two >= 1 and two <= 255,
+                "the mask is outside a byte or zero")
+            -- Two builds may collide once in 255; eight draws may not. What the
+            -- mask buys is that the stored bytes are not a constant of the tool.
+            local seen = {}
+            for _ = 1, 8 do seen[native.marks_mask()] = true end
+            local distinct = 0
+            for _ in pairs(seen) do distinct = distinct + 1 end
+            assert(distinct > 1, "the mask does not change between builds")
+        end)
+
+        test("the obfuscated marks still verify a license and a step", function()
+            -- The labels are used by the signing key and the step base: if the
+            -- decode were wrong, a token would stop verifying and the payload
+            -- would not open. Built with a license so ox_check() runs for real.
+            local token = native.issue(assert(read_file(SECRET)), { days = 1, tag = "demo" })
+            local artifact = marks_build("license", function(options)
+                options.license = native.hex(token)
+                options.license_tag = "demo"
+            end)
+            local code, output = run(artifact)
+            assert(code == 0, "a licensed marks build failed: " .. output)
+            assert(output:find("sum%s+55"), "wrong output: " .. output)
+            -- A token the module rejects is refused by the builder first, and the
+            -- refusals themselves are covered where they belong (a foreign tag, a
+            -- deleted ox_check). What matters here is that a mask other than the
+            -- default still decodes the signing label: the licensed build above
+            -- would not have opened otherwise.
+        end)
+
+        test("native_marks refuses what cannot work", function()
+            local function fails(options, pattern)
+                local ok, err = pcall(protect.protect, "return 1", options)
+                assert(not ok, "build was accepted: " .. pattern)
+                assert(tostring(err):find(pattern, 1, true), "wrong error: " .. tostring(err))
+            end
+            fails({ native_marks = true }, "needs native_lib")
+            fails({ native_marks = true, native_lib = "ox.so" }, "needs native_cc")
+            fails({ native_marks = "yes", native_lib = "ox.so", native_cc = "cc" },
+                "must be a boolean")
+            fails({ native_marks_header = "x.h" }, "only applies with native_marks")
+            fails({ native_marks = true, native_lib = "ox.so", native_cc = "cc", vm = "off" },
+                "needs VM mode")
+        end)
+    end
+
     -- --native-payload: the packed payload moves into the module as well, so a
     -- leaked .lua keeps the numbers it pairs with and the call, nothing to copy.
     -- What it does not do is change who can ask the module for the bytes: the

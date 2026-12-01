@@ -27,6 +27,8 @@ native/ox_payload.inc
 native/ox_build.inc
 # --native-names: экспорты одной сборки, вшиваемые в модуль
 native/ox_names.h
+# --native-marks: байт, под которым сборка хранит свои метки
+native/ox_marks.h
 native/*.so
 native/*.dll
 native/*.dylib

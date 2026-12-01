@@ -218,6 +218,11 @@ luajit tools/luaprotect.lua game/script.lua -o dist/script.lua \
   Как именно он попадает в память — ниже, раздел «Вшитый модуль»;
 - `--native-secret <path>` — секрет сборки (`native/secret.key`), сменa секрета
   ломает все прежние артефакты (ротация ключа);
+- `--native-marks` — метки модуля (`LP1-license`, `LP1-activate`, `OXTK`,
+  `OXSTEP`, `lua-protect`, `TracerPid:` и список анти-отладки) хранятся под
+  маской, которую сборка пишет в `native/ox_marks.h` (переписать путь —
+  `--native-marks-header`), модуль пересобирается через `--native-cc`. Формат не
+  меняется, поэтому устаревшая маска — это более слабая сборка, а не сломанная;
 - `--native-names` — имена экспортов на сборку: `native/ox_names.h` (переписать
   путь — `--native-names-header`), модуль пересобирается через `--native-cc`.
   Не совмещается с `--native-embed` (модуль вшивается до пересборки) и с

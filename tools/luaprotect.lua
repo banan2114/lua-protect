@@ -99,6 +99,7 @@ for _, key in ipairs({
     "anti_reader",
     "native_runtime", "native_payload", "native_inc", "native_payload_inc",
     "native_secret_header", "native_names", "native_names_header",
+    "native_marks", "native_marks_header",
     "native_cc", "entropy_keys",
     "license",
     "license_tag", "activate_url", "activate_grace", "activate_cache", "activate_offline",
@@ -263,6 +264,25 @@ local function resolve_options(options)
         error("native_names cannot be combined with native_embed: the module is copied " ..
             "into the artifact while it is being built, before it is rebuilt with the " ..
             "new names, so the embedded copy would export the old ones", 2)
+    end
+    if resolved.native_marks ~= nil and type(resolved.native_marks) ~= "boolean" then
+        error("native_marks must be a boolean", 2)
+    end
+    if resolved.native_marks and resolved.native_lib == nil then
+        error("native_marks needs native_lib: the marks live in the module", 2)
+    end
+    if resolved.native_marks and not resolved.native_cc then
+        error("native_marks needs native_cc: the module is rebuilt with the mask, " ..
+            "and a module without it keeps its marks in clear text", 2)
+    end
+    if resolved.native_marks_header ~= nil then
+        if type(resolved.native_marks_header) ~= "string" or resolved.native_marks_header == "" then
+            error("native_marks_header must be a path", 2)
+        end
+        if not resolved.native_marks then
+            error("native_marks_header only applies with native_marks: the mask is " ..
+                "generated there", 2)
+        end
     end
     if resolved.native_names and not resolved.native_cc then
         error("native_names needs native_cc: the module is rebuilt with the generated " ..
@@ -1108,6 +1128,10 @@ local function protect_impl(source, options)
         if resolved.native_names then
             error("native_names needs VM mode: the renamed calls live in the VM loader", 2)
         end
+        if resolved.native_marks then
+            error("native_marks needs VM mode: the header is written and the module " ..
+                "rebuilt in the VM path only", 2)
+        end
         if resolved.native_embed then
             error("native_embed needs VM mode: the loader that unpacks the module " ..
                 "is part of a VM build", 2)
@@ -1145,6 +1169,21 @@ local function protect_impl(source, options)
             -- ox_step(); deleting that call leaves ciphertext behind.
             step_base = native_mod.step_base(secret, salt),
         }
+        if resolved.native_marks then
+            -- Only the mask: the marks themselves stay in ox.c, one character
+            -- XORed with this byte each, and the module decodes them into a
+            -- private buffer on first use. Nothing about the format changes, so
+            -- a stale header is a weaker build, not a broken one.
+            native.marks = true
+            local path = resolved.native_marks_header or "native/ox_marks.h"
+            local file, err = io.open(path, "wb")
+            if not file then
+                error("native_marks: cannot write " .. path .. ": " .. tostring(err) ..
+                    "\n(the header goes next to native/ox.c, so that directory must exist)", 2)
+            end
+            file:write(native_mod.marks_header())
+            file:close()
+        end
         if resolved.native_names then
             -- The map is drawn before anything asks the module a question: every
             -- probe below (payload? lease? which numbers?) and every rebuild in
@@ -1590,16 +1629,19 @@ end
 function M.protect(source, options)
     local output, info = protect_impl(source, options)
     local names = info and info.native and info.native.names
-    if names then
+    local marks = info and info.native and info.native.marks
+    if names or marks then
         local cc = type(options) == "table" and options.native_cc or nil
         local lib = type(options) == "table" and options.native_lib or nil
         info.warnings = info.warnings or {}
         local function warn(text) info.warnings[#info.warnings + 1] = text end
         local ok = os.execute(cc)
         if not (ok == 0 or ok == true) then
-            error("native_names: `" .. tostring(cc) .. "` failed, so " .. tostring(lib) ..
-                " does not export the names this artifact calls (ox_abi still answers, " ..
-                "so the artifact would fail on a missing symbol rather than on a version)", 2)
+            error((names and "native_names" or "native_marks") .. ": `" .. tostring(cc) ..
+                "` failed, so " .. tostring(lib) .. (names and
+                    " does not export the names this artifact calls (ox_abi still answers, " ..
+                    "so the artifact would fail on a missing symbol rather than on a version)"
+                    or " was not rebuilt with the mask"), 2)
         end
         local abi, abi_why = module_abi(lib)
         local wanted = require("tools.luavm").NATIVE_ABI
@@ -1615,9 +1657,9 @@ function M.protect(source, options)
                 "ABI cannot be checked here (" .. tostring(abi_why) .. "): a module from " ..
                 "another tree would only fail on the target, as \"native module mismatch\"")
         end
-        -- The lease question was skipped before the build on purpose (the module
-        -- still had the old export table then), so it is asked now, of the module
-        -- this build actually produced.
+        -- The lease question was skipped before the build on purpose when the
+        -- module still had the old export table; ask it now, of the module this
+        -- build actually produced.
         local _, why = module_expires(lib, names)
         if why == "abi" then
             warn("native_names: " .. tostring(lib) .. " does not answer ox_build_expires " ..
@@ -1722,6 +1764,12 @@ Usage: luajit tools/luaprotect.lua <input.lua> [-o output.lua] [options]
   --native-lib PATH            native key holder (ox.so/ox.dll); the payload key
                              lives there, not in the artifact. With --vm off it
                              holds the string decoder's key instead
+  --native-marks              store the module's protocol marks and anti-debug
+                             needles under a mask drawn per build
+                             (native/ox_marks.h, needs --native-cc): `strings`
+                             then finds no LP1/lua-protect/frida in the .so
+  --native-marks-header PATH  where --native-marks writes the mask header
+                             (default: native/ox_marks.h, next to ox.c)
   --native-names              draw the module's export names per build and
                              compile them in (needs --native-cc): the .so stops
                              saying ox_open/ox_step, and two builds have nothing
@@ -1930,6 +1978,9 @@ if ... ~= "tools.luaprotect" then
             opts.native_secret = need_value(i, a); i = i + 1
         elseif a == "--native-secret-header" then
             opts.native_secret_header = need_value(i, a); i = i + 1
+        elseif a == "--native-marks" then opts.native_marks = true
+        elseif a == "--native-marks-header" then
+            opts.native_marks_header = need_value(i, a); i = i + 1
         elseif a == "--native-names" then opts.native_names = true
         elseif a == "--native-names-header" then
             opts.native_names_header = need_value(i, a); i = i + 1

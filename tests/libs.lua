@@ -168,7 +168,13 @@ test("antihook: the host's debug hook survives a check", function()
     local fn, mask, count = debug.gethook()
     local ok = (det == false) and type(fn) == "function" and tostring(mask) == "" and tonumber(count) == 100
     local before = hits
+    -- A count hook does not fire inside a compiled trace, so the busy loop has to
+    -- run interpreted: otherwise this test passes or fails depending on whether
+    -- the JIT got to the loop first (it did, once the suite got longer).
+    local was_on = jit.status()
+    jit.off()
     for i = 1, 30000 do local _ = i end
+    if was_on then jit.on() end
     local still_firing = hits > before
     debug.sethook()
     assert(ok, "the host hook was not restored (det=" .. tostring(det) ..

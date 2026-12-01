@@ -116,6 +116,8 @@ luajit tools/luaprotect.lua game/script.lua -o dist/script.lua --preset max \
 | `--native-cc COMMAND` | пересобрать модуль после записи заголовка, например `--native-cc "make native"`; обязателен вместе с `--native-embed` и с `--native-names` |
 | `--native-names` | имена экспортов на сборку: пишется `native/ox_names.h` (27 `#define`, `ox_open` → `lp<12 hex>`), модуль пересобирается через `--native-cc`, артефакт зовёт псевдонимы. `ox_abi` остаётся собой, поэтому модуль без этой карты даёт `native module mismatch`, а не `nil`. Нужен `--native-lib` и VM-режим, не совмещается с `--native-embed`; путь — `--native-names-header PATH` |
 | `--native-names-header PATH` | куда писать карту имён (по умолчанию `native/ox_names.h`, рядом с `ox.c`) |
+| `--native-marks` | метки модуля (`LP1-license`, `OXTK`, `OXSTEP`, `TracerPid:`, список `frida`/`ida64`/…) хранятся XOR-нутыми с байтом из `native/ox_marks.h` и разворачиваются в приватный буфер; `strings` по `.so` больше ничего не находит. Нужен `--native-cc`, формат не меняется |
+| `--native-marks-header PATH` | куда писать байт маски (по умолчанию `native/ox_marks.h`) |
 
 ## Как это работает в артефакте
 

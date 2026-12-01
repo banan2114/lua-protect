@@ -152,6 +152,16 @@ static void ox_secret_wipe(void)
 #  endif
 #endif
 
+/* --native-marks: one byte that says how the marks below are stored. The builder
+ * draws it per build (native/ox_marks.h), so two builds do not share even the
+ * byte pattern of their .rodata. Without the header the default mask applies and
+ * the module behaves identically -- only its .rodata is readable. */
+#if defined(__has_include)
+#  if __has_include("ox_marks.h")
+#    include "ox_marks.h"
+#  endif
+#endif
+
 /* The builder writes ox_build.inc for artifacts that use --activate: it tells
  * this module to withhold every payload key until a lease has been accepted,
  * and pins the tag/fingerprint that lease has to name. Compiled in, so deleting
@@ -418,6 +428,98 @@ static void hmac_sha256(const unsigned char *key, size_t key_len,
     memset(inner, 0, sizeof(inner));
 }
 
+/* ------------------------------------------------------------ marks ---
+ *
+ * The strings that name this module and its protocol -- the signing labels, the
+ * token magic, the anti-debug list -- used to sit in .rodata as text:
+ * `strings libox.so` printed "lua-protect", "LP1-activate" and "frida" without
+ * any disassembly. They are stored here XORed with OX_MARK_X, a byte the builder
+ * draws per build (native/ox_marks.h, --native-marks), and decoded once into a
+ * private buffer by ox_marks_init(). Comparisons read the decoded copy, so the
+ * behaviour is identical; the file says nothing. The mask is not a secret: one
+ * byte is brute-forced in 256 tries. What it buys is that the list is not sitting
+ * in the file as a list -- `strings` and `grep` find nothing, and the byte
+ * patterns differ between builds.
+ */
+#ifndef OX_MARK_X
+#  define OX_MARK_X 0xA7
+#endif
+#define OX_MK(c) ((unsigned char)((unsigned char)(c) ^ (unsigned char)OX_MARK_X))
+
+enum {
+    OX_M_LICENSE,
+    OX_M_ACTIVATE,
+    OX_M_PROJECT,
+    OX_M_OXTK,
+    OX_M_OXSTEP,
+    OX_M_TRACER,
+    OX_M_NEEDLE_0,
+    OX_M_NEEDLE_1,
+    OX_M_NEEDLE_2,
+    OX_M_NEEDLE_3,
+    OX_M_NEEDLE_4,
+    OX_M_NEEDLE_5,
+    OX_M_NEEDLE_6,
+    OX_M_NEEDLE_7,
+    OX_M_NEEDLE_8,
+    OX_M_NEEDLE_9,
+    OX_M_NEEDLE_10,
+    OX_M_COUNT,
+    OX_M_ENCODED = 138,
+    OX_M_POOL = 138 + OX_M_COUNT
+};
+
+static const unsigned char g_mark_enc[OX_M_ENCODED] = {
+    OX_MK('L'), OX_MK('P'), OX_MK('1'), OX_MK('-'), OX_MK('l'), OX_MK('i'), OX_MK('c'), OX_MK('e'), OX_MK('n'), OX_MK('s'), OX_MK('e'),
+    OX_MK('L'), OX_MK('P'), OX_MK('1'), OX_MK('-'), OX_MK('a'), OX_MK('c'), OX_MK('t'), OX_MK('i'), OX_MK('v'), OX_MK('a'), OX_MK('t'), OX_MK('e'),
+    OX_MK('l'), OX_MK('u'), OX_MK('a'), OX_MK('-'), OX_MK('p'), OX_MK('r'), OX_MK('o'), OX_MK('t'), OX_MK('e'), OX_MK('c'), OX_MK('t'),
+    OX_MK('O'), OX_MK('X'), OX_MK('T'), OX_MK('K'),
+    OX_MK('O'), OX_MK('X'), OX_MK('S'), OX_MK('T'), OX_MK('E'), OX_MK('P'),
+    OX_MK('T'), OX_MK('r'), OX_MK('a'), OX_MK('c'), OX_MK('e'), OX_MK('r'), OX_MK('P'), OX_MK('i'), OX_MK('d'), OX_MK(':'),
+    OX_MK('f'), OX_MK('r'), OX_MK('i'), OX_MK('d'), OX_MK('a'),
+    OX_MK('g'), OX_MK('u'), OX_MK('m'), OX_MK('-'), OX_MK('j'), OX_MK('s'),
+    OX_MK('g'), OX_MK('a'), OX_MK('d'), OX_MK('g'), OX_MK('e'), OX_MK('t'),
+    OX_MK('g'), OX_MK('d'), OX_MK('b'), OX_MK('s'), OX_MK('e'), OX_MK('r'), OX_MK('v'), OX_MK('e'), OX_MK('r'),
+    OX_MK('l'), OX_MK('i'), OX_MK('b'), OX_MK('S'), OX_MK('e'), OX_MK('g'), OX_MK('F'), OX_MK('a'), OX_MK('u'), OX_MK('l'), OX_MK('t'),
+    OX_MK('l'), OX_MK('i'), OX_MK('b'), OX_MK('d'), OX_MK('y'), OX_MK('n'), OX_MK('a'), OX_MK('m'), OX_MK('o'), OX_MK('r'), OX_MK('i'), OX_MK('o'),
+    OX_MK('d'), OX_MK('y'), OX_MK('n'), OX_MK('a'), OX_MK('m'), OX_MK('o'), OX_MK('r'), OX_MK('i'), OX_MK('o'),
+    OX_MK('l'), OX_MK('i'), OX_MK('b'), OX_MK('p'), OX_MK('i'), OX_MK('n'),
+    OX_MK('l'), OX_MK('i'), OX_MK('b'), OX_MK('i'), OX_MK('n'), OX_MK('j'), OX_MK('e'), OX_MK('c'), OX_MK('t'),
+    OX_MK('x'), OX_MK('6'), OX_MK('4'), OX_MK('d'), OX_MK('b'), OX_MK('g'),
+    OX_MK('i'), OX_MK('d'), OX_MK('a'), OX_MK('6'), OX_MK('4'),
+};
+
+static const unsigned char g_mark_len[OX_M_COUNT] = {
+    11, 12, 11, 4, 6, 10,
+    5, 6, 6, 9, 11, 12, 9, 6, 9, 6, 5
+};
+
+/* One length per mark, or ox_marks_init() walks off the encoded table. */
+typedef char ox_mark_count_check[(sizeof(g_mark_len) == (size_t)OX_M_COUNT) ? 1 : -1];
+
+/* The decoded copy: one NUL-terminated string per mark, packed in enum order. */
+static unsigned char g_mark_pool[OX_M_POOL];
+static unsigned short g_mark_at[OX_M_COUNT];
+static int g_marks_ready = 0;
+
+static void ox_marks_init(void)
+{
+    unsigned pos = 0, src = 0, i, j;
+    for (i = 0; i < (unsigned)OX_M_COUNT; ++i) {
+        g_mark_at[i] = (unsigned short)pos;
+        for (j = 0; j < (unsigned)g_mark_len[i]; ++j)
+            g_mark_pool[pos++] = (unsigned char)(g_mark_enc[src++] ^ OX_MARK_X);
+        g_mark_pool[pos++] = 0;
+    }
+    g_marks_ready = 1;
+}
+
+static const char *ox_mark(int id)
+{
+    if (!g_marks_ready) ox_marks_init();
+    return (const char *)(g_mark_pool + g_mark_at[id]);
+}
+
 /* --------------------------------------------------------------- licensing */
 
 /*
@@ -446,11 +548,12 @@ static uint32_t g_step_next = 1;  /* id the next ox_step() call must ask for */
 
 static void signing_key(unsigned char out[32])
 {
-    static const char label[] = "LP1-license";
-    unsigned char material[32 + sizeof(label) - 1];
+    const char *label = ox_mark(OX_M_LICENSE);
+    size_t n = strlen(label);
+    unsigned char material[32 + 16];
     memcpy(material, ox_secret(), 32);
-    memcpy(material + 32, label, sizeof(label) - 1);
-    sha256(material, sizeof(material), out);
+    memcpy(material + 32, label, n);
+    sha256(material, 32 + n, out);
     memset(material, 0, sizeof(material));
 }
 
@@ -512,9 +615,10 @@ static void machine_id(unsigned char out[16])
 #endif
 
     if (used == 0) {
-        static const char fallback[] = "lua-protect";
-        memcpy(material, fallback, sizeof(fallback) - 1);
-        used = sizeof(fallback) - 1;
+        const char *fallback = ox_mark(OX_M_PROJECT);
+        size_t n = strlen(fallback);
+        memcpy(material, fallback, n);
+        used = n;
     }
     sha256(material, used, digest);
     memcpy(out, digest, 16);
@@ -536,7 +640,7 @@ static uint32_t token_ticket(const unsigned char *token, size_t n)
     uint32_t ticket;
 
     if (!token || n != OX_TOKEN_LEN) return 0;
-    memcpy(buf, "OXTK", 4);
+    memcpy(buf, ox_mark(OX_M_OXTK), 4);
     memcpy(buf + 4, token, n);
     signing_key(key);
     hmac_sha256(key, 32, buf, sizeof(buf), mac);
@@ -577,7 +681,7 @@ static uint32_t step_base_from(const unsigned char *salt, size_t n)
     uint32_t base;
 
     if (!salt || n != 16) return 0;
-    memcpy(buf, "OXSTEP", 6);
+    memcpy(buf, ox_mark(OX_M_OXSTEP), 6);
     memcpy(buf + 6, salt, 16);
     signing_key(key);
     hmac_sha256(key, 32, buf, sizeof(buf), mac);
@@ -708,9 +812,10 @@ static int debugger_present(void)
  * clean while a JS agent is still running in it. */
 static int injected_libraries(void)
 {
-    static const char *marks[] = {
-        "frida", "gum-js", "gadget", "gdbserver", "libSegFault",
-        "libdynamorio", "dynamorio", "libpin", "libinject", "x64dbg", "ida64"
+    static const int marks[] = {
+        OX_M_NEEDLE_0, OX_M_NEEDLE_1, OX_M_NEEDLE_2, OX_M_NEEDLE_3, OX_M_NEEDLE_4,
+        OX_M_NEEDLE_5, OX_M_NEEDLE_6, OX_M_NEEDLE_7, OX_M_NEEDLE_8, OX_M_NEEDLE_9,
+        OX_M_NEEDLE_10
     };
     FILE *maps;
     char line[512];
@@ -720,7 +825,7 @@ static int injected_libraries(void)
     if (!maps) return 0;
     while (!hit && fgets(line, sizeof(line), maps)) {
         for (i = 0; i < n; ++i) {
-            if (strstr(line, marks[i])) { hit = 1; break; }
+            if (strstr(line, ox_mark(marks[i]))) { hit = 1; break; }
         }
     }
     fclose(maps);
@@ -743,7 +848,7 @@ static int debugger_present(void)
     int pid = 0;
     if (!status) return 0;
     while (fgets(line, sizeof(line), status)) {
-        if (strncmp(line, "TracerPid:", 10) == 0) {
+        if (strncmp(line, ox_mark(OX_M_TRACER), 10) == 0) {
             pid = atoi(line + 10);
             break;
         }
@@ -875,15 +980,16 @@ static uint32_t g_lease_expiry = 0;
 
 static void activation_key(unsigned char out[32])
 {
-    static const char label[] = "LP1-activate";
+    const char *label = ox_mark(OX_M_ACTIVATE);
+    size_t label_n = strlen(label);
     static const unsigned char tag[8] = OX_BUILD_TAG;
-    unsigned char material[32 + sizeof(label) - 1 + 8];
+    unsigned char material[32 + 16 + 8];
     size_t n = 0;
 
     memcpy(material, ox_secret(), 32);
     n = 32;
-    memcpy(material + n, label, sizeof(label) - 1);
-    n += sizeof(label) - 1;
+    memcpy(material + n, label, label_n);
+    n += label_n;
     memcpy(material + n, tag, 8);
     n += 8;
     sha256(material, n, out);

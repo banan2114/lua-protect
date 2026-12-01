@@ -398,6 +398,52 @@ else
     end
 end
 
+-- ------------------------------------------------------------ marks row
+-- --native-marks: the protocol marks and the anti-debug needles are stored under
+-- a per-build mask, so the module file names neither the project nor Frida.
+if not COMPILER then
+    print("skip - marks row (no C compiler)")
+else
+    print("== marks row")
+    local dir = DIR .. "/marks"
+    sh("mkdir -p '" .. dir .. "'")
+    write_file(dir .. "/ox.c", read_file("native/ox.c"))
+    write_file(dir .. "/ox_secret.h", require("tools.native").header(assert(read_file(secret_path))))
+    local built, output, info = pcall(protect.protect, SOURCE, {
+        preset = "max", seed = 941, native_lib = dir .. "/libox.so",
+        native_secret = secret_path, native_marks = true,
+        native_marks_header = dir .. "/ox_marks.h",
+        native_cc = COMPILER .. " -O2 -fPIC -shared -o '" .. dir ..
+            "/libox.so' '" .. dir .. "/ox.c'",
+    })
+    if not built then
+        bad("native/lib+marks", "build failed: " .. tostring(output))
+    else
+        local module = read_file(dir .. "/libox.so") or ""
+        local header = read_file(dir .. "/ox_marks.h") or ""
+        local run_dir = DIR .. "/run-marks"
+        sh("mkdir -p '" .. run_dir .. "' && rm -f '" .. run_dir ..
+            "/*.lua' '" .. run_dir .. "/libox.so'")
+        write_file(run_dir .. "/app.lua", output)
+        sh("cp '" .. dir .. "/libox.so' '" .. run_dir .. "/libox.so'")
+        local text = run(run_dir .. "/app.lua")
+        local leaked
+        for _, mark in ipairs({ "lua-protect", "LP1-", "frida", "TracerPid:" }) do
+            if module:find(mark, 1, true) then leaked = mark end
+        end
+        if not header:find("OX_MARK_X", 1, true) then
+            bad("native/lib+marks", "no mask header was written")
+        elseif leaked then
+            bad("native/lib+marks", "the module still carries " .. leaked)
+        elseif text ~= EXPECTED then
+            bad("native/lib+marks", "the artifact prints something else: " ..
+                text:gsub("\n", " / "))
+        else
+            ok("native/lib+marks (" .. #output .. " B)")
+        end
+    end
+end
+
 -- ------------------------------------------------------------- activation rows
 if not COMPILER then
     print("skip - activation rows (no C compiler)")

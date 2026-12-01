@@ -364,9 +364,13 @@
   55 776 -> 51 448 B) and `--native-names` draws the export table per build
   (`lp` + 12 hex, compiled in through `native/ox_names.h`), so the module names
   27 -> **1** `ox_*` (`ox_abi`, the handshake) and the artifact 6 -> 1; a module
-  with the wrong map still answers the clean `native module mismatch`. Open: the
-  remaining talking strings (`LP1`, `OXTK`, `OXSTEP`), build-time junk, CFF/MBA
-  with a measurement, lazy handler delivery, live decoys.
+  with the wrong map still answers the clean `native module mismatch`. The
+  talking strings followed (`docs/audit.md`, round 9): the signing labels, the
+  token magic, the anti-debug needle list and `TracerPid:` are stored XORed with
+  a per-build byte and decoded once into a private buffer, so `strings` prints
+  none of them (14 -> 0) at +947 B of content and +2% on `ox_guard`; the format
+  and the HMAC labels did not change. Open: build-time junk, CFF/MBA with a
+  measurement, lazy handler delivery, live decoys.
 - [x] Reader detection (`--anti-reader`): the artifact wraps `string.dump`,
   `debug.getupvalue/setupvalue/getlocal/setlocal/getinfo`, `debug.sethook` and
   `jit.util.funcbc/funcinfo`; pointing any of them at the runtime raises the

@@ -285,6 +285,13 @@ local function resolve_options(options)
         error("native_runtime with native_embed needs native_cc: the module has to be " ..
             "rebuilt from the generated header before it can be shipped inside the .lua", 2)
     end
+    if resolved.native_inc ~= nil and not resolved.native_runtime then
+        error("native_inc only applies with native_runtime: the header is generated there", 2)
+    end
+    if resolved.native_cc ~= nil and not (resolved.native_runtime or resolved.native_embed) then
+        error("native_cc only applies with native_runtime or native_embed: there is " ..
+            "nothing to rebuild before the build", 2)
+    end
     if resolved.native_guard and resolved.native_lib == nil then
         error("native_guard needs native_lib: the checks live in the module", 2)
     end
@@ -675,6 +682,14 @@ local function apply_native_runtime(resolved, native, info)
             error("native_runtime: `" .. resolved.native_cc ..
                 "` failed, so the module was not rebuilt from " .. path, 2)
         end
+        -- The module the artifact will talk to is the one just built: a lease
+        -- that ran out in the tree would only show up as "damaged payload" on
+        -- the target, so it is refused here instead.
+        local expires = module_expires(resolved.native_lib)
+        if expires and expires ~= 0 and expires <= os.time() then
+            error("native_runtime: the module rebuilt by `" .. resolved.native_cc ..
+                "` is already expired (check the build lease in your command)", 2)
+        end
     end
     return path, inc
 end
@@ -712,7 +727,13 @@ function M.protect(source, options)
         end
         local salt = native_mod.new_salt()
         native = {
-            lib = resolved.native_lib,
+            -- Only the file name goes into the artifact: the loader looks next
+            -- to the artifact first, so a release stays relocatable and the
+            -- builder's directory layout never ends up in the .lua.
+            lib = resolved.native_lib:match("[^/\\]+$"),
+            -- Kept only as the last candidate at run time (see the loader):
+            -- trees that keep the module outside the artifact's directory.
+            lib_path = resolved.native_lib,
             salt = salt,
             key_base = native_mod.kdf(secret, salt),
             -- Per-prototype key schedule. The base never leaves the module at
@@ -720,6 +741,16 @@ function M.protect(source, options)
             -- ox_step(); deleting that call leaves ciphertext behind.
             step_base = native_mod.step_base(secret, salt),
         }
+        if resolved.native_cc and not resolved.native_runtime then
+            -- Nothing is generated before the embedding, so the module can be
+            -- rebuilt right here: a lease or a secret that went stale in the
+            -- tree is fixed by the same command that makes the bytes.
+            local ok = os.execute(resolved.native_cc)
+            if not (ok == 0 or ok == true) then
+                error("native_cc: `" .. resolved.native_cc ..
+                    "` failed, so the module was not rebuilt before the build", 2)
+            end
+        end
         local expires, why = module_expires(resolved.native_lib)
         if why == "abi" then
             error(string.format(
@@ -727,7 +758,9 @@ function M.protect(source, options)
                 "rebuild it from this tree (make native)", tostring(resolved.native_lib)), 2)
         end
         if expires and expires ~= 0 then
-            if expires <= os.time() then
+            -- With --native-runtime the module is rebuilt after the header is
+            -- written (apply_native_runtime), and that check happens there.
+            if expires <= os.time() and not (resolved.native_cc and resolved.native_runtime) then
                 error(string.format(
                     "native module expired on %s: rebuild it with a later lease " ..
                     "(make native EXPIRES=<unix time>)",
@@ -1036,9 +1069,10 @@ Usage: luajit tools/luaprotect.lua <input.lua> [-o output.lua] [options]
                              rebuilt from (see --native-inc / --native-cc)
   --native-inc PATH           where --native-runtime writes that header
                              (default: native/ox_rt.inc, next to ox.c)
-  --native-cc COMMAND         rebuild the module after writing the header, e.g.
-                             --native-cc "make native"; required with
-                             --native-embed, because the module ships inside .lua
+  --native-cc COMMAND         rebuild the module before it is used, e.g.
+                             --native-cc "make native": after writing the header
+                             (--native-runtime) and before embedding the bytes
+                             (--native-embed); required with both flags together
   --native-guard              anti-debug in C (tracer, PEB/flags, debug registers,
                              patched prologues), re-checked from the VM loop
   --[no-]native-strings        rebuild string literals inside the module (default:

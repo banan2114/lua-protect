@@ -1969,16 +1969,50 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
                 " __f:write(__nb) __f:close() end",
                 " local __ok,__lib=pcall(__ff.load,__nt) if not __ok then error('native module cannot be loaded') end",
                 " __nx=__lib pcall(os.remove,__nt)",
+                " if __nx.ox_abi()~=", tostring(NATIVE_ABI), " then error('native module mismatch') end",
             })
         else
+            -- The module travels next to the artifact, so that is where it is
+            -- looked for first: the directory of the running script, the
+            -- directory of the chunk (when the host names it), the process
+            -- directory, and then -- as a last resort, for trees that keep the
+            -- module somewhere else -- the path the build used. The build path
+            -- never comes first: a stale module left at the builder's path must
+            -- not shadow the one shipped next to the artifact.
+            local lib_name = native.lib or "ox"
+            local candidates = { "__nq[#__nq+1]='./'..__np" }
+            if native.lib_path and native.lib_path ~= lib_name then
+                candidates[#candidates + 1] = "__nq[#__nq+1]=" .. quote(native.lib_path)
+            end
             native_setup[#native_setup + 1] = table.concat({
-                "__np=", quote(native.lib or "ox"),
-                " do local __ok,__i=pcall(function() return debug.getinfo(1,'S') end)",
-                " if __ok and type(__i)=='table' and type(__i.source)=='string' and __i.source:sub(1,1)=='@'",
-                " and not __np:find('[/\\]') then local __d=__i.source:sub(2):match('^(.*)[/\\]')",
-                " if __d then pcall(function() __nx=__ff.load(__d..'/'..__np) end) end end end",
+                "__np=", quote(lib_name), " __nq={}",
+                " do local __p0=(type(arg)=='table') and arg[0] or nil",
+                " if type(__p0)=='string' then",
+                " local __dd=__p0:match('^(.*)[/\\]')",
+                " if __dd then __nq[#__nq+1]=__dd..'/'..__np end",
+                " end",
+                " local __g=(type(debug)=='table' and type(debug.getinfo)=='function') and debug.getinfo or nil",
+                " if __g then",
+                " local __ok,__ii=pcall(__g,1,'S')",
+                " if __ok and type(__ii)=='table' and type(__ii.source)=='string'",
+                " and __ii.source:sub(1,1)=='@' then",
+                " local __dd=__ii.source:sub(2):match('^(.*)[/\\]')",
+                " if __dd then __nq[#__nq+1]=__dd..'/'..__np end",
+                " end",
+                " end",
+                " " .. table.concat(candidates, " "),
+                " end",
+                " for __j=1,#__nq do if not __nx then",
+                " local __ok3,__l3=pcall(__ff.load,__nq[__j]) if __ok3 then __nx=__l3 end",
+                " end end __nq=nil",
+                -- One ABI for the exports this artifact calls: a module from a
+                -- different tree has to be named as such before any ox_* call,
+                -- not fail later on a symbol that happens not to exist.
+                " if __nx and __nx.ox_abi()~=", tostring(NATIVE_ABI),
+                " then error('native module mismatch') end",
                 " if not __nx then local __ok2,__lib=pcall(__ff.load,__np)",
-                " if not __ok2 then error('native module not found') end __nx=__lib end",
+                " if not __ok2 then error('native module not found') end __nx=__lib",
+                " if __nx.ox_abi()~=", tostring(NATIVE_ABI), " then error('native module mismatch') end end",
             })
         end
     end
@@ -2076,9 +2110,6 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
                 " __nx.ox_check(__tk,#__tk,__tg,#__tg)",
             })
         end
-        loader_stmts[#loader_stmts + 1] = table.concat({
-            " if __nx.ox_abi()~=", tostring(NATIVE_ABI), " then error('native module mismatch') end",
-        })
         -- Anti-debug ALWAYS runs before the key is derived, even in builds
         -- made without --native-guard: ox_open() refuses to derive a usable
         -- key unless the guard has passed (C side: g_guard != 1 poisons the
@@ -2227,7 +2258,8 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
     local loader_locals = native_runtime and
         ",__buf,__cap,__len,__dg,__go,__rc,__tr,__rt" or ""
     local loader = "local __r,__a,__k,__n,__g,__p,__dk,__d,__rd,__ld,__mk,__env,__cfn,__t,__s,__pc,__er,__ex," ..
-        "__ff,__nx,__ns,__nk,__np,__nb,__nt,__ne,__tk,__tg,__beat,__st" .. loader_locals .. "\n"
+        "__ff,__nx,__ns,__nk,__np,__nb,__nt,__ne,__tk,__tg,__beat,__st" ..
+        ((options.native and options.native.key_base) and ",__nq" or "") .. loader_locals .. "\n"
     if options.obfuscate_loader == false then
         loader = loader .. table.concat(loader_stmts, "\n") .. "\n" .. loader_tail
     else

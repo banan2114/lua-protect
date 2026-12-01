@@ -27,6 +27,8 @@ if exist native\ox.dll goto :have_dll
 echo [1/2] building native\ox.dll
 call native\build-windows.bat
 if errorlevel 1 goto :dll_failed
+rem The called script does its own cd; come back to the repository root.
+cd /d "%~dp0"
 goto :protect
 
 :have_dll

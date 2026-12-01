@@ -8,6 +8,24 @@
 -- compares the two implementations on random inputs.
 local M = {}
 
+-- Run from any directory: resolve `tools.*` against the repository root
+-- instead of the current working directory. native\build-windows.bat starts
+-- inside native\, and `cd` elsewhere broke every require.
+do
+    local info = debug and debug.getinfo and debug.getinfo(1, "S")
+    local source = info and info.source or ""
+    if source:sub(1, 1) == "@" then
+        local dir = source:sub(2):match("^(.*)[/\\][^/\\]*$")
+        -- `tools/x.lua` -> ".", `../tools/x.lua` -> "..", bare `x.lua` -> ".."
+        local root = dir and (dir:match("^(.*)[/\\][^/\\]*$") or ".") or ".."
+        if root == "" then root = "." end
+        local prefix = root .. "/?.lua;" .. root .. "/?/init.lua;"
+        if not package.path:find(prefix, 1, true) then
+            package.path = prefix .. package.path
+        end
+    end
+end
+
 local bit = require("bit")
 local chacha = require("tools.chacha")
 
@@ -269,10 +287,28 @@ local function flag(argv, name, default)
     return default
 end
 
+local function has_flag(argv, name)
+    for i = 1, #argv do if argv[i] == name then return true end end
+    return false
+end
+
 local function main(argv)
     local command = argv[1]
     if command == "gen" then
         local path = argv[2] or "native/secret.key"
+        -- Rotating the secret silently invalidates every module and artifact
+        -- built with the old one, so overwriting an existing key has to be an
+        -- explicit decision:
+        --     luajit tools/native.lua gen native/secret.key --force
+        local exists = io.open(path, "rb")
+        if exists then
+            exists:close()
+            if not has_flag(argv, "--force") then
+                io.stderr:write("native: " .. path .. " already exists; pass --force to rotate it\n")
+                io.stderr:write("native: rotating the secret invalidates every module and artifact built with the old one\n")
+                os.exit(1)
+            end
+        end
         local secret, err = M.write_secret(path)
         if not secret then io.stderr:write(tostring(err) .. "\n"); os.exit(1) end
         io.stderr:write(string.format("native: wrote %s (%d bytes)\n", path, #secret))
@@ -365,7 +401,7 @@ local function main(argv)
 
     io.stderr:write([[
 usage:
-  luajit tools/native.lua gen [path]              fresh 32-byte secret
+  luajit tools/native.lua gen [path] [--force]    fresh 32-byte secret
   luajit tools/native.lua header <key> <out.h>    header for native/ox.c
   luajit tools/native.lua kdf <key> <salt-hex>    payload key for one salt
   luajit tools/native.lua issue --days N [--hwid HEX|auto] [--tag LABEL]

@@ -58,7 +58,7 @@ $(NATIVE_DIR)/ox_secret.h: $(NATIVE_DIR)/secret.key
 # модуля): если файл есть, модуль обязан пересобраться после его обновления.
 # ox_build.inc turns the module into an activation gate (--activate-url); a stale
 # one silently changes what the artifact requires, so it is a prerequisite too.
-$(NATIVE_LIB): $(NATIVE_DIR)/ox.c $(NATIVE_DIR)/ox_secret.h $(wildcard $(NATIVE_DIR)/ox_rt.inc) $(wildcard $(NATIVE_DIR)/ox_build.inc)
+$(NATIVE_LIB): $(NATIVE_DIR)/ox.c $(NATIVE_DIR)/ox_secret.h $(wildcard $(NATIVE_DIR)/ox_rt.inc) $(wildcard $(NATIVE_DIR)/ox_build.inc) $(wildcard $(NATIVE_DIR)/ox_payload.inc)
 	$(CC) -O2 -fPIC -shared -DOX_BUILD_EXPIRES=$(EXPIRES) -o $@ $(NATIVE_DIR)/ox.c
 
 native-secret: $(NATIVE_DIR)/secret.key ## Только сгенерировать секрет

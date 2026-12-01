@@ -348,10 +348,13 @@
   once, and the strict variant is bypassed by `ox_beat(os.time())` before each
   step. A key must be deterministic, so a gate can only refuse; whatever a build
   does, a harness repeats. `docs/oracle.md` has the table and the commands. The
-  replacement is to stop handing keys out at all (payload decoded in the module);
-  cdef trimming is done (`docs/audit.md`, round 5: 13 -> 6 declarations, -2 870 B
-  on a plain build). Open: lazy handler delivery from the module, payload in the
-  module, live decoys.
+  replacement is to stop handing keys out at all; cdef trimming is done
+  (`docs/audit.md`, round 5: 13 -> 6 declarations, -2 870 B on a plain build) and
+  so is payload in the module (`docs/audit.md`, round 6: `--native-payload`,
+  `--native-runtime --native-loader` 129 627 -> 18 810 B on a 300-function
+  program, artifact size no longer follows program size; the dynamic path --
+  `docs/oracle.md` -- is unchanged and says so). Open: lazy handler delivery from
+  the module, live decoys, MBA with a measurement.
 - [x] Reader detection (`--anti-reader`): the artifact wraps `string.dump`,
   `debug.getupvalue/setupvalue/getlocal/setlocal/getinfo`, `debug.sethook` and
   `jit.util.funcbc/funcinfo`; pointing any of them at the runtime raises the

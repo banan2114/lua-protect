@@ -887,6 +887,7 @@ function M.obfuscate(source, options)
         -- --native-runtime: the C header that carries the interpreter into the
         -- module; the caller writes it next to native/ox.c.
         native_inc = emit_info and emit_info.native_inc or nil,
+        payload_inc = emit_info and emit_info.payload_inc or nil,
         -- Which stream the string decoder got: "chacha" or "xtea" (nil when the
         -- artifact carried no strings at all).
         cipher = cipher and cipher.kind or nil,

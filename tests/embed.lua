@@ -130,6 +130,24 @@ if module_bytes then
     end)
 
     test("the module travels compressed, not as base32 of the raw bytes", function()
+        -- A module built with --native-payload carries a payload that is already
+        -- high-entropy base32: nothing left to compress, and the builder is right
+        -- to ship it packed-but-not-smaller. The claim under test is the packer,
+        -- so a payload-carrying module is a skip with a reason, not a failure.
+        local okffi, ffi = pcall(require, "ffi")
+        if okffi and type(ffi) == "table" then
+            pcall(ffi.cdef, "int ox_has_payload(void);")
+            local loaded, lib = pcall(ffi.load, MODULE)
+            if loaded then
+                local asked, value = pcall(function() return tonumber(lib.ox_has_payload()) end)
+                if asked and value == 1 then
+                    skip("the module travels compressed",
+                        "this module was built with --native-payload; remove native/ox_payload.inc " ..
+                        "and run make native-force to test the packer")
+                    return
+                end
+            end
+        end
         local embedded = build({ native_embed = true })
         local plain = build({})
         local delta = #embedded - #plain
@@ -163,8 +181,18 @@ if module_bytes then
         local head = embedded:find("__b32", 1, true)
         assert(head, "the blob statement is gone")
         local at = embedded:find("\"", head)
-        local before, after = embedded:sub(1, at + 60), embedded:sub(at + 62)
-        local damaged = before .. (embedded:sub(at + 61, at + 61) == "A" and "B" or "A") .. after
+        -- A run in the middle of the first literal, not one character at a fixed
+        -- offset: a single flip can land in a separator or in the padding tail the
+        -- decoder drops by design, and then the test proves nothing. This used to
+        -- pass for one module size and fail for the next.
+        local close = embedded:find("\"", at + 1) or (#embedded + 1)
+        local pos = at + math.floor((close - at) / 2)
+        local flipped = {}
+        for i = pos, pos + 7 do
+            flipped[#flipped + 1] = (embedded:sub(i, i) == "A") and "B" or "A"
+        end
+        local damaged = embedded:sub(1, pos - 1) .. table.concat(flipped) ..
+            embedded:sub(pos + 8)
         write_file(DIR .. "/damaged.lua", damaged)
         local code, out = run(DIR .. "/damaged.lua")
         assert(code ~= 0, "a damaged blob still ran: " .. out)

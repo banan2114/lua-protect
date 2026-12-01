@@ -51,6 +51,18 @@
 #  endif
 #endif
 
+/* --native-payload: the packed payload of one build, baked into this binary
+ * instead of travelling in the .lua. The builder writes ox_payload.inc next to
+ * this file. The bytes are the very ones the artifact used to inline, so the
+ * decode path is unchanged (ox_unpack) -- what changes is that a leaked artifact
+ * contains none of them. Optional, like the interpreter header. */
+#if defined(__has_include)
+#  if __has_include("ox_payload.inc")
+#    define OX_PAYLOAD_INC 1
+#    include "ox_payload.inc"
+#  endif
+#endif
+
 /* The builder writes ox_build.inc for artifacts that use --activate: it tells
  * this module to withhold every payload key until a lease has been accepted,
  * and pins the tag/fingerprint that lease has to name. Compiled in, so deleting
@@ -89,7 +101,7 @@
 extern "C" {
 #endif
 
-#define OX_ABI 0x00020010u
+#define OX_ABI 0x00020011u
 #define OX_MOD 2147483647u
 
 /* Offline lease: a build can be told to stop working after a moment in time.
@@ -1280,6 +1292,64 @@ OX_API int ox_runtime(unsigned char *out, size_t out_cap, size_t *out_len, uint3
                        g_rt_sizes, (size_t)OX_RT_FRAMES, g_rt_digests,
                        (const char *)g_rt_alpha, sizeof(g_rt_alpha) - 1,
                        ox_kdf(g_rt_salt), g_rt_digest_key, out, out_cap, out_len, digest);
+#else
+    (void)out; (void)out_cap;
+    if (out_len) *out_len = 0;
+    if (digest) *digest = 0;
+    return -3;
+#endif
+}
+
+/* Whether this module carries a payload. The builder asks right after the
+ * rebuild: a build command that ignored ox_payload.inc would otherwise ship an
+ * artifact that cannot start ("native module has no payload"). */
+OX_API int ox_has_payload(void)
+{
+#if defined(OX_PAYLOAD_INC) && OX_PAYLOAD_INC
+    return 1;
+#else
+    return 0;
+#endif
+}
+
+/*
+ * --native-payload: hand back the packed payload this binary was built with.
+ *
+ * The artifact keeps only the numbers it has to pair with (length and digest);
+ * the bytes stay here. They come back exactly as the builder assembled them --
+ * base32, xored, framed -- so ox_unpack() still does the decoding and a harness
+ * that wants the program has to call it, the same way it could copy the literal
+ * out of the artifact before. What a leaked .lua contains now is nothing.
+ *
+ *   out/out_cap -- caller buffer; pass out NULL and out_cap 0 for a size query
+ *                  (returns OX_NEED_BUF with *out_len set)
+ *   out_len     -- length of the packed payload
+ *   digest      -- digest the builder computed over the packed payload; the
+ *                  artifact compares it with its own copy, so an artifact paired
+ *                  with the module of another build fails instead of running a
+ *                  different program
+ *
+ * Returns 0, OX_NEED_BUF, 1 (guard failed), -1 bad arguments, -3 when this
+ * module was built without a payload.
+ */
+OX_API int ox_payload(unsigned char *out, size_t out_cap, size_t *out_len, uint32_t *digest)
+{
+#if defined(OX_PAYLOAD_INC) && OX_PAYLOAD_INC
+    const size_t len = sizeof(g_payload_blob) - 1;
+    if (!out_len || !digest) return -1;
+    if (g_guard != 1) {
+        if (out && out_cap) memset(out, 0, out_cap < 64 ? out_cap : 64);
+        return 1;
+    }
+    if (!out || out_cap < len) {
+        *out_len = len;
+        *digest = g_payload_digest;
+        return OX_NEED_BUF;
+    }
+    memcpy(out, g_payload_blob, len);
+    *out_len = len;
+    *digest = g_payload_digest;
+    return 0;
 #else
     (void)out; (void)out_cap;
     if (out_len) *out_len = 0;

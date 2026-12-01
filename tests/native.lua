@@ -58,7 +58,7 @@ end
 
 local COMPILER = have_compiler() and (sh("cc --version >/dev/null 2>&1") and "cc" or "gcc") or nil
 
-local function build_module(out_path, secret_path, define, inc)
+local function build_module(out_path, secret_path, define, inc, payload_inc)
     -- The headers must sit next to the .c file: both are quoted includes.
     local work = DIR .. "/build"
     local key = read_file(secret_path)
@@ -69,7 +69,9 @@ local function build_module(out_path, secret_path, define, inc)
     -- No stale interpreter from an earlier test: the module must be built from
     -- exactly the header this build generated.
     os.remove(work .. "/ox_rt.inc")
+    os.remove(work .. "/ox_payload.inc")
     if inc then write_file(work .. "/ox_rt.inc", inc) end
+    if payload_inc then write_file(work .. "/ox_payload.inc", payload_inc) end
     assert(sh(COMPILER .. " -O2 -fPIC -shared " .. (define or "") .. " -o '" .. out_path ..
         "' '" .. work .. "/ox.c'"),
         "compiler failed for " .. out_path)
@@ -161,6 +163,14 @@ test("native_runtime is refused when it cannot work", function()
     fails({ native_runtime = true, native_lib = "ox.so", vm = "off" },
         "needs VM mode")
     fails({ native_runtime = "yes" }, "must be a boolean")
+    fails({ native_payload = true }, "needs native_lib")
+    fails({ native_payload = true, native_lib = "ox.so" }, "needs native_loader")
+    fails({ native_payload = true, native_lib = "ox.so", native_loader = true, vm = "off" },
+        "needs VM mode")
+    fails({ native_payload = true, native_lib = "ox.so", native_loader = true,
+        native_embed = true }, "needs native_cc")
+    fails({ native_payload = "yes", native_lib = "ox.so" }, "must be a boolean")
+    fails({ native_payload_inc = "x.inc" }, "only applies with native_payload")
 end)
 
 if not COMPILER then
@@ -195,7 +205,7 @@ else
     test("C and Lua derive the same key", function()
         build_module(LIB, SECRET)
         local lib = ffi.load(LIB)
-        assert(lib.ox_abi() == 0x00020010, "unexpected ABI: " .. lib.ox_abi())
+        assert(lib.ox_abi() == 0x00020011, "unexpected ABI: " .. lib.ox_abi())
         local secret = assert(native.read_secret(SECRET))
         -- ox_open() only derives a usable key after a passed guard.
         assert(lib.ox_guard() == 0, "clean process failed the guard")
@@ -603,7 +613,7 @@ else
             assert(not ok, "a module with another ABI was packaged (embed=" .. tostring(embed) .. ")")
             err = tostring(err)
             assert(err:find("ABI", 1, true), "wrong message: " .. err)
-            assert(err:find("0x0002000d", 1, true) and err:find("0x00020010", 1, true),
+            assert(err:find("0x0002000d", 1, true) and err:find("0x00020011", 1, true),
                 "the message does not name both ABIs: " .. err)
             assert(err:find("rebuild", 1, true), "the message does not say what to do: " .. err)
         end
@@ -1472,6 +1482,142 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
             assert(code ~= 0, "a module from an older build served a newer artifact: " .. output)
             assert(output:find("damaged payload", 1, true),
                 "expected a damaged payload, got: " .. output)
+        end)
+    end
+
+    -- --native-payload: the packed payload moves into the module as well, so a
+    -- leaked .lua keeps the numbers it pairs with and the call, nothing to copy.
+    -- What it does not do is change who can ask the module for the bytes: the
+    -- dynamic path is the one in docs/oracle.md, unchanged.
+    do
+        local dir = DIR .. "/payload"
+        sh("mkdir -p '" .. dir .. "'")
+        -- Long enough that the payload is a real part of the file: forty
+        -- functions, so the size difference measures the move, not the noise.
+        local lines = { "local acc = 0" }
+        for i = 1, 40 do
+            lines[#lines + 1] = string.format(
+                "local function f%d(x) return x + %d end acc = acc + f%d(%d)", i, i, i, i)
+        end
+        lines[#lines + 1] = 'print("acc", acc)'
+        local SOURCE = table.concat(lines, "\n")
+
+        local function payload_build(name, extra)
+            local where = dir .. "/" .. name
+            sh("mkdir -p '" .. where .. "'")
+            write_file(where .. "/ox.c", assert(read_file("native/ox.c")))
+            write_file(where .. "/ox_secret.h", native.header(assert(read_file(SECRET))))
+            local options = {
+                preset = "max", seed = 63, anti_debug = false,
+                native_lib = where .. "/libox.so", native_secret = SECRET,
+                native_loader = true, native_payload = true,
+                native_payload_inc = where .. "/ox_payload.inc",
+                native_cc = COMPILER .. " -O2 -fPIC -shared -o '" .. where ..
+                    "/libox.so' '" .. where .. "/ox.c'",
+            }
+            for key, value in pairs(extra or {}) do options[key] = value end
+            local artifact = where .. "/app.lua"
+            write_file(artifact, protect.protect(SOURCE, options))
+            return artifact, where
+        end
+
+        local function compile_plain(where)
+            sh("rm -f '" .. where .. "/ox_payload.inc'")
+            assert(sh(COMPILER .. " -O2 -fPIC -shared -o '" .. where .. "/libox.so' '" ..
+                where .. "/ox.c'"), "recompile failed")
+        end
+
+        test("the payload can live in the module instead of the artifact", function()
+            local artifact, where = payload_build("match")
+            local inc = assert(read_file(where .. "/ox_payload.inc"), "no payload header")
+            assert(inc:find("g_payload_blob", 1, true) and inc:find("g_payload_digest", 1, true),
+                "the header does not carry the packed payload")
+            local code, output = run(artifact)
+            assert(code == 0, "artifact failed: " .. output)
+            assert(output:find("acc%s+1640"), "wrong output: " .. output)
+
+            local text = assert(read_file(artifact))
+            assert(text:find("ox_payload", 1, true),
+                "the artifact does not ask the module for the payload")
+            -- Control: the same program with the payload in the artifact.
+            local plain_where = where .. "-plain"
+            sh("mkdir -p '" .. plain_where .. "'")
+            write_file(plain_where .. "/ox.c", assert(read_file("native/ox.c")))
+            write_file(plain_where .. "/ox_secret.h", native.header(assert(read_file(SECRET))))
+            local plain = protect.protect(SOURCE, {
+                preset = "max", seed = 63, anti_debug = false,
+                native_lib = plain_where .. "/libox.so", native_secret = SECRET,
+                native_loader = true,
+            })
+            assert(#plain > #text + 1024, string.format(
+                "moving the payload saved only %d bytes (%d -> %d)",
+                #plain - #text, #plain, #text))
+
+            pcall(ffi.cdef, "int ox_has_payload(void); "
+                .. "int ox_payload(uint8_t*,size_t,size_t*,uint32_t*);")
+            local lib = ffi.load(where .. "/libox.so")
+            assert(lib.ox_has_payload() == 1, "the rebuilt module does not carry a payload")
+            local len, dg = ffi.new("size_t[1]"), ffi.new("uint32_t[1]")
+            assert(lib.ox_guard() == 0, "clean process failed the guard")
+            assert(lib.ox_payload(nil, 0, len, dg) == 2, "a size query was not answered")
+            assert(tonumber(len[0]) > 2048, "implausible payload size: " .. tostring(len[0]))
+            local buf = ffi.new("uint8_t[?]", tonumber(len[0]))
+            assert(lib.ox_payload(buf, tonumber(len[0]), len, dg) == 0, "the payload did not come back")
+            assert(lib.ox_payload(nil, 0, nil, dg) == -1, "missing out parameters were accepted")
+        end)
+
+        test("a module without a payload is refused, not half-started", function()
+            local artifact, where = payload_build("noinc")
+            compile_plain(where)
+            -- The probe is asked in a child process on purpose: the builder has
+            -- already dlopen()ed this path, so an in-process load would hand back
+            -- the module as it was before the recompile.
+            local probe = io.popen("'" .. INTERP .. "' -e 'local ffi=require(\"ffi\")" ..
+                " ffi.cdef\"int ox_has_payload(void);\" local l=ffi.load(\"" .. where ..
+                "/libox.so\") io.write(tostring(tonumber(l.ox_has_payload())))' 2>&1")
+            local reported = probe:read("*a")
+            probe:close()
+            assert(reported:find("^0"), "the recompiled module still claims a payload: " .. reported)
+            local code, output = run(artifact)
+            assert(code ~= 0, "a module without the payload still ran: " .. output)
+            assert(output:find("native module has no payload", 1, true),
+                "unexpected failure: " .. output)
+        end)
+
+        test("the module of another build cannot supply this payload", function()
+            local artifact, where = payload_build("foreign")
+            local code, output = run(artifact)
+            assert(code == 0, "artifact failed: " .. output)
+            local _, other = payload_build("foreign_b", { seed = 64 })
+            sh("cp '" .. other .. "/libox.so' '" .. where .. "/libox.so'")
+            local code2, output2 = run(artifact)
+            assert(code2 ~= 0, "the artifact ran on another build's payload: " .. output2)
+            assert(output2:find("damaged payload", 1, true),
+                "expected a damaged payload, got: " .. output2)
+        end)
+
+        test("payload and an embedded module survive the two-pass build", function()
+            local where = dir .. "/embed"
+            sh("mkdir -p '" .. where .. "'")
+            write_file(where .. "/ox.c", assert(read_file("native/ox.c")))
+            write_file(where .. "/ox_secret.h", native.header(assert(read_file(SECRET))))
+            local artifact = where .. "/app.lua"
+            write_file(artifact, protect.protect(SOURCE, {
+                preset = "max", seed = 65, anti_debug = false, native_secret = SECRET,
+                native_lib = where .. "/libox.so", native_loader = true,
+                native_payload = true, native_payload_inc = where .. "/ox_payload.inc",
+                native_embed = true,
+                native_cc = COMPILER .. " -O2 -fPIC -shared -o '" .. where ..
+                    "/libox.so' '" .. where .. "/ox.c'",
+            }))
+            -- The module travels inside the .lua: the header and the binary are
+            -- build-side only. A start from a clean directory must still work.
+            local ship = where .. "/ship"
+            sh("mkdir -p '" .. ship .. "' && cp '" .. artifact .. "' '" .. ship .. "/app.lua'")
+            sh("rm -f '" .. where .. "/libox.so' '" .. where .. "/ox_payload.inc'")
+            local code, output = run(ship .. "/app.lua")
+            assert(code == 0, "embedded payload artifact failed: " .. output)
+            assert(output:find("acc%s+1640"), "wrong output: " .. output)
         end)
     end
 end

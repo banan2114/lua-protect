@@ -413,6 +413,35 @@ local base_handlers={
         " __frame.proto=st.proto; __frame.env=st.env; __frame.fn=fn; __frame.state=st; __frame.locals=nl; __frame.pc=1; __frame.line=np.__F_lines[1] or 0 end",
 }
 
+-- Fingerprint of the compiled program (instructions only, no names): the seed
+-- decides how a build looks, this decides that two different programs never
+-- share a template. Same program and seed still produce identical bytes.
+local function program_fingerprint(program)
+    local h = 5381
+    local function mix(text)
+        for i = 1, #text do h = (h * 31 + text:byte(i)) % 2147483647 end
+    end
+    for pi = 1, #program.protos do
+        local code = program.protos[pi].code
+        for i = 1, #code do
+            local ins = code[i]
+            mix(tostring(ins[1]))
+            for k = 2, #ins do
+                local value = ins[k]
+                if type(value) == "table" then
+                    for j = 1, #value do mix(tostring(value[j])) end
+                else
+                    mix(tostring(value))
+                end
+                mix("\0")
+            end
+            mix("\1")
+        end
+        mix("|")
+    end
+    return h
+end
+
 local function emit(program, source_name, options)
     options=options or {}
     local debug_symbols=options.debug_symbols and true or false
@@ -422,6 +451,15 @@ local function emit(program, source_name, options)
     seed=math.floor(math.abs(seed))%2147483647
     if seed==0 then seed=1 end
     local rng=seed
+    -- Mix the program into the stream before the first draw: opcode numbering,
+    -- keys, masks, loader names, state numbers and junk placement all become
+    -- program-specific, so a seed reused across two scripts does not hand out
+    -- the same template twice.
+    local fingerprint=program_fingerprint(program)
+    rng=(rng*48271+fingerprint*7919)%2147483647
+    if rng==0 then rng=1 end
+    -- The renamers that polish the generated source take their own seeds.
+    local name_seed=(seed+fingerprint*131)%2147483647
     local function rand(max) rng=(rng*48271)%2147483647; return (rng%max)+1 end
 
     -- Strings are virtualised unless the build asks for the plain constant
@@ -1081,7 +1119,7 @@ local function emit(program, source_name, options)
         -- for the project's public file: an analyst could identify the VM and
         -- its encoding immediately. Rename its locals before embedding, but
         -- only after proving that the hardened copy still loads and compiles.
-        local ok, hardened = pcall(require("tools.luavm.polish").rename_runtime, compiler_src, seed + 101)
+        local ok, hardened = pcall(require("tools.luavm.polish").rename_runtime, compiler_src, name_seed + 101)
         if ok and hardened ~= compiler_src then
             local chunk = loadstring(hardened, "@compiler")
             if chunk then
@@ -1486,7 +1524,7 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
 
     runtime = substitute_fields(runtime)
     if options.rename_runtime ~= false then
-        local ok, polished = pcall(require("tools.luavm.polish").rename_runtime, runtime, seed + 7919)
+        local ok, polished = pcall(require("tools.luavm.polish").rename_runtime, runtime, name_seed + 7919)
         -- Renaming is an obfuscation pass: if it ever fails on an emitted
         -- construct, ship the (still functional) unpolished runtime rather
         -- than breaking the build.
@@ -1867,7 +1905,7 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
         loader = loader .. flatten_loader(loader_stmts) .. loader_tail
     end
     if options.rename_runtime ~= false then
-        local ok, polished = pcall(require("tools.luavm.polish").rename_runtime, loader, seed + 313)
+        local ok, polished = pcall(require("tools.luavm.polish").rename_runtime, loader, name_seed + 313)
         if ok then loader = polished end
     end
     if options.obfuscate_loader ~= false then

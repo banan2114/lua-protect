@@ -4,7 +4,8 @@
 -- file, it will always be readable in some sense). They pin the properties that
 -- were measured and that must not quietly regress: no tool name or error text
 -- in the release, no literal that survives two different seeds, and two builds
--- that share almost nothing.
+-- that share almost nothing -- whether they differ by seed or, with the seed
+-- reused, by program.
 local protect = require("tools.luaprotect")
 local signatures = require("tools.signatures")
 
@@ -32,10 +33,39 @@ for i = 1, #values do out[#out + 1] = tostring(clamp(values[i], 0, 9)) end
 print(config.name, #config.tags, table.concat(out, ","):sub(1, 32))
 ]]
 
+-- A deliberately different second program: a seed is often reused across a
+-- whole product line, so two unrelated scripts must not share a template.
+local OTHER = [[
+local queue = {head = 1, tail = 1}
+local function push(v) queue[queue.tail] = v; queue.tail = queue.tail + 1 end
+local function pop()
+    if queue.head == queue.tail then return nil end
+    local v = queue[queue.head]; queue[queue.head] = nil
+    queue.head = queue.head + 1
+    return v
+end
+for i = 1, 16 do push(i * i) end
+local seen = 0
+while true do
+    local v = pop()
+    if not v then break end
+    seen = seen + v
+end
+print("sum", seen)
+]]
+
 local function build(seed)
     return assert(protect.protect(SOURCE, {
         preset = "max", vm = "on", seed = seed, name = "app.lua",
     }))
+end
+
+local function fail_share(a, b, what)
+    local length = measure.longest_common(a, b)
+    assert(length <= 200, string.format("%s share a %d byte run", what, length))
+    local shared, windows = measure.shared_windows(a, b, 32)
+    local share = windows > 0 and shared / windows or 0
+    assert(share <= 0.03, string.format("%s share %.2f%% of 32-byte windows", what, share * 100))
 end
 
 local first = build(101)
@@ -52,11 +82,18 @@ test("no tool name or error text reaches a release", function()
 end)
 
 test("two seeds share almost nothing", function()
-    local length = measure.longest_common(first, second)
-    assert(length <= 200, "the builds share a " .. length .. " byte run")
-    local shared, windows = measure.shared_windows(first, second, 32)
-    local share = windows > 0 and shared / windows or 0
-    assert(share <= 0.03, string.format("the builds share %.2f%% of 32-byte windows", share * 100))
+    fail_share(first, second, "the builds")
+end)
+
+test("one seed, two programs share almost nothing", function()
+    local other = assert(protect.protect(OTHER, {
+        preset = "max", vm = "on", seed = 101, name = "other.lua",
+    }))
+    fail_share(first, other, "two different programs built with the same seed")
+end)
+
+test("the same source and seed stay byte-identical", function()
+    assert(build(101) == first, "a rebuild of the same input is not reproducible")
 end)
 
 test("no literal survives both builds", function()

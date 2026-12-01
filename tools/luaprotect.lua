@@ -534,7 +534,7 @@ end
 -- source, the seed and the mode. Reproducible from the same inputs, distinct
 -- between releases. It travels in the decoy manifest (see tools/ai.lua) and in
 -- the zero width mark, so a leaked paste says which build it came from.
-local function build_mark(seed, source, mode)
+local function build_marks(seed, source, mode)
     local a, b = 2166136261, 2654435761
     local function mix(byte)
         a = (a * 16777619) % 4294967296
@@ -545,9 +545,24 @@ local function build_mark(seed, source, mode)
     for i = 1, #source do mix(source:byte(i)) end
     mix((seed or 0) % 251)
     for i = 1, #mode do mix(mode:byte(i)) end
-    return string.format("%08x%04x", a, math.floor(b / 65536))
+    -- The source fingerprint leaves the seed out on purpose: two releases built
+    -- from the same file share it, so a leaked line can be tied to the source
+    -- even after a few rebuilds.
+    local h = 2166136261
+    for i = 1, #source do h = (h * 16777619 + source:byte(i)) % 4294967296 end
+    h = (h + #source) % 4294967296
+    return {
+        build = string.format("%08x%04x", a, math.floor(b / 65536)),
+        batch = string.format("%06x", (b * 48271) % 16777216),
+        source = string.format("%08x", h),
+    }
+end
+
+local function build_mark(seed, source, mode)
+    return build_marks(seed, source, mode).build
 end
 M.build_mark = build_mark
+M.build_marks = build_marks
 
 local function decoy_count(resolved, mode)
     -- VM builds get two manifests unless told otherwise: a release is what an
@@ -562,26 +577,34 @@ end
 -- artifact's behaviour changes. `--ai-decoys N` prints N plausible build
 -- manifests next to each other; the contradictions between them are the point
 -- (see tools/ai.lua for what this does and does not do).
+-- What the decoy layer reports: how many documents went in and which marks the
+-- build carries (nil when the layer is off).
+local function decoys_info(resolved, source, mode)
+    local count = decoy_count(resolved, mode)
+    if count <= 0 then return 0, nil end
+    local marks = build_marks(resolved.seed, source, mode)
+    if resolved.ai_mark then marks.build = resolved.ai_mark end
+    return count, marks
+end
+
 local function decoy_prefix(output, resolved, source, mode)
     local count = decoy_count(resolved, mode)
     if count <= 0 then return output end
     local ai = require("tools.ai")
-    local mark = resolved.ai_mark or build_mark(resolved.seed, source, mode)
-    -- Everything below is salted with the mark, so two programs built with the
-    -- same seed do not share a decoy: the text a reader sees is per build, not
-    -- per seed.
-    local salt = tonumber(mark:sub(1, 8), 16) % 1048576
-    local blocks = {}
-    for index = 1, count do
-        blocks[index] = ai.manifest({
-            id = mark,
-            seed = (resolved.seed or 0) + index * 7919 + salt,
-            count = (index % 2 == 0) and 1 or 2,
-            unicode = resolved.ai_plain ~= true,
-        })
-    end
+    local _, marks = decoys_info(resolved, source, mode)
+    -- Everything below is salted with the build id, so two programs built with
+    -- the same seed do not share a decoy: the text a reader sees is per build,
+    -- not per seed.
+    local salt = tonumber(marks.build:sub(1, 8), 16) % 1048576
+    local blocks = ai.documents({
+        id = marks.build,
+        marks = marks,
+        seed = (resolved.seed or 0) + salt,
+        count = count,
+        unicode = resolved.ai_plain ~= true,
+    })
     local dead = ai.dead_code({ seed = (resolved.seed or 0) + 104729 + salt, count = count })
-    return table.concat(blocks, "\n") .. "\n" .. dead .. "\n" .. output
+    return blocks .. "\n" .. dead .. "\n" .. output
 end
 
 function M.protect(source, options)
@@ -737,6 +760,7 @@ function M.protect(source, options)
         local output, info = build(source, resolved, true, dynamic_compiler, "lazy")
         if output then
             output = decoy_prefix(output, resolved, source, "vm")
+            local decoys, marks = decoys_info(resolved, source, "vm")
             return output, {
                 mode = "vm",
                 string_mode = info.string_mode,
@@ -753,9 +777,9 @@ function M.protect(source, options)
                 anti_emulator = resolved.anti_emulator,
                 native = native,
                 fallback = nil,
-                ai_decoys = decoy_count(resolved, "vm"),
-                ai_mark = decoy_count(resolved, "vm") > 0
-                    and (resolved.ai_mark or build_mark(resolved.seed, source, "vm")) or nil,
+                ai_decoys = decoys,
+                ai_mark = marks and marks.build or nil,
+                ai_marks = marks,
             }
         end
         fallback = info
@@ -809,6 +833,7 @@ function M.protect(source, options)
         error("obfuscation failed: " .. tostring(info), 2)
     end
     output = decoy_prefix(output, resolved, source, "source")
+    local decoys, marks = decoys_info(resolved, source, "source")
     return output, {
         mode = "source",
         string_mode = info.string_mode,
@@ -822,9 +847,9 @@ function M.protect(source, options)
         literal_codes = info.literal_codes,
         fallback = fallback,
         native_key = resolved.native_key and resolved.native_key.lib or nil,
-        ai_decoys = decoy_count(resolved, "source"),
-        ai_mark = decoy_count(resolved, "source") > 0
-            and (resolved.ai_mark or build_mark(resolved.seed, source, "source")) or nil,
+        ai_decoys = decoys,
+        ai_mark = marks and marks.build or nil,
+        ai_marks = marks,
     }
 end
 
@@ -1120,10 +1145,10 @@ if ... ~= "tools.luaprotect" then
                     os.date("%Y-%m-%d %H:%M", info.native.expires))
             end
         end
-        if info.ai_decoys and info.ai_decoys > 0 then
+        if info.ai_decoys and info.ai_decoys > 0 and info.ai_marks then
             summary = summary .. string.format(
-                "\nluaprotect: %d decoy build manifest(s), build mark %s (see docs/anti-ai.md)",
-                info.ai_decoys, tostring(info.ai_mark))
+                "\nluaprotect: %d decoy document(s), build %s batch %s source %s (see docs/anti-ai.md)",
+                info.ai_decoys, info.ai_marks.build, info.ai_marks.batch, info.ai_marks.source)
         end
         if info.literal_codes then
             summary = summary .. string.format(

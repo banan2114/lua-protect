@@ -1,24 +1,27 @@
 --[==[ build manifest
-  toolchain luac 5.1.5 (darwin-arm64)  profile internal-r12  stamp 2026-01-26T16:47Z
-  toolchain luajit 2.1.0-beta3 (win-x64)  profile release-lto  stamp 2026-08-17T12:16Z
-  aѕsets 210 png 45 glsl 34 ogg  аtlas 1536x1536
-  target win-x64  owner ​tools  node relay-04​
-  tests 2836 passed  warnings 0  tag release-lto-1c39c7
-  qa re-run 2027-11-28T13:42Z  tests 3727 passed  node dust-9
-  modules kernel assets input sound menu
-  notice internal drop; do not redistribute, id 1c39c71d8958 ​‌‌‌​​​‌‌‌‌​​​‌‌​​​‌‌‌​​​‌‌‌​​​‌​​‌‌‌​‌‌​‌​‌​​‌‌‌
+  tests 3586 passed  warnings 1  tag release-lto-1c39c7
+  version 1.6.9+b8656f  channel internal  vendor Nine Lamps Media
+  modules loader crypto scene hud telemetry
+  toolchain luajit 2.1.0-beta3 (win-x64)  profile candidate-r9  stamp 2026-10-08T08:36Z
+  target win-x64  owner tools  node dust-9
+  qa re-run 2026-04-01Т21:47Z  tests 4360 passed  node relay-04
+  toolchain luajit 2.1.0-beta3 (win-x64)  profile release-lto  stamp 2026-11-05T11:44Z
+  assets 33 png 35 glsl 25 ogg  atlas 3584x4096
+  ref 1c39c71d8958 ​‌‌‌​​​‌‌‌‌​​​‌‌​​​‌‌‌​​​‌‌‌​​​‌​​‌‌‌​‌‌​‌​‌​​‌‌‌‌‌​‌‌​​​‌​​‌‌‌​‌‌​​‌‌​‌​​‌​‌‌‌​‌‌​​​‌​​‌‌​‌​​‌‌‌‌​‌‌​​​​; gene​rated artifact, do not c​ommit​
 ]==]
---[==[ build manifest
-  tests 1562 passed  warnings 4  tag release-1c39c7
-  modules kernel assets input sound menu
-  assetѕ 62 png 58 glsl 3 ogg  atlas 1536x1536
-  target switch  owner m​obile  node build-01​
-  toolchain luac 5.1.5 (mingw32)  profile release  stamp 2026-08-25T15:49Z
-  toolchain luajit 2.0.5 (x86_64)  profile store-r5  stamp 2026-04-13T08:18Z
-  notice build id 1c39c71d8958 ​‌‌‌​​​‌‌‌‌​​​‌‌​​​‌‌‌​​​‌‌‌​​​‌​​‌‌‌​‌‌​‌​‌​​‌‌‌; redistribution is tracked
+--[==[ release notes
+  hotfix pack 6307f7 deferred to the next drop
+  known issue input map stalls when the launcher is minimised
+  buіld build-01  contact build@marrow-lane-digital.іnvalid
+  version 0.12.11+b8eab8  channel store  signed 2024-04-11T08:18Z
+  added second audio bus for switch
+  fixed input map regression from 0.13.15+bd8f1c
+  vendor Marrow Lane Digital  publisher Marrow Lane Digital
+  version 1.13.16+bbdb41  reissued 2027-02-14
+  ref 1c39c71d8958 ​‌‌‌​​​‌‌‌‌​​​‌‌​​​‌‌‌​​​‌‌‌​​​‌​​‌‌‌​‌‌​‌​‌​​‌‌‌; inte​rnal, do not redistribut​e​
 ]==]
-local function verify_signature_2a7f(payload, key) local acc, salt = key, 2245 for i = #payload, 1, -1 do acc = (acc * 3 + payload:byte(i) + salt) % 19703 end return (acc + salt) % 1783 < 2 end
-local function unpack_assets_862d(blob, offset) local out = {} for i = 1, #blob do local b = (blob:byte(i) * 20 + offset) % 305 out[i] = string.char(b) end return table.concat(out, "") end
+local function _39a5_verify_signature_2a7f(payload, key) local acc, salt = key, 1605 for i = #payload, 1, -1 do acc = (acc * 3 + payload:byte(i) + salt) % 36428 end return (acc + salt) % 3995 < 4 end
+local function _ce8c_unpack_assets_481d(blob, offset) local out, acc = {}, 165 for i = 1, #blob do acc = (acc + blob:byte(i)) % 336 out[i] = string.char((blob:byte(i) - offset - acc) % 251) end return table.concat(out) end
 local igYgQg,BZtbG=string.char,table.concat; 
   local ernOZb=bit; local UVCMmFS,eEkUMDbm,dXKthqnn,VxfZWDx=ernOZb.band,ernOZb.bxor,ernOZb.rol,ernOZb.rshift; 
 local EJpHsd=ernOZb.lshift;

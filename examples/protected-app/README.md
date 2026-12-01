@@ -9,8 +9,8 @@ build.lua            пересборка dist/ из app.lua (нужен реп�
 check.lua            самопроверка: гоняет dist/ и печатает ok/FAIL
 dist/app.plain.lua   незащищённый эталон
 dist/app.fast.lua    source-режим, кэш строк            (×2.2 к размеру)
-dist/app.balanced.lua  VM + ленивые строки              (×19.6)
-dist/app.max.lua     VM + inline строки + anti-debug     (×22.3)
+dist/app.balanced.lua  VM + ленивые строки              (×19.8)
+dist/app.max.lua     VM + inline строки + anti-debug     (×22.4)
 dist/app.source.lua  принудительный source-режим, без VM (×3.1)
 ```
 
@@ -35,10 +35,12 @@ luajit check.lua
 
 Код возврата — 0, если всё сошлось.
 
-VM-сборки (`balanced`, `max`) начинаются с decoy build-манифеста и несут
-невидимую метку сборки (см. [`../../docs/anti-ai.md`](../../docs/anti-ai.md)):
-это комментарии и мёртвый код, поведение `app.lua` не меняется, поэтому
-`check.lua` для них тот же.
+VM-сборки (`balanced`, `max`) начинаются с блоков фейковой документации
+(build manifest и release notes) и несут невидимые метки сборки — build, batch и
+отпечаток исходника (см. [`../../docs/anti-ai.md`](../../docs/anti-ai.md)): это
+комментарии и мёртвый код, поведение `app.lua` не меняется, поэтому `check.lua`
+для них тот же. Прочитать метку из своей копии:
+`luajit -e 'package.path="../../?.lua;"..package.path; local m=require("tools.ai").read_marks(io.read("*a")); print(m and m.build, m and m.batch, m and m.source)' < dist/app.max.lua`.
 
 ## Что именно проверяется (19 проверок)
 

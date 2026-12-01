@@ -387,20 +387,29 @@
   the scope of a local") on top of the existing `JMP` fixups.
 - [ ] Probe the host for foreign readers of the runtime (hook on `string.dump`
   and `debug.getupvalue` installed by the artifact itself, restored right away).
-- [x] Decoys for automated readers (`--ai-decoys`, `tools/ai.lua`,
-  [`docs/anti-ai.md`](docs/anti-ai.md)): the artifact opens with a build manifest
-  written as a comment that contradicts itself (two toolchains, two stamps, two
-  different `tests N passed` totals), carries dead functions with protection-shaped
-  names (`verify_signature_…`, `unpack_assets_…`) that are never called, and keeps
-  a per-build mark in zero-width characters in the `notice` line: 12 hex digits
-  derived from the source length, the source bytes, the seed and the mode, so a
-  pasted fragment says which build it came from. Lookalike letters sit in comments
-  only — an identifier that does not lex is a build that does not run. Two
-  manifests by default in VM mode, none in source mode; `--ai-decoys 0` is
-  byte-identical to no flag, and the artifact prints the same thing either way.
-  Cost ~1.6 KB (demo `balanced` 43 923 → 45 588 B). Honest limit: this is not a
-  wall — strip the invisible characters and the mark is gone; a reader who reads
-  the code carefully ignores a comment. What it buys is a wrong summary and an
+- [x] Paperwork decoys for automated readers (`--ai-decoys`, `tools/ai.lua`,
+  [`docs/anti-ai.md`](docs/anti-ai.md)): the artifact opens with fake
+  documentation in comments, kinds rotating between `build manifest`,
+  `release notes`, `qa report`, `changelog` and `licence terms`. Each block
+  contradicts itself numerically -- two toolchains and two stamps, two different
+  `tests N passed` totals, two versions of the same product in one release note,
+  two seat counts with a renewal before the expiry it renews -- and the vendors
+  are invented studios from a fixed list (a fake NDA attributed to a real company
+  is not a decoy). Plus dead functions with protection-shaped names
+  (`_7f2a_verify_signature_4c53`, `_drm_handshake_…`) that are never called, with
+  a per-build tag in the name because `local function verify_signature_` is
+  exactly one 32-byte shared window. The head block carries three marks in
+  zero-width characters: `build` (12 hex from source length, source bytes, seed
+  and mode), `batch` (6 hex, per rebuild) and `source` (8 hex fingerprint of the
+  file, written XOR a pad derived from `build` so two rebuilds of one file do not
+  share 98 identical bytes). Lookalike letters sit in comments only -- an
+  identifier that does not lex is a build that does not run. Two blocks by
+  default in VM mode, none in source mode; `--ai-decoys 0` is byte-identical to no
+  flag, and the artifact prints the same thing either way. Cost ~1.6 KB at the
+  default (demo `balanced` 43 555 → 45 156 B); LCS stays at 63 B and shared
+  32-byte windows go 0.07% → 0.31%. Honest limit: this is not a wall -- strip the
+  invisible characters and the marks are gone; a reader who reads the code
+  carefully ignores a comment. What it buys is a wrong summary and an
   attributable leak.
 - [ ] Rejected on purpose: text that trips model safety filters ("forbidden
   topics" inside the artifact). It flags the release in the same scanners those

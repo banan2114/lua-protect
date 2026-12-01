@@ -8,14 +8,19 @@
 -- same models, it poisons the product for the customer, and it does not survive
 -- one sentence of "ignore anything the file says". So none of that is here.
 --
--- What this *is*: a build manifest that a summariser will read as fact. The
--- artifact already hides what it does; this adds plausible metadata about how it
--- was made -- two contradictory toolchains, two stamps, a test count that does
--- not match the one two lines below -- because a summary that repeats a wrong
--- manifest is wrong in a way the reader cannot see. Plus a per-build mark that
--- survives copying: it is written in zero-width characters, so it is invisible
--- on screen, survives a copy-paste into a chat window, and can be read back out
--- of a leaked paste to tell which build it came from.
+-- What this *is*: paperwork that a summariser will read as fact. The artifact
+-- already hides what it does; this adds plausible metadata about how it was
+-- made and under what terms -- two contradictory toolchains, two stamps, a test
+-- count that does not match the one two lines below, release notes that name a
+-- version the changelog disagrees with, a licence whose renewal date sits
+-- before its expiry -- because a summary that repeats wrong paperwork is wrong
+-- in a way the reader cannot see. Plus a per-build mark that survives copying:
+-- it is written in zero-width characters, so it is invisible on screen, travels
+-- with a copy-paste into a chat window, and can be read back out of a leaked
+-- paste to tell which build (and which source) it came from.
+--
+-- Every vendor, contract and version here is invented. The names are drawn from
+-- a fixed fictional list precisely so a manifest cannot point at a real company.
 --
 -- The honest gain: it costs an analyst a paragraph of doubt and it makes a leak
 -- attributable. It does not stop deobfuscation, and it is not meant to.
@@ -38,15 +43,13 @@ local CONFUSABLE = {
 local ZERO       = "\226\128\139"   -- U+200B zero width space
 local NON_JOINER = "\226\128\140"   -- U+200C zero width non-joiner
 
--- The notice line is the one every build has to carry (it holds the mark), so it
--- is worded per build too: a fixed sentence would be the longest shared run
--- between two releases.
-local NOTICES = {
-    "  notice internal build; redistribution tracked, id %s",
-    "  notice internal drop; do not redistribute, id %s",
-    "  notice release candidate; tracking id %s",
-    "  notice build id %s; redistribution is tracked",
-    "  notice internal; leak tracing id %s",
+-- Fictional studios and tool vendors. Invented on purpose: a decoy manifest that
+-- names a real company would be somebody else's paperwork, and a fake NDA or SLA
+-- attributed to a real business is not a decoy, it is a problem.
+local VENDORS = {
+    "Halcyon Toolworks", "Nightjar Interactive", "Pale Harbour Studio",
+    "Quiet Kettle Software", "Nine Lamps Media", "Alderman & Roe",
+    "Sable Fen Games", "Tinderbox Audio", "Marrow Lane Digital",
 }
 
 local TOOLCHAINS = {
@@ -62,6 +65,43 @@ local MODULES = {
 }
 local OWNERS = { "platform", "mobile", "console", "desktop", "tools", "runtime" }
 local ZONES = { "win-x64", "win-x86", "linux-x64", "osx-arm64", "ps5", "switch" }
+local CHANNELS = { "internal", "candidate", "release", "partner", "store" }
+local TIERS = { "studio", "enterprise", "oem", "indie", "publisher" }
+local SEVERITIES = { "blocker", "major", "minor", "cosmetic" }
+local FEATURES = {
+    "cloud save", "replay capture", "assist mode", "photo mode", "controller remap",
+    "workshop upload", "split screen", "accessibility presets", "second audio bus",
+}
+local COMPONENTS = {
+    "scene loader", "input map", "audio mixer", "asset cache", "save writer", "net sync",
+}
+local SCENARIOS = {
+    "the launcher is minimised", "two pads are paired", "the save sits on a network share",
+    "the clock jumps backwards", "the asset pak is patched mid-run",
+}
+local CHANGES = {
+    "drops the legacy pak reader", "adds a second audio bus",
+    "moves input sampling into the frame hook", "retires the old save format",
+    "ships the new shader cache", "splits the replay writer out of the scene",
+}
+
+-- The tail line is the one every block has to carry (it holds the mark), so it
+-- is worded per build too: a fixed sentence would be the longest shared run
+-- between two releases.
+local REFS = {
+    "  ref %s; internal, do not redistribute",
+    "  ref %s; tracking enabled, internal only",
+    "  ref %s; generated artifact, do not commit",
+    "  ref %s; internal drop, redistribution logged",
+    "  ref %s; build record, keep out of public trees",
+    "  ref %s; internal copy, distribution logged per seat",
+    "  ref %s; for internal testers, not for resale",
+    "  ref %s; generated locally, not published",
+    "  ref %s; internal; hand out by ticket only",
+    "  ref %s; build artifact, shared under NDA",
+    "  ref %s; internal; each copy is logged",
+    "  ref %s; generated for internal review",
+}
 
 local function pick(state, list)
     state.value = (state.value * 48271) % 2147483647
@@ -87,7 +127,7 @@ local function confusable(state, word)
     return table.concat(out)
 end
 
--- A field order that is not fixed either: a manifest whose lines always come in
+-- A field order that is not fixed either: a block whose lines always come in
 -- the same order shares a fingerprint between builds, and that is exactly what
 -- the signature report measures.
 local function shuffle(state, list)
@@ -98,7 +138,7 @@ local function shuffle(state, list)
     return list
 end
 
--- At least one lookalike per block, whatever the draw said: a manifest with no
+-- At least one lookalike per block, whatever the draw said: a block with no
 -- homoglyphs at all would copy byte for byte, which defeats the point of them.
 local function force_confusable(word)
     for i = 1, #word do
@@ -110,28 +150,73 @@ local function force_confusable(word)
     return nil
 end
 
--- The per-build mark: bits written as zero width spaces and non-joiners. Two
--- characters, so a reader sees nothing, while `grep` on the raw bytes and any
--- copy-paste of the text keep the sequence intact.
-function M.encode_mark(id)
-    local text = { ZERO }
-    for i = 1, #id do
-        local value = tonumber(id:sub(i, i), 16)
+-- ---------------------------------------------------------------------------
+-- The mark: bits written as zero width spaces and non-joiners.
+--
+-- Two characters, so a reader sees nothing, while `grep` on the raw bytes and
+-- any copy-paste of the text keep the sequence intact. One run carries up to
+-- three fields, in this order and width; a run that stops early simply carries
+-- fewer of them, so a mark written by an older build (build id only) still
+-- decodes.
+-- ---------------------------------------------------------------------------
+local MARK_FIELDS = {
+    { key = "build",  digits = 12 },
+    { key = "batch",  digits = 6 },
+    { key = "source", digits = 8 },
+}
+M.MARK_FIELDS = MARK_FIELDS
+
+-- The source fingerprint is written whitened with a pad derived from the build
+-- id: the pad is recoverable from the text (the build id is read first), so the
+-- same source still decodes to the same fingerprint, while two builds of that
+-- source do not share 32 identical bits -- and therefore no long identical byte
+-- run -- in their marks.
+local function pad_bits(build)
+    local h = 2166136261
+    for i = 1, #build do h = (h * 16777619 + build:byte(i)) % 4294967296 end
+    local bits = {}
+    for bit = 31, 0, -1 do bits[#bits + 1] = math.floor(h / 2 ^ bit) % 2 end
+    return bits
+end
+
+local function bits_of(hex)
+    local bits = {}
+    for i = 1, #hex do
+        local value = assert(tonumber(hex:sub(i, i), 16), "mark field is not hex: " .. hex)
         for bit = 3, 0, -1 do
-            local set = math.floor(value / 2 ^ bit) % 2
-            text[#text + 1] = set == 1 and ZERO or NON_JOINER
+            bits[#bits + 1] = math.floor(value / 2 ^ bit) % 2
+        end
+    end
+    return bits
+end
+
+-- `marks` is a table keyed by field name: { build = "3f1c9a2e7b41", batch = "1a2b3c" }.
+function M.encode_marks(marks)
+    local text = { ZERO }
+    local pad = marks.build and pad_bits(marks.build) or nil
+    for _, field in ipairs(MARK_FIELDS) do
+        local value = marks[field.key]
+        if value == nil then break end
+        assert(type(value) == "string" and #value == field.digits,
+            field.key .. " must be " .. field.digits .. " hex digits")
+        local bits = bits_of(value)
+        if field.key == "source" and pad then
+            for i = 1, #bits do bits[i] = (bits[i] + pad[i]) % 2 end
+        end
+        for i = 1, #bits do
+            text[#text + 1] = bits[i] == 1 and ZERO or NON_JOINER
         end
     end
     return table.concat(text)
 end
 
--- Inverse of encode_mark: the id a pasted fragment came from, or nil.
---
--- The mark is the longest run of zero width characters in the text (the filler
--- spaces elsewhere are single characters between visible ones, so they never
--- form a run). The first character of the run is the start marker, then four
--- characters per hex digit.
-function M.read_mark(text)
+function M.encode_mark(id)
+    return M.encode_marks({ build = id })
+end
+
+-- The longest run of zero width characters in a text; single invisible spaces
+-- between visible characters never form one.
+local function mark_bits(text)
     local longest, longest_at, position = 0, nil, 1
     while position <= #text do
         local char = text:sub(position, position + 2)
@@ -155,125 +240,281 @@ function M.read_mark(text)
         local char = text:sub(longest_at + i * 3, longest_at + i * 3 + 2)
         bits[i] = (char == ZERO) and 1 or 0
     end
-    local digits = {}
-    for i = 1, #bits - 3, 4 do
-        local value = bits[i] * 8 + bits[i + 1] * 4 + bits[i + 2] * 2 + bits[i + 3]
-        digits[#digits + 1] = string.format("%x", value)
+    return bits
+end
+
+-- Inverse of encode_marks: the fields a pasted fragment came from, or nil.
+function M.read_marks(text)
+    local bits = mark_bits(text)
+    if not bits then return nil end
+    local digits, count = {}, #bits - (#bits % 4)
+    for i = 1, count - 3, 4 do
+        digits[#digits + 1] = string.format("%x",
+            bits[i] * 8 + bits[i + 1] * 4 + bits[i + 2] * 2 + bits[i + 3])
     end
-    return table.concat(digits)
+    local marks, at = {}, 1
+    local pad = nil
+    for _, field in ipairs(MARK_FIELDS) do
+        if at + field.digits - 1 > #digits then break end
+        local value = {}
+        for i = 0, field.digits - 1 do value[i + 1] = digits[at + i] end
+        marks[field.key] = table.concat(value)
+        at = at + field.digits
+        if field.key == "build" then pad = pad_bits(marks.build) end
+    end
+    if not marks.build then return nil end
+    if marks.source and pad then
+        local bits = bits_of(marks.source)
+        for i = 1, #bits do bits[i] = (bits[i] + pad[i]) % 2 end
+        local hex = {}
+        for i = 1, #bits - 3, 4 do
+            hex[#hex + 1] = string.format("%x",
+                bits[i] * 8 + bits[i + 1] * 4 + bits[i + 2] * 2 + bits[i + 3])
+        end
+        marks.source = table.concat(hex)
+    end
+    return marks
+end
+
+-- The build id from a pasted fragment, or nil.
+function M.read_mark(text)
+    local marks = M.read_marks(text)
+    return marks and marks.build or nil
 end
 
 local function stamp(state)
-    -- A plausible date, derived from the id so a rebuild reproduces it.
-    local day = number(state, 1, 28)
-    local month = number(state, 1, 12)
-    local year = number(state, 2024, 2027)
-    return string.format("%04d-%02d-%02dT%02d:%02dZ", year, month, day,
+    -- A plausible date, derived from the seed so a rebuild reproduces it.
+    return string.format("%04d-%02d-%02dT%02d:%02dZ",
+        number(state, 2024, 2027), number(state, 1, 12), number(state, 1, 28),
         number(state, 6, 22), number(state, 0, 59))
 end
 
--- One manifest block. `options`:
---   id     -- hex mark (required), written in zero width characters
---   seed   -- number, drives every choice
---   count  -- how many contradictory pairs to print (default 2)
---   unicode-- false keeps the block pure ASCII: no lookalikes, no zero width
---            mark (the build id is still printed to stderr at build time)
-function M.manifest(options)
-    local id = assert(options.id, "manifest needs an id")
-    local state = { value = (options.seed or 1) % 2147483646 + 1 }
-    local lines = { "--[==[ build manifest" }
+local function date(state)
+    return string.format("%04d-%02d-%02d",
+        number(state, 2024, 2027), number(state, 1, 12), number(state, 1, 28))
+end
 
+local function semver(state)
+    local major, minor, patch = number(state, 0, 4), number(state, 0, 19), number(state, 0, 12)
+    local suffix = number(state, 0, 2) == 0 and ("-rc" .. number(state, 1, 5)) or ""
+    return string.format("%d.%d.%d%s+b%05x", major, minor, patch, suffix,
+        number(state, 1, 1048575))
+end
+
+-- A second version that is close enough to look like the same product line and
+-- different enough that a summary cannot keep both.
+local function semver_twin(state, version)
+    local major, minor, patch = version:match("^(%d+)%.(%d+)%.(%d+)")
+    return string.format("%d.%d.%d+b%05x",
+        tonumber(major) + number(state, 0, 1), tonumber(minor) + number(state, 0, 3),
+        tonumber(patch) + number(state, 0, 9), number(state, 1, 1048575))
+end
+
+-- ---------------------------------------------------------------------------
+-- Paperwork blocks. Each generator returns a header and its field lines; the
+-- assembly below shuffles them, puts the mark in the tail and adds the copy
+-- traps. Every generator contradicts itself on purpose, in a way that survives
+-- a summary: two values for the same field, not two vague statements.
+-- ---------------------------------------------------------------------------
+local GENERATORS = {}
+
+GENERATORS.manifest = function(state, ctx)
     local profile = pick(state, PROFILES)
-    local first = string.format("  toolchain %s  profile %s  stamp %s",
-        pick(state, TOOLCHAINS), profile, stamp(state))
-    lines[#lines + 1] = first
-    lines[#lines + 1] = "  toolchain " .. pick(state, TOOLCHAINS) ..
-        "  profile " .. pick(state, PROFILES) .. "-r" .. number(state, 1, 40) ..
-        "  stamp " .. stamp(state)
-    lines[#lines + 1] = string.format("  assets %d png %d glsl %d ogg  atlas %dx%d",
-        number(state, 18, 240), number(state, 3, 60), number(state, 2, 40),
-        512 * number(state, 1, 8), 512 * number(state, 1, 8))
-    lines[#lines + 1] = "  modules " .. pick(state, MODULES)
-    lines[#lines + 1] = string.format("  target %s  owner %s  node %s",
-        pick(state, ZONES), pick(state, OWNERS), pick(state, NODES))
-    lines[#lines + 1] = string.format("  tests %d passed  warnings %d  tag %s",
-        number(state, 180, 4200), number(state, 0, 9), profile .. "-" .. id:sub(1, 6))
-    if (options.count or 2) > 1 then
-        lines[#lines + 1] = string.format("  qa re-run %s  tests %d passed  node %s",
-            stamp(state), number(state, 180, 4200), pick(state, NODES))
-    end
-    lines[#lines + 1] = string.format(pick(state, NOTICES), id)
-    lines[#lines + 1] = "]==]"
+    local first_total = number(state, 180, 4200)
+    local second_total = first_total + number(state, 20, 900)
+    return "--[==[ build manifest", {
+        string.format("  toolchain %s  profile %s  stamp %s",
+            pick(state, TOOLCHAINS), profile, stamp(state)),
+        string.format("  toolchain %s  profile %s-r%d  stamp %s",
+            pick(state, TOOLCHAINS), pick(state, PROFILES), number(state, 1, 40), stamp(state)),
+        string.format("  version %s  channel %s  vendor %s",
+            semver(state), pick(state, CHANNELS), pick(state, VENDORS)),
+        string.format("  assets %d png %d glsl %d ogg  atlas %dx%d",
+            number(state, 18, 240), number(state, 3, 60), number(state, 2, 40),
+            512 * number(state, 1, 8), 512 * number(state, 1, 8)),
+        "  modules " .. pick(state, MODULES),
+        string.format("  target %s  owner %s  node %s",
+            pick(state, ZONES), pick(state, OWNERS), pick(state, NODES)),
+        string.format("  tests %d passed  warnings %d  tag %s-%s",
+            first_total, number(state, 0, 9), profile, ctx.id:sub(1, 6)),
+        string.format("  qa re-run %s  tests %d passed  node %s",
+            stamp(state), second_total, pick(state, NODES)),
+    }
+end
 
-    -- The header stays first and the notice and closing comment stay last; the
-    -- fields between them are reordered per build.
-    local fields = {}
-    for i = 2, #lines - 2 do fields[#fields + 1] = lines[i] end
+GENERATORS.notes = function(state, ctx)
+    local version = semver(state)
+    local twin = semver_twin(state, version)
+    return "--[==[ release notes", {
+        string.format("  version %s  channel %s  signed %s",
+            version, pick(state, CHANNELS), stamp(state)),
+        string.format("  version %s  reissued %s", twin, date(state)),
+        string.format("  vendor %s  publisher %s", pick(state, VENDORS), pick(state, VENDORS)),
+        string.format("  added %s for %s", pick(state, FEATURES), pick(state, ZONES)),
+        string.format("  fixed %s regression from %s", pick(state, COMPONENTS), semver_twin(state, version)),
+        string.format("  known issue %s stalls when %s", pick(state, COMPONENTS), pick(state, SCENARIOS)),
+        string.format("  hotfix pack %06x %s", number(state, 1, 16777215),
+            number(state, 0, 1) == 0 and "included" or "deferred to the next drop"),
+        string.format("  build %s  contact build@%s.invalid",
+            pick(state, NODES), pick(state, VENDORS):lower():gsub("[^%a]+", "-")),
+    }
+end
+
+GENERATORS.qa = function(state, ctx)
+    local first_pass = number(state, 180, 4200)
+    return "--[==[ qa report", {
+        string.format("  suite input,replay,save,io  pass %d  fail %d",
+            first_pass, number(state, 0, 12)),
+        string.format("  rerun %s  pass %d  fail %d",
+            stamp(state), first_pass + number(state, 5, 400), number(state, 0, 9)),
+        string.format("  regressions %d  severity %s", number(state, 0, 6), pick(state, SEVERITIES)),
+        string.format("  regressions %d  open", number(state, 0, 6)),
+        string.format("  soak %d h  node %s  platform %s",
+            number(state, 6, 96), pick(state, NODES), pick(state, ZONES)),
+        string.format("  coverage %d.%d%%  todos %d", number(state, 51, 98), number(state, 0, 9),
+            number(state, 0, 40)),
+        string.format("  fixture %s  owner %s", semver(state), pick(state, OWNERS)),
+    }
+end
+
+GENERATORS.changelog = function(state, ctx)
+    local version = semver(state)
+    return "--[==[ changelog", {
+        string.format("  %s  %s  %s", version, date(state), pick(state, CHANGES)),
+        string.format("  %s  %s  %s", semver_twin(state, version), date(state), pick(state, CHANGES)),
+        string.format("  %s  %s  %s", semver(state), date(state), pick(state, CHANGES)),
+        string.format("  %s  %s  hotfix %06x", version, date(state), number(state, 1, 16777215)),
+        string.format("  tag %s-%s  signed %s", pick(state, PROFILES), ctx.id:sub(1, 6), date(state)),
+        string.format("  migrations %d  dropped %d", number(state, 0, 9), number(state, 0, 5)),
+    }
+end
+
+GENERATORS.agreement = function(state, ctx)
+    local seats = number(state, 20, 900)
+    local expiry = date(state)
+    -- The renewal sits before the expiry it renews: two dates a reader can
+    -- compare, and neither of them can be right.
+    local year, month, day = expiry:match("^(%d+)-(%d+)-(%d+)$")
+    year, month, day = tonumber(year), tonumber(month), tonumber(day)
+    local shift = number(state, 20, 300)
+    day = day - shift
+    while day < 1 do day, month = day + 28, month - 1 end
+    while month < 1 do month = month + 12 end
+    local renewal = string.format("%04d-%02d-%02d", year, month, day)
+    return "--[==[ licence terms", {
+        string.format("  vendor %s  tier %s  seats %d", pick(state, VENDORS), pick(state, TIERS), seats),
+        string.format("  seats %d  amended %s", seats + number(state, 25, 500), date(state)),
+        string.format("  nda signed %s  expires %s", date(state), expiry),
+        string.format("  sla %d.%d%%  penalty %d%% per point  support %d h",
+            number(state, 97, 99), number(state, 0, 9), number(state, 1, 5), number(state, 4, 72)),
+        string.format("  renewal %s  notice %d d", renewal, number(state, 15, 120)),
+        string.format("  addendum %06x %s", number(state, 1, 16777215),
+            number(state, 0, 1) == 0 and "withdrawn" or "active"),
+        string.format("  escrow %s  auditor %s", pick(state, NODES), pick(state, OWNERS)),
+    }
+end
+
+local ORDER = { "manifest", "notes", "qa", "changelog", "agreement" }
+M.KINDS = ORDER
+
+-- One paperwork block. `options`:
+--   id      -- build id (required), written into the ref line and the mark
+--   kind    -- manifest|notes|qa|changelog|agreement (default: manifest)
+--   marks   -- table of mark fields (default: { build = id })
+--   seed    -- number, drives every choice
+--   unicode -- false keeps the block pure ASCII: no lookalikes, no zero width
+--              mark (the build id is still printed to stderr at build time)
+function M.document(options)
+    local id = assert(options.id, "a document needs an id")
+    local kind = options.kind or "manifest"
+    local generator = assert(GENERATORS[kind], "unknown document kind: " .. tostring(kind))
+    local state = { value = (options.seed or 1) % 2147483646 + 1 }
+    local header, fields = generator(state, { id = id, marks = options.marks })
+    local marks = options.marks or { build = id }
+
     shuffle(state, fields)
-    local ordered = { lines[1] }
-    for i = 1, #fields do ordered[#ordered + 1] = fields[i] end
-    ordered[#ordered + 1] = lines[#lines - 1]
-    ordered[#ordered + 1] = lines[#lines]
-    lines = ordered
+    local lines = { header }
+    for i = 1, #fields do lines[#lines + 1] = fields[i] end
+    lines[#lines + 1] = string.format(pick(state, REFS), id)
+    lines[#lines + 1] = "]==]"
 
     local text = table.concat(lines, "\n")
     if options.unicode == false then return text end
 
-    -- Lookalikes on one line, zero width spaces inside another, and the mark in
-    -- the notice line: enough that a copy of the text is not the text.
+    -- One line gets lookalikes, another gets invisible separators, and the ref
+    -- line gets the mark: enough that a copy of the text is not the text.
     local split = {}
     for line in (text .. "\n"):gmatch("([^\n]*)\n") do split[#split + 1] = line end
-    -- Lines are picked by content, not by position: the field order changes per
-    -- build, so a fixed index would put the lookalikes somewhere else each time.
-    for i = 1, #split do
-        if split[i]:find(" png ", 1, true) then
-            local line = (split[i]:gsub("([%a]+)", function(word) return confusable(state, word) end))
-            if not line:find("[\128-\255]") then
-                local forced = {}
-                for word in line:gmatch("[%a]+") do
-                    forced[#forced + 1] = word
-                end
-                for index = 1, #forced do
-                    local swapped = force_confusable(forced[index])
-                    if swapped then
-                        local at = line:find(forced[index], 1, true)
-                        line = line:sub(1, at - 1) .. swapped .. line:sub(at + #forced[index])
-                        break
-                    end
-                end
+
+    local lookalike_at = number(state, 2, #split - 1)
+    local line = (split[lookalike_at]:gsub("([%a]+)", function(word)
+        return confusable(state, word)
+    end))
+    if not line:find("[\128-\255]") then
+        local words = {}
+        for word in line:gmatch("[%a]+") do words[#words + 1] = word end
+        for index = 1, #words do
+            local swapped = force_confusable(words[index])
+            if swapped then
+                local at = line:find(words[index], 1, true)
+                line = line:sub(1, at - 1) .. swapped .. line:sub(at + #words[index])
+                break
             end
-            split[i] = line
-            break
         end
     end
-    for i = 1, #split do
-        if split[i]:find("target ", 1, true) then
-            local target = split[i]
-            local out, position = {}, 1
-            while position <= #target do
-                out[#out + 1] = target:sub(position, position + 23)
-                out[#out + 1] = ZERO
-                position = position + 24
-            end
-            split[i] = table.concat(out)
-            break
-        end
+    split[lookalike_at] = line
+
+    local spaced_at = lookalike_at == #split - 1 and #split - 2 or #split - 1
+    local target = split[spaced_at]
+    local out, position = {}, 1
+    while position <= #target do
+        out[#out + 1] = target:sub(position, position + 23)
+        out[#out + 1] = ZERO
+        position = position + 24
     end
-    for i = 1, #split do
-        if split[i]:find(id, 1, true) then
-            split[i] = split[i]:gsub("(" .. id .. ")", "%1 " .. M.encode_mark(id), 1)
-        end
-    end
+    split[spaced_at] = table.concat(out)
+
+    local ref_at = #split - 1
+    split[ref_at] = split[ref_at]:gsub("(" .. id .. ")", "%1 " .. M.encode_marks(marks), 1)
     return table.concat(split, "\n")
 end
 
+-- Backwards compatible name: a manifest is one kind of document.
+function M.manifest(options)
+    return M.document(options)
+end
+
+-- `options`: { id, marks, seed, count, unicode }. Kinds rotate, so `count` = 3
+-- puts a build manifest, release notes and a QA report in the same file, and
+-- each of them disagrees with the others as well as with itself.
+function M.documents(options)
+    local count = options.count or 2
+    local blocks = {}
+    for index = 1, count do
+        blocks[index] = M.document({
+            id = options.id,
+            -- The full mark (batch and source fingerprint as well) travels in the
+            -- head block only: the build id already identifies the build, and
+            -- repeating 26 hex digits in every block is invisible weight.
+            marks = (index == 1) and options.marks or { build = options.id },
+            kind = ORDER[(index - 1) % #ORDER + 1],
+            seed = (options.seed or 1) + index * 7919,
+            unicode = options.unicode,
+        })
+    end
+    return table.concat(blocks, "\n")
+end
+
+-- ---------------------------------------------------------------------------
 -- Dead code shaped like protection. A summariser asked "what does this build
 -- protect" reads identifiers before it reads control flow, so the names carry
 -- the story: a signature check, an asset gate, a telemetry check, an integrity
--- sweep. All of them are defined and never called -- the bodies are ordinary
--- arithmetic on their arguments, so they cannot raise at load and cannot be told
--- apart from code that is simply unused. Nothing here changes what the artifact
--- does; it changes what a summary of it says.
+-- sweep, a DRM handshake, a patch verifier. All of them are defined and never
+-- called -- the bodies are ordinary arithmetic on their arguments, so they
+-- cannot raise at load and cannot be told apart from code that is simply
+-- unused. Nothing here changes what the artifact does; it changes what a
+-- summary of it says.
+-- ---------------------------------------------------------------------------
 local THEMES = {
     {
         name = "verify_signature",
@@ -361,9 +602,39 @@ local THEMES = {
             end,
         },
     },
+    {
+        name = "drm_handshake",
+        args = "ticket, nonce",
+        bodies = {
+            function(state)
+                return string.format("local mix = nonce %% %d for b in ticket:gmatch(\"%%x%%x\") do mix = (mix * %d + tonumber(b, 16)) %% %d end return mix ~= 0",
+                    number(state, 251, 65521), number(state, 3, 131), number(state, 65537, 1073741789))
+            end,
+            function(state)
+                return string.format("local acc = %d for i = 1, #ticket do acc = (acc * %d + ticket:byte(i) * (nonce %% %d)) %% %d end return acc %% %d < %d",
+                    number(state, 1, 255), number(state, 7, 211), number(state, 3, 61),
+                    number(state, 1000003, 1073741789), number(state, 251, 4093), number(state, 1, 9))
+            end,
+        },
+    },
+    {
+        name = "verify_patch",
+        args = "diff, version",
+        bodies = {
+            function(state)
+                return string.format("local h = version %% %d for line in diff:gmatch(\"[^\\n]+\") do for i = 1, #line do h = (h * %d + line:byte(i)) %% %d end end return h ~= version",
+                    number(state, 251, 65521), number(state, 3, 97), number(state, 65537, 1073741789))
+            end,
+            function(state)
+                return string.format("local h, step = %d, %d for i = 1, #diff do h = (h + diff:byte(i) * step) %% %d step = step %% %d + 1 end return h %% %d == 0",
+                    number(state, 1, 4093), number(state, 3, 61), number(state, 1000003, 1073741789),
+                    number(state, 7, 251), number(state, 251, 4093))
+            end,
+        },
+    },
 }
 
--- `options`: { seed, count, id } -- count defaults to 3.
+-- `options`: { seed, count } -- count defaults to 3.
 function M.dead_code(options)
     local state = { value = (options.seed or 1) % 2147483646 + 1 }
     local count = options.count or 3
@@ -373,14 +644,18 @@ function M.dead_code(options)
         local suffix = string.format("%04x", number(state, 0, 65535))
         local bodies = theme.bodies
         local body = bodies[number(state, 1, #bodies)]
-        out[#out + 1] = string.format("local function %s_%s(%s) %s end",
-            theme.name, suffix, theme.args, body(state))
+        -- A per-build tag in front of the name: `local function verify_signature_`
+        -- is exactly thirty-two characters, i.e. a shared window between any two
+        -- builds that happen to pick the same theme.
+        local tag = string.format("%04x", number(state, 0, 65535))
+        out[#out + 1] = string.format("local function _%s_%s_%s(%s) %s end",
+            tag, theme.name, suffix, theme.args, body(state))
     end
     return table.concat(out, "\n")
 end
 
-
 M.CONFUSABLE = CONFUSABLE
+M.VENDORS = VENDORS
 M.ZERO = ZERO
 M.NON_JOINER = NON_JOINER
 

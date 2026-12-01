@@ -63,6 +63,7 @@ local PRESETS = {
         shuffle_blocks = true,
         hide_runtime = true,
         anti_debug = true,
+        self_hash = 131072,
         obfuscate_loader = true,
     },
 }
@@ -108,6 +109,12 @@ local function resolve_options(options)
     end
     if resolved.dirt and resolved.dirt ~= "off" and resolved.vm == "off" then
         error("dirt needs VM mode: it is injected into the program, not the wrapper", 2)
+    end
+    if resolved.self_hash ~= nil then
+        local steps = resolved.self_hash
+        if type(steps) ~= "number" or steps % 1 ~= 0 or steps < 0 then
+            error("self_hash must be a non-negative integer (0 disables the check)", 2)
+        end
     end
     if resolved.payload_frames ~= nil then
         local frames = resolved.payload_frames
@@ -416,6 +423,7 @@ local function obfuscate_options(resolved, flow, dynamic_compiler, string_mode)
         superops = resolved.superops,
         dispatch = resolved.dispatch,
         dirt = resolved.dirt,
+        self_hash = resolved.self_hash,
         bind_probe = resolved.bind_probe,
         bind_expect = resolved.bind_expect,
         anti_emulator = resolved.anti_emulator,
@@ -663,6 +671,8 @@ Usage: luajit tools/luaprotect.lua <input.lua> [-o output.lua] [options]
                              opcodes are on by default)
   --dispatch tree|chain        opcode dispatch: balanced comparison tree over
                              scattered keys (default) or the flat 1..N chain
+  --self-hash N                re-hash a slice of the runtime's own bytecode
+                             every N VM instructions (0 = off, max preset: 131072)
   --dirt off|light|heavy       junk and constant entanglement injected into the
                              program before virtualization, so it survives a
                              lift (default: light with balanced/max, off with fast)
@@ -762,6 +772,12 @@ if ... ~= "tools.luaprotect" then
         elseif a == "--no-rename-locals" then opts.rename_locals = false
         elseif a == "--no-mangle-numbers" then opts.mangle_numbers = false
         elseif a == "--no-shuffle-blocks" then opts.shuffle_blocks = false
+        elseif a == "--self-hash" then
+            local value = tonumber(need_value(i, a)); i = i + 1
+            if not value or value < 0 then
+                io.stderr:write("--self-hash requires a non-negative number of VM instructions\n"); os.exit(2)
+            end
+            opts.self_hash = math.floor(value)
         elseif a == "--dirt" then
             local value = arg[i + 1]
             if value ~= "off" and value ~= "light" and value ~= "heavy" then

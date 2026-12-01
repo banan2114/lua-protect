@@ -352,6 +352,50 @@ test("anti-emulator options are validated", function()
         "source mode accepted anti-emulator: " .. tostring(err3))
 end)
 
+test("self-hash catches a patched runtime", function()
+    local source = "local s=0 for i=1,300 do s=s+i end return s"
+    local function build(steps)
+        return protect.protect(source, { preset = "max", vm = "on", seed = 31,
+            anti_debug = false, self_hash = steps })
+    end
+    local watched = assert(build(200), "build with self-hash failed")
+    local unwatched = assert(build(0), "build without self-hash failed")
+
+    -- Stand-in for a patcher: the first dump (the baseline the runtime takes
+    -- for itself) is honest, every later one is off by one byte.
+    local real = string.dump
+    local calls = 0
+    local function tampered(...)
+        local text = real(...)
+        calls = calls + 1
+        if calls <= 1 then return text end
+        return text:sub(1, -2) .. string.char((text:byte(-1) + 1) % 256)
+    end
+
+    _G.string.dump = tampered
+    calls = 0
+    local ok, err = pcall(assert(loadstring(watched)))
+    _G.string.dump = tampered
+    calls = 0
+    local ok_plain = pcall(assert(loadstring(unwatched)))
+    _G.string.dump = real
+
+    assert(not ok, "the patched dump was not noticed")
+    assert(tostring(err):find("instrumentation detected", 1, true),
+        "wrong failure: " .. tostring(err))
+    assert(ok_plain, "the same tampering broke a build that has no self-hash")
+end)
+
+test("self-hash option is validated", function()
+    local ok, err = pcall(protect.protect, "return 1", { preset = "max", self_hash = -5 })
+    assert(not ok and tostring(err):find("self_hash", 1, true),
+        "negative interval accepted: " .. tostring(err))
+
+    local ok2, err2 = pcall(protect.protect, "return 1", { preset = "max", self_hash = "often" })
+    assert(not ok2 and tostring(err2):find("self_hash", 1, true),
+        "non-numeric interval accepted: " .. tostring(err2))
+end)
+
 test("dirt is validated and needs VM mode", function()
     local ok, err = pcall(protect.protect, "return 1", { preset = "max", dirt = "nope" })
     assert(not ok and tostring(err):find("dirt must be", 1, true),

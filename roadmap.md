@@ -231,8 +231,16 @@
   only while it runs). Implemented and rejected: re-encoding the inner blob at
   every level costs 1.6x per level (47 KB -> 103 -> 147 -> 221). Revisit only
   if a cheaper encoding for nested layers shows up.
-- [ ] Periodic self-hash of the decoded runtime checked in slices, so a patched
-  handler is caught mid-run instead of never.
+- [x] Periodic self-hash of the decoded runtime, in slices
+  (`--self-hash N`, default 131072 instructions in `max`, 0 disables): the
+  dispatch loop dumps its own bytecode (`string.dump`, stripped), remembers one
+  digest per slice of eight, and re-dumps one slice at a time, so a patched
+  handler is caught within eight checks instead of never. The dump is ~6 KB and
+  the check costs one dump plus one small digest: no measurable slowdown at
+  131072 (+0.5%, inside the noise), up to ~9% at 65536 on a loop benchmark.
+  Cost: +47 bytes of artifact. A host without `string.dump` disables the check
+  instead of failing, and the test flips a byte in the dump of a live build and
+  expects it to die with `instrumentation detected`.
 - [x] License ticket folded into the payload key (`HMAC(secret, "OXTK"+token)`):
   deleting the `ox_check` call now yields a wrong key, so a licence is no
   longer a removable `if`. Offline lease (`make native EXPIRES=...`) ships

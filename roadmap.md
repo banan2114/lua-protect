@@ -261,7 +261,8 @@
   or error text is readable; two seeds share 0.6–0.8% of 32-byte windows and one
   111-byte run (the string decoder's body, in the clear). What still fires:
   ChaCha constants, `2147483647`, `5381`, `65521`, base32 runs, the
-  `while true do` loader shape, `string.dump` in `max`.
+  `while true do` loader shape, `string.dump` in `max` (all of these were
+  live at the time; the constants below are gone now).
 - [x] A reused seed no longer makes two releases relatives: the source digest is
   mixed into the obfuscator's cosmetic seed (`source_digest` → generated names,
   junk blocks) and the compiled program's fingerprint shifts the VM emitter RNG
@@ -279,9 +280,19 @@
   three numbers survive every build, size +0.7%. Correctness was checked by
   building and running 300 seeds against a reference output (empty string,
   ASCII, quotes/newlines, 300 bytes = five blocks).
-- [ ] Signatures follow-up, in order of measured effect: (1) `2147483647` and
-  `5381` as expressions instead of literals; (2) break the base32-run and
-  `while true do` shapes; (3) `string.dump` via a computed name.
+- [x] Algorithm constants are no longer literals: `spell_constants` walks the
+  finished artifact and rewrites every number token that equals a build-invariant
+  constant (`2147483647`, `5381`, `65521`, `2654435761`) into per-build
+  arithmetic, skipping strings and comments; junk blocks keep the modulus in one
+  local instead of repeating it 91 times. All three signatures went 14/14 to
+  0/14 and no number is common to every build any more; size +0.4%. LuaJIT folds
+  the expressions at load, so the bytecode is unchanged (a bytecode dump still
+  shows the folded value -- this buys resistance to text rules, not to `-bl`).
+  The measuring tool got honest too: numeric rules run on code with strings
+  stripped and on token boundaries, so `5381` inside a base32 blob no longer
+  counts as a constant in the code.
+- [ ] Signatures follow-up, in order of measured effect: (1) break the base32-run
+  and `while true do` shapes; (2) `string.dump` via a computed name.
 - [ ] `goto`/labels in the VM compiler. Today the parser rejects `::label::`
   and `goto`, so `vm = "auto"` falls back to source-level obfuscation for any
   script that uses the idiom — a silent downgrade of the strongest mode (the

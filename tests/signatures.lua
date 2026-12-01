@@ -111,6 +111,16 @@ test("the string decoder carries no constants and no template", function()
     end
 end)
 
+test("no algorithm constant is spelled out in the code", function()
+    -- Constants that used to be identical in every build: the key modulus, the
+    -- djb2 seed, the Knuth multiplier, the junk-block prime. They are spelled
+    -- as per-build arithmetic now, so not one of them may appear as a number.
+    local code = measure.code_only(first)
+    for _, word in ipairs({ "2147483647", "5381", "2654435761", "65521" }) do
+        assert(not measure.has_number(code, word), "'" .. word .. "' is written out in the code")
+    end
+end)
+
 test("no literal survives both builds", function()
     local function long_literals(text)
         local set = {}

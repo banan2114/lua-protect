@@ -145,6 +145,19 @@ local function literals_of(text)
     return out
 end
 
+-- Code without its data: every string literal is dropped, so a digit run
+-- inside a base32 blob cannot be mistaken for a constant in the code. Numbers
+-- that matter (key moduli, hash seeds) only ever live in code.
+local function code_only(text)
+    local ok, tokens = pcall(lexer.lex, text)
+    if not ok then return text end
+    local out = {}
+    for _, token in ipairs(tokens) do
+        if token.kind ~= "string" and token.kind ~= "longstring" then out[#out + 1] = token.raw end
+    end
+    return table.concat(out, " ")
+end
+
 local function numbers_of(text)
     local seen, out = {}, {}
     for digits in text:gmatch("%f[%d](%d%d%d%d+)%f[%D]") do
@@ -234,8 +247,9 @@ local function shared_windows(a, b, size)
 end
 
 -- ---------------------------------------------------------------------------
--- What a defender would actually write down. Patterns are matched against the
--- release text exactly as it sits on disk.
+-- What a defender would actually write down. Text patterns are matched against
+-- the release exactly as it sits on disk; numeric ones only against the code,
+-- because a digit run inside a base32 blob is data and would fire at random.
 -- ---------------------------------------------------------------------------
 local SIGNATURES = {
     { name = "tool name 'lua-protect'", plain = "lua-protect" },
@@ -243,9 +257,9 @@ local SIGNATURES = {
     { name = "error text 'damaged payload'", plain = "damaged payload" },
     { name = "error text 'instrumentation detected'", plain = "instrumentation detected" },
     { name = "loader error 'needs loadstring'", plain = "needs loadstring" },
-    { name = "key modulus 2147483647", plain = "2147483647" },
-    { name = "Knuth constant 2654435761", plain = "2654435761" },
-    { name = "djb2 seed 5381", plain = "5381" },
+    { name = "key modulus 2147483647", numeric = true, plain = "2147483647" },
+    { name = "Knuth constant 2654435761", numeric = true, plain = "2654435761" },
+    { name = "djb2 seed 5381", numeric = true, plain = "5381" },
     { name = "base32 run of 16+ alphabet chars",
       pattern = "[A-Z2-9][A-Z2-9][A-Z2-9][A-Z2-9][A-Z2-9][A-Z2-9][A-Z2-9][A-Z2-9]" ..
                 "[A-Z2-9][A-Z2-9][A-Z2-9][A-Z2-9][A-Z2-9][A-Z2-9][A-Z2-9][A-Z2-9]" },
@@ -253,15 +267,28 @@ local SIGNATURES = {
     { name = "getfenv", plain = "getfenv" },
     { name = "string.dump", plain = "string.dump" },
     { name = "bit.bxor", plain = "bxor" },
-    { name = "chacha constant 61707865", plain = "61707865" },
-    { name = "chacha constant 3320646", plain = "3320646" },
+    { name = "chacha constant 61707865", numeric = true, plain = "61707865" },
+    { name = "chacha constant 3320646", numeric = true, plain = "3320646" },
 }
 
+-- Token-bounded search: `5381` matches as a number of its own, not as part of
+-- `153810`.
+local function has_number(text, value)
+    return text:match("%f[%w]" .. value .. "%f[%W]") ~= nil
+end
+
 local function signature_hits(text)
-    local hits = {}
+    local hits, code = {}, nil
     for _, sig in ipairs(SIGNATURES) do
         local found
-        if sig.plain then found = text:find(sig.plain, 1, true) else found = text:find(sig.pattern) end
+        if sig.numeric then
+            code = code or code_only(text)
+            found = has_number(code, sig.plain)
+        elseif sig.plain then
+            found = text:find(sig.plain, 1, true)
+        else
+            found = text:find(sig.pattern)
+        end
         if found then hits[#hits + 1] = sig.name end
     end
     return hits
@@ -355,7 +382,7 @@ function M.report(argv)
                     blob_printable = largest and printable_ratio(largest.value) or 0,
                     entropy = entropy(text),
                     printable = printable_ratio(text),
-                    numbers = numbers_of(text),
+                    numbers = numbers_of(code_only(text)),
                     hits = signature_hits(text),
                 }
             else
@@ -523,6 +550,8 @@ M.measure = {
     entropy = entropy,
     literals_of = literals_of,
     signature_hits = signature_hits,
+    code_only = code_only,
+    has_number = has_number,
     longest_common = longest_common,
     shared_windows = shared_windows,
     signatures = SIGNATURES,

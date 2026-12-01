@@ -365,7 +365,10 @@ lead never jumps into the middle of a run».
   `obj:method(...)` и `function obj:method(...)`;
 - named/anonymous functions, рекурсия, closures, изменяемые upvalues;
 - varargs и множественные результаты/возвраты (включая `nil` и раскрытие
-  последнего выражения в списке);
+  последнего выражения в списке); `...` работает и в главном чанке — туда
+  приходят аргументы, с которыми вызвали сам артефакт;
+- числа в десятичной и шестнадцатеричной форме, включая hex-float
+  (`0x1p4`, `0x1.8p-2`);
 - `if`/`elseif`/`else`, `while`, `repeat/until`, `do`, `break`, numeric и
   generic `for`;
 - обычные вызовы LuaJIT FFI API/CData проходят через хост LuaJIT (проверен базовый
@@ -379,7 +382,10 @@ lead never jumps into the middle of a run».
 
 ## Совместимость и оставшиеся ограничения
 
-- Не поддерживаются `goto`/labels и LuaJIT **precompiled bytecode**.
+- Не поддерживаются `goto`/labels и LuaJIT **precompiled bytecode**. Если
+  конструкция VM неизвестна, `vm = "auto"` уходит в source-режим и пишет об
+  этом в summary (`--quiet` его скрывает): сборка не падает, но защита слабее,
+  чем у VM.
 - `getfenv`/`setfenv` для VM-функций и активных VM-frames поддерживаются; числовые
   stack levels считают только VM-frames, не скрытые host/C frames. `getfenv(0)`
   возвращает исходное глобальное окружение.

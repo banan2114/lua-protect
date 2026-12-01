@@ -254,6 +254,11 @@
   deleting the `ox_check` call now yields a wrong key, so a licence is no
   longer a removable `if`. Offline lease (`make native EXPIRES=...`) ships
   with it. Server-side revocation/activation is still M5.
+- [ ] `goto`/labels in the VM compiler. Today the parser rejects `::label::`
+  and `goto`, so `vm = "auto"` falls back to source-level obfuscation for any
+  script that uses the idiom — a silent downgrade of the strongest mode (the
+  summary mentions it, `--quiet` hides it). Needs label scoping ("no jump into
+  the scope of a local") on top of the existing `JMP` fixups.
 - [ ] Probe the host for foreign readers of the runtime (hook on `string.dump`
   and `debug.getupvalue` installed by the artifact itself, restored right away).
 

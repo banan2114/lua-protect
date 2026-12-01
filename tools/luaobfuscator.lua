@@ -269,7 +269,53 @@ local function xtea_block_lines(p)
     return out
 end
 
-local function string_decoder(names, key, seed, cipher)
+local NATIVE_CDEF = "uint32_t ox_strkey(const uint8_t*,size_t,uint32_t); int ox_guard(void);"
+
+local function byte_numbers(text)
+    local out = {}
+    for i = 1, #text do out[i] = tostring(text:byte(i)) end
+    return out
+end
+
+-- Source builds with --native-lib carry no key at all: the module derives it
+-- (ox_strkey). The bootstrap below therefore cannot use quoted literals -- they
+-- would have to be decrypted by the key it is about to fetch -- so every string
+-- here is assembled from byte numbers, and the module is resolved next to the
+-- chunk first, then by name (same rule as the VM loader).
+local function native_key_bootstrap(names, native_key)
+    local out = {}
+    local ffi_name, lib = names.module_ffi, names.module_lib
+    local function bytes(text)
+        return "string.char(" .. table.concat(byte_numbers(text), ",") .. ")"
+    end
+    local function add(text) out[#out + 1] = text .. ";" end
+    add("local " .. ffi_name .. "=require(" .. bytes("ffi") .. ")")
+    add("pcall(" .. ffi_name .. ".cdef," .. bytes(NATIVE_CDEF) .. ")")
+    add("local " .. lib)
+    add("do local ok,info=pcall(function() return debug.getinfo(1," .. bytes("S") .. ") end)");
+    add(" if ok and info and info.source and info.source:sub(1,1)==" .. bytes("@") .. " then");
+    add("  local s=info.source");
+    add("  for k=#s,1,-1 do local c=s:sub(k,k)");
+    add("   if c==" .. bytes("/") .. " or c==" .. bytes("\\") .. " then");
+    add("    local ok2,l=pcall(" .. ffi_name .. ".load,s:sub(2,k).." .. bytes(native_key.lib) .. ")");
+    add("    if ok2 then " .. lib .. "=l end break");
+    add("  end end end end");
+    add("if not " .. lib .. " then local ok,l=pcall(" .. ffi_name .. ".load," .. bytes(native_key.lib) .. ") if ok then " .. lib .. "=l end end")
+    -- dlopen without a slash searches the system paths, not the working
+    -- directory, so the last attempt is the name relative to `.`.
+    add("if not " .. lib .. " then local ok,l=pcall(" .. ffi_name .. ".load," .. bytes(".") ..
+        ".." .. bytes("/") .. ".." .. bytes(native_key.lib) .. ") if ok then " .. lib .. "=l end end");
+    add("if not " .. lib .. " then error(" .. bytes("native module required") .. ") end")
+    add(lib .. ".ox_guard()")
+    local salt = names.module_salt
+    add("local " .. salt .. "=" .. bytes(native_key.salt))
+    local words = {}
+    for i = 1, 8 do words[i] = lib .. ".ox_strkey(" .. salt .. ",16," .. (i - 1) .. ")" end
+    add("local " .. names.key .. "={" .. table.concat(words, ",") .. "}")
+    return out
+end
+
+local function string_decoder(names, key, seed, cipher, native_key)
     local state = math.floor(math.abs(seed or 1)) % 2147483647
     if state == 0 then state = 1 end
     local function rand(limit)
@@ -313,9 +359,13 @@ local function string_decoder(names, key, seed, cipher)
     if (cipher and cipher.kind or "chacha") == "xtea" then
         add("local " .. names.lshift .. "=" .. b .. ".lshift" .. stop() .. gap())
     end
-    local key_values = {}
-    for i = 1, #key do key_values[i] = const(key[i]) end
-    add("local " .. names.key .. "={" .. table.concat(key_values, ",") .. "}" .. stop() .. gap())
+    if native_key then
+        for _, line in ipairs(native_key_bootstrap(names, native_key)) do add(line) end
+    else
+        local key_values = {}
+        for i = 1, #key do key_values[i] = const(key[i]) end
+        add("local " .. names.key .. "={" .. table.concat(key_values, ",") .. "}" .. stop() .. gap())
+    end
 
     local kind = (cipher and cipher.kind) or "chacha"
     if kind == "xtea" then
@@ -644,6 +694,24 @@ function M.obfuscate(source, options)
         end
     end
 
+    local native_key = options.native_key
+    if native_key then
+        if type(native_key.lib) ~= "string" or native_key.lib == "" then
+            error("native_key.lib must be a module name", 2)
+        end
+        if type(native_key.salt) ~= "string" or #native_key.salt ~= 16 then
+            error("native_key.salt must be 16 bytes", 2)
+        end
+        if type(native_key.words) ~= "table" or #native_key.words ~= 8 then
+            error("native_key.words must hold eight words", 2)
+        end
+        for i = 1, 8 do
+            local w = native_key.words[i]
+            if type(w) ~= "number" or w < 0 or w > 4294967295 then
+                error("native_key.words[" .. i .. "] is out of range", 2)
+            end
+        end
+    end
     local wanted_cipher = options.string_cipher
     if wanted_cipher ~= nil and wanted_cipher ~= "auto" and wanted_cipher ~= "chacha"
         and wanted_cipher ~= "xtea" then
@@ -654,7 +722,11 @@ function M.obfuscate(source, options)
         local ok, module = pcall(require, "bit")
         if not ok then error("ChaCha20 string encryption requires LuaJIT's bit library", 2) end
         bitlib = module
-        if reproducible then
+        if native_key then
+            -- The module derives the key at run time; the builder only needs the
+            -- same bytes to encrypt with.
+            key = native_key.words
+        elseif reproducible then
             key = make_key(seed, source)
         else
             local key_bytes = secure_random_bytes(32)
@@ -707,12 +779,15 @@ function M.obfuscate(source, options)
             k3 = short_name(), k4 = short_name(), v0 = short_name(),
             v1 = short_name(), sum = short_name(), byte = short_name(),
             mix = short_name(), keys = short_name(),
+            -- native bootstrap (source builds with --native-lib)
+            module_ffi = new_name(), module_lib = new_name(),
+            module_salt = new_name(),
         }
     end
 
     local out, previous = {}, nil
     if names then
-        out[#out + 1] = string_decoder(names, key, cosmetic_seed + 7, cipher)
+        out[#out + 1] = string_decoder(names, key, cosmetic_seed + 7, cipher, native_key)
         local entries = {}
         for id, value in ipairs(values) do
             local nonce

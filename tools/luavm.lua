@@ -26,7 +26,7 @@ local B32_POOL = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
 -- ABI version exported by native/ox.c (ox_abi()). Bump both together when the
 -- exports or the KDF change: a stale module must be rejected, not misread.
-local NATIVE_ABI = 0x00020007
+local NATIVE_ABI = 0x00020008
 
 -- Varints are unsigned and must stay inside the exact-integer range; a negative
 -- or fractional value used to encode garbage (or spin forever) instead of

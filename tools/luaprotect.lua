@@ -94,7 +94,7 @@ for _, key in ipairs({
     "obfuscate_loader", "debug_symbols", "anti_debug", "anti_emulator", "flow",
     "strings", "seed", "max_steps", "dynamic_compiler", "bind_probe", "bind_expect",
     "bind_auto", "bind_roots", "bind_tolerate", "native_lib", "native_secret",
-    "native_embed", "native_guard", "native_loader", "native_strings", "native",
+    "native_embed", "native_guard", "native_loader", "native_strings", "native", "native_key",
     "license",
     "license_tag", "name", "source_name", "validate",
 }) do
@@ -248,6 +248,10 @@ local function resolve_options(options)
     end
     if resolved.license ~= nil and resolved.native_lib == nil then
         error("a license token is verified by the native module: pass native_lib too", 2)
+    end
+    if resolved.license ~= nil and resolved.vm == "off" then
+        error("license needs VM mode: a token gates the payload key, and " ..
+            "source mode has no payload", 2)
     end
     if resolved.native_guard ~= nil and type(resolved.native_guard) ~= "boolean" then
         error("native_guard must be a boolean", 2)
@@ -471,6 +475,7 @@ local function obfuscate_options(resolved, flow, dynamic_compiler, string_mode)
         bind_expect = resolved.bind_expect,
         anti_emulator = resolved.anti_emulator,
         native = resolved.native,
+        native_key = resolved.native_key,
         name = resolved.name,
     }
     return options
@@ -689,9 +694,34 @@ function M.protect(source, options)
             "source-level obfuscation has nothing to gate", 2)
     end
 
+    -- Source mode has no payload, so there is nothing for ox_open to hold. It
+    -- can still use the module for the one key it does need: the string
+    -- decoder's. Then the artifact carries no key at all (see native/README.md).
     if resolved.native_lib then
-        error("native key holder needs VM mode: the payload is virtualized, " ..
-            "source-level obfuscation has no key to hold", 2)
+        if resolved.native_loader then
+            error("native_loader needs VM mode: there is no interpreter blob to unpack", 2)
+        end
+        if resolved.native_embed then
+            error("native_embed needs VM mode: the loader that unpacks the module " ..
+                "is part of a VM build", 2)
+        end
+        if resolved.native_guard then
+            error("native_guard needs VM mode: the guard is re-checked from the VM loop", 2)
+        end
+        local native_mod = require("tools.native")
+        local secret_path = resolved.native_secret or "native/secret.key"
+        local secret, secret_err = native_mod.read_secret(secret_path)
+        if not secret then
+            error("native module: " .. tostring(secret_err) ..
+                "\ncreate it with `luajit tools/native.lua gen " .. secret_path ..
+                "` and rebuild the module (see native/README.md)", 2)
+        end
+        local salt = native_mod.new_salt()
+        resolved.native_key = {
+            lib = resolved.native_lib,
+            salt = salt,
+            words = native_mod.strkey(secret, salt),
+        }
     end
 
     local output, info = build(source, resolved, false, dynamic_compiler)
@@ -708,6 +738,7 @@ function M.protect(source, options)
         bind_roots = bind_roots,
         bind_tolerate = resolved.bind_tolerate or 0,
         fallback = fallback,
+        native_key = resolved.native_key and resolved.native_key.lib or nil,
     }
 end
 
@@ -757,7 +788,8 @@ Usage: luajit tools/luaprotect.lua <input.lua> [-o output.lua] [options]
   --bind-expect VALUE          value EXPR must produce; anything else leaves the
                              payload undecodable (rebuild when the game updates)
   --native-lib PATH            native key holder (ox.so/ox.dll); the payload key
-                             lives there, not in the artifact
+                             lives there, not in the artifact. With --vm off it
+                             holds the string decoder's key instead
   --native-secret PATH         build-time secret (default: native/secret.key)
   --native-embed              ship the module inside the .lua and unpack at start
   --native-loader             decode the interpreter blob in C: the artifact keeps
@@ -981,6 +1013,11 @@ if ... ~= "tools.luaprotect" then
                 summary = summary .. string.format("\nluaprotect: build lease ends %s",
                     os.date("%Y-%m-%d %H:%M", info.native.expires))
             end
+        end
+        if info.native_key then
+            summary = summary .. string.format(
+                "\nluaprotect: string key derived by %s (ox_strkey), no key material in the file",
+                info.native_key)
         end
         if info.anti_emulator then
             summary = summary .. "\nluaprotect: anti-emulator checks: " ..

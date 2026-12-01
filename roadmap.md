@@ -298,15 +298,14 @@
   literals -- sees only the artifact's own error text. Constant-table strings go
   through the same call (`off = 0`, `sel = key`). Scope: the virtualised pool
   only -- the debug layout `--vm-strings const` keeps literals in the payload as
-  plain text (the hook finds them before any rebuild), and source mode has no
-  native path. Test wraps both functions and demands an empty capture, with a
+  plain text (the hook finds them before any rebuild). Test wraps both functions
+  and demands an empty capture, with a
   `--no-native-strings` control build that must leak. Cost: +0.8% artifact (a
   2.3 KB demo goes 50 135 -> 50 533 B); a literal rebuilt every iteration
   (`--string-cache 0`) measured -11% on one micro-benchmark and +9% on another,
   i.e. no systematic cost, and the default cache shows none (0.357 vs 0.358 s). Honest limits: the pool mask is public (this moves where
   the string is built, not the key), the literal still exists in memory after
-  first use, `ffi.string` can be wrapped instead, and source mode has no native
-  path at all.
+  first use, and `ffi.string` can be wrapped instead.
 - [x] The string decoder's cipher is drawn per build (`--string-cipher
   auto|chacha|xtea`): half the releases get XTEA-CTR (tools/xtea.lua, 32 rounds,
   64-bit blocks, the per-literal nonce folded into the key), the other half keep
@@ -318,9 +317,23 @@
   demo app goes 48 912 -> 48 489 B and a small source artifact 3 093 -> 2 720 B.
   Honest scope: the primitive still sits in the artifact, so this is resistance
   to canned scripts and to signatures, not cipher strength.
-- [ ] The outer decoder's key in source mode is still a file constant. Offline it
-  cannot be removed (decryption must work without a server); the way out is
-  letting source mode use the native module for the key (`ox_strkey`).
+- [x] The outer decoder's key no longer sits in a source build: `--vm off` accepts
+  `--native-lib` and gets its eight key words from `ox_strkey(salt, i)` -- a
+  ChaCha block over the module's secret with the counter taken from the salt tail
+  and the `STRK` label (a domain apart from `ox_kdf`). The salt is random per
+  build, so the same code in two releases decrypts with different keys, and the
+  words lifted from one artifact open nothing in the other. The bootstrap that
+  fetches them (`require("ffi")`, `cdef`, `load`, `ox_guard`, `ox_strkey`, the
+  salt) is assembled from `string.char` bytes: any quoted literal in it would
+  have to be decrypted by the very key that is absent from the file. The module
+  is looked up next to the artifact, then by name, then relative to `.`. Tests
+  check that no key word is recoverable from the text in any of the shapes the
+  plain build used (wrapped arithmetic, hex, decimals), that two salts give two
+  unrelated artifacts, and that a build without the module refuses to run. Cost:
+  a 1.2-1.5 KB bootstrap (demo source build 7 267 -> 8 758 B, +21%). Honest scope:
+  the symbol names still appear (they are in the module's export table anyway),
+  and `--native-loader`/`--native-guard`/`--native-embed`/`--license` still need
+  VM mode.
 - [ ] Literal coding is uniform (`\ddd` everywhere). Mixing forms and splitting
   long literals would break both `\ddd` extractors and the "base32 run" rule
   (14/14 today), but costs ~10% of artifact size, so it is its own step.

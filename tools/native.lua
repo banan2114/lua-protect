@@ -66,6 +66,22 @@ function M.kdf(secret, salt)
     return k
 end
 
+-- String-decoder key for source builds (native/ox.c: ox_strkey). Mirrors the C
+-- side exactly: ChaCha block over OX_SECRET with the counter domain-separated
+-- from the payload KDF, then eight little-endian words. The tests compare it
+-- against the module word by word.
+function M.strkey(secret, salt)
+    assert(#secret == M.SECRET_LEN, "secret must be 32 bytes")
+    assert(#salt == M.SALT_LEN, "salt must be 16 bytes")
+    local key = chacha.words_from_bytes(secret)
+    local nonce = chacha.nonce_from_bytes(salt:sub(1, 12))
+    local counter = bit.bxor(load32_le_string(salt, 13), 0x5354524B)
+    local block = chacha.block(key, nonce, counter, bit)
+    local words = {}
+    for i = 1, 8 do words[i] = load32_le(block, (i - 1) * 4 + 1) end
+    return words
+end
+
 function M.read_secret(path)
     local file, err = io.open(path, "rb")
     if not file then return nil, tostring(err) end

@@ -154,7 +154,7 @@ else
     test("C and Lua derive the same key", function()
         build_module(LIB, SECRET)
         local lib = ffi.load(LIB)
-        assert(lib.ox_abi() == 0x00020007, "unexpected ABI: " .. lib.ox_abi())
+        assert(lib.ox_abi() == 0x00020008, "unexpected ABI: " .. lib.ox_abi())
         local secret = assert(native.read_secret(SECRET))
         -- ox_open() only derives a usable key after a passed guard.
         assert(lib.ox_guard() == 0, "clean process failed the guard")
@@ -746,6 +746,109 @@ io.write(tostring(ffi.load(%q).ox_guard()))
         assert(code == 0, "probe run failed: " .. stdout)
         assert(tonumber(stdout) ~= nil and tonumber(stdout) ~= 0,
             "guard accepted a process with libfrida-probe.so mapped: " .. stdout)
+    end)
+
+    test("source key never appears as words in the artifact", function()
+        -- Regression for the old behaviour: obfuscate() inlined the ChaCha key
+        -- as eight 32-bit words, wrapped in cheap arithmetic. With native_key
+        -- the words come from ox_strkey() at run time, so a key word must not
+        -- be recoverable from the text in any of those shapes.
+        local obfuscator = require("tools.luaobfuscator")
+        local secret = assert(native.read_secret(SECRET))
+        local source = 'print("source key check")'
+
+        local function build(salt, with_key)
+            local words = native.strkey(secret, salt)
+            local text, err = obfuscator.obfuscate(source, {
+                seed = 13, encrypt_strings = true,
+                native_key = with_key and { lib = LIB, salt = salt, words = words } or nil,
+            })
+            assert(text, "build failed: " .. tostring(err))
+            return text, words
+        end
+
+        -- Every shape a key word could take in a source build: the wrapped
+        -- arithmetic of the plain key table, hex, and bare decimals.
+        local function recoverable(text)
+            local out = {}
+            local function note(value)
+                if value then out[#out + 1] = value % 4294967296 end
+            end
+            for a, b, c in text:gmatch("%((%d+)%*(%d+)%+(%d+)%)") do
+                note(tonumber(a) * tonumber(b) + tonumber(c))
+            end
+            for digits in text:gmatch("0x(%x+)") do note(tonumber(digits, 16)) end
+            for digits in text:gmatch("%f[%d](%d%d%d%d%d%d+)%f[%D]") do note(tonumber(digits)) end
+            return out
+        end
+
+        -- Sanity check for the scanner: a plain build does carry the key, as a
+        -- table of eight wrapped words -- that is exactly what native_key drops.
+        local plain = (build(native.new_salt(), false))
+        local wrapped = 0
+        for _ in plain:gmatch("%(%d+%*%d+%+%d+%)") do wrapped = wrapped + 1 end
+        assert(wrapped >= 8, "the plain build no longer inlines a key table (found " ..
+            wrapped .. " wrapped words)")
+
+        -- A fresh salt per build: the code is identical, the key is not, so one
+        -- artifact's words say nothing about the other's.
+        local salt_a, salt_b = native.new_salt(), native.new_salt()
+        assert(salt_a ~= salt_b, "salts repeat")
+        local first, words_a = build(salt_a, true)
+        local second, words_b = build(salt_b, true)
+        assert(first ~= second, "two salts produced the same artifact")
+        local key_words = {}
+        for i = 1, 8 do key_words[words_a[i]] = true; key_words[words_b[i]] = true end
+        for _, text in ipairs({ first, second }) do
+            for _, value in ipairs(recoverable(text)) do
+                assert(not key_words[value], "the artifact carries key word " .. value)
+            end
+            assert(not text:find("'ffi'", 1, true) and not text:find('"ffi"', 1, true),
+                "the bootstrap spells out ffi")
+            -- The C symbol names have to appear: they are what ffi calls. The
+            -- header text and the library name do not -- both are byte tables.
+            assert(not text:find("uint8_t", 1, true),
+                "the bootstrap spells out the C header")
+            assert(not text:find(LIB, 1, true),
+                "the bootstrap spells out the module name")
+            -- Wrapped numbers do occur elsewhere in generated code; what must
+            -- be gone is a whole key table, i.e. eight of them on one line.
+            for line in text:gmatch("[^\n]+") do
+                local count = 0
+                for _ in line:gmatch("%(%d+%*%d+%+%d+%)") do count = count + 1 end
+                assert(count < 8, "a line still carries a wrapped key table: " .. line)
+            end
+        end
+    end)
+
+    test("source mode can keep its string key in the module", function()
+        -- --vm off has no payload for ox_open to hold, but its literals are the
+        -- artifact: with --native-lib the ChaCha key comes from ox_strkey()
+        -- instead of sitting in the file as eight words.
+        local source = [[
+local secret = "TOP-SECRET-LITERAL-VALUE"
+print(secret)
+return 1
+]]
+        local artifact = DIR .. "/src_native.lua"
+        write_file(artifact, protect.protect(source, {
+            preset = "fast", seed = 71, native_lib = LIB, native_secret = SECRET,
+        }))
+        local text = read_file(artifact)
+        assert(text and not text:find("TOP-SECRET-LITERAL-VALUE", 1, true),
+            "the literal sits in the artifact text")
+
+        local code, stdout = run(artifact)
+        assert(code == 0, "source build with a module failed: " .. stdout)
+        assert(stdout:find("TOP-SECRET-LITERAL-VALUE", 1, true),
+            "source build printed: " .. stdout)
+
+        os.rename(LIB, DIR .. "/hidden3.so")
+        local code2, stdout2 = run(artifact)
+        os.rename(DIR .. "/hidden3.so", LIB)
+        assert(code2 ~= 0, "source build ran without its module: " .. stdout2)
+        assert(stdout2:find("native module", 1, true),
+            "missing module should say so, got: " .. stdout2)
     end)
 
     test("embedded module ships inside the artifact", function()

@@ -154,7 +154,7 @@ else
     test("C and Lua derive the same key", function()
         build_module(LIB, SECRET)
         local lib = ffi.load(LIB)
-        assert(lib.ox_abi() == 0x00020006, "unexpected ABI: " .. lib.ox_abi())
+        assert(lib.ox_abi() == 0x00020007, "unexpected ABI: " .. lib.ox_abi())
         local secret = assert(native.read_secret(SECRET))
         -- ox_open() only derives a usable key after a passed guard.
         assert(lib.ox_guard() == 0, "clean process failed the guard")
@@ -765,6 +765,66 @@ io.write(tostring(ffi.load(%q).ox_guard()))
             "artifact carries the module as raw bytes")
         assert(not text:find(module_bytes:sub(-32), 1, true),
             "artifact carries the module tail as raw bytes")
+    end)
+
+    test("string literals are rebuilt in the module, not by string.char", function()
+        -- The dumper recipe this covers: wrap string.char/table.concat, run the
+        -- artifact, read the literals out of what the wrappers saw. With
+        -- ox_vstr() the pool is decoded in C, so the wrappers only see the
+        -- artifact's own error text.
+        local source = [[
+local secret = "TOP-SECRET-LITERAL-VALUE"
+print(secret)
+return 1
+]]
+        local spy = DIR .. "/spy.lua"
+        write_file(spy, [[
+local target, seek = ...
+local char, concat = string.char, table.concat
+local seen = {}
+string.char = function(...) local r = char(...) seen[#seen + 1] = r return r end
+table.concat = function(t, sep) local r = concat(t, sep) seen[#seen + 1] = r return r end
+local ok, err = pcall(dofile, target)
+local blob = concat(seen)
+io.write(blob:find(seek, 1, true) and "LEAK\n" or "CLEAN\n")
+io.write(ok and "ok\n" or ("failed: " .. tostring(err) .. "\n"))
+io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
+]])
+        local function spy_run(path)
+            local pipe = io.popen("'" .. INTERP .. "' '" .. spy .. "' '" .. path ..
+                "' 'TOP-SECRET-LITERAL-VALUE' 2>&1")
+            local output = pipe:read("*a")
+            pipe:close()
+            return output
+        end
+        local function build(name, extra)
+            local options = {
+                preset = "max", seed = 29, anti_debug = false,
+                native_lib = LIB, native_secret = SECRET, native_loader = true,
+            }
+            for key, value in pairs(extra or {}) do options[key] = value end
+            local artifact = DIR .. "/" .. name .. ".lua"
+            write_file(artifact, protect.protect(source, options))
+            return artifact
+        end
+
+        local native_path = build("str_native")
+        local native_out = spy_run(native_path)
+        assert(native_out:find("CLEAN", 1, true),
+            "a hook on string.char still read the literal: " .. native_out)
+        assert(native_out:find("ok", 1, true),
+            "native string build did not run: " .. native_out)
+
+        -- Control: the same build with the Lua decoder must fail the same spy,
+        -- otherwise the check would pass on a build that never decoded anything.
+        local lua_path = build("str_lua", { native_strings = false })
+        local lua_out = spy_run(lua_path)
+        assert(lua_out:find("LEAK", 1, true),
+            "control build did not leak, the spy is not measuring: " .. lua_out)
+
+        local text = read_file(native_path)
+        assert(text and not text:find("TOP-SECRET-LITERAL-VALUE", 1, true),
+            "the literal sits in the artifact text in clear form")
     end)
 end
 

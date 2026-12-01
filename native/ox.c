@@ -50,7 +50,7 @@
 extern "C" {
 #endif
 
-#define OX_ABI 0x00020006u
+#define OX_ABI 0x00020007u
 #define OX_MOD 2147483647u
 
 /* Offline lease: a build can be told to stop working after a moment in time.
@@ -916,6 +916,35 @@ OX_API int ox_guard(void)
 }
 
 /* Session-less by design; present so callers can wipe anything they cached. */
+/* ------------------------------------------------------- VM string literals */
+
+/*
+ * The interpreter rebuilds a string literal from a masked pool:
+ *   out[i] = (pool[off + i] - sel - ((off + i + 1) * 11)) mod 256
+ * Doing it here keeps the plaintext out of Lua-level string builders, which is
+ * what public dumpers hook (`string.char`, `string.byte`, `table.concat`) --
+ * so a hook sees the interpreter work, not the literal. The mask is public by
+ * design: this is about where the bytes appear at run time, not about a secret.
+ * Gated on the guard having passed, like every other call that produces data.
+ */
+OX_API int ox_vstr(const unsigned char *pool, size_t pool_len, uint32_t off,
+                   uint32_t len, uint32_t sel, unsigned char *out, size_t cap,
+                   size_t *written)
+{
+    size_t i;
+    if (written) *written = 0;
+    if (g_guard != 1 || g_license < 0) return 1;
+    if (!pool || !out) return 2;
+    if ((size_t)off + (size_t)len > pool_len) return 2;
+    if ((size_t)len > cap) return 2;
+    for (i = 0; i < len; ++i) {
+        unsigned int mask = (unsigned int)(((size_t)off + i + 1) * 11u) % 256u;
+        out[i] = (unsigned char)(((unsigned int)pool[off + i] - sel - mask) & 0xffu);
+    }
+    if (written) *written = (size_t)len;
+    return 0;
+}
+
 OX_API void ox_close(void) { }
 
 #ifdef __cplusplus

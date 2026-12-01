@@ -482,6 +482,18 @@ test("native loader needs the module and a boolean flag", function()
         "bad loader flag accepted: " .. tostring(err2))
 end)
 
+test("native strings need the module and a boolean flag", function()
+    local ok, err = pcall(protect.protect, "return 1", { preset = "max", native_strings = true })
+    assert(not ok and tostring(err):find("native_lib", 1, true),
+        "native strings without a module accepted: " .. tostring(err))
+
+    local ok2, err2 = pcall(protect.protect, "return 1", {
+        preset = "max", native_lib = "ox.so", native_strings = "yes",
+    })
+    assert(not ok2 and tostring(err2):find("native_strings must be a boolean", 1, true),
+        "bad native strings flag accepted: " .. tostring(err2))
+end)
+
 test("prototype keys are chained in max and keep behaviour elsewhere", function()
     -- main() opens the last prototype first, so on-demand decoding would skip
     -- the links between it and the chunk.

@@ -94,7 +94,8 @@ for _, key in ipairs({
     "obfuscate_loader", "debug_symbols", "anti_debug", "anti_emulator", "flow",
     "strings", "seed", "max_steps", "dynamic_compiler", "bind_probe", "bind_expect",
     "bind_auto", "bind_roots", "bind_tolerate", "native_lib", "native_secret",
-    "native_embed", "native_guard", "native_loader", "native", "license",
+    "native_embed", "native_guard", "native_loader", "native_strings", "native",
+    "license",
     "license_tag", "name", "source_name", "validate",
 }) do
     OPTION_KEYS[key] = true
@@ -259,6 +260,12 @@ local function resolve_options(options)
     end
     if resolved.native_guard and resolved.native_lib == nil then
         error("native_guard needs native_lib: the checks live in the module", 2)
+    end
+    if resolved.native_strings ~= nil and type(resolved.native_strings) ~= "boolean" then
+        error("native_strings must be a boolean", 2)
+    end
+    if resolved.native_strings and resolved.native_lib == nil then
+        error("native_strings needs native_lib: ox_vstr() lives in the module", 2)
     end
     if resolved.encrypt_strings == nil then resolved.encrypt_strings = true end
     if resolved.rename_locals == nil then resolved.rename_locals = true end
@@ -552,6 +559,10 @@ function M.protect(source, options)
             native.guard = true
             native.beat = true
         end
+        -- Literals are rebuilt by the module instead of string.char(): a hook
+        -- on the string library then sees the interpreter work, not the text.
+        -- On by default, since it costs one C call per literal.
+        native.strings = resolved.native_strings ~= false
         if resolved.license then
             local sha256 = require("tools.sha256")
             local text = tostring(resolved.license)
@@ -744,6 +755,9 @@ Usage: luajit tools/luaprotect.lua <input.lua> [-o output.lua] [options]
                              no base32/xor/LZSS decoder (needs --native-lib)
   --native-guard              anti-debug in C (tracer, PEB/flags, debug registers,
                              patched prologues), re-checked from the VM loop
+  --[no-]native-strings        rebuild string literals inside the module (default:
+                             on with --native-lib) so hooks on string.char,
+                             string.byte and table.concat see no literal bytes
   --license HEX|@FILE          signed license token (see tools/native.lua issue);
                              a rejected token silently ruins the payload key
   --license-tag LABEL          product tag the token must carry (default: default)
@@ -871,6 +885,8 @@ if ... ~= "tools.luaprotect" then
         elseif a == "--native-embed" then opts.native_embed = true
         elseif a == "--native-loader" then opts.native_loader = true
         elseif a == "--native-guard" then opts.native_guard = true
+        elseif a == "--no-native-strings" then opts.native_strings = false
+        elseif a == "--native-strings" then opts.native_strings = true
         elseif a == "--license" then
             opts.license = need_value(i, a); i = i + 1
         elseif a == "--license-tag" then
@@ -939,6 +955,9 @@ if ... ~= "tools.luaprotect" then
             summary = summary .. string.format(
                 "\nluaprotect: native key holder %s (%s)", info.native.lib,
                 info.native.embedded and "embedded, no sidecar file" or "sidecar file")
+            if info.native.strings then
+                summary = summary .. "\nluaprotect: string literals rebuilt in the module (no string.char in the path)"
+            end
             if info.native.guard then
                 summary = summary .. "\nluaprotect: anti-debug guard in C, re-checked every 131072 VM steps"
             end

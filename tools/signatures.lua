@@ -263,8 +263,18 @@ local SIGNATURES = {
     { name = "base32 run of 16+ alphabet chars",
       pattern = "[A-Z2-9][A-Z2-9][A-Z2-9][A-Z2-9][A-Z2-9][A-Z2-9][A-Z2-9][A-Z2-9]" ..
                 "[A-Z2-9][A-Z2-9][A-Z2-9][A-Z2-9][A-Z2-9][A-Z2-9][A-Z2-9][A-Z2-9]" },
+    -- The upper-case rule above is what the report used to show at 14/14; the
+    -- encoder now drops a lower-case letter into every run of base32 text, so it
+    -- is gone. The honest successor is this one: the text is still base32, it is
+    -- just not written the way the rule assumed. It is kept in the list so the
+    -- report says so instead of implying the shape disappeared.
+    { name = "alphanumeric run of 16+, any case",
+      pattern = "[A-Za-z2-9][A-Za-z2-9][A-Za-z2-9][A-Za-z2-9][A-Za-z2-9][A-Za-z2-9]" ..
+                "[A-Za-z2-9][A-Za-z2-9][A-Za-z2-9][A-Za-z2-9][A-Za-z2-9][A-Za-z2-9]" ..
+                "[A-Za-z2-9][A-Za-z2-9][A-Za-z2-9][A-Za-z2-9]" },
     { name = "state-machine loader 'while true do'", plain = "while true do" },
     { name = "getfenv", plain = "getfenv" },
+    { name = "identifier 'loadstring'", plain = "loadstring" },
     { name = "string.dump", plain = "string.dump" },
     { name = "bit.bxor", plain = "bxor" },
     { name = "chacha constant 61707865", numeric = true, plain = "61707865" },

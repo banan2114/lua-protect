@@ -126,6 +126,75 @@ test("encrypts long strings across ChaCha blocks and varies by seed", function()
         "plaintext literal leaked")
 end)
 
+test("every ciphertext literal codec round-trips the same bytes", function()
+    -- The literal form is decoration: whatever shape the bytes are written in,
+    -- the string it evaluates to must be the ciphertext, byte for byte.
+    local literals = require("tools.literals")
+    local bytes = {}
+    for i = 1, 120 do bytes[i] = (i * 37 + 11) % 256 end
+    local state = 12345
+    local function draw(limit)
+        state = (state * 48271) % 2147483647
+        return state % limit + 1
+    end
+    local seen = {}
+    for _, form in ipairs({ "esc", "raw", "split", "mixed" }) do
+        local coder = literals.coder(draw, form)
+        for round = 1, 8 do
+            local text = coder(bytes)
+            seen[text] = true
+            local chunk, err = loadstring("return " .. text)
+            assert(chunk, form .. " produced Lua that does not compile: " .. tostring(err))
+            local value = chunk()
+            assert(#value == #bytes, form .. " changed the length")
+            for i = 1, #bytes do
+                assert(value:byte(i) == bytes[i],
+                    string.format("%s round %d changed byte %d", form, round, i))
+            end
+        end
+    end
+    assert(#(function()
+        local list = {}
+        for text in pairs(seen) do list[#list + 1] = text end
+        return list
+    end)() > 12, "the codecs produced too few distinct forms")
+end)
+
+test("a drawn build mixes the codecs instead of using one", function()
+    local source = "return 'codec-一-marker', [==[second literal here]==]"
+    local labels = {}
+    for seed = 301, 320 do
+        local output, info = obfuscator.obfuscate(source, {
+            encrypt_strings = true, seed = seed, junk_count = 0,
+        })
+        local label = assert(info.literal_codes, "the build reports no literal forms")
+        labels[label] = (labels[label] or 0) + 1
+        assert(not output:find("codec%-一%-marker", 1, true), "a literal leaked in clear")
+        same_results(pack(evaluate(source)), pack(evaluate(output)))
+    end
+    local kinds = 0
+    for _ in pairs(labels) do kinds = kinds + 1 end
+    assert(kinds >= 3, "the draw produced only " .. kinds .. " form combination(s) over 20 seeds")
+end)
+
+test("forcing a literal codec changes the text but not the program", function()
+    local source = "return 'forced-codec-check'"
+    local esc = assert(obfuscator.obfuscate(source, { encrypt_strings = true, seed = 55, string_literal = "esc" }))
+    local raw = assert(obfuscator.obfuscate(source, { encrypt_strings = true, seed = 55, string_literal = "raw" }))
+    local split = assert(obfuscator.obfuscate(source, { encrypt_strings = true, seed = 55, string_literal = "split" }))
+    same_results(pack(evaluate(source)), pack(evaluate(raw)))
+    same_results(pack(evaluate(source)), pack(evaluate(split)))
+    local function escapes(text)
+        local count = 0
+        for _ in text:gmatch("\\%d%d%d") do count = count + 1 end
+        return count
+    end
+    assert(escapes(raw) < escapes(esc), "raw form wrote as many escapes as esc")
+    assert(split:find("%.%."), "split form joins no chunks")
+    local ok, err = pcall(obfuscator.obfuscate, source, { encrypt_strings = true, string_literal = "nonsense" })
+    assert(not ok and tostring(err):find("string_literal", 1, true), "an unknown codec was accepted")
+end)
+
 test("inline string mode decrypts at each use site and keeps no plaintext cache", function()
     local source = "local s='same'; for i=1,5 do s=s..'same' end; return s, 'other'"
     local output, info = obfuscator.obfuscate(source, {

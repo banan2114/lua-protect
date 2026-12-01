@@ -17,6 +17,44 @@ end
 local embedded_compiler_source = read_compiler_source()
 
 local function quote(s) return string.format("%q", s) end
+
+-- A global whose name a text rule looks for is read from the environment by a
+-- name assembled from bytes, so the identifier never appears in the artifact:
+-- `getfenv(1)[string.char(108,111,97,100,...)]` reads the same function.
+local function name_expression(name)
+    local numbers = {}
+    for i = 1, #name do numbers[i] = tostring(name:byte(i)) end
+    return "string.char(" .. table.concat(numbers, ",") .. ")"
+end
+
+-- Base32 text is upper case by definition, which is exactly what a signature
+-- for it keys on: `[A-Z2-9]{16}` matched every release. The case of a base32
+-- character carries no information -- decode only needs the symbol index -- so
+-- the encoder drops a lowercase letter into every run: once `limit` (4..11)
+-- characters have gone by without one, the next letter is lowered. Digits
+-- cannot be lowered, so a window of sixteen non-lowercase characters would need
+-- sixteen digits in a row (p = 0.25^16), i.e. it does not happen.
+--
+-- Both decoders (the Lua one in B32_SOURCE and ox_unpack() in C) look symbols
+-- up case-insensitively, so nothing else in the format changes.
+local function mix_case_text(text, rand)
+    -- Digits cannot be lowered, so the run can overshoot the limit by a few
+    -- characters; 4..8 keeps the worst case under the 16 a signature asks for.
+    local limit = 4 + rand(5)
+    local out, gap = {}, limit
+    for i = 1, #text do
+        local char = text:sub(i, i)
+        if char >= "A" and char <= "Z" then
+            if gap >= limit then char = string.lower(char); gap = 0 else gap = gap + 1 end
+        elseif char >= "a" and char <= "z" then
+            gap = 0
+        else
+            gap = gap + 1
+        end
+        out[i] = char
+    end
+    return table.concat(out)
+end
 -- Programs are shipped as a single opaque payload instead of readable Lua
 -- tables: constants, prototypes, the embedded compiler and the opcode map are
 -- packed into a byte string, then scrambled, base32-encoded with a per-build
@@ -26,7 +64,7 @@ local B32_POOL = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
 -- ABI version exported by native/ox.c (ox_abi()). Bump both together when the
 -- exports or the KDF change: a stale module must be rejected, not misread.
-local NATIVE_ABI = 0x00020008
+local NATIVE_ABI = 0x00020009
 
 -- Varints are unsigned and must stay inside the exact-integer range; a negative
 -- or fractional value used to encode garbage (or spin forever) instead of
@@ -140,7 +178,7 @@ local function pack_payload(constants, prototypes, compiler_source, append_sourc
     return table.concat(out)
 end
 
-local function b32_encode(s, alpha)
+local function b32_encode(s, alpha, rand)
     local out = {}
     for i = 1, #s, 5 do
         local v = 0
@@ -153,7 +191,8 @@ local function b32_encode(s, alpha)
         end
         out[#out+1] = table.concat(chunk)
     end
-    return table.concat(out)
+    local text = table.concat(out)
+    return rand and mix_case_text(text, rand) or text
 end
 
 local LZ_MIN, LZ_MAX, LZ_WINDOW = 3, 18, 4095
@@ -253,7 +292,8 @@ local xor_stream = assert(loadstring(STEP_XOR_SOURCE .. "\nreturn __xor_stream")
 local B32_SOURCE = [==[
 local function __b32(s,alpha)
   local map={}
-  for i=1,32 do map[alpha:sub(i,i)]=i-1 end
+  s=s:lower()
+  for i=1,32 do local k=alpha:sub(i,i):lower(); if map[k] then error('bad payload') end; map[k]=i-1 end
   local out={}
   for i=1,#s,8 do
     local v=0
@@ -1246,7 +1286,9 @@ local function emit(program, source_name, options)
     local alphabet_chars={}
     for i=1,#B32_POOL do alphabet_chars[i]=B32_POOL:sub(i,i) end
     for i=#alphabet_chars,2,-1 do local j=rand(i); alphabet_chars[i],alphabet_chars[j]=alphabet_chars[j],alphabet_chars[i] end
-    local b32_alphabet=table.concat(alphabet_chars)
+    -- The alphabet literal is 32 base32 characters in a row: the same rule that
+    -- keys on payload text matches it too, so it gets the same case treatment.
+    local b32_alphabet=mix_case_text(table.concat(alphabet_chars), rand)
     -- In native builds the module already folds its secret into __rd, so the
     -- constant baked into the runtime must be zero: the file adds nothing.
     -- Per-prototype key schedule (native builds only). Declared here because the
@@ -1453,7 +1495,7 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
         .. "return __decode_core(proto) end\n",
         "local __ins_cache=setmetatable({}, {__mode='k'}); local __INS_LIMIT=64\n",
         "local __vcache={} local __vq={} local __VLIMIT=" .. tostring(string_cache_limit) .. "\n",
-        "local __main_frames,__frame_map,__vm_functions={},setmetatable({}, {__mode='k'}),setmetatable({}, {__mode='k'}); local __host_pcall,__host_error=pcall,error; local __self_name=",quote(runtime_chunk_name:sub(2)),"; local __host_getfenv,__host_setfenv=getfenv,setfenv; local __host_loadstring,__host_load,__host_loadfile=loadstring,load,loadfile; local __vm_loadstring,__vm_load,__vm_loadfile,__debug_proxy; local __host_debug=debug; local __global_env=getfenv(0)\n",
+        "local __global_env=_G local __main_frames,__frame_map,__vm_functions={},setmetatable({}, {__mode='k'}),setmetatable({}, {__mode='k'}); local __host_pcall,__host_error=pcall,error; local __self_name=",quote(runtime_chunk_name:sub(2)),"; local __host_getfenv,__host_setfenv=__global_env[" .. name_expression("getfenv") .. "],__global_env[" .. name_expression("setfenv") .. "]; local __host_loadfile=loadfile; local __vm_loadstring,__vm_load,__vm_loadfile,__debug_proxy; local __host_debug=debug; local __host_loadstring,__host_load=__global_env[" .. name_expression("loadstring") .. "],__global_env[" .. name_expression("load") .. "]\n",
         "local function __getframes() local co=coroutine.running(); if not co then return __main_frames end; local frames=__frame_map[co]; if not frames then frames={}; __frame_map[co]=frames end; return frames end\n",
         "local function __vm_getfenv(x) if x==nil then x=1 end; if type(x)=='number' then if x==0 then return __global_env end; local frames=__getframes(); local f=frames[#frames-x+1]; if f then return f.env end; return __host_getfenv(0) elseif type(x)=='function' then local s=__vm_functions[x]; if s then return s.env end; return __host_getfenv(x) end; return __host_getfenv(x) end\n",
         "local function __vm_setfenv(x,env) if type(env)~='table' then error('table expected',2) end; if type(x)=='function' then local s=__vm_functions[x]; if s then s.env=env; return x end; return __host_setfenv(x,env) elseif type(x)=='number' and x>0 then local frames=__getframes(); local f=frames[#frames-x+1]; if not f then error('invalid stack level',2) end; f.env=env; if f.state then f.state.env=env elseif f.fn and __host_setfenv then pcall(__host_setfenv,f.fn,env) end; return f.fn end; return __host_setfenv(x,env) end\n",
@@ -1566,7 +1608,7 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
         -- main chunk is a vararg function in Lua: `local a = ...` must see the
         -- same arguments the plain script would.
         "local __argv={n=select('#',...)}\nfor __i=1,__argv.n do __argv[__i]=select(__i,...) end\n",
-        "if __anti and __host_debug and __host_debug.gethook then local __hok,__hook=__host_pcall(__host_debug.gethook); if __hok and __hook~=nil then error(__prefix..'instrumentation detected',0) end end; if __anti and __host_debug and __host_debug.getinfo then local __gi=__host_debug.getinfo; if __host_loadstring then local __ok,__d=__host_pcall(__gi,__host_loadstring,'S'); if __ok and __d and __d.what~='C' then error(__prefix..'instrumentation detected',0) end end; if __host_load and __host_load~=__host_loadstring then local __ok,__d=__host_pcall(__gi,__host_load,'S'); if __ok and __d and __d.what~='C' then error(__prefix..'instrumentation detected',0) end end; local __pok,__pd=__host_pcall(__gi,pcall,'S'); if __pok and __pd and __pd.what~='C' then error(__prefix..'instrumentation detected',0) end end; local __env=__ENV or getfenv(1); local __chunk_fn=__CHUNK; local __budget={steps=0}; local __result=__pack(__host_pcall(__run,1,__env,{}, __argv,__budget,__chunk_fn)); if not __result[1] then __host_error(__result[2],0) end; return __unpack(__result,2,__result.n)\n",
+        "if __anti and __host_debug and __host_debug.gethook then local __hok,__hook=__host_pcall(__host_debug.gethook); if __hok and __hook~=nil then error(__prefix..'instrumentation detected',0) end end; if __anti and __host_debug and __host_debug.getinfo then local __gi=__host_debug.getinfo; if __host_loadstring then local __ok,__d=__host_pcall(__gi,__host_loadstring,'S'); if __ok and __d and __d.what~='C' then error(__prefix..'instrumentation detected',0) end end; if __host_load and __host_load~=__host_loadstring then local __ok,__d=__host_pcall(__gi,__host_load,'S'); if __ok and __d and __d.what~='C' then error(__prefix..'instrumentation detected',0) end end; local __pok,__pd=__host_pcall(__gi,pcall,'S'); if __pok and __pd and __pd.what~='C' then error(__prefix..'instrumentation detected',0) end end; local __env=__ENV or __global_env; local __chunk_fn=__CHUNK; local __budget={steps=0}; local __result=__pack(__host_pcall(__run,1,__env,{}, __argv,__budget,__chunk_fn)); if not __result[1] then __host_error(__result[2],0) end; return __unpack(__result,2,__result.n)\n",
         "end\nend\n",
     })
 
@@ -1644,11 +1686,11 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
         -- plain source (the packed payload still hides the program itself).
         local payload_packed = frame_payload(pack_payload(constants, prototypes, compiler_payload, append_payload, opcode_pairs, seed, vpool, vdesc), payload_key_base, payload_digest_key, payload_frames)
         local payload_size = #payload_packed
-        local payload_blob = b32_encode(xor_bytes(payload_packed, payload_key_base), b32_alphabet)
+        local payload_blob = b32_encode(xor_bytes(payload_packed, payload_key_base), b32_alphabet, rand)
         local payload_sum = payload_digest(payload_blob, payload_digest_key)
         local body = runtime:gsub("^return ", "", 1)
         return table.concat({
-            "local __env=getfenv(1)\n",
+            "local __env=_G\n",
             "local __cfn; if type(debug)=='table' and type(debug.getinfo)=='function' then local __i=debug.getinfo(1,'f'); if __i then __cfn=__i.func end end\n",
             "local __vm=(", body, ")(", quote(payload_blob), ",0,", tostring(payload_size), ",", tostring(payload_sum), ",__env,__cfn)\n",
             "return __vm(...)\n",
@@ -1664,7 +1706,7 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
         local j = rand(i)
         runtime_alphabet_chars[i], runtime_alphabet_chars[j] = runtime_alphabet_chars[j], runtime_alphabet_chars[i]
     end
-    local runtime_alphabet = table.concat(runtime_alphabet_chars)
+    local runtime_alphabet = mix_case_text(table.concat(runtime_alphabet_chars), rand)
 
     -- Chained layers. The packed runtime is split into `layers` parts, and the
     -- key of part j+1 is derived from the plaintext digest of part j, so the
@@ -1690,7 +1732,7 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
         local part = runtime_packed:sub(from, from + part_len - 1)
         if #part > 0 then
             local digest = payload_digest(part, runtime_digest_key)
-            runtime_blobs[#runtime_blobs + 1] = b32_encode(xor_bytes(part, chain_key), runtime_alphabet)
+            runtime_blobs[#runtime_blobs + 1] = b32_encode(xor_bytes(part, chain_key), runtime_alphabet, rand)
             runtime_sizes[#runtime_sizes + 1] = #part
             runtime_digests[#runtime_digests + 1] = digest
             chain_key = (chain_key * 131 + digest) % 2147483647
@@ -1704,7 +1746,7 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
     if payload_key == 0 then payload_key = 1 end
     local payload_packed = frame_payload(pack_payload(constants, prototypes, compiler_payload, append_payload, opcode_pairs, seed, vpool, vdesc), payload_key, payload_digest_key, payload_frames)
     local payload_size = #payload_packed
-    local payload_blob = b32_encode(xor_bytes(payload_packed, payload_key), b32_alphabet)
+    local payload_blob = b32_encode(xor_bytes(payload_packed, payload_key), b32_alphabet, rand)
     local payload_sum = payload_digest(payload_blob, payload_digest_key)
 
     -- The loader is the only hand-written-looking code left in the artifact, so
@@ -1736,8 +1778,12 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
             ("__b32,__desc,__dig,__unblob=(function()\n" .. DECODE_SOURCE ..
                 "\nreturn __b32,__desc,__dig,__unblob end)()")
     end
+    -- `loadstring` is read from the environment under a name built from bytes,
+    -- with `load` as the 5.2+ fallback: a text rule for the identifier finds
+    -- nothing, and the read does not look like a plain global access either.
     loader_stmts[#loader_stmts + 1] =
-        "__ld=loadstring or load if type(__ld)~='function' then error('protected chunk needs loadstring') end"
+        "__ld=(_G[" .. name_expression("loadstring") .. "] or _G[" ..
+        name_expression("load") .. "]) if type(__ld)~='function' then error('protected chunk needs loadstring') end"
 
     -- Everything the module needs is loaded here, before the digest is taken:
     -- with --native-loader the runtime digest comes back from the module.
@@ -1758,7 +1804,7 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
             " __ns=", quote(native.salt), " __nk=__ff.new('uint32_t[1]')",
         })
         if native.embedded then
-            local blob = b32_encode(native.embedded, runtime_alphabet)
+            local blob = b32_encode(native.embedded, runtime_alphabet, rand)
             native_setup[#native_setup + 1] = table.concat({
                 "__nb=__b32(", quote(blob), ",__a)",
                 " __nt=(os.getenv('TEMP') or os.getenv('TMP') or os.getenv('TMPDIR') or '/tmp')..",
@@ -1909,7 +1955,7 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
             " __r=nil __mk=assert(__ld(__unblob(table.concat(__p))," ..
             quote(runtime_chunk_name) .. "))() __p=nil"
     end
-    loader_stmts[#loader_stmts + 1] = "__env=getfenv(1)"
+    loader_stmts[#loader_stmts + 1] = "__env=_G"
     loader_stmts[#loader_stmts + 1] =
         "if type(debug)=='table' and type(debug.getinfo)=='function' then __t=debug.getinfo(1,'f') if __t then __cfn=__t.func end end"
     local loader_tail = "return __mk(" .. quote(payload_blob) .. ",__rd," .. tostring(payload_size) .. "," ..

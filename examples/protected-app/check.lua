@@ -88,15 +88,18 @@ local function run_file(path, key)
     return run_source(source, path, key)
 end
 
--- Longest base32 run in the artifact: that is the encrypted payload.
+-- Longest base32 run in the artifact: that is the encrypted payload. The case
+-- of a base32 character carries no information (the builder lowers a letter
+-- into every run so an upper-case signature cannot match), so the search is
+-- case-insensitive.
 local function find_payload(source)
     local best_at, best_len = nil, 0
     local start = 1
     while true do
-        local s = source:find("%u", start)
+        local s = source:find("%a", start)
         if not s then break end
         local e = s
-        while e + 1 <= #source and source:sub(e + 1, e + 1):match("[A-Z2-7]") do e = e + 1 end
+        while e + 1 <= #source and source:sub(e + 1, e + 1):match("[A-Za-z2-7]") do e = e + 1 end
         if e - s + 1 > best_len then best_at, best_len = s, e - s + 1 end
         start = e + 1
     end
@@ -109,7 +112,10 @@ local function tamper(source)
     if not at then return nil, "no payload found" end
     local index = at + math.floor(len / 2)
     local original = source:sub(index, index)
-    local replacement = original == "A" and "B" or "A"
+    -- A different *symbol*, not just a different character: `a` and `A` decode
+    -- to the same value now, so swapping the case would not tamper with
+    -- anything.
+    local replacement = original:lower() == "a" and "B" or "A"
     return source:sub(1, index - 1) .. replacement .. source:sub(index + 1)
 end
 

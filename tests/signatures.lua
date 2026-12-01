@@ -135,6 +135,25 @@ test("no literal survives both builds", function()
     end
 end)
 
+test("base32 text no longer matches the upper-case rule", function()
+    -- The encoder lowers a letter into every run, so `[A-Z2-9]{16}` -- the rule
+    -- the report used to show at 14/14 -- cannot match a payload or an alphabet.
+    local rule = "[A-Z2-9][A-Z2-9][A-Z2-9][A-Z2-9][A-Z2-9][A-Z2-9][A-Z2-9][A-Z2-9]" ..
+                 "[A-Z2-9][A-Z2-9][A-Z2-9][A-Z2-9][A-Z2-9][A-Z2-9][A-Z2-9][A-Z2-9]"
+    for _, release in ipairs({ first, second }) do
+        local hit = release:find(rule)
+        assert(not hit, "an upper-case base32 run survives at offset " .. tostring(hit))
+    end
+    -- And the honest counterpart: the text is still base32, just cased. That
+    -- rule must fire, or this test would be measuring nothing.
+    local any_case = measure.signature_hits(first)
+    local seen = false
+    for _, name in ipairs(any_case) do
+        if name:find("any case", 1, true) then seen = true end
+    end
+    assert(seen, "the case-insensitive rule did not fire, the payload is not base32 any more")
+end)
+
 test("the report measures a release", function()
     assert(measure.entropy(first) > 4, "entropy looks wrong")
     local literals = measure.literals_of(first)

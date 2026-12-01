@@ -154,7 +154,7 @@ else
     test("C and Lua derive the same key", function()
         build_module(LIB, SECRET)
         local lib = ffi.load(LIB)
-        assert(lib.ox_abi() == 0x00020008, "unexpected ABI: " .. lib.ox_abi())
+        assert(lib.ox_abi() == 0x00020009, "unexpected ABI: " .. lib.ox_abi())
         local secret = assert(native.read_secret(SECRET))
         -- ox_open() only derives a usable key after a passed guard.
         assert(lib.ox_guard() == 0, "clean process failed the guard")
@@ -170,6 +170,24 @@ else
         end
         assert(lib.ox_open(native.new_salt(), 15, 0, ffi.new("uint32_t[1]")) ~= 0,
             "a 15-byte salt was accepted")
+    end)
+
+    test("an alphabet that is ambiguous in case is rejected", function()
+        -- Mixed case is decoration now, so 'A' and 'a' would name the same
+        -- symbol. The module must refuse such an alphabet, not decode garbage.
+        local lib = ffi.load(LIB)
+        assert(lib.ox_guard() == 0, "guard failed on a clean process")
+        local ambiguous = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcde" .. "f"
+        local blob = string.rep(ambiguous:sub(1, 8), 2) .. "AAAAAAAA"
+        local size_arr = ffi.new("uint32_t[1]")
+        size_arr[0] = 5
+        local dig_arr = ffi.new("uint32_t[1]")
+        local out = ffi.new("uint8_t[64]")
+        local out_len = ffi.new("size_t[1]")
+        local blob_dig = ffi.new("uint32_t[1]")
+        local rc = lib.ox_unpack(blob, #blob, size_arr, 1, dig_arr, ambiguous, 32,
+            1, 1, out, 64, out_len, blob_dig)
+        assert(rc == -1, "an ambiguous alphabet was accepted (rc " .. rc .. ")")
     end)
 
     test("the build tooling works from any directory", function()
@@ -189,7 +207,10 @@ else
         assert(lib.ox_guard() == 0, "clean process failed the guard")
 
         -- Independent encoders, written the way tools/luavm.lua writes them.
-        local POOL = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef"
+        -- Single case: the format lets the builder lower any symbol to break
+        -- base32 signatures, so an alphabet that differs only in case would be
+        -- ambiguous (rejected by ox_unpack, see the test below).
+        local POOL = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
         local function digest(text, key)
             local h = 5381
             for i = 1, #text do h = (h * 31 + text:byte(i) + (key or 0)) % 2147483647 end
@@ -369,8 +390,42 @@ else
         assert(lib.ox_check(native.issue(secret, { days = 1, tag = "demo" }), 64, tag, 8) == 0)
         local now = os.time()
         assert(lib.ox_beat(now) == 0, "clean beat failed")
-        assert(lib.ox_beat(now - 3600) ~= 0, "clock rollback was accepted")
+        -- The delta rule is a few seconds now, not five minutes: a clock stepped
+        -- back by a minute between two beats is not an adjustment.
+        assert(lib.ox_beat(now - 60) ~= 0, "a one-minute rollback was accepted")
         assert(lib.ox_beat(now) ~= 0, "poisoned beat still reported alive")
+    end)
+
+    test("a frozen wall clock is caught while CPU time runs", function()
+        -- ox_beat compares two clocks: the caller's os.time() and the module's
+        -- clock(). Stopping one does not stop the other, so a frozen wall clock
+        -- shows up as CPU seconds passing with now standing still.
+        local copy = DIR .. "/libox_freeze.so"
+        assert(sh("cp '" .. LIB .. "' '" .. copy .. "'"))
+        local lib = ffi.load(copy)
+        local secret = assert(native.read_secret(SECRET))
+        local tag = native.tag_for("demo")
+        assert(lib.ox_guard() == 0, "clean process failed the guard")
+        assert(lib.ox_check(native.issue(secret, { days = 1, tag = "demo" }), 64, tag, 8) == 0)
+        local now = os.time()
+        assert(lib.ox_beat(now) == 0, "clean beat failed")
+
+        local started = os.clock()
+        local alive = true
+        while os.clock() - started < 2.6 do
+            if lib.ox_beat(now) ~= 0 then alive = false; break end
+        end
+        assert(not alive, "a frozen wall clock was accepted for 2.6 s of CPU")
+
+        -- A clock that moves again is not punished: fresh copy, moving now.
+        local moving = DIR .. "/libox_moving.so"
+        assert(sh("cp '" .. LIB .. "' '" .. moving .. "'"))
+        local other = ffi.load(moving)
+        assert(other.ox_guard() == 0)
+        assert(other.ox_check(native.issue(secret, { days = 1, tag = "demo" }), 64, tag, 8) == 0)
+        for step = 1, 40 do
+            assert(other.ox_beat(now + step) == 0, "a moving clock was rejected at step " .. step)
+        end
     end)
 
     test("a build that never calls ox_guard cannot derive the payload key", function()

@@ -14,6 +14,7 @@ local make_key            = chacha.key_from_seed
 local make_nonce          = chacha.nonce_from_seed
 local encrypt_bytes       = chacha.encrypt
 local xtea                = require("tools.xtea")
+local literals            = require("tools.literals")
 local bytes_literal       = chacha.bytes_literal
 
 local function fail(message, line, col)
@@ -533,7 +534,7 @@ end
 
 -- Ciphertext is stored as a decimal-escaped string literal: compact, and it
 -- no longer looks like a numeric byte array that naive tooling treats as data.
-local function data_entry(value, nonce, key, bit, cipher)
+local function data_entry(value, nonce, key, bit, cipher, coder)
     -- The cipher is drawn per build (ChaCha with its own round count and state
     -- constants, or XTEA-CTR), so the entry format stays the same while the
     -- bytes behind it do not: one decryptor script does not fit two releases.
@@ -541,8 +542,12 @@ local function data_entry(value, nonce, key, bit, cipher)
         if cipher.kind == "xtea" then return xtea.encrypt(value, key, nonce, bit) end
         return encrypt_bytes(value, key, nonce, bit, cipher)
     end
-    return string.format("{%d,%d,%d,%s}", nonce[1], nonce[2], nonce[3],
-        bytes_literal(seal()))
+    local sealed = seal()
+    -- The bytes are the same either way; the form they are written in is drawn
+    -- per build (tools/literals.lua), so a `\ddd` extractor no longer reads a
+    -- whole table and two releases do not share its shape.
+    local text = coder and coder(sealed) or bytes_literal(sealed)
+    return string.format("{%d,%d,%d,%s}", nonce[1], nonce[2], nonce[3], text)
 end
 
 local function junk_blocks(count, seed, used)
@@ -717,7 +722,12 @@ function M.obfuscate(source, options)
         and wanted_cipher ~= "xtea" then
         error("string_cipher must be 'auto', 'chacha' or 'xtea'", 2)
     end
-    local names, key, bitlib, random_nonces, cipher
+    local wanted_literal = options.string_literal
+    if wanted_literal ~= nil and wanted_literal ~= "auto" and not literals.bodies[wanted_literal]
+        and wanted_literal ~= "split" and wanted_literal ~= "mixed" then
+        error("string_literal must be 'auto', 'esc', 'raw', 'split' or 'mixed'", 2)
+    end
+    local names, key, bitlib, random_nonces, cipher, literal_coder
     if #values > 0 then
         local ok, module = pcall(require, "bit")
         if not ok then error("ChaCha20 string encryption requires LuaJIT's bit library", 2) end
@@ -759,6 +769,7 @@ function M.obfuscate(source, options)
             cipher.constants = {}
             for i = 1, 4 do cipher.constants[i] = draw(2147483646) end
         end
+        literal_coder = literals.coder(draw, wanted_literal)
         names = {
             char = new_name(), concat = new_name(), bit = new_name(), band = new_name(),
             bxor = new_name(), rol = new_name(), rshift = new_name(), key = new_name(),
@@ -797,7 +808,7 @@ function M.obfuscate(source, options)
                 local first = (id - 1) * 12 + 1
                 nonce = nonce_from_bytes(random_nonces:sub(first, first + 11))
             end
-            entries[id] = data_entry(value, nonce, key, bitlib, cipher)
+            entries[id] = data_entry(value, nonce, key, bitlib, cipher, literal_coder)
         end
         out[#out + 1] = "local " .. names.data .. "={" .. table.concat(entries, ",") .. "};"
         -- lazy (default): decrypt a literal once, on first use, then memoize.
@@ -850,6 +861,8 @@ function M.obfuscate(source, options)
         -- artifact carried no strings at all).
         cipher = cipher and cipher.kind or nil,
         cipher_rounds = cipher and cipher.rounds or nil,
+        -- Which literal forms the decoder's ciphertext was written in.
+        literal_codes = literal_coder and literal_coder.label or nil,
     }
     -- Algorithm constants that would be byte-identical in every build are
     -- spelled as per-build arithmetic in the finished text.

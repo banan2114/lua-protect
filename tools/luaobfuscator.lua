@@ -119,6 +119,100 @@ local function name_factory(seed, used, min_length, spread)
     end
 end
 
+-- A number spelled as an expression with per-build factors. Nothing about it
+-- is constant between builds, and LuaJIT folds constant arithmetic at load, so
+-- the runtime value and the bytecode stay what they were.
+local function spelled(value, rand)
+    local factor = rand(900) + 3
+    local scale = math.floor(value / factor)
+    return string.format("(%d*%d+%d)", factor, scale, value - factor * scale)
+end
+
+-- Numbers that are byte-identical in every build (the key modulus, the djb2
+-- seed, the Knuth constant) are free signatures. Rewrite them in the finished
+-- artifact as arithmetic. Only number tokens in code are touched: string
+-- literals carry the payload blobs and comments are copied verbatim.
+local SPELLED_CONSTANTS = {
+    [2147483647] = true,
+    [5381] = true,
+    [2654435761] = true,
+    [65521] = true,
+}
+
+local function spell_constants(text, seed)
+    local state = math.floor(math.abs(seed)) % 2147483647
+    if state == 0 then state = 1 end
+    local function rand(limit)
+        state = (state * 48271) % 2147483647
+        return state % limit + 1
+    end
+    local function word_char(c) return c ~= "" and c:match("[%w_%.]") ~= nil end
+    local out, i, n = {}, 1, #text
+    while i <= n do
+        local special = text:find('["' .. "'" .. "%-%[%d]", i)
+        if not special then
+            out[#out + 1] = text:sub(i)
+            break
+        end
+        if special > i then out[#out + 1] = text:sub(i, special - 1) end
+        i = special
+        local c = text:sub(i, i)
+        if c == '"' or c == "'" then
+            local j = i + 1
+            while j <= n do
+                local ch = text:sub(j, j)
+                if ch == "\\" then j = j + 2
+                elseif ch == c then j = j + 1 break
+                else j = j + 1 end
+            end
+            out[#out + 1] = text:sub(i, j - 1)
+            i = j
+        elseif c == "[" then
+            local level = text:match("^%[(=*)%[", i)
+            if level then
+                local close = "]" .. level .. "]"
+                local at = text:find(close, i, true)
+                local stop = at and (at + #close) or (n + 1)
+                out[#out + 1] = text:sub(i, stop - 1)
+                i = stop
+            else
+                out[#out + 1] = c
+                i = i + 1
+            end
+        elseif c == "-" and text:sub(i + 1, i + 1) == "-" then
+            local level = text:match("^%-%-%[(=*)%[", i)
+            local stop
+            if level then
+                local at = text:find("]" .. level .. "]", i, true)
+                stop = at and (at + #level + 2) or (n + 1)
+            else
+                local at = text:find("\n", i, true)
+                stop = at or (n + 1)
+            end
+            out[#out + 1] = text:sub(i, stop - 1)
+            i = stop
+        else
+            local digits = text:match("^%d+", i)
+            if not digits then
+                out[#out + 1] = c
+                i = i + 1
+            else
+                local after = text:sub(i + #digits, i + #digits)
+                local value = tonumber(digits)
+                if word_char(text:sub(i - 1, i - 1)) or word_char(after) then
+                    out[#out + 1] = digits
+                elseif SPELLED_CONSTANTS[value] then
+                    out[#out + 1] = spelled(value, rand)
+                else
+                    out[#out + 1] = digits
+                end
+                i = i + #digits
+            end
+        end
+    end
+    return table.concat(out)
+end
+
 -- The string decoder cannot ride in a blob -- it is what opens the blobs -- so
 -- instead its *text* is generated fresh for every build: all local names, the
 -- spacing, the order of the quarter-rounds, the loop shapes and the ChaCha
@@ -148,13 +242,8 @@ local function string_decoder(names, key, seed)
         end
         return copy
     end
-    -- A number spelled as an expression with per-build factors, so that no
-    -- decimal or hexadecimal constant of the algorithm reaches the artifact.
-    local function const(value)
-        local factor = rand(900) + 3
-        local scale = math.floor(value / factor)
-        return string.format("(%d*%d+%d)", factor, scale, value - factor * scale)
-    end
+    -- No decimal or hexadecimal constant of the algorithm reaches the artifact.
+    local function const(value) return spelled(value, rand) end
 
     local b, c = names.bit, names.char
     local s, x = names.state, names.words
@@ -337,6 +426,18 @@ local function junk_blocks(count, seed, used)
         return state % limit + 1
     end
     local new_name = name_factory(seed, used)
+    -- The blocks are strung together by one modulus, so it is spelled once and
+    -- referred to by name: repeating `65521` ninety times would be both a
+    -- signature and a size hit.
+    local modulus = new_name()
+    local function modulus_header()
+        local header_state = seed % 65521
+        local function draw(limit)
+            header_state = (header_state * 25173 + 13849) % 65521
+            return header_state % limit + 1
+        end
+        return "local " .. modulus .. "=" .. spelled(65521, draw) .. ";" .. "\n"
+    end
     for _ = 1, count do
         local x, gate, fn, index = new_name(), new_name(), new_name(), new_name()
         local a, b, c = random(997) + 3, random(991) + 5, random(983) + 7
@@ -372,7 +473,11 @@ local function junk_blocks(count, seed, used)
                 gate, x, n, random(n) - 1, x, x, random(17) + 2, random(89) + 3, 65521)
         end
     end
-    return table.concat(out)
+    local text = table.concat(out)
+    -- The junk text has no string literals, so the literal modulus can simply
+    -- be replaced by the name holding its value.
+    text = text:gsub("65521", modulus)
+    return modulus_header() .. text
 end
 
 
@@ -562,7 +667,9 @@ function M.obfuscate(source, options)
         names = names,
         key = key,
     }
-    return table.concat(out), info
+    -- Algorithm constants that would be byte-identical in every build are
+    -- spelled as per-build arithmetic in the finished text.
+    return spell_constants(table.concat(out), cosmetic_seed + 23), info
 end
 
 M.lex = lex

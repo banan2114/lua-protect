@@ -88,7 +88,7 @@ artifact.lua ──ffi.load──► libox.so/dll
 
 ```c
 // реальный API M1–M2 + нативный загрузчик
-uint32_t ox_abi(void);                                     // 0x00020009
+uint32_t ox_abi(void);                                     // 0x0002000A
 int ox_open(const uint8_t *salt, size_t n, uint32_t extra,
             uint32_t *out);                                // 0 = успех
 void ox_close(void);
@@ -97,7 +97,7 @@ void ox_close(void);
 int ox_unpack(const uint8_t *blob, size_t blob_len,        // base32 всех слоёв
               const uint32_t *sizes, size_t frames,        // размеры кадров
               const uint32_t *digests,                     // дайджесты кадров
-              const char *alphabet, size_t alphabet_len,   // перемешанный алфавит
+              const char *alphabet, size_t alphabet_len,   // алфавит: 32 или 33 символа
               uint32_t key, uint32_t digest_key,           // ключ и ключ дайджеста
               uint8_t *out, size_t out_cap, size_t *out_len,
               uint32_t *blob_digest);                      // 0 ok, 2 нужен буфер

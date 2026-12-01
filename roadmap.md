@@ -360,9 +360,16 @@
   decoders -- the Lua one and `ox_unpack()` in C -- look symbols up without
   case. That kills the `[A-Z2-9]{16}` rule (14/14 -> 0/14) at zero size cost.
   Honest counterpart: the text is still base32, and a case-insensitive rule
-  matches it 14/14 -- that row is in the report so the state is not oversold.
-  An alphabet whose symbols differ only in case is now rejected instead of
-  decoded into garbage. ABI 0x00020009.
+  matched it 14/14 -- that row is in the report so the state is not oversold.
+  An alphabet whose symbols differ only in case is rejected instead of decoded
+  into garbage.
+- [x] The separator that closes that honest counterpart: the encoder drops a
+  punctuation character (`-`, `_`, `.`, `~`, `+`, `/`; one per build) into the
+  text every 8..12 symbols and names it as the alphabet's 33rd character. Both
+  decoders skip it -- `__b32` in the runtime and `ox_unpack()` in C, which now
+  accepts a 32 or a 33 character alphabet and rejects 34. The `16+` alphanumeric
+  rule, any case, reads 0/14 (was 14/14) and the cost is +10.8% (demo, `max`,
+  seed 11: 50 797 -> 56 268 B). ABI 0x0002000A.
 - [x] `loadstring`, `load`, `getfenv` and `setfenv` are read from the
   environment under names assembled from bytes, and `getfenv(1)`/`getfenv(0)`
   became `_G`: the identifiers are gone from the text, so the `getfenv` rule

@@ -154,7 +154,7 @@ else
     test("C and Lua derive the same key", function()
         build_module(LIB, SECRET)
         local lib = ffi.load(LIB)
-        assert(lib.ox_abi() == 0x00020009, "unexpected ABI: " .. lib.ox_abi())
+        assert(lib.ox_abi() == 0x0002000A, "unexpected ABI: " .. lib.ox_abi())
         local secret = assert(native.read_secret(SECRET))
         -- ox_open() only derives a usable key after a passed guard.
         assert(lib.ox_guard() == 0, "clean process failed the guard")
@@ -331,6 +331,29 @@ else
             assert(ffi.string(buf, tonumber(out_len[0])) == runtime,
                 "decoded text differs from the reference (round " .. round .. ")")
             assert(tonumber(blob_dig[0]) == digest(blob, digest_key), "blob digest differs")
+
+            -- The builder drops a separator into the text every few symbols, and
+            -- names it as the alphabet's 33rd character. The module has to skip
+            -- it at exactly the same places the Lua decoder does.
+            if round == 1 then
+                local sep, spaced, run = "-", {}, 0
+                for i = 1, #blob do
+                    spaced[#spaced + 1] = blob:sub(i, i)
+                    run = run + 1
+                    if run == 9 and i < #blob then spaced[#spaced + 1] = sep; run = 0 end
+                end
+                local spaced_blob, alpha33 = table.concat(spaced), alphabet .. sep
+                local rc3 = lib.ox_unpack(spaced_blob, #spaced_blob, size_arr, count, dig_arr,
+                    alpha33, 33, key0, digest_key, buf, cap, out_len, blob_dig)
+                assert(rc3 == 0, "a separated blob was rejected: " .. tostring(rc3))
+                assert(ffi.string(buf, tonumber(out_len[0])) == runtime,
+                    "the separator changed the decoded text")
+                assert(tonumber(blob_dig[0]) == digest(spaced_blob, digest_key),
+                    "the blob digest must cover the separators too")
+                local rc4 = lib.ox_unpack(spaced_blob, #spaced_blob, size_arr, count, dig_arr,
+                    alpha33 .. ".", 34, key0, digest_key, buf, cap, out_len, blob_dig)
+                assert(rc4 ~= 0, "a 34 character alphabet was accepted")
+            end
 
             -- One substituted character must be rejected by the frame digest.
             local at = math.random(#blob)

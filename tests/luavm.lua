@@ -378,7 +378,9 @@ test("program tables travel as one opaque payload literal", function()
     assert(literal and #literal > 64, "packed payload literal is missing")
     local body = literal
     assert(not body:find("\\", 1, true), "payload literal needs quoting escapes")
-    assert(body:find("^[%w]+$"), "payload literal is not a single opaque token")
+    assert(body:find("^[%w%-_%.~%+/]+$"), "payload literal is not a single opaque token")
+    assert(not body:find("%w%w%w%w%w%w%w%w%w%w%w%w%w%w%w%w"),
+        "payload literal still carries a sixteen character alphanumeric run")
     assert(assert(loadstring(output))() == "s1123", "packed payload changed execution")
 end)
 
@@ -1109,8 +1111,13 @@ test("a wrapped pcall cannot intercept error handling in guarded builds", functi
     end
     local ok, err = real(chunk)
     _G.pcall = real
-    assert(not ok and tostring(err):find("instrumentation detected", 1, true),
-        "a Lua pcall wrapper should be refused: " .. tostring(err))
+    assert(not ok, "a Lua pcall wrapper must be refused")
+    -- Two refusals are possible and both deny the wrapper: the loader spots it
+    -- before anything is decoded (the payload reads as damaged), or the runtime
+    -- guard catches it once the loop runs.
+    local message = tostring(err)
+    assert(message:find("damaged payload", 1, true) or message:find("instrumentation detected", 1, true),
+        "a Lua pcall wrapper should be refused: " .. message)
     assert(not leaked, "the decoded runtime reached the attacker's pcall")
 end)
 

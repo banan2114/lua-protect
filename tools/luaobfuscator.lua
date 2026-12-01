@@ -270,7 +270,8 @@ local function xtea_block_lines(p)
     return out
 end
 
-local NATIVE_CDEF = "uint32_t ox_strkey(const uint8_t*,size_t,uint32_t); int ox_guard(void);"
+local NATIVE_CDEF = "uint32_t ox_strkey(const uint8_t*,size_t,uint32_t); int ox_guard(void);" ..
+    " uint32_t ox_build_expires(void);"
 
 local function byte_numbers(text)
     local out = {}
@@ -283,7 +284,7 @@ end
 -- would have to be decrypted by the key it is about to fetch -- so every string
 -- here is assembled from byte numbers, and the module is resolved next to the
 -- chunk first, then by name (same rule as the VM loader).
-local function native_key_bootstrap(names, native_key)
+local function native_key_bootstrap(names, native_key, guard)
     local out = {}
     local ffi_name, lib = names.module_ffi, names.module_lib
     local function bytes(text)
@@ -291,6 +292,9 @@ local function native_key_bootstrap(names, native_key)
     end
     local function add(text) out[#out + 1] = text .. ";" end
     add("local " .. ffi_name .. "=require(" .. bytes("ffi") .. ")")
+    -- pcall and error are read from the environment before anything else runs,
+    -- so a wrapper installed later cannot reach the loader's own calls.
+    add("local pcall,error=_G[" .. bytes("pcall") .. "],_G[" .. bytes("error") .. "]")
     add("pcall(" .. ffi_name .. ".cdef," .. bytes(NATIVE_CDEF) .. ")")
     add("local " .. lib)
     add("do local ok,info=pcall(function() return debug.getinfo(1," .. bytes("S") .. ") end)");
@@ -308,15 +312,27 @@ local function native_key_bootstrap(names, native_key)
         ".." .. bytes("/") .. ".." .. bytes(native_key.lib) .. ") if ok then " .. lib .. "=l end end");
     add("if not " .. lib .. " then error(" .. bytes("native module required") .. ") end")
     add(lib .. ".ox_guard()")
+    -- Two things end the key here instead of in a readable error: a host that
+    -- wraps pcall/error in Lua (string.dump only succeeds on Lua functions, so
+    -- the wrapper is visible) and a module whose lease has run out. Either way
+    -- the words below are shifted, every literal decrypts to garbage, and the
+    -- artifact looks damaged rather than disabled.
+    add("local __bad=" .. (guard and
+        "(type(string.dump)==\"function\" and (pcall(string.dump,pcall) or pcall(string.dump,error)))" or
+        "false"))
+    add("if not __bad then local ok,v=pcall(function() return " .. lib ..
+        ".ox_build_expires() end) if ok then local e=tonumber(v) or 0" ..
+        " if e~=0 and e<=os.time() then __bad=true end end end")
     local salt = names.module_salt
     add("local " .. salt .. "=" .. bytes(native_key.salt))
     local words = {}
     for i = 1, 8 do words[i] = lib .. ".ox_strkey(" .. salt .. ",16," .. (i - 1) .. ")" end
     add("local " .. names.key .. "={" .. table.concat(words, ",") .. "}")
+    add("if __bad then " .. names.key .. "[1]=" .. names.key .. "[1]+1 end")
     return out
 end
 
-local function string_decoder(names, key, seed, cipher, native_key)
+local function string_decoder(names, key, seed, cipher, native_key, guard)
     local state = math.floor(math.abs(seed or 1)) % 2147483647
     if state == 0 then state = 1 end
     local function rand(limit)
@@ -361,7 +377,7 @@ local function string_decoder(names, key, seed, cipher, native_key)
         add("local " .. names.lshift .. "=" .. b .. ".lshift" .. stop() .. gap())
     end
     if native_key then
-        for _, line in ipairs(native_key_bootstrap(names, native_key)) do add(line) end
+        for _, line in ipairs(native_key_bootstrap(names, native_key, guard)) do add(line) end
     else
         local key_values = {}
         for i = 1, #key do key_values[i] = const(key[i]) end
@@ -798,7 +814,7 @@ function M.obfuscate(source, options)
 
     local out, previous = {}, nil
     if names then
-        out[#out + 1] = string_decoder(names, key, cosmetic_seed + 7, cipher, native_key)
+        out[#out + 1] = string_decoder(names, key, cosmetic_seed + 7, cipher, native_key, options.anti_debug)
         local entries = {}
         for id, value in ipairs(values) do
             local nonce

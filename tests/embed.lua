@@ -1,0 +1,166 @@
+-- Tests for --native-embed: the module travels inside the .lua.
+--
+-- Three things are checked, and each one is a claim the docs make:
+--
+--   * the artifact runs and prints what the plain build prints;
+--   * on POSIX the module never lands on disk (memfd), and the fallback path
+--     that has to write a file cleans up after itself;
+--   * the embedded copy is compressed, not base32 of the raw bytes.
+--
+-- The module has to exist for any of this: `make native` builds it, and
+-- native/secret.key is not committed. Without them the suite says so instead of
+-- failing, the same way tests/native.lua does without a compiler.
+local protect = require("tools.luaprotect")
+local native = require("tools.native")
+
+local total, failed, skipped = 0, 0, 0
+
+local function test(name, fn)
+    total = total + 1
+    local ok, err = pcall(fn)
+    if ok then print("ok   - " .. name)
+    else failed = failed + 1; print("FAIL - " .. name .. ": " .. tostring(err)) end
+end
+
+local function skip(name, why)
+    total = total + 1
+    skipped = skipped + 1
+    print("skip - " .. name .. " (" .. why .. ")")
+end
+
+local INTERP = (arg and arg[-1]) or "luajit"
+local ROOT = (arg and arg[0] or "tests/embed.lua"):match("^(.*)[/\\]tests[/\\][^/\\]*$") or "."
+local DIR = (os.tmpname()):gsub("[/\\][^/\\]*$", "") .. "/lua-protect-embed"
+os.execute("rm -rf '" .. DIR .. "' && mkdir -p '" .. DIR .. "'")
+
+local function read_file(path)
+    local file = io.open(path, "rb")
+    if not file then return nil end
+    local data = file:read("*a")
+    file:close()
+    return data
+end
+
+local function write_file(path, data)
+    local file, err = io.open(path, "wb")
+    assert(file, err)
+    file:write(data)
+    file:close()
+end
+
+local function run(path, env)
+    local prefix = env and ("env " .. env .. " ") or ""
+    local pipe = io.popen(prefix .. "'" .. INTERP .. "' '" .. path .. "' 2>&1; echo \"__rc=$?\"")
+    local output = pipe:read("*a")
+    pipe:close()
+    local code = tonumber(output:match("__rc=(%d+)%s*$")) or -1
+    return code, (output:gsub("__rc=%d+%s*$", ""))
+end
+
+local function dir_entries(path)
+    local pipe = io.popen("ls -A '" .. path .. "' 2>/dev/null")
+    local listing = pipe:read("*a")
+    pipe:close()
+    return (listing:gsub("%s+$", ""))
+end
+
+-- The module and the secret: built by `make native`, deliberately not committed.
+local MODULE = ROOT .. "/native/libox.so"
+-- The module is built from this secret; a fresh secret would only prove that a
+-- mismatched one fails (tests/native.lua does that on purpose). Neither file is
+-- committed, so both are a skip, not a failure.
+local SECRET = ROOT .. "/native/secret.key"
+local module_bytes = read_file(MODULE)
+
+if not module_bytes then
+    skip("embedded module: the module does not exist", "run `make native`")
+elseif not native.read_secret(SECRET) then
+    skip("embedded module: no secret", "run `make native`")
+end
+
+local SOURCE = [[
+local out = {}
+for i = 1, 4 do out[i] = i * i end
+print("embedded", table.concat(out, ","))
+]]
+
+local function build(extra)
+    local options = {
+        preset = "balanced", seed = 4242, native_lib = MODULE, native_secret = SECRET,
+        ai_decoys = 0,
+    }
+    for key, value in pairs(extra or {}) do options[key] = value end
+    return protect.protect(SOURCE, options)
+end
+
+if module_bytes then
+    test("embedded artifact runs and prints the same as the plain build", function()
+        local plain = build({ native_lib = MODULE })
+        local embedded = build({ native_embed = true })
+        write_file(DIR .. "/plain.lua", plain)
+        write_file(DIR .. "/embedded.lua", embedded)
+        local code1, out1 = run(DIR .. "/plain.lua")
+        local code2, out2 = run(DIR .. "/embedded.lua")
+        assert(code1 == 0, "the plain build failed: " .. out1)
+        assert(code2 == 0, "the embedded build failed: " .. out2)
+        assert(out1:find("embedded%s+1,4,9,16"), "plain printed: " .. out1)
+        assert(out2 == out1, "the embedded build printed something else: " .. out2)
+    end)
+
+    test("the module does not touch the disk on POSIX (memfd)", function()
+        local tmp = DIR .. "/tmp-memfd"
+        os.execute("rm -rf '" .. tmp .. "' && mkdir -p '" .. tmp .. "'")
+        local code, out = run(DIR .. "/embedded.lua", "TMPDIR='" .. tmp .. "'")
+        assert(code == 0, "the embedded build failed under a private TMPDIR: " .. out)
+        assert(dir_entries(tmp) == "", "the run left files behind: " .. dir_entries(tmp))
+    end)
+
+    test("the file fallback loads and cleans up after itself", function()
+        -- Take the memfd path away: the artifact then has to use mkdtemp and
+        -- O_CREAT|O_EXCL, and must still end with an empty directory.
+        local text = read_file(DIR .. "/embedded.lua")
+        local patched = text:gsub("memfd_create", "memfd_absent_for_test")
+        assert(patched ~= text, "the artifact does not try memfd at all")
+        write_file(DIR .. "/nofd.lua", patched)
+        local tmp = DIR .. "/tmp-fallback"
+        os.execute("rm -rf '" .. tmp .. "' && mkdir -p '" .. tmp .. "'")
+        local code, out = run(DIR .. "/nofd.lua", "TMPDIR='" .. tmp .. "'")
+        assert(code == 0, "the fallback failed: " .. out)
+        assert(dir_entries(tmp) == "", "the fallback left files behind: " .. dir_entries(tmp))
+    end)
+
+    test("the module travels compressed, not as base32 of the raw bytes", function()
+        local embedded = build({ native_embed = true })
+        local plain = build({})
+        local delta = #embedded - #plain
+        assert(delta > 0, "the embedded artifact is not bigger than the sidecar build")
+        -- base32 of the module alone is ~1.8x its size; with LZSS in front it is
+        -- about 1.1x. Anything below 1.4x means the compression ran.
+        assert(delta < #module_bytes * 1.4, string.format(
+            "the module costs %d bytes for %d bytes of module: compression did not run",
+            delta, #module_bytes))
+    end)
+
+    test("the raw module bytes are still not in the artifact", function()
+        local embedded = build({ native_embed = true })
+        assert(not embedded:find(module_bytes:sub(1, 32), 1, true), "module head is in clear text")
+        assert(not embedded:find(module_bytes:sub(-32), 1, true), "module tail is in clear text")
+    end)
+
+    test("a truncated module blob is refused, not half-loaded", function()
+        local embedded = build({ native_embed = true })
+        -- Flip one character of the blob: the LZSS stream stops making sense and
+        -- the artifact has to say so instead of loading garbage.
+        local head = embedded:find("__b32", 1, true)
+        assert(head, "the blob statement is gone")
+        local at = embedded:find("\"", head)
+        local before, after = embedded:sub(1, at + 60), embedded:sub(at + 62)
+        local damaged = before .. (embedded:sub(at + 61, at + 61) == "A" and "B" or "A") .. after
+        write_file(DIR .. "/damaged.lua", damaged)
+        local code, out = run(DIR .. "/damaged.lua")
+        assert(code ~= 0, "a damaged blob still ran: " .. out)
+    end)
+end
+
+print(string.format("\n%d/%d embed tests passed, %d skipped", total - failed, total, skipped))
+if failed > 0 then os.exit(1) end

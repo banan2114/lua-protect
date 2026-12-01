@@ -177,6 +177,16 @@
   an operand nor a stack slot, so a stack-only decompiler loses the data
   flow. Hoisting is refused across branches and across anything that could
   change the value or the register.
+- [x] Dispatcher tree (D): the switch is a balanced comparison tree over wide
+  slot keys instead of a flat `== 1`, `== 2`, ... chain. The keys come from the
+  load-time map (stride 7..41 plus a seed offset, nothing extra drawn from the
+  RNG), so the constants in the artifact are neither contiguous nor in slot
+  order, and the handler bodies appear shuffled. ~log2(nops) comparisons per
+  instruction instead of ~nops/2: 6.7 s vs 7.9 s on a 160k-iteration loop
+  (-15%), +3.5% artifact. `--dispatch chain` keeps the old shape for
+  measurements. What it does not do: there is no computed jump (Lua has no
+  indirect branch outside `goto`, which plain 5.1 lacks), so this is cost
+  against pattern matching, not against a determined reader.
 - [x] Native loader (`--native-loader`): base32 decode, xor descrambling, the
   frame digest chain and LZSS move into `ox_unpack()`. The artifact keeps no
   algorithm to read — a static analyst gets numbers, an alphabet and calls into

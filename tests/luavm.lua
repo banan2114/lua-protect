@@ -791,6 +791,65 @@ test("dispatch does not spell out opcode numbers", function()
     assert(assert(loadstring(output))() == 3, "slot dispatch changed execution")
 end)
 
+local function visible(source, options)
+    options = options or {}
+    options.hide_runtime = false
+    options.rename_runtime = false
+    return vm.emit(vm.compile(source), "shape.lua", options)
+end
+
+test("dispatch is a comparison tree, not a flat chain", function()
+    local output = visible("local a=1 local b=2 return a+b", { seed = 507 })
+    assert(output:find("__sp <= ", 1, true), "no range splits: dispatch is not a tree")
+    assert(not output:find("elseif __sp == ", 1, true),
+        "dispatch still spells out an if/elseif chain over opcode slots")
+    -- A chain compares against 1, 2, 3 ... and its bodies follow the slot
+    -- order. The tree compares against keys spread over a wide set, so the
+    -- constants are not a contiguous run and the bodies are reordered.
+    local keys, low, high = {}, math.huge, -math.huge
+    for key in output:gmatch("__sp == (%d+)") do
+        key = tonumber(key)
+        keys[#keys + 1] = key
+        if key < low then low = key end
+        if key > high then high = key end
+    end
+    assert(#keys > 8, "expected the whole instruction set in the tree, found " .. #keys .. " leaves")
+    assert(high - low >= 2 * #keys, "dispatch keys are a contiguous run of " .. low .. ".." .. high)
+    local bodies = {}
+    for body in output:gmatch("__sp == %d+ then ([^\n]*)") do bodies[#bodies + 1] = body end
+    local chain = visible("local a=1 local b=2 return a+b", { seed = 507, dispatch = "chain" })
+    local chain_bodies = {}
+    for body in chain:gmatch("__sp == %d+ then ([^\n]*)") do chain_bodies[#chain_bodies + 1] = body end
+    assert(#bodies == #chain_bodies, "tree lost slots: " .. #bodies .. " vs " .. #chain_bodies)
+    assert(table.concat(bodies, "|") ~= table.concat(chain_bodies, "|"),
+        "tree keeps the chain's body order")
+    assert(assert(loadstring(output))() == 3, "tree dispatch changed execution")
+end)
+
+test("--dispatch chain brings the flat chain back", function()
+    local output = visible("local a=1 local b=2 return a+b", { seed = 507, dispatch = "chain" })
+    assert(not output:find("__sp <= ", 1, true), "chain mode still emits range splits")
+    assert(output:find("elseif __sp == ", 1, true), "chain mode lost its flat chain")
+    assert(assert(loadstring(output))() == 3, "chain dispatch changed execution")
+end)
+
+test("the two dispatchers agree on every fixture", function()
+    local fixtures = {
+        "local a=1 local b=2 return a+b",
+        "local t={} for i=1,20 do t[i]=i*i end local s=0 for i=1,20 do s=s+t[i] end return s",
+        "local function f(n) if n<2 then return n end return f(n-1)+f(n-2) end return f(12)",
+        "local s='' for i=1,5 do s=s..i end return s",
+        "local t={a=1,b=2} local n=0 for k,v in pairs(t) do n=n+v end return n",
+        "local ok,err=pcall(function() error('boom') end) return tostring(err):find('boom') and 1 or 0",
+    }
+    local opts = { seed = 508 }
+    for i, source in ipairs(fixtures) do
+        local tree = run(source, { seed = 508, dispatch = "tree" })
+        local chain = run(source, { seed = 508, dispatch = "chain" })
+        assert(tree == chain, "fixture " .. i .. " differs: tree=" .. tostring(tree) .. " chain=" .. tostring(chain))
+    end
+end)
+
 test("anti-debug builds reject Lua wrappers around the host loader", function()
     local output = vm.emit(vm.compile("return 6*7"), "wrapped.lua", { seed = 506, anti_debug = true })
     local real = loadstring

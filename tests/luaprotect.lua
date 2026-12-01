@@ -352,6 +352,17 @@ test("anti-emulator options are validated", function()
         "source mode accepted anti-emulator: " .. tostring(err3))
 end)
 
+test("dispatch mode is validated", function()
+    local ok, err = pcall(protect.protect, "return 1", { preset = "max", dispatch = "nope" })
+    assert(not ok and tostring(err):find("dispatch must be", 1, true),
+        "unknown dispatch mode accepted: " .. tostring(err))
+
+    for _, mode in ipairs({ "tree", "chain" }) do
+        local good, out = pcall(protect.protect, "return 1", { preset = "max", dispatch = mode })
+        assert(good and out, mode .. " dispatch rejected: " .. tostring(out))
+    end
+end)
+
 test("native key holder options are validated", function()
     local ok, err = pcall(protect.protect, "return 1", { preset = "fast", native_lib = "ox.so" })
     assert(not ok and tostring(err):find("VM mode", 1, true),

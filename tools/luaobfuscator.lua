@@ -234,6 +234,7 @@ function M.obfuscate(source, options)
             anti_emulator = options.anti_emulator,
             native = options.native,
             superops = options.superops,
+            dispatch = options.dispatch,
             carry_pct = options.carry_pct,
             carry_hoist = options.carry_hoist,
         })

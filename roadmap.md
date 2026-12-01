@@ -440,6 +440,13 @@
   invisible characters and the marks are gone; a reader who reads the code
   carefully ignores a comment. What it buys is a wrong summary and an
   attributable leak.
+- [x] Вшитый модуль (`--native-embed`) переделан: LZSS перед base32 (25 880 →
+  13 944 Б, артефакт демо 102 947 → 84 330), на Linux `memfd_create` +
+  `dlopen("/proc/self/fd/N")` — файла нет вообще, фолбэк `mkdtemp` (0700) +
+  `O_CREAT|O_EXCL` с удалением после загрузки, Windows — каталог на прогон со
+  случайным именем. Тесты `tests/embed.lua` проверяют, что после прогона в
+  приватном `TMPDIR` пусто. **Открыто:** Windows-ветка не проверена на реальной
+  Windows (удаление загруженной DLL может не пройти).
 - [x] `--stego shape` — артефакт печатается как обычный Lua: отступы и переносы
   по блокам, payload не одной строкой на 44 КБ, а строками по 200 Б через `..`,
   рамка `local M = {}` / `function M.open(...)`. Замер (демо, `balanced`):

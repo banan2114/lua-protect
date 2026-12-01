@@ -359,7 +359,99 @@ local function native_mod_hex(text)
     return (text:gsub(".", function(c) return string.format("%02x", c:byte()) end))
 end
 
-local DECODE_SOURCE = B32_SOURCE .. [==[
+-- --native-embed: how the bytes become a loadable library.
+--
+-- POSIX goes through memfd_create and dlopen("/proc/self/fd/N"), so nothing is
+-- written to disk: /tmp may be mounted noexec, a shared /tmp is where symlink
+-- games live, and a file left behind is exactly the "second file" the flag
+-- exists to avoid. Where memfd is missing (old glibc, the BSDs, macOS) it falls
+-- back to a private directory made with mkdtemp (0700, so no other user can
+-- write into it) and a file opened with O_CREAT|O_EXCL.
+--
+-- Windows has no load-from-fd for a normal DLL, so a file is unavoidable: a
+-- per-run directory under %TEMP% with a random name (CreateDirectoryA +
+-- CREATE_NEW), deleted right after LoadLibrary. A loaded DLL usually refuses to
+-- be deleted; that result is ignored, and the per-run name at least means
+-- nothing can be planted at a stable path. The Windows branch is not exercised
+-- on a real Windows box here -- docs/native-module.md says so.
+-- Two groups, two pcalls: a host that already declared one of these names (a
+-- different `write`, say) loses that group, not both platforms' entry points.
+local EMBED_CDEF = {
+    "int memfd_create(const char*,unsigned int);" ..
+    " long write(int,const void*,unsigned long); int close(int);" ..
+    " int open(const char*,int,...); char* mkdtemp(char*);" ..
+    " int unlink(const char*); int rmdir(const char*);",
+    "int CreateDirectoryA(const char*,void*);" ..
+    " void* CreateFileA(const char*,unsigned long,unsigned long,void*,unsigned long,unsigned long,void*);" ..
+    " int WriteFile(void*,const void*,unsigned long,unsigned long*,void*);" ..
+    " int CloseHandle(void*); int DeleteFileA(const char*); int RemoveDirectoryA(const char*);",
+}
+
+local function embedded_load_source(name, abi, size)
+    return ([[
+__nb=__unblob(__b32(%s,__a):sub(1,%d))
+__nx=(function(__bd)
+ local __C=__ff.C
+ local __win=(__ff.os=='Windows')
+ local __dir,__file,__lib=nil,nil,nil
+ local function __wr(__fd,__d)
+  local __p,__l=__ff.cast('const char*',__d),#__d
+  while __l>0 do local __n=__C.write(__fd,__p,__l) if not __n or __n<=0 then return false end
+   __p=__p+__n __l=__l-__n end
+  return true
+ end
+ if not __win then
+  local __ok,__mc=pcall(function() return __C.memfd_create end)
+  if __ok and __mc then
+   local __fd=__mc('oxlib',1)
+   if __fd and __fd>=0 then
+    if __wr(__fd,__bd) then local __g,__m=pcall(__ff.load,'/proc/self/fd/'..__fd) if __g then __lib=__m end end
+    __C.close(__fd)
+   end
+  end
+  if not __lib then
+   local __tmpl=(os.getenv('TMPDIR') or '/tmp')..'/oxXXXXXX'
+   local __buf=__ff.new('char[?]',#__tmpl+1,__tmpl)
+   local __dp=__C.mkdtemp(__buf)
+   if __dp~=nil then
+    __dir=__ff.string(__dp) __file=__dir..'/%s'
+    local __fd=__C.open(__file,193,__ff.cast('int',448))
+    if __fd and __fd>=0 then __wr(__fd,__bd) __C.close(__fd) end
+   end
+  end
+ else
+  local __tmp=(os.getenv('TEMP') or os.getenv('TMP') or '.')
+  local __seed=(os.time()%%2147483647)+math.floor(os.clock()*1000000)
+  for __i=1,16 do
+   __seed=(__seed*48271)%%2147483647
+   local __cand=__tmp..'\ox'..string.format('%%08x',__seed)
+   if __C.CreateDirectoryA(__cand,nil)~=0 then
+    __dir=__cand __file=__cand..'\%s'
+    local __h=__C.CreateFileA(__file,0x40000000,0,nil,1,0x80,nil)
+    if __h~=nil then
+     local __n=__ff.new('unsigned long[1]',0)
+     local __p,__l=__ff.cast('const char*',__bd),#__bd
+     while __l>0 do if __C.WriteFile(__h,__p,__l,__n,nil)==0 or __n[0]==0 then break end
+      __p=__p+__n[0] __l=__l-__n[0] end
+     __C.CloseHandle(__h)
+    end
+    break
+   end
+  end
+ end
+ if not __lib and __file then local __g,__m=pcall(__ff.load,__file) if __g then __lib=__m end end
+ if __file then
+  if __win then pcall(__C.DeleteFileA,__file) pcall(__C.RemoveDirectoryA,__dir)
+  else pcall(__C.unlink,__file) pcall(__C.rmdir,__dir) end
+ end
+ if not __lib then error('native module cannot be loaded') end
+ if __lib.ox_abi()~=%d then error('native module mismatch') end
+ return __lib
+end)(__nb)
+]]):format("__BLOB__", size, name, name, abi)
+end
+
+local DESC_SOURCE = [==[
 local function __desc(s,key)
   local bxor,lshift,rshift=bit.bxor,bit.lshift,bit.rshift
   local out,n,block,bn={},0,{},0
@@ -381,6 +473,9 @@ local function __desc(s,key)
   return table.concat(out)
 end
 local function __dig(s,key) local h=5381; key=key or 0; for i=1,#s do h=(h*31+s:byte(i)+key)%2147483647 end; return h end
+]==]
+
+local LZ_SOURCE = [==[
 local function __lz(s)
   local out,n,i,len={},0,1,#s
   while i<=len do
@@ -406,6 +501,8 @@ local function __lz(s)
 end
 local function __unblob(s) if s:byte(1)==1 then return __lz(s:sub(2)) end return s:sub(2) end
 ]==]
+
+local DECODE_SOURCE = B32_SOURCE .. DESC_SOURCE .. LZ_SOURCE
 
 local APPEND_SOURCE = [[
 return function(__protos,__constants,__opcodes,__seed,__debug_symbols,__writeu)
@@ -1948,6 +2045,13 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
             ("__b32,__desc,__dig,__unblob=(function()\n" .. DECODE_SOURCE ..
                 "\nreturn __b32,__desc,__dig,__unblob end)()")
     end
+    -- An embedded module travels compressed (LZSS + base32 is 40% smaller than
+    -- base32 alone: 25 880 -> ~15 KB for the demo's libox.so), and the native
+    -- loader path emits no decoders of its own, so the LZSS pair goes in here.
+    if native and native.embedded and (native_loader or native_runtime) then
+        loader_stmts[#loader_stmts + 1] =
+            "__unblob=(function()\n" .. LZ_SOURCE .. "\nreturn __unblob end)()"
+    end
     -- `loadstring` is read from the environment under a name built from bytes,
     -- with `load` as the 5.2+ fallback: a text rule for the identifier finds
     -- nothing, and the read does not look like a plain global access either.
@@ -1987,20 +2091,24 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
             " int ox_unpack(const uint8_t*,size_t,const uint32_t*,size_t,const uint32_t*,const char*,size_t," ..
             "uint32_t,uint32_t,uint8_t*,size_t,size_t*,uint32_t*);" ..
             " int ox_runtime(uint8_t*,size_t,size_t*,uint32_t*);]])",
+            native.embedded and (" pcall(__ff.cdef,[[" .. EMBED_CDEF[1] ..
+                "]]) pcall(__ff.cdef,[[" .. EMBED_CDEF[2] .. "]])") or "",
             " __ns=", quote(native.salt), " __nk=__ff.new('uint32_t[1]')",
         })
         if native.embedded then
-            local blob = b32_encode(native.embedded, runtime_alphabet, rand, runtime_sep, runtime_gap)
-            native_setup[#native_setup + 1] = table.concat({
-                "__nb=__b32(", quote(blob), ",__a)",
-                " __nt=(os.getenv('TEMP') or os.getenv('TMP') or os.getenv('TMPDIR') or '/tmp')..",
-                quote("/" .. (native.temp_name or "ox.tmp")),
-                " do local __f=io.open(__nt,'wb') if not __f then error('native module cannot be unpacked') end",
-                " __f:write(__nb) __f:close() end",
-                " local __ok,__lib=pcall(__ff.load,__nt) if not __ok then error('native module cannot be loaded') end",
-                " __nx=__lib pcall(os.remove,__nt)",
-                " if __nx.ox_abi()~=", tostring(NATIVE_ABI), " then error('native module mismatch') end",
-            })
+            -- LZSS first (a shared object compresses to ~55%), then base32.
+            local blob = b32_encode(pack_blob(native.embedded),
+                runtime_alphabet, rand, runtime_sep, runtime_gap)
+            -- Parens matter: `gsub` returns two values, and an unparenthesised
+            -- call in argument position would pass the replacement count as
+            -- `gsub`'s third argument and silently substitute nothing.
+            -- The base32 reader pads the last group to five bytes, and the LZSS
+            -- stream has no trailer to absorb that: the exact length travels in
+            -- the loader, the same way each payload frame carries its size.
+            local packed = pack_blob(native.embedded)
+            local blob_literal = (quote(blob):gsub("%%", "%%%%"))
+            local source = embedded_load_source(native.temp_name or "ox.tmp", NATIVE_ABI, #packed)
+            native_setup[#native_setup + 1] = (source:gsub("__BLOB__", blob_literal))
         else
             -- The module travels next to the artifact, so that is where it is
             -- looked for first: the directory of the running script, the

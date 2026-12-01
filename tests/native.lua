@@ -154,7 +154,7 @@ else
     test("C and Lua derive the same key", function()
         build_module(LIB, SECRET)
         local lib = ffi.load(LIB)
-        assert(lib.ox_abi() == 0x0002000A, "unexpected ABI: " .. lib.ox_abi())
+        assert(lib.ox_abi() == 0x0002000B, "unexpected ABI: " .. lib.ox_abi())
         local secret = assert(native.read_secret(SECRET))
         -- ox_open() only derives a usable key after a passed guard.
         assert(lib.ox_guard() == 0, "clean process failed the guard")
@@ -573,14 +573,45 @@ else
         assert(lib.ox_guard() == 0, "clean process failed the guard")
         assert(lib.ox_open(salt, 16, extra, out) == 0)
         local base = native.step_base(secret, salt)
+        -- The schedule is a chain: the buffer carries the token in (zero on the
+        -- first call) and the key out, so the calls go in order.
+        local token = ffi.new("uint32_t[1]")
         for index = 1, 32 do
-            local step = ffi.new("uint32_t[1]")
-            assert(lib.ox_step(index, step) == 0, "ox_step failed")
-            assert(tonumber(step[0]) == native.step(base, index),
+            assert(lib.ox_step(index, token) == 0, "ox_step failed")
+            assert(tonumber(token[0]) == native.step(base, index),
                 "C and Lua disagree on the key for prototype " .. index)
-            assert(tonumber(step[0]) >= 1 and tonumber(step[0]) < native.MOD,
+            assert(tonumber(token[0]) >= 1 and tonumber(token[0]) < native.MOD,
                 "step key is out of range")
         end
+
+        -- Each id is answered once: asking again for one already served is a
+        -- wrong key, and it does not move the chain either.
+        local served = tonumber(token[0])
+        local replay = ffi.new("uint32_t[1]")
+        replay[0] = served
+        assert(lib.ox_step(7, replay) == 0)
+        assert(tonumber(replay[0]) ~= native.step(base, 7),
+            "ox_step answered a prototype id a second time")
+        local next_key = ffi.new("uint32_t[1]")
+        next_key[0] = served
+        assert(lib.ox_step(33, next_key) == 0)
+        assert(tonumber(next_key[0]) == native.step(base, 33),
+            "a rejected replay broke the chain")
+
+        -- Out of order is not answered: the "ask for id 3 first" harness gets a
+        -- key from a different base, so its records decode to garbage.
+        assert(lib.ox_open(salt, 16, extra, out) == 0, "reopen failed")
+        local jump = ffi.new("uint32_t[1]")
+        assert(lib.ox_step(3, jump) == 0)
+        assert(tonumber(jump[0]) ~= native.step(base, 3),
+            "ox_step answered an id before the ones it was waiting for")
+        -- ... and a skipped-ahead call does not spoil the honest sequence.
+        local honest = ffi.new("uint32_t[1]")
+        for index = 1, 4 do
+            assert(lib.ox_step(index, honest) == 0)
+        end
+        assert(tonumber(honest[0]) == native.step(base, 4),
+            "a rejected jump broke the chain")
     end)
 
     test("a native build decodes garbage when ox_step is patched out", function()

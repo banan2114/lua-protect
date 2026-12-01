@@ -80,6 +80,17 @@ local KEYWORDS = {
     ["while"] = true,
 }
 
+-- Digest of the input: the seed decides "how", but two different scripts built
+-- with the same seed must not share a template. Mixing this into everything
+-- cosmetic (junk blocks, generated helper names) means a reused seed cannot
+-- make two unrelated releases look like relatives. The artifact for the same
+-- source and seed stays byte-identical.
+local function source_digest(s)
+    local h = 5381
+    for i = 1, #s do h = (h * 31 + s:byte(i)) % 2147483647 end
+    return h
+end
+
 -- Random identifier factory for generated helpers. Names carry no fixed
 -- prefix: a stable `__obf_*` marker would be a free signature for analysts and
 -- pattern-matching tools.
@@ -202,6 +213,8 @@ function M.obfuscate(source, options)
     local seed = supplied_seed or random_seed(source)
     seed = math.floor(math.abs(seed)) % 2147483647
     if seed == 0 then seed = 1 end
+    local cosmetic_seed = (seed * 131 + source_digest(source)) % 2147483647
+    if cosmetic_seed == 0 then cosmetic_seed = 1 end
 
     local mangle_numbers = options.mangle_numbers ~= false
     if options.flow and mangle_numbers then
@@ -292,7 +305,7 @@ function M.obfuscate(source, options)
             random_nonces = secure_random_bytes(#values * 12)
             if not random_nonces then error("secure random source unavailable for ChaCha20 nonces", 2) end
         end
-        local new_name = name_factory(seed, used)
+        local new_name = name_factory(cosmetic_seed, used)
         names = {
             char = new_name(), concat = new_name(), bit = new_name(), band = new_name(),
             bxor = new_name(), rol = new_name(), rshift = new_name(), key = new_name(),
@@ -333,7 +346,7 @@ function M.obfuscate(source, options)
     local junk_count = tonumber(options.junk_count or options.junk) or 0
     junk_count = math.floor(junk_count)
     if junk_count < 0 or junk_count > 100 then error("junk_count must be between 0 and 100", 2) end
-    if junk_count > 0 then out[#out + 1] = junk_blocks(junk_count, seed, used) end
+    if junk_count > 0 then out[#out + 1] = junk_blocks(junk_count, cosmetic_seed, used) end
 
     for _, token in ipairs(tokens) do
         local text

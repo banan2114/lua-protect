@@ -34,7 +34,7 @@
 | `docs/host-binding.md` | Как работает `--bind-auto`/`--bind-probe`, где привязка ломается и чем закрывается по-настоящему |
 | `examples/protected-app/` | Демо-набор для внешней проверки: приложение, 4 защищённые сборки и `check.lua` на 19 проверок (см. [`examples/protected-app/README.md`](examples/protected-app/README.md)) |
 | `tools/signatures.lua`, `docs/signatures.md` | Отчёт о статических сигнатурах релиза: доля блобов, что переживает смену seed, похожесть двух сборок, что достаёт `luajit -bl` |
-| `tests/luaobfuscator.lua`, `tests/luavm.lua`, `tests/luaprotect.lua`, `tests/signatures.lua` | Тесты обфускатора, VM, release-сборки и статических сигнатур (всего 210 проверок, `make test`) |
+| `tests/luaobfuscator.lua`, `tests/luavm.lua`, `tests/luaprotect.lua`, `tests/signatures.lua` | Тесты обфускатора, VM, release-сборки и статических сигнатур (всего 212 проверок, `make test`) |
 
 ## Защита Lua-скриптов (release-сборка)
 
@@ -157,7 +157,11 @@ luajit tools/luaprotect.lua in.lua -o out.lua \
 литерала после прогона, ценой повторного декодирования в горячих циклах).
 
 `--seed` делает сборку воспроизводимой (полезно для CI/дебага), но **не является
-секретом**. `--no-dynamic-compiler` ещё сильнее уменьшает выход, но скрипты,
+секретом**. Один и тот же seed на двух разных скриптах не выдаёт одинаковый
+шаблон: digest исходника и отпечаток скомпилированной программы подмешиваются в
+косметику сборки (имена, ключи слоёв, нумерация опкодов, мусорные блоки), так что
+два релиза с общим seed делят ~0.8% текста — столько же, сколько сборки с
+разными seed. `--no-dynamic-compiler` ещё сильнее уменьшает выход, но скрипты,
 компилирующие код в рантайме, получат `nil, "dynamic compilation disabled"`.
 `--help` — полный список флагов.
 
@@ -399,7 +403,7 @@ make check         # test + lint
 
 Все наборы — обычные Lua-скрипты под LuaJIT, без зависимостей и сети:
 `tests/smoke.lua` (37), `tests/luavm.lua` (78), `tests/luaobfuscator.lua` (29),
-`tests/luaprotect.lua` (35), `tests/signatures.lua` (4), `tests/native.lua` (27).
+`tests/luaprotect.lua` (35), `tests/signatures.lua` (6), `tests/native.lua` (27).
 Windows не требуется: Windows-only части загейчены
 по `ffi.os`. GitHub Actions из репозитория убран — запускайте `make test` локально
 (или в своём раннере с LuaJIT 2.1).

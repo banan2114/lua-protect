@@ -106,6 +106,29 @@ test("presets choose the documented strategies", function()
     assert(not pcall(protect.preset, "turbo"), "unknown preset must be rejected")
 end)
 
+test("--vm-strings const declares itself a debug layout", function()
+    local _, info = protect.protect(VM_SOURCE, { seed = 108, vm_strings = "const" })
+    assert(info.vm_strings == "const", "info lost the layout: " .. tostring(info.vm_strings))
+    local _, pooled = protect.protect(VM_SOURCE, { seed = 108 })
+    assert(pooled.vm_strings == "vm", "default layout is not the pool")
+
+    -- The warning has to reach the person running the CLI, not just the docs.
+    local interp = (arg and arg[-1]) or "luajit"
+    local input = os.tmpname() .. ".lua"
+    local output = os.tmpname() .. "-const.lua"
+    local file = assert(io.open(input, "wb"))
+    file:write("print('const layout')\n")
+    file:close()
+    local pipe = assert(io.popen("\"" .. interp .. "\" tools/luaprotect.lua \"" .. input ..
+        "\" --preset max --vm on --vm-strings const -o \"" .. output .. "\" 2>&1"))
+    local text = pipe:read("*a")
+    pipe:close()
+    os.remove(input)
+    os.remove(output)
+    assert(text:find("debug layout", 1, true), "no warning in the CLI output: " .. text)
+    assert(text:find("plain constants", 1, true), "the warning does not say what leaks: " .. text)
+end)
+
 test("VM string pool options are validated and honoured", function()
     local pooled_out = assert(protect.protect(VM_SOURCE, { seed = 108 }))
     local const_out = assert(protect.protect(VM_SOURCE, { seed = 108, vm_strings = "const" }))

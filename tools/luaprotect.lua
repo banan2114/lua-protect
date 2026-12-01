@@ -666,6 +666,7 @@ function M.protect(source, options)
             return output, {
                 mode = "vm",
                 string_mode = info.string_mode,
+                vm_strings = resolved.vm_strings or "vm",
                 seed = info.seed,
                 strings = info.strings,
                 bytes = #output,
@@ -755,7 +756,9 @@ Usage: luajit tools/luaprotect.lua <input.lua> [-o output.lua] [options]
   --string-mode lazy|inline|cache  lazy memoization (default), per-use or startup cache
   --max-steps N               VM instruction budget (VM mode only)
   --code-cache N              decoded prototypes kept in memory (0 = all, default 256)
-  --vm-strings vm|const       VM string pool (default vm) or plain constant table
+  --vm-strings vm|const       VM string layout: masked pool with the STR handler
+                             (default) or plain constants -- debug only, literals
+                             travel unpooled
   --string-cache N            decoded literals kept in memory, 0 = none (default 64)
   --name NAME                 source name embedded in runtime errors
   --string-cipher NAME       stream cipher for the artifact's string decoder:
@@ -1013,6 +1016,11 @@ if ... ~= "tools.luaprotect" then
                 summary = summary .. string.format("\nluaprotect: build lease ends %s",
                     os.date("%Y-%m-%d %H:%M", info.native.expires))
             end
+        end
+        if info.vm_strings == "const" then
+            summary = summary .. "\nluaprotect: --vm-strings const is a debug layout: " ..
+                "literals travel in the payload as plain constants, so anyone who " ..
+                "unpacks it reads them; ship the pool (default) instead"
         end
         if info.native_key then
             summary = summary .. string.format(

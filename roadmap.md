@@ -334,6 +334,12 @@
   the symbol names still appear (they are in the module's export table anyway),
   and `--native-loader`/`--native-guard`/`--native-embed`/`--license` still need
   VM mode.
+- [x] `--vm-strings const` is declared debug-only instead of pretending to be a
+  release layout: the help says so, the CLI warns after the build that literals
+  travel in the payload as plain constants, and `info.vm_strings` exposes the
+  choice to build scripts. A test checks both the field and the warning text.
+  (The artifact text does not contain the literal even then -- the payload is
+  packed -- so the warning is about what unpacking it gives you.)
 - [ ] Literal coding is uniform (`\ddd` everywhere). Mixing forms and splitting
   long literals would break both `\ddd` extractors and the "base32 run" rule
   (14/14 today), but costs ~10% of artifact size, so it is its own step.

@@ -106,6 +106,23 @@ test("presets choose the documented strategies", function()
     assert(not pcall(protect.preset, "turbo"), "unknown preset must be rejected")
 end)
 
+test("VM string pool options are validated and honoured", function()
+    local pooled_out = assert(protect.protect(VM_SOURCE, { seed = 108 }))
+    local const_out = assert(protect.protect(VM_SOURCE, { seed = 108, vm_strings = "const" }))
+    assert(#pooled_out > 0 and #const_out > 0, "string modes must build")
+    assert(pooled_out ~= const_out, "vm_strings should change the packed payload")
+    assert(not pooled_out:find("marker-string", 1, true), "literal leaked into the pooled artifact")
+    assert(assert(loadstring(pooled_out))() == "mid|mid|big|big", "pooled strings broke the program")
+    assert(assert(loadstring(const_out))() == "mid|mid|big|big", "const strings broke the program")
+
+    local ok, err = pcall(protect.protect, "return 1", { vm_strings = "wat" })
+    assert(not ok and tostring(err):find("vm_strings must be", 1, true),
+        "bad vm_strings accepted: " .. tostring(err))
+    local ok2, err2 = pcall(protect.protect, "return 1", { string_cache = -1 })
+    assert(not ok2 and tostring(err2):find("string_cache must be", 1, true),
+        "bad string_cache accepted: " .. tostring(err2))
+end)
+
 test("dynamic compiler is embedded only when the input loads code at runtime", function()
     local _, plain = protect.protect(VM_SOURCE, { seed = 107 })
     assert(plain.dynamic_compiler == false, "compiler embedded for a script that never loads code")

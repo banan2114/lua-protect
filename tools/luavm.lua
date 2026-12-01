@@ -70,7 +70,7 @@ local function mask_number(text, index, seed)
     return table.concat(out)
 end
 
-local function pack_payload(constants, prototypes, compiler_source, append_source, opcode_pairs, seed)
+local function pack_payload(constants, prototypes, compiler_source, append_source, opcode_pairs, seed, vpool, vdesc)
     local out = {}
     put_u(out, #constants)
     for i = 1, #constants do
@@ -125,6 +125,16 @@ local function pack_payload(constants, prototypes, compiler_source, append_sourc
     for i = 1, #opcode_pairs do
         put_str(out, opcode_pairs[i][1])
         put_u(out, opcode_pairs[i][2])
+    end
+    -- Virtualised strings: one masked pool plus packed descriptors, held
+    -- outside the constant table.
+    put_str(out, vpool or "")
+    put_u(out, vdesc and #vdesc or 0)
+    if vdesc then
+        for i = 1, #vdesc do
+            put_u(out, vdesc[i][1])
+            put_u(out, vdesc[i][2])
+        end
     end
     return table.concat(out)
 end
@@ -346,7 +356,26 @@ return __append_program
 end
 ]]
 
+-- Strings are not decoded by a named function: the STR handler rebuilds each
+-- literal from the pool inside the dispatch loop, so there is no single
+-- function to wrap and log. The pool entry is a packed descriptor
+-- (offset, length, per-string selector); decoys sit next to real entries.
+local STR_BODY = "local d=__vdesc[a] local c=__vcache[a] " ..
+    "if c==nil then local sel=d%256 local q=(d-sel)/256 local ln=q%8192 local off=(q-ln)/8192 " ..
+    "local s=__vpool:sub(off+1,off+ln) local t={} " ..
+    "for j=1,ln do t[j]=string.char((s:byte(j)-sel-((off+j)*11)%256)%256) end " ..
+    "c=table.concat(t) __vcache[a]=c __vq[#__vq+1]=a " ..
+    "if #__vq>__VLIMIT then __vcache[table.remove(__vq,1)]=nil end end push(c)"
+
+-- Same rebuild, but without the cache: nothing decoded survives the
+-- instruction, so a dump taken after the program ran holds no clear text.
+local STR_BODY_TRANSIENT = "local d=__vdesc[a] local sel=d%256 local q=(d-sel)/256 local ln=q%8192 local off=(q-ln)/8192 " ..
+    "local s=__vpool:sub(off+1,off+ln) local t={} " ..
+    "for j=1,ln do t[j]=string.char((s:byte(j)-sel-((off+j)*11)%256)%256) end " ..
+    "push(table.concat(t))"
+
 local handlers={
+    STR=STR_BODY,
     CONST="push(__getconst(a))", NIL="push(nil)", GETG="push(__getglobal(__frame,__getconst(a)))", SETG="__frame.env[__getconst(a)] = pop()",
     GETL="push(__locals[a].v)", SETL="__locals[a].v = pop()", GETU="push(__up[a].v)", SETU="__up[a].v = pop()",
     REFL="push({k=1,c=__locals[a]})", REFU="push({k=1,c=__up[a]})", REFG="push({k=2,e=__frame.env,n=__getconst(a)})",
@@ -660,6 +689,13 @@ local function emit(program, source_name, options)
     variants.NOT = { "push(not pop())", "local x=pop(); push(not x)" }
     variants.LEN = { "push(#pop())", "local x=pop(); push(#x)" }
     variants.CONST = { "push(__getconst(a))", "local c=__getconst(a); push(c)" }
+    variants.STR = { STR_BODY,
+        "local c=__vcache[a] local d=__vdesc[a] " ..
+        "if c==nil then local sel=d%256 local q=(d-sel)/256 local ln=q%8192 local off=(q-ln)/8192 " ..
+        "local s=__vpool:sub(off+1,off+ln) local t={} " ..
+        "for j=1,ln do t[j]=string.char((s:byte(j)-sel-((off+j)*11)%256)%256) end " ..
+        "c=table.concat(t) __vcache[a]=c __vq[#__vq+1]=a " ..
+        "if #__vq>__VLIMIT then __vcache[table.remove(__vq,1)]=nil end end push(c)" }
     variants.NIL = { "push(nil)", "local n=nil; push(n)" }
     variants.NEWTABLE = { "push({})", "local t={}; push(t)" }
     variants.DUP = { "push(__stack[__top])", "local v=__stack[__top]; push(v)" }
@@ -668,6 +704,9 @@ local function emit(program, source_name, options)
     variants.GETU = { "push(__up[a].v)", "local s=__up[a]; push(s.v)" }
     variants.SETU = { "__up[a].v = pop()", "local p=pop(); __up[a].v = p" }
     variants.POP = { "pop()", "local _=pop()" }
+    if (tonumber(options.string_cache) or 64) <= 0 then
+        variants.STR = { STR_BODY_TRANSIENT, STR_BODY_TRANSIENT }
+    end
     local function handler_body(name)
         local list = variants[name]
         if list then return list[rand(#list)] end
@@ -685,6 +724,63 @@ local function emit(program, source_name, options)
         slots[#slots + 1] = { id = #names + i, body = handler_body(names[rand(#names)]) }
     end
     local nops = #slots
+
+    -- Virtualised strings: one masked pool and per-string descriptors, so the
+    -- literals never sit in the constant table and are rebuilt by the STR
+    -- handler. Ids are randomised inside a space that also holds decoys, so a
+    -- dumped descriptor table cannot be read as "id -> string" for real ids.
+    local strings_vm = options.strings ~= "const"
+    local vpool, vdesc, vid_of = "", {}, {}
+    if strings_vm then
+        local texts, seen = {}, {}
+        for _, proto in ipairs(program.protos) do
+            for _, ins in ipairs(proto.code) do
+                if ins[1] == "CONST" and type(ins[2]) == "string" and not seen[ins[2]] then
+                    seen[ins[2]] = true
+                    texts[#texts + 1] = ins[2]
+                end
+            end
+        end
+        local decoys = math.max(4, math.floor(#texts * 0.15))
+        local space = #texts + decoys + 8
+        local used_id = {}
+        local function take_id()
+            local id
+            repeat id = rand(space) until not used_id[id]
+            used_id[id] = true
+            return id
+        end
+        local parts = {}
+        local offset = 0
+        for _, text in ipairs(texts) do
+            local id = take_id()
+            vid_of[text] = id
+            local sel = rand(255) - 1
+            local length = #text
+            local masked = {}
+            for j = 1, length do
+                offset = offset + 1
+                masked[j] = string.char((text:byte(j) + sel + (offset * 11) % 256) % 256)
+            end
+            parts[#parts + 1] = table.concat(masked)
+            vdesc[#vdesc + 1] = { id, (offset - length) * 2097152 + length * 256 + sel }
+            -- A few random bytes between strings: the pool has no readable
+            -- boundaries even if the masks were known.
+            local gap = rand(4) - 1
+            for _ = 1, gap do
+                offset = offset + 1
+                parts[#parts + 1] = string.char(rand(255))
+            end
+        end
+        for _ = 1, decoys do
+            local tail = math.max(1, math.min(offset, rand(64)))
+            local start = offset > tail and rand(offset - tail) or 0
+            vdesc[#vdesc + 1] = { take_id(),
+                start * 2097152 + tail * 256 + (rand(255) - 1) }
+        end
+        vpool = table.concat(parts)
+    end
+
     local prototypes={}
     local raw_code_of={}
     for pi,original_proto in ipairs(program.protos) do
@@ -726,7 +822,14 @@ local function emit(program, source_name, options)
         end
         for pc,ins in ipairs(proto.code) do
             local op=ins[1]; local args={}
+            if strings_vm and op == "CONST" and type(ins[2]) == "string" then
+                -- The literal is not a constant any more: the instruction names
+                -- a pool descriptor and the handler rebuilds the bytes.
+                op = "STR"
+                args[1] = vid_of[ins[2]]
+            end
             for j=2,#ins do
+                if op == "STR" then break end
                 local v=ins[j]
                 if (op=="CONST" and j==2) or ((op=="GETG" or op=="SETG" or op=="REFG") and j==2) then
                     v=intern(v)
@@ -934,6 +1037,8 @@ local function emit(program, source_name, options)
     -- Per-prototype key schedule (native builds only). Declared here because the
     -- runtime source below bakes in whether prototypes are encrypted.
     local code_cache_limit = tonumber(options.code_cache) or 256
+    local string_cache_limit = tonumber(options.string_cache) or 64
+    if string_cache_limit < 0 then string_cache_limit = 0 end
     local step_base = options.native and options.native.step_base
     local payload_key_base=(options.native and options.native.key_base) or rand(2147483646)
     local runtime_key_base=(options.native and options.native.key_base) and 0 or payload_key_base
@@ -1019,9 +1124,13 @@ local function __unpack_payload()
   local on; on,p=__u(s,p)
   local opcode_map={}
   for k=1,on do local alias; alias,p=__str(s,p); local id; id,p=__u(s,p); opcode_map[alias]=id end
-  return protos,constants,compiler_source,append_source,opcode_map
+  local vpool; vpool,p=__str(s,p)
+  local vn; vn,p=__u(s,p)
+  local vdesc={}
+  for k=1,vn do local id; id,p=__u(s,p); local d; d,p=__u(s,p); vdesc[id]=d end
+  return protos,constants,compiler_source,append_source,opcode_map,vpool,vdesc
 end
-local __protos,__constants,__compiler_source,__append_source,__opcodes=__unpack_payload()
+local __protos,__constants,__compiler_source,__append_source,__opcodes,__vpool,__vdesc=__unpack_payload()
 __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
 ]],
         "local __unpack=unpack\nlocal function __pack(...) return {n=select('#',...),...} end\n",
@@ -1049,6 +1158,7 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
         .. "if #__code_order>__CODE_LIMIT then local old=table.remove(__code_order,1); if old~=proto then __code_cache[old]=nil end end end; "
         .. "return cached end\n",
         "local __ins_cache=setmetatable({}, {__mode='k'}); local __INS_LIMIT=64\n",
+        "local __vcache={} local __vq={} local __VLIMIT=" .. tostring(string_cache_limit) .. "\n",
         "local __main_frames,__frame_map,__vm_functions={},setmetatable({}, {__mode='k'}),setmetatable({}, {__mode='k'}); local __host_pcall,__host_error=pcall,error; local __self_name=",quote(runtime_chunk_name:sub(2)),"; local __host_getfenv,__host_setfenv=getfenv,setfenv; local __host_loadstring,__host_load,__host_loadfile=loadstring,load,loadfile; local __vm_loadstring,__vm_load,__vm_loadfile,__debug_proxy; local __host_debug=debug; local __global_env=getfenv(0)\n",
         "local function __getframes() local co=coroutine.running(); if not co then return __main_frames end; local frames=__frame_map[co]; if not frames then frames={}; __frame_map[co]=frames end; return frames end\n",
         "local function __vm_getfenv(x) if x==nil then x=1 end; if type(x)=='number' then if x==0 then return __global_env end; local frames=__getframes(); local f=frames[#frames-x+1]; if f then return f.env end; return __host_getfenv(0) elseif type(x)=='function' then local s=__vm_functions[x]; if s then return s.env end; return __host_getfenv(x) end; return __host_getfenv(x) end\n",
@@ -1203,7 +1313,7 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
     if options.hide_runtime == false then
         -- Compatibility escape hatch: hosts without loadstring get the VM as
         -- plain source (the packed payload still hides the program itself).
-        local payload_packed = frame_payload(pack_payload(constants, prototypes, compiler_payload, append_payload, opcode_pairs, seed), payload_key_base, payload_digest_key, payload_frames)
+        local payload_packed = frame_payload(pack_payload(constants, prototypes, compiler_payload, append_payload, opcode_pairs, seed, vpool, vdesc), payload_key_base, payload_digest_key, payload_frames)
         local payload_size = #payload_packed
         local payload_blob = b32_encode(xor_bytes(payload_packed, payload_key_base), b32_alphabet)
         local payload_sum = payload_digest(payload_blob, payload_digest_key)
@@ -1263,7 +1373,7 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
     -- without the other produces garbage instead of a working script.
     local payload_key = (payload_key_base + runtime_sum + bind_offset + emu_offset) % 2147483647
     if payload_key == 0 then payload_key = 1 end
-    local payload_packed = frame_payload(pack_payload(constants, prototypes, compiler_payload, append_payload, opcode_pairs, seed), payload_key, payload_digest_key, payload_frames)
+    local payload_packed = frame_payload(pack_payload(constants, prototypes, compiler_payload, append_payload, opcode_pairs, seed, vpool, vdesc), payload_key, payload_digest_key, payload_frames)
     local payload_size = #payload_packed
     local payload_blob = b32_encode(xor_bytes(payload_packed, payload_key), b32_alphabet)
     local payload_sum = payload_digest(payload_blob, payload_digest_key)

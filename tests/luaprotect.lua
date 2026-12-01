@@ -482,6 +482,16 @@ test("native loader needs the module and a boolean flag", function()
         "bad loader flag accepted: " .. tostring(err2))
 end)
 
+test("string cipher option is validated", function()
+    local ok, err = pcall(protect.protect, "return 1", { preset = "fast", string_cipher = "rc4" })
+    assert(not ok and tostring(err):find("string_cipher", 1, true),
+        "unknown string cipher accepted: " .. tostring(err))
+    for _, kind in ipairs({ "auto", "chacha", "xtea" }) do
+        local out = protect.protect("local s = \"hello\" return s", { preset = "fast", string_cipher = kind })
+        assert(type(out) == "string" and #out > 0, kind .. " build produced nothing")
+    end
+end)
+
 test("native strings need the module and a boolean flag", function()
     local ok, err = pcall(protect.protect, "return 1", { preset = "max", native_strings = true })
     assert(not ok and tostring(err):find("native_lib", 1, true),

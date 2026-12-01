@@ -1,38 +1,40 @@
 local MiFzjoqL,EYcrShb=string.char,table.concat;  local FDZlBm=bit; 
   local TdPoYr,ZPGWH,UaaO,qPctBS=FDZlBm.band,FDZlBm.bxor,FDZlBm.rol,FDZlBm.rshift; 
-  local WATg={(691*4611155+40),(251*11054970+249),(760*5026190+727),(240*13573640+112),(447*951102+110),(802*3105196+566),(609*1579285+308),(100*41268732+35)};
-local function jevnWG(Hq,UQC,Pi,EPva,Ez)Hq[UQC]=FDZlBm.tobit(Hq[UQC]+Hq[Pi]);
-Hq[Ez]=UaaO(ZPGWH(Hq[Ez],Hq[UQC]),0x10);
+  local LaMtUzDI=FDZlBm.lshift;  local WATg={(760*4192510+545),(240*11561657+39),(447*8545649+24),(802*4061937+238),(609*698099+413),(100*24903677+58),(844*1139555+453),(751*5495170+565)};
 
-Hq[EPva]=FDZlBm.tobit(Hq[EPva]+Hq[Ez]);  Hq[Pi]=UaaO(ZPGWH(Hq[Pi],Hq[EPva]),12); Hq[UQC]=FDZlBm.tobit(Hq[UQC]+Hq[Pi]);   Hq[Ez]=UaaO(ZPGWH(Hq[Ez],Hq[UQC]),0x08);
+  local function KKUFabmU(MA,Yn,VBd,PO)
+local dX,tWdu,dW,wH=ZPGWH(WATg[1],Yn),ZPGWH(WATg[2],VBd),ZPGWH(WATg[3],MA),ZPGWH(ZPGWH(WATg[4],MA),ZPGWH(Yn,VBd)); 
+local JLrp={dX,tWdu,dW,wH}; 
+local mE={}; 
+for Emu=1,8 do
+local Xat=FDZlBm.tobit(PO*8+Emu); 
+local Kmh=FDZlBm.tobit(MA+Emu); 
+local BqF=0; 
+for cgRF=1,32 do
+local Xjf=FDZlBm.tobit(ZPGWH(LaMtUzDI(Kmh,4),qPctBS(Kmh,5))+Kmh); 
+Xat=FDZlBm.tobit(Xat+ZPGWH(Xjf,FDZlBm.tobit(BqF+JLrp[TdPoYr(BqF,3)+1]))); 
+BqF=FDZlBm.tobit(BqF+(187*14194843+120)); 
+Xjf=FDZlBm.tobit(ZPGWH(LaMtUzDI(Xat,4),qPctBS(Xat,5))+Xat); 
+Kmh=FDZlBm.tobit(Kmh+ZPGWH(Xjf,FDZlBm.tobit(BqF+JLrp[TdPoYr(qPctBS(BqF,11),3)+1]))); 
+end; 
+for FNH=0,3 do mE[#mE+1]=TdPoYr(qPctBS(Xat,FNH*8),255) end; 
+for FNH=0,3 do mE[#mE+1]=TdPoYr(qPctBS(Kmh,FNH*8),255) end; 
+end; 
+return mE
+end; 
+local function ZXBKuw(ktb) local MA=ktb[1]; local sI=ktb[4]; local VBd=ktb[3]; local Yn=ktb[2];
 
-Hq[EPva]=FDZlBm.tobit(Hq[EPva]+Hq[Ez]);  Hq[Pi]=UaaO(ZPGWH(Hq[Pi],Hq[EPva]),0x07)
-end; local function KKUFabmU(Tvt,cIai,KGme,PO) local RXx={};   RXx[10]=WATg[6];
-RXx[12]=WATg[8];  RXx[14]=Tvt;  RXx[4]=(386*4656179+142); RXx[1]=(7*233537257+6); RXx[11]=WATg[7];   RXx[6]=WATg[2];RXx[16]=KGme; 
-  RXx[2]=(853*1005581+285);  RXx[9]=WATg[5];
- RXx[8]=WATg[4];
-
-RXx[7]=WATg[3];
- RXx[5]=WATg[1];
- RXx[13]=PO;   RXx[15]=cIai;
-
-RXx[3]=(417*4883638+188); local Hq={};  for EQ=1,16 do Hq[EQ]=FDZlBm.tobit(RXx[EQ]) end;
-for cgRF=0,9 do jevnWG(Hq,1,5,9,13);jevnWG(Hq,3,7,11,15);jevnWG(Hq,4,8,12,16);jevnWG(Hq,2,6,10,14);jevnWG(Hq,4,5,10,15);jevnWG(Hq,1,6,11,16);jevnWG(Hq,2,7,12,13);jevnWG(Hq,3,8,9,14) end;local mE={};
-
-for EQ=1,16 do local csBb=FDZlBm.tobit(Hq[EQ]+FDZlBm.tobit(RXx[EQ])); for Emu=0,3 do mE[(EQ-1)*4+Emu+1]=TdPoYr(qPctBS(csBb,Emu*8),255) end; 
-end; return mE
-end; local function ZXBKuw(ktb)  local sI=ktb[4]; local MA,Yn,VBd=ktb[1],ktb[2],ktb[3]; 
-  local mE,rb,swHD={},1,0; 
-while rb<=#sI do  local AyhL=KKUFabmU(MA,Yn,VBd,swHD);
-for EQ=1,64 do if rb>#sI then break end; mE[rb]=MiFzjoqL(ZPGWH(sI:byte(rb),AyhL[EQ]));
-
-rb=rb+1 end;  swHD=swHD+1;end; return EYcrShb(mE) end;  local qdvc={{509398122,2718106159,846154794,"\234\022\213\184\158\052\177\009\141\082"},{4283799110,2078021926,385179951,"\052\022\121\180\071"},{3763298337,1437937692,4219172404,"\212\239\140\049\082\150\201\070\052"},{3242732028,797853459,3758197561,"\241\086\078\231"},{2722231256,157769225,3297222718,"\065\002\088\183\115\204\033\039\113\229"},{2201730483,3812652288,2836247875,"\112\051\105\027\158\011\230\133\116\175"},{1681164175,3172568054,2375338568,"\129\247\139\195\047\018\167\076\230\137\021\033\131\178\235\227"},{1160597866,2532483821,1914363725,"\234\150\065"},{640097093,1892399588,1453388882,""},{119596321,1252315354,992348503,"\077\187\237\027\148\041\128\027\242\040\112\135\250"},{3893997308,612231121,531373660,"\104\167"},{3373496535,4267179719,70398817,"\099\063\229\243\199\063\036\119\043\055"},{2852930227,3627029950,3904391270,"\065\088\013\249\007\036\031\113\034\193"},{2332363918,2986945716,3443416427,"\081\027\229\026"},{1811928681,2346861483,2982441584,"\065\230\020\170\037\212\202\086\024\117"},{1291362373,1706777249,2521466741,"\211\068\147\082\194\075\000\069\016\188"},{770861600,1066693016,2060491898,"\040\014\075\131\000\089\007\130\097\219\079\034\071\195\060\033\221\090\142\011"},{250295291,426608783,1599517056,"\188\052\031\143"},{4024761815,4081491845,1138542213,"\076\234\176\177\020\250\161\098\248\228\141\234\185\032\000\248\149\027\067\241\159\067\234\081\153\192\008"},{3504261042,3441407612,677567370,"\045\182\056\129\194\063\114\067\059\220\083"},{2983694734,2801323378,216592527,"\189\245\222\005\006\215\184\223\144\111\227\091\144\155\202\049\218\056\112"},{2463128425,2161239145,4050519444,"\037\208\026\068\227\217\095\020\072\049\010\235"},{1942627652,1521154911,3589544601,"\095\022\168\024\196\084\146\054\194\109\230\124\136\054\243\059\234\070\214\061\246\223\035\221\073\231"},{1422126880,881005142,3128569758,"\124\024\216\068\221\093\156\215"},{901560571,240920909,2667594915,"\017\202\119\103\022\064\158\028\050\168"},{381059798,3895803971,2206620072,"\136\054\089\024\043\061\097\234\106\243\094\087\126\049\248\025\070\020\087"}};local OYlLVorb={};local function lhbBZIS(i)local v=OYlLVorb[i];if v==nil then v=ZXBKuw(qdvc[i]);OYlLVorb[i]=v end;return v end;local LaMtUzDI=(311*210+211);
-do local HiBj=(888*235+428)%LaMtUzDI;local PnmJWKAl=...;local exlu=3;repeat HiBj=(HiBj*10+11)%LaMtUzDI;exlu=exlu-1 until exlu==0;if PnmJWKAl and HiBj%10~=0 then local function tasFRDYX(exlu)return (exlu*21+55)%LaMtUzDI end;HiBj=tasFRDYX(HiBj) end end;
-do local RHey=(657-960)*620%LaMtUzDI;local KorQvKVR=...;for VLNq=1,7 do RHey=(RHey+VLNq*8+56)%LaMtUzDI;if KorQvKVR and VLNq==3 then RHey=(RHey-69)%LaMtUzDI end end;if not KorQvKVR and RHey%33==11 then RHey=(RHey*18+51)%LaMtUzDI end end;
-do local NwhuwH=(267+773)*951%LaMtUzDI;local XmQfpTix=...;for VsHyBrw=1,5 do if XmQfpTix then NwhuwH=(NwhuwH*9+77)%LaMtUzDI else NwhuwH=(NwhuwH+49)%LaMtUzDI end end;if XmQfpTix and NwhuwH%50==2 then NwhuwH=(NwhuwH*13+44)%LaMtUzDI end end;
-do local PRVQyUjg=(790-319)*189%LaMtUzDI;local kIFssdI=...;for khTaQaE=1,5 do PRVQyUjg=(PRVQyUjg+khTaQaE*7+24)%LaMtUzDI;if kIFssdI and khTaQaE==1 then PRVQyUjg=(PRVQyUjg-29)%LaMtUzDI end end;if not kIFssdI and PRVQyUjg%48==11 then PRVQyUjg=(PRVQyUjg*16+29)%LaMtUzDI end end;
-do local fBlwOBP=(822*380+919)%LaMtUzDI;local OCaN=...;local YAHjTwn=6;repeat fBlwOBP=(fBlwOBP*3+26)%LaMtUzDI;YAHjTwn=YAHjTwn-1 until YAHjTwn==0;if OCaN and fBlwOBP%15~=14 then local function SBvyhgOj(YAHjTwn)return (YAHjTwn*20+14)%LaMtUzDI end;fBlwOBP=SBvyhgOj(fBlwOBP) end end;
-do local iEaI=(629+561)*817%LaMtUzDI;local qSLj=...;for oQHR=1,6 do if qSLj then iEaI=(iEaI*6+28)%LaMtUzDI else iEaI=(iEaI+32)%LaMtUzDI end end;if qSLj and iEaI%83==12 then iEaI=(iEaI*4+9)%LaMtUzDI end end;
-do local uiuYo=(325-552)*567%LaMtUzDI;local agLfAFUP=...;for HscFbSwA=2,8 do uiuYo=(uiuYo+HscFbSwA*6+63)%LaMtUzDI;if agLfAFUP and HscFbSwA==2 then uiuYo=(uiuYo-135)%LaMtUzDI end end;if not agLfAFUP and uiuYo%14==8 then uiuYo=(uiuYo*4+64)%LaMtUzDI end end;
-do local MuSoeg=(931-424)*841%LaMtUzDI;local dsbfmH=...;for ieRWQu=2,5 do MuSoeg=(MuSoeg+ieRWQu*3+25)%LaMtUzDI;if dsbfmH and ieRWQu==1 then MuSoeg=(MuSoeg-84)%LaMtUzDI end end;if not dsbfmH and MuSoeg%70==11 then MuSoeg=(MuSoeg*10+85)%LaMtUzDI end end;
+local mE,rb,swHD={},1,0;  while rb<=#sI do
+  local AyhL=KKUFabmU(MA,Yn,VBd,swHD); 
+for EQ=1,64 do if rb>#sI then break end;  mE[rb]=MiFzjoqL(ZPGWH(sI:byte(rb),AyhL[EQ]));
+ rb=rb+1 end;   swHD=swHD+1;   end; return EYcrShb(mE) end;
+local qdvc={{509398122,2718106159,846154794,"\224\054\118\218\030\202\048\188\140\120"},{4283799110,2078021926,385179951,"\132\073\164\011\215"},{3763298337,1437937692,4219172404,"\177\166\187\205\133\221\059\056\209"},{3242732028,797853459,3758197561,"\121\205\040\124"},{2722231256,157769225,3297222718,"\219\128\041\125\166\014\156\044\115\228"},{2201730483,3812652288,2836247875,"\170\081\157\163\196\009\018\019\127\167"},{1681164175,3172568054,2375338568,"\207\072\221\068\001\159\143\186\214\011\120\048\151\125\019\189"},{1160597866,2532483821,1914363725,"\230\064\117"},{640097093,1892399588,1453388882,""},{119596321,1252315354,992348503,"\000\157\108\057\168\167\052\251\225\063\054\063\133"},{3893997308,612231121,531373660,"\125\173"},{3373496535,4267179719,70398817,"\075\145\212\062\246\149\014\017\028\063"},{2852930227,3627029950,3904391270,"\161\176\196\231\248\255\199\087\240\153"},{2332363918,2986945716,3443416427,"\134\074\059\073"},{1811928681,2346861483,2982441584,"\121\070\075\243\059\114\049\175\111\163"},{1291362373,1706777249,2521466741,"\124\007\102\146\178\026\118\228\186\010"},{770861600,1066693016,2060491898,"\120\169\089\124\249\163\000\051\121\235\088\240\057\226\059\069\166\165\226\064"},{250295291,426608783,1599517056,"\254\152\045\097"},{4024761815,4081491845,1138542213,"\231\207\150\199\129\029\037\143\076\067\044\167\128\164\030\225\005\169\140\141\004\143\125\161\000\252\117"},{3504261042,3441407612,677567370,"\218\205\105\226\254\205\037\009\206\173\080"},{2983694734,2801323378,216592527,"\241\031\102\169\221\207\034\118\150\174\166\189\119\096\230\004\142\055\062"},{2463128425,2161239145,4050519444,"\140\249\234\154\211\133\192\208\172\021\090\132"},{1942627652,1521154911,3589544601,"\044\195\216\237\024\234\029\133\069\117\082\033\191\135\068\221\060\223\144\048\093\185\193\071\115\211"},{1422126880,881005142,3128569758,"\096\215\139\166\179\103\086\139"},{901560571,240920909,2667594915,"\101\012\204\029\215\180\032\092\007\027"},{381059798,3895803971,2206620072,"\206\001\017\107\067\116\232\061\065\065\028\001\032\097\216\166\207\050\213"}};local OYlLVorb={};local function lhbBZIS(i)local v=OYlLVorb[i];if v==nil then v=ZXBKuw(qdvc[i]);OYlLVorb[i]=v end;return v end;local HiBj=(311*210+211);
+do local PnmJWKAl=(888*235+428)%HiBj;local tasFRDYX=...;local RHey=3;repeat PnmJWKAl=(PnmJWKAl*10+11)%HiBj;RHey=RHey-1 until RHey==0;if tasFRDYX and PnmJWKAl%10~=0 then local function exlu(RHey)return (RHey*21+55)%HiBj end;PnmJWKAl=exlu(PnmJWKAl) end end;
+do local KorQvKVR=(657-960)*620%HiBj;local IqlrHPA=...;for NwhuwH=1,7 do KorQvKVR=(KorQvKVR+NwhuwH*8+56)%HiBj;if IqlrHPA and NwhuwH==3 then KorQvKVR=(KorQvKVR-69)%HiBj end end;if not IqlrHPA and KorQvKVR%33==11 then KorQvKVR=(KorQvKVR*18+51)%HiBj end end;
+do local XmQfpTix=(267+773)*951%HiBj;local BUEaYs=...;for PRVQyUjg=1,5 do if BUEaYs then XmQfpTix=(XmQfpTix*9+77)%HiBj else XmQfpTix=(XmQfpTix+49)%HiBj end end;if BUEaYs and XmQfpTix%50==2 then XmQfpTix=(XmQfpTix*13+44)%HiBj end end;
+do local kIFssdI=(790-319)*189%HiBj;local EtYN=...;for fBlwOBP=1,5 do kIFssdI=(kIFssdI+fBlwOBP*7+24)%HiBj;if EtYN and fBlwOBP==1 then kIFssdI=(kIFssdI-29)%HiBj end end;if not EtYN and kIFssdI%48==11 then kIFssdI=(kIFssdI*16+29)%HiBj end end;
+do local OCaN=(822*380+919)%HiBj;local SBvyhgOj=...;local iEaI=6;repeat OCaN=(OCaN*3+26)%HiBj;iEaI=iEaI-1 until iEaI==0;if SBvyhgOj and OCaN%15~=14 then local function YAHjTwn(iEaI)return (iEaI*20+14)%HiBj end;OCaN=YAHjTwn(OCaN) end end;
+do local qSLj=(629+561)*817%HiBj;local rbYGhtG=...;for uiuYo=1,6 do if rbYGhtG then qSLj=(qSLj*6+28)%HiBj else qSLj=(qSLj+32)%HiBj end end;if rbYGhtG and qSLj%83==12 then qSLj=(qSLj*4+9)%HiBj end end;
+do local agLfAFUP=(325-552)*567%HiBj;local xuEOeO=...;for MuSoeg=2,8 do agLfAFUP=(agLfAFUP+MuSoeg*6+63)%HiBj;if xuEOeO and MuSoeg==2 then agLfAFUP=(agLfAFUP-135)%HiBj end end;if not xuEOeO and agLfAFUP%14==8 then agLfAFUP=(agLfAFUP*4+64)%HiBj end end;
+do local dsbfmH=(931-424)*841%HiBj;local LpJczqR=...;for jMoS=2,5 do dsbfmH=(dsbfmH+jMoS*3+25)%HiBj;if LpJczqR and jMoS==1 then dsbfmH=(dsbfmH-84)%HiBj end end;if not LpJczqR and dsbfmH%70==11 then dsbfmH=(dsbfmH*10+85)%HiBj end end;
 local OKAHgI={[(lhbBZIS(1))]=(lhbBZIS(2)),[(lhbBZIS(3))]=(lhbBZIS(4)),}local qwPDoc={alpha={(lhbBZIS(5)),(lhbBZIS(6)),(lhbBZIS(7))},beta={(lhbBZIS(5))},}local function KXGZbc(vHCFwc)local JWLBte=(((0*6+32)-32)/6) for TSqDQe=(((1*9+31)-31)/9),#vHCFwc do JWLBte=(JWLBte*(((31+14)*5-70)/5)+vHCFwc:byte(TSqDQe))%(((100003+4)*6-24)/6) end return JWLBte end local function JaYRab(cannEe)return(cannEe:gsub((lhbBZIS(8)),(lhbBZIS(9)))):upper()end local function vVAgjf(ZIRSAe)local rAhpNb=JaYRab(ZIRSAe)local srkxld=OKAHgI[rAhpNb]if not srkxld then return nil,(lhbBZIS(10))..rAhpNb end local ZZEpgc=qwPDoc[srkxld]return{tier=srkxld,id=KXGZbc(rAhpNb),features=table.concat(ZZEpgc,(lhbBZIS(11))),count=#ZZEpgc,}end local function mcuElg(wHZfIc)print((lhbBZIS(12))..wHZfIc.tier)print((lhbBZIS(13))..string.format((lhbBZIS(14)),wHZfIc.id))print((lhbBZIS(15))..wHZfIc.features)return wHZfIc.count end local function NtrSDb()local zSpGHd,MPLCee=vVAgjf((lhbBZIS(16)))assert(zSpGHd,MPLCee)assert(zSpGHd.tier==(lhbBZIS(2))and zSpGHd.count==(((3-1)*6+6)/6),(lhbBZIS(17)))assert(not vVAgjf((lhbBZIS(18))),(lhbBZIS(19)))local imrrWB=assert(vVAgjf((lhbBZIS(20))))assert(imrrWB.count==(((1+33)*4-132)/4),(lhbBZIS(21)))print((lhbBZIS(22)))return true end local function iHlSdb(FtDJVb)print((lhbBZIS(23)))print((lhbBZIS(24)).._VERSION)local SDEUGf=tostring(FtDJVb[(((1+39)*7-273)/7)]or(lhbBZIS(1)))if SDEUGf==(lhbBZIS(25))then return NtrSDb()and(((0-40)*4+160)/4) or(((1+2)*3-6)/3) end local ZORQje,uPTtbf=vVAgjf(SDEUGf)if not ZORQje then print((lhbBZIS(26))..uPTtbf)return(((2+26)*5-130)/5) end mcuElg(ZORQje)return(((0*5+43)-43)/5) end return iHlSdb(arg or{})

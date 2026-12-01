@@ -372,6 +372,21 @@ test("every generated decoder variant decrypts the same text", function()
         local got = evaluate(artifact)
         assert(got == want, "seed " .. seed .. " decoded the strings wrong")
     end
+    -- The cipher itself is drawn per build now (ChaCha with its own round count
+    -- and state constants, or XTEA-CTR), so each variant needs its own run: a
+    -- build that only ever draws one of them would hide a broken generator.
+    for _, kind in ipairs({ "chacha", "xtea" }) do
+        for seed = 1, 12 do
+            local artifact = assert(obfuscator.obfuscate(source, {
+                seed = seed, encrypt_strings = true, string_cipher = kind,
+            }))
+            local got = evaluate(artifact)
+            assert(got == want, kind .. " seed " .. seed .. " decoded the strings wrong")
+        end
+    end
+    local ok, err = pcall(obfuscator.obfuscate, source, { seed = 1, string_cipher = "rc4" })
+    assert(not ok and tostring(err):find("string_cipher", 1, true),
+        "unknown cipher accepted: " .. tostring(err))
 end)
 
 print(string.format("\n%d/%d obfuscator tests passed", total - failed, total))

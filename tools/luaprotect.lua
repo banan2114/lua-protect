@@ -90,7 +90,7 @@ for _, key in ipairs({
     "vm", "string_mode", "line_numbers", "dispatch", "dirt", "self_hash",
     "proto_chain", "payload_frames", "layers", "junk_protos", "junk_count",
     "vm_strings", "string_cache", "code_cache", "mangle_numbers", "shuffle_blocks",
-    "encrypt_strings", "rename_locals", "superops", "hide_runtime",
+    "encrypt_strings", "rename_locals", "superops", "hide_runtime", "string_cipher",
     "obfuscate_loader", "debug_symbols", "anti_debug", "anti_emulator", "flow",
     "strings", "seed", "max_steps", "dynamic_compiler", "bind_probe", "bind_expect",
     "bind_auto", "bind_roots", "bind_tolerate", "native_lib", "native_secret",
@@ -260,6 +260,12 @@ local function resolve_options(options)
     end
     if resolved.native_guard and resolved.native_lib == nil then
         error("native_guard needs native_lib: the checks live in the module", 2)
+    end
+    if resolved.string_cipher ~= nil then
+        local allowed = { auto = true, chacha = true, xtea = true }
+        if not allowed[resolved.string_cipher] then
+            error("string_cipher must be 'auto', 'chacha' or 'xtea'", 2)
+        end
     end
     if resolved.native_strings ~= nil and type(resolved.native_strings) ~= "boolean" then
         error("native_strings must be a boolean", 2)
@@ -452,6 +458,7 @@ local function obfuscate_options(resolved, flow, dynamic_compiler, string_mode)
         code_cache = resolved.code_cache,
         string_cache = resolved.string_cache,
         strings = resolved.vm_strings,
+        string_cipher = resolved.string_cipher,
         junk_protos = resolved.junk_protos,
         layers = resolved.layers,
         obfuscate_loader = resolved.obfuscate_loader,
@@ -720,6 +727,8 @@ Usage: luajit tools/luaprotect.lua <input.lua> [-o output.lua] [options]
   --vm-strings vm|const       VM string pool (default vm) or plain constant table
   --string-cache N            decoded literals kept in memory, 0 = none (default 64)
   --name NAME                 source name embedded in runtime errors
+  --string-cipher NAME       stream cipher for the artifact's string decoder:
+                             auto (default, drawn per build), chacha or xtea
   --no-encrypt-strings        keep string literals in clear text
   --no-rename-locals          keep local/parameter names
   --no-mangle-numbers         keep integer literals as-is
@@ -832,6 +841,8 @@ if ... ~= "tools.luaprotect" then
             if not opts.string_cache then io.stderr:write("--string-cache requires a number\n"); os.exit(2) end
         elseif a == "--name" then
             opts.name = need_value(i, a); i = i + 1
+        elseif a == "--string-cipher" then
+            opts.string_cipher = need_value(i, a); i = i + 1
         elseif a == "--no-encrypt-strings" then opts.encrypt_strings = false
         elseif a == "--no-rename-locals" then opts.rename_locals = false
         elseif a == "--no-mangle-numbers" then opts.mangle_numbers = false

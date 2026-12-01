@@ -12,9 +12,15 @@ local function next_word(state)
     return high * 65536 + state.value % 65536
 end
 
-local function chacha_block(key, nonce, counter, bit)
+-- `opts` lets the string decoder vary its structure per build: a different
+-- number of double rounds and different state constants still decrypt, but a
+-- canned ChaCha20 script built from the extracted key no longer does. The
+-- default is the standard construction (the native KDF mirrors it).
+local function chacha_block(key, nonce, counter, bit, opts)
+    local rounds = (opts and opts.rounds) or 10
+    local constants = (opts and opts.constants) or CHACHA_CONSTANTS
     local initial = {
-        CHACHA_CONSTANTS[1], CHACHA_CONSTANTS[2], CHACHA_CONSTANTS[3], CHACHA_CONSTANTS[4],
+        constants[1], constants[2], constants[3], constants[4],
         key[1], key[2], key[3], key[4], key[5], key[6], key[7], key[8],
         counter, nonce[1], nonce[2], nonce[3],
     }
@@ -26,7 +32,7 @@ local function chacha_block(key, nonce, counter, bit)
         state[a] = bit.tobit(state[a] + state[b]); state[d] = bit.rol(bit.bxor(state[d], state[a]), 8)
         state[c] = bit.tobit(state[c] + state[d]); state[b] = bit.rol(bit.bxor(state[b], state[c]), 7)
     end
-    for _ = 1, 10 do
+    for _ = 1, rounds do
         qr(1, 5, 9, 13); qr(2, 6, 10, 14); qr(3, 7, 11, 15); qr(4, 8, 12, 16)
         qr(1, 6, 11, 16); qr(2, 7, 12, 13); qr(3, 8, 9, 14); qr(4, 5, 10, 15)
     end
@@ -107,10 +113,10 @@ local function make_nonce(seed, index)
     return { next_word(state), next_word(state), next_word(state) }
 end
 
-local function encrypt_bytes(value, key, nonce, bit)
+local function encrypt_bytes(value, key, nonce, bit, opts)
     local bytes, offset, counter = {}, 1, 0
     while offset <= #value do
-        local stream = chacha_block(key, nonce, counter, bit)
+        local stream = chacha_block(key, nonce, counter, bit, opts)
         for i = 1, 64 do
             if offset > #value then break end
             bytes[offset] = bit.bxor(value:byte(offset), stream[i])

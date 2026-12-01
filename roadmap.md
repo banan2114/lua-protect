@@ -307,6 +307,23 @@
   the string is built, not the key), the literal still exists in memory after
   first use, `ffi.string` can be wrapped instead, and source mode has no native
   path at all.
+- [x] The string decoder's cipher is drawn per build (`--string-cipher
+  auto|chacha|xtea`): half the releases get XTEA-CTR (tools/xtea.lua, 32 rounds,
+  64-bit blocks, the per-literal nonce folded into the key), the other half keep
+  ChaCha with a per-build round count (16/20/24) and per-build state constants.
+  A script that pulls the eight key words out of the file and runs ChaCha20 now
+  opens half the releases; the other half has to be identified as a different
+  primitive in renamed text first. The test builds and runs both variants over
+  12 seeds each; over 40 seeds the draw is 20/20. The XTEA text is smaller: the
+  demo app goes 48 912 -> 48 489 B and a small source artifact 3 093 -> 2 720 B.
+  Honest scope: the primitive still sits in the artifact, so this is resistance
+  to canned scripts and to signatures, not cipher strength.
+- [ ] The outer decoder's key in source mode is still a file constant. Offline it
+  cannot be removed (decryption must work without a server); the way out is
+  letting source mode use the native module for the key (`ox_strkey`).
+- [ ] Literal coding is uniform (`\ddd` everywhere). Mixing forms and splitting
+  long literals would break both `\ddd` extractors and the "base32 run" rule
+  (14/14 today), but costs ~10% of artifact size, so it is its own step.
 - [ ] Signatures follow-up, in order of measured effect: (1) break the base32-run
   and `while true do` shapes; (2) `string.dump` via a computed name.
 - [ ] `goto`/labels in the VM compiler. Today the parser rejects `::label::`

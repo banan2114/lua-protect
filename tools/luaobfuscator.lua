@@ -13,6 +13,7 @@ local nonce_from_bytes    = chacha.nonce_from_bytes
 local make_key            = chacha.key_from_seed
 local make_nonce          = chacha.nonce_from_seed
 local encrypt_bytes       = chacha.encrypt
+local xtea                = require("tools.xtea")
 local bytes_literal       = chacha.bytes_literal
 
 local function fail(message, line, col)
@@ -219,7 +220,56 @@ end
 -- sigma words (written as arithmetic, never as `0x61707865`) come from the
 -- build seed. Two releases share no readable decoder template, and the
 -- algorithm's constants cannot be grepped for.
-local function string_decoder(names, key, seed)
+-- XTEA-CTR block generator, emitted instead of the ChaCha one when the build
+-- draws that cipher (see tools/xtea.lua for the tool-side twin). 32 rounds,
+-- 64-bit blocks, key folded with the per-literal nonce; the delta and every
+-- other constant is spelled arithmetically by the caller-provided `const`.
+local function xtea_block_lines(p)
+    local n, out = p.names, {}
+    local b, const, key = p.bit, p.const, p.key
+    local function add(text) out[#out + 1] = text end
+    local function tobit(text) return b .. ".tobit(" .. text .. ")" end
+    local function band(a, c) return n.band .. "(" .. a .. "," .. c .. ")" end
+    local function bxor(a, c) return n.bxor .. "(" .. a .. "," .. c .. ")" end
+    local function rshift(a, c) return n.rshift .. "(" .. a .. "," .. c .. ")" end
+    local function lshift(a, c) return n.lshift .. "(" .. a .. "," .. c .. ")" end
+    local function mixh(v)   -- ((v << 4) ^ (v >>> 5)) + v
+        return tobit(bxor(lshift(v, 4), rshift(v, 5)) .. "+" .. v)
+    end
+    local sep = p.stop .. p.gap
+    add("local function " .. n.block .. "(" .. n.n0 .. "," .. n.n1 .. "," .. n.n2 .. "," ..
+        n.bctr .. ")" .. p.gap)
+    add("local " .. n.k1 .. "," .. n.k2 .. "," .. n.k3 .. "," .. n.k4 .. "=" ..
+        bxor(key .. "[1]", n.n1) .. "," .. bxor(key .. "[2]", n.n2) .. "," ..
+        bxor(key .. "[3]", n.n0) .. "," ..
+        bxor(bxor(key .. "[4]", n.n0), bxor(n.n1, n.n2)) .. sep)
+    add("local " .. n.keys .. "={" .. n.k1 .. "," .. n.k2 .. "," .. n.k3 .. "," .. n.k4 .. "}" .. sep)
+    add("local " .. n.bytes .. "={}" .. sep)
+    add("for " .. n.j .. "=1,8 do" .. p.space)
+    add("local " .. n.v0 .. "=" .. tobit(n.bctr .. "*8+" .. n.j) .. sep)
+    add("local " .. n.v1 .. "=" .. tobit(n.n0 .. "+" .. n.j) .. sep)
+    add("local " .. n.sum .. "=0" .. sep)
+    add("for " .. n.round .. "=1,32 do" .. p.space)
+    -- v0 += (((v1<<4) ^ (v1>>>5)) + v1) ^ (sum + key[sum & 3])
+    add("local " .. n.mix .. "=" .. mixh(n.v1) .. sep)
+    add(n.v0 .. "=" .. tobit(n.v0 .. "+" .. bxor(n.mix,
+        tobit(n.sum .. "+" .. n.keys .. "[" .. band(n.sum, 3) .. "+1]"))) .. sep)
+    add(n.sum .. "=" .. tobit(n.sum .. "+" .. const(p.delta)) .. sep)
+    -- v1 += (((v0<<4) ^ (v0>>>5)) + v0) ^ (sum + key[(sum>>>11) & 3])
+    add(n.mix .. "=" .. mixh(n.v0) .. sep)
+    add(n.v1 .. "=" .. tobit(n.v1 .. "+" .. bxor(n.mix,
+        tobit(n.sum .. "+" .. n.keys .. "[" .. band(rshift(n.sum, 11), 3) .. "+1]"))) .. sep)
+    add("end" .. sep)
+    add("for " .. n.byte .. "=0,3 do " .. n.bytes .. "[#" .. n.bytes .. "+1]=" ..
+        band(rshift(n.v0, n.byte .. "*8"), 255) .. " end" .. sep)
+    add("for " .. n.byte .. "=0,3 do " .. n.bytes .. "[#" .. n.bytes .. "+1]=" ..
+        band(rshift(n.v1, n.byte .. "*8"), 255) .. " end" .. sep)
+    add("end" .. sep)
+    add("return " .. n.bytes .. p.space .. "end" .. sep)
+    return out
+end
+
+local function string_decoder(names, key, seed, cipher)
     local state = math.floor(math.abs(seed or 1)) % 2147483647
     if state == 0 then state = 1 end
     local function rand(limit)
@@ -258,109 +308,128 @@ local function string_decoder(names, key, seed)
     add("local " .. b .. "=bit" .. stop() .. gap())
     add("local " .. names.band .. "," .. names.bxor .. "," .. names.rol .. "," .. names.rshift ..
         "=" .. b .. ".band," .. b .. ".bxor," .. b .. ".rol," .. b .. ".rshift" .. stop() .. gap())
+    -- The XTEA variant shifts left; bind it only when that cipher is in play so
+    -- a ChaCha build does not carry an unused name.
+    if (cipher and cipher.kind or "chacha") == "xtea" then
+        add("local " .. names.lshift .. "=" .. b .. ".lshift" .. stop() .. gap())
+    end
     local key_values = {}
     for i = 1, #key do key_values[i] = const(key[i]) end
     add("local " .. names.key .. "={" .. table.concat(key_values, ",") .. "}" .. stop() .. gap())
 
-    -- Quarter round: the four add/xor/rotate steps, with the rotations spelled
-    -- differently in every build.
-    local rotations = {
-        { "16", "2^4", "4*4", "0x10" },
-        { "12", "3*4", "0x0c", "16-4" },
-        { "8", "2^3", "4*2", "0x08" },
-        { "7", "3+4", "0x07", "14/2" },
-    }
-    local qa, qb, qc, qd = names.qa, names.qb, names.qc, names.qd
-    local function add_step(target, delta)
-        return s .. "[" .. target .. "]=" .. b .. ".tobit(" .. s .. "[" .. target .. "]+" ..
-            s .. "[" .. delta .. "])"
+    local kind = (cipher and cipher.kind) or "chacha"
+    if kind == "xtea" then
+        for _, line in ipairs(xtea_block_lines({
+            names = names, bit = b, key = names.key, const = const,
+            delta = xtea.DELTA, stop = stop(), gap = gap(), space = space(),
+        })) do
+            add(line)
+        end
     end
-    local function xor_step(target, source, rotation)
-        return s .. "[" .. target .. "]=" .. names.rol .. "(" .. names.bxor .. "(" ..
-            s .. "[" .. target .. "]," .. s .. "[" .. source .. "])," .. rotation .. ")"
-    end
-    add("local function " .. names.qr .. "(" .. s .. "," .. qa .. "," .. qb .. "," .. qc .. "," ..
-        qd .. ")" .. gap())
-    add(step(add_step(qa, qb)))
-    add(step(xor_step(qd, qa, pick(rotations[1]))))
-    add(step(add_step(qc, qd)))
-    add(step(xor_step(qb, qc, pick(rotations[2]))))
-    add(step(add_step(qa, qb)))
-    add(step(xor_step(qd, qa, pick(rotations[3]))))
-    add(step(add_step(qc, qd)))
-    add(xor_step(qb, qc, pick(rotations[4])) .. gap() .. "end" .. stop() .. gap())
+    if kind ~= "xtea" then
+        -- Quarter round: the four add/xor/rotate steps, with the rotations spelled
+        -- differently in every build. Only the ChaCha branch uses them.
+        local rotations = {
+            { "16", "2^4", "4*4", "0x10" },
+            { "12", "3*4", "0x0c", "16-4" },
+            { "8", "2^3", "4*2", "0x08" },
+            { "7", "3+4", "0x07", "14/2" },
+        }
+        local qa, qb, qc, qd = names.qa, names.qb, names.qc, names.qd
+        local function add_step(target, delta)
+            return s .. "[" .. target .. "]=" .. b .. ".tobit(" .. s .. "[" .. target .. "]+" ..
+                s .. "[" .. delta .. "])"
+        end
+        local function xor_step(target, source, rotation)
+            return s .. "[" .. target .. "]=" .. names.rol .. "(" .. names.bxor .. "(" ..
+                s .. "[" .. target .. "]," .. s .. "[" .. source .. "])," .. rotation .. ")"
+        end
+        add("local function " .. names.qr .. "(" .. s .. "," .. qa .. "," .. qb .. "," .. qc .. "," ..
+            qd .. ")" .. gap())
+        add(step(add_step(qa, qb)))
+        add(step(xor_step(qd, qa, pick(rotations[1]))))
+        add(step(add_step(qc, qd)))
+        add(step(xor_step(qb, qc, pick(rotations[2]))))
+        add(step(add_step(qa, qb)))
+        add(step(xor_step(qd, qa, pick(rotations[3]))))
+        add(step(add_step(qc, qd)))
+        add(xor_step(qb, qc, pick(rotations[4])) .. gap() .. "end" .. stop() .. gap())
 
-    -- One ChaCha20 block: state words, twenty rounds, little-endian output.
-    local b0, b1, b2, bctr = names.b0, names.b1, names.b2, names.bctr
-    -- 0x61707865, 0x3320646e, 0x79622d32, 0x6b206574 ("expand 32-byte k")
-    local sigma = { 1634760805, 857760878, 2036477234, 1797285236 }
-    add("local function " .. names.block .. "(" .. b0 .. "," .. b1 .. "," .. b2 .. "," .. bctr .. ")" ..
-        gap())
-    local words = {}
-    for i = 1, 4 do words[i] = const(sigma[i]) end
-    for i = 1, #key do words[#words + 1] = names.key .. "[" .. i .. "]" end
-    words[#words + 1] = bctr
-    words[#words + 1] = b0
-    words[#words + 1] = b1
-    words[#words + 1] = b2
-    if pick({ 1, 2 }) == 1 then
-        add("local " .. x .. "={" .. table.concat(words, ",") .. "}" .. stop() .. gap())
-    else
-        add("local " .. x .. "={}" .. stop() .. gap())
-        for _, at in ipairs(shuffled({ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 })) do
-            add(x .. "[" .. at .. "]=" .. words[at] .. stop() .. gap())
+        -- One ChaCha20 block: state words, twenty rounds, little-endian output.
+        local b0, b1, b2, bctr = names.b0, names.b1, names.b2, names.bctr
+        -- 0x61707865, 0x3320646e, 0x79622d32, 0x6b206574 ("expand 32-byte k")
+        local sigma = (cipher and cipher.constants) or { 1634760805, 857760878, 2036477234, 1797285236 }
+        add("local function " .. names.block .. "(" .. b0 .. "," .. b1 .. "," .. b2 .. "," .. bctr .. ")" ..
+            gap())
+        local words = {}
+        for i = 1, 4 do words[i] = const(sigma[i]) end
+        for i = 1, #key do words[#words + 1] = names.key .. "[" .. i .. "]" end
+        words[#words + 1] = bctr
+        words[#words + 1] = b0
+        words[#words + 1] = b1
+        words[#words + 1] = b2
+        if pick({ 1, 2 }) == 1 then
+            add("local " .. x .. "={" .. table.concat(words, ",") .. "}" .. stop() .. gap())
+        else
+            add("local " .. x .. "={}" .. stop() .. gap())
+            for _, at in ipairs(shuffled({ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 })) do
+                add(x .. "[" .. at .. "]=" .. words[at] .. stop() .. gap())
+            end
         end
-    end
-    add("local " .. s .. "={}" .. stop() .. gap())
-    add("for " .. index .. "=1,16 do " .. s .. "[" .. index .. "]=" .. b .. ".tobit(" .. x ..
-        "[" .. index .. "]) end" .. stop() .. gap())
+        add("local " .. s .. "={}" .. stop() .. gap())
+        add("for " .. index .. "=1,16 do " .. s .. "[" .. index .. "]=" .. b .. ".tobit(" .. x ..
+            "[" .. index .. "]) end" .. stop() .. gap())
 
-    -- Column and diagonal quarter-rounds touch disjoint state slots, so their
-    -- order can be shuffled per build without changing the result.
-    local columns = { { 1, 5, 9, 13 }, { 2, 6, 10, 14 }, { 3, 7, 11, 15 }, { 4, 8, 12, 16 } }
-    local diagonals = { { 1, 6, 11, 16 }, { 2, 7, 12, 13 }, { 3, 8, 9, 14 }, { 4, 5, 10, 15 } }
-    local function quarter_rounds()
-        local parts = {}
-        for _, set in ipairs(shuffled(columns)) do
-            parts[#parts + 1] = names.qr .. "(" .. s .. "," .. set[1] .. "," .. set[2] .. "," ..
-                set[3] .. "," .. set[4] .. ")"
+        -- Column and diagonal quarter-rounds touch disjoint state slots, so their
+        -- order can be shuffled per build without changing the result.
+        local columns = { { 1, 5, 9, 13 }, { 2, 6, 10, 14 }, { 3, 7, 11, 15 }, { 4, 8, 12, 16 } }
+        local diagonals = { { 1, 6, 11, 16 }, { 2, 7, 12, 13 }, { 3, 8, 9, 14 }, { 4, 5, 10, 15 } }
+        local function quarter_rounds()
+            local parts = {}
+            for _, set in ipairs(shuffled(columns)) do
+                parts[#parts + 1] = names.qr .. "(" .. s .. "," .. set[1] .. "," .. set[2] .. "," ..
+                    set[3] .. "," .. set[4] .. ")"
+            end
+            for _, set in ipairs(shuffled(diagonals)) do
+                parts[#parts + 1] = names.qr .. "(" .. s .. "," .. set[1] .. "," .. set[2] .. "," ..
+                    set[3] .. "," .. set[4] .. ")"
+            end
+            return table.concat(parts, pick({ ";", "; ", ";" }))
         end
-        for _, set in ipairs(shuffled(diagonals)) do
-            parts[#parts + 1] = names.qr .. "(" .. s .. "," .. set[1] .. "," .. set[2] .. "," ..
-                set[3] .. "," .. set[4] .. ")"
+        local double_rounds = (cipher and cipher.rounds) or 10
+        local rounds = pick({ 1, 2, 3 })
+        if rounds == 1 then
+            add("for " .. round .. "=1," .. const(double_rounds) .. " do " .. quarter_rounds() .. " end" ..
+                stop() .. gap())
+        elseif rounds == 2 then
+            add("local " .. round .. "=" .. const(double_rounds) .. stop() .. gap())
+            add("while " .. round .. ">0 do " .. round .. "=" .. round .. "-1" .. stop() .. gap() ..
+                quarter_rounds() .. gap() .. "end" .. stop() .. gap())
+        else
+            add("for " .. round .. "=0," .. const(double_rounds - 1) .. " do " .. quarter_rounds() .. " end" ..
+                stop() .. gap())
         end
-        return table.concat(parts, pick({ ";", "; ", ";" }))
-    end
-    local rounds = pick({ 1, 2, 3 })
-    if rounds == 1 then
-        add("for " .. round .. "=1,10 do " .. quarter_rounds() .. " end" .. stop() .. gap())
-    elseif rounds == 2 then
-        add("local " .. round .. "=10" .. stop() .. gap())
-        add("while " .. round .. ">0 do " .. round .. "=" .. round .. "-1" .. stop() .. gap() ..
-            quarter_rounds() .. gap() .. "end" .. stop() .. gap())
-    else
-        add("for " .. round .. "=0,9 do " .. quarter_rounds() .. " end" .. stop() .. gap())
-    end
 
-    if pick({ 1, 2 }) == 1 then
-        add("local " .. result .. "={}" .. stop() .. gap())
-        add("for " .. index .. "=1,16 do local " .. word .. "=" .. b .. ".tobit(" .. s .. "[" .. index ..
-            "]+" .. b .. ".tobit(" .. x .. "[" .. index .. "]))" .. stop() .. gap())
-        add("for " .. names.j .. "=0,3 do " .. result .. "[(" .. index .. "-1)*4+" .. names.j .. "+1]=" ..
-            names.band .. "(" .. names.rshift .. "(" .. word .. "," .. names.j .. "*8),255) end" ..
-            stop() .. gap() .. "end" .. stop() .. gap())
-    else
-        add("local " .. result .. "={}" .. stop() .. gap())
-        add("for " .. index .. "=1,16 do local " .. word .. "=" .. b .. ".tobit(" .. s .. "[" .. index ..
-            "]+" .. b .. ".tobit(" .. x .. "[" .. index .. "]))" .. stop() .. gap())
-        for shift = 0, 3 do
-            add(result .. "[#" .. result .. "+1]=" .. names.band .. "(" ..
-                (shift == 0 and word or (names.rshift .. "(" .. word .. "," .. shift * 8 .. ")")) ..
-                ",255)" .. stop() .. gap())
+        if pick({ 1, 2 }) == 1 then
+            add("local " .. result .. "={}" .. stop() .. gap())
+            add("for " .. index .. "=1,16 do local " .. word .. "=" .. b .. ".tobit(" .. s .. "[" .. index ..
+                "]+" .. b .. ".tobit(" .. x .. "[" .. index .. "]))" .. stop() .. gap())
+            add("for " .. names.j .. "=0,3 do " .. result .. "[(" .. index .. "-1)*4+" .. names.j .. "+1]=" ..
+                names.band .. "(" .. names.rshift .. "(" .. word .. "," .. names.j .. "*8),255) end" ..
+                stop() .. gap() .. "end" .. stop() .. gap())
+        else
+            add("local " .. result .. "={}" .. stop() .. gap())
+            add("for " .. index .. "=1,16 do local " .. word .. "=" .. b .. ".tobit(" .. s .. "[" .. index ..
+                "]+" .. b .. ".tobit(" .. x .. "[" .. index .. "]))" .. stop() .. gap())
+            for shift = 0, 3 do
+                add(result .. "[#" .. result .. "+1]=" .. names.band .. "(" ..
+                    (shift == 0 and word or (names.rshift .. "(" .. word .. "," .. shift * 8 .. ")")) ..
+                    ",255)" .. stop() .. gap())
+            end
+            add("end" .. stop() .. gap())
         end
-        add("end" .. stop() .. gap())
+        add("return " .. result .. space() .. "end" .. stop() .. gap())
     end
-    add("return " .. result .. space() .. "end" .. stop() .. gap())
 
     -- decode(e): e = {nonce0, nonce1, nonce2, ciphertext}
     add("local function " .. names.decode .. "(" .. entry .. ")" .. gap())
@@ -414,9 +483,16 @@ end
 
 -- Ciphertext is stored as a decimal-escaped string literal: compact, and it
 -- no longer looks like a numeric byte array that naive tooling treats as data.
-local function data_entry(value, nonce, key, bit)
+local function data_entry(value, nonce, key, bit, cipher)
+    -- The cipher is drawn per build (ChaCha with its own round count and state
+    -- constants, or XTEA-CTR), so the entry format stays the same while the
+    -- bytes behind it do not: one decryptor script does not fit two releases.
+    local function seal()
+        if cipher.kind == "xtea" then return xtea.encrypt(value, key, nonce, bit) end
+        return encrypt_bytes(value, key, nonce, bit, cipher)
+    end
     return string.format("{%d,%d,%d,%s}", nonce[1], nonce[2], nonce[3],
-        bytes_literal(encrypt_bytes(value, key, nonce, bit)))
+        bytes_literal(seal()))
 end
 
 local function junk_blocks(count, seed, used)
@@ -568,7 +644,12 @@ function M.obfuscate(source, options)
         end
     end
 
-    local names, key, bitlib, random_nonces
+    local wanted_cipher = options.string_cipher
+    if wanted_cipher ~= nil and wanted_cipher ~= "auto" and wanted_cipher ~= "chacha"
+        and wanted_cipher ~= "xtea" then
+        error("string_cipher must be 'auto', 'chacha' or 'xtea'", 2)
+    end
+    local names, key, bitlib, random_nonces, cipher
     if #values > 0 then
         local ok, module = pcall(require, "bit")
         if not ok then error("ChaCha20 string encryption requires LuaJIT's bit library", 2) end
@@ -587,6 +668,25 @@ function M.obfuscate(source, options)
         -- The decoder's own locals are used many times each, so they get short
         -- names (still drawn per build); the rest of the wrapper keeps longer
         -- ones. Both factories share `used`, so nothing can collide.
+        -- Cipher for the string decoder, drawn per build: a canned ChaCha20
+        -- script built from the extracted key must not open two releases, so
+        -- the primitive itself (and, inside ChaCha, the round count and the
+        -- state constants) changes with the seed. `string_cipher` pins it for
+        -- tests and measurements.
+        local draw_state = cosmetic_seed
+        local function draw(limit)
+            draw_state = (draw_state * 48271) % 2147483647
+            return draw_state % limit + 1
+        end
+        local wanted = options.string_cipher
+        cipher = { kind = "chacha", rounds = 10 }
+        if wanted == "xtea" or (wanted == nil or wanted == "auto") and draw(2) == 1 then
+            cipher = { kind = "xtea" }
+        elseif wanted == nil or wanted == "auto" then
+            cipher.rounds = ({ 8, 10, 12 })[draw(3)]
+            cipher.constants = {}
+            for i = 1, 4 do cipher.constants[i] = draw(2147483646) end
+        end
         names = {
             char = new_name(), concat = new_name(), bit = new_name(), band = new_name(),
             bxor = new_name(), rol = new_name(), rshift = new_name(), key = new_name(),
@@ -602,12 +702,17 @@ function M.obfuscate(source, options)
             qb = short_name(), qc = short_name(), qd = short_name(),
             b0 = short_name(), b1 = short_name(), b2 = short_name(),
             bctr = short_name(),
+            -- XTEA variant (the cipher is chosen per build)
+            lshift = new_name(), k1 = short_name(), k2 = short_name(),
+            k3 = short_name(), k4 = short_name(), v0 = short_name(),
+            v1 = short_name(), sum = short_name(), byte = short_name(),
+            mix = short_name(), keys = short_name(),
         }
     end
 
     local out, previous = {}, nil
     if names then
-        out[#out + 1] = string_decoder(names, key, cosmetic_seed + 7)
+        out[#out + 1] = string_decoder(names, key, cosmetic_seed + 7, cipher)
         local entries = {}
         for id, value in ipairs(values) do
             local nonce
@@ -617,7 +722,7 @@ function M.obfuscate(source, options)
                 local first = (id - 1) * 12 + 1
                 nonce = nonce_from_bytes(random_nonces:sub(first, first + 11))
             end
-            entries[id] = data_entry(value, nonce, key, bitlib)
+            entries[id] = data_entry(value, nonce, key, bitlib, cipher)
         end
         out[#out + 1] = "local " .. names.data .. "={" .. table.concat(entries, ",") .. "};"
         -- lazy (default): decrypt a literal once, on first use, then memoize.
@@ -666,6 +771,10 @@ function M.obfuscate(source, options)
         strings = #values,
         names = names,
         key = key,
+        -- Which stream the string decoder got: "chacha" or "xtea" (nil when the
+        -- artifact carried no strings at all).
+        cipher = cipher and cipher.kind or nil,
+        cipher_rounds = cipher and cipher.rounds or nil,
     }
     -- Algorithm constants that would be byte-identical in every build are
     -- spelled as per-build arithmetic in the finished text.

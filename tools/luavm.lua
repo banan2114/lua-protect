@@ -73,7 +73,7 @@ local B32_SEPS = { "-", "_", ".", "~", "+", "/" }
 
 -- ABI version exported by native/ox.c (ox_abi()). Bump both together when the
 -- exports or the KDF change: a stale module must be rejected, not misread.
-local NATIVE_ABI = 0x0002000E
+local NATIVE_ABI = 0x0002000F
 -- The builder reads it too: a module from an older tree only fails at run time
 -- ("native module mismatch"), on a machine that cannot rebuild anything, so
 -- tools/luaprotect.lua asks the module before it packages it.
@@ -2090,6 +2090,9 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
             " int ox_hwid(uint8_t*);" ..
             " int ox_activate(const uint8_t*,size_t,uint32_t,const uint8_t*,uint32_t*);" ..
             " int ox_activate_cached(const uint8_t*,size_t,uint32_t,uint32_t,uint32_t*);" ..
+            " int ox_activate_cached2(const uint8_t*,size_t,uint32_t,uint32_t,uint32_t," ..
+            "const uint8_t*,uint32_t*);" ..
+            " int ox_cache_seal(const uint8_t*,size_t,uint32_t,uint32_t,uint8_t*);" ..
             " int ox_activation_nonce(uint8_t*); uint32_t ox_lease_until(void);" ..
             " uint32_t ox_build_expires(void);" ..
             " int ox_unpack(const uint8_t*,size_t,const uint32_t*,size_t,const uint32_t*,const char*,size_t," ..
@@ -2262,6 +2265,18 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
                 "  local __home=os.getenv('HOME') or os.getenv('USERPROFILE') or os.getenv('APPDATA') or '.'",
                 "  local __cp=__home..'/'..", quote(".lua-protect-" .. native_mod_hex(act.fingerprint) .. ".lease"),
                 act.cache and ("  __cp=" .. quote(act.cache)) or "",
+                "  local __now0=os.time()",
+                -- One writer for both paths: the seal is what makes the offline
+                -- counter mean anything (see ox_cache_seal in native/ox.c).
+                "  local function __wr(__hh,__ls,__nr,__le2)",
+                "   local __q=__ff.new('uint8_t[16]')",
+                "   if __nx.ox_cache_seal(__le2,#__le2,__nr,__ls,__q)~=0 then return end",
+                "   local __x={} for __i=0,15 do __x[__i+1]=string.format('%02x',__q[__i]) end",
+                "   local __tp=__cp..'.tmp' local __g=io.open(__tp,'wb')",
+                "   if __g then __g:write(__hh,string.char(10),tostring(__ls),string.char(10),",
+                "    tostring(__nr),string.char(10),table.concat(__x)) __g:close()",
+                "    if not os.rename(__tp,__cp) then os.remove(__tp) end end",
+                "  end",
                 "  local __reply=nil",
                 act.transport == "curl" and table.concat({
                     -- The body carries the hwid, so it does not go next to the
@@ -2283,20 +2298,28 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
                 "   local __p,__h=__reply:match('^(%S+)%s+lease=(%S+)%s*$')",
                 "   if __p=='LPACT1' and __h and #__h==152 then",
                 "    local __lease=(__h:gsub('%x%x',function(h) return string.char(tonumber(h,16)) end))",
-                "    if __nx.ox_activate(__lease,#__lease,os.time(),__nn,__le)==0 then __gran=1",
+                "    if __nx.ox_activate(__lease,#__lease,__now0,__nn,__le)==0 then __gran=1",
                 -- Written beside the cache and renamed over it: a process
                 -- killed mid-write leaves either the old lease or the new one,
-                -- never a truncated file the loader has to refuse.
-                "     do local __t=__cp..'.tmp' local __f=io.open(__t,'wb')",
-                "      if __f then __f:write(__h,string.char(10),tostring(os.time())) __f:close()",
-                "       if not os.rename(__t,__cp) then os.remove(__t) end end end",
+                -- never a truncated file the loader has to refuse. A fresh
+                -- grant starts the offline count again at zero.
+                "     __wr(__h,__now0,0,__lease)",
                 "    end end end",
                 "  if __gran==0 then",
                 "   local __f=io.open(__cp,'rb') if __f then local __t=__f:read('*a') __f:close()",
-                "    local __h,__ls=__t:match('^(%x+)%s*(%d*)')",
+                "    local __h,__ls,__nr,__ms=__t:match('^(%x+)%s*(%d+)%s*(%d*)%s*(%x*)')",
                 "    if __h and #__h==152 then",
                 "     local __lease=(__h:gsub('%x%x',function(h) return string.char(tonumber(h,16)) end))",
-                "     if __nx.ox_activate_cached(__lease,#__lease,os.time(),tonumber(__ls) or 0,__le)==0 then __gran=1 end",
+                "     local __mk=nil",
+                "     if __ms and #__ms==32 then __mk=__ff.new('uint8_t[16]') local __i=0",
+                "      __ms:gsub('%x%x',function(b) __mk[__i]=tonumber(b,16) __i=__i+1 end) end",
+                "     local __lsn=math.min(tonumber(__ls) or 0,4294967295)",
+                "     local __rn=math.min(tonumber(__nr) or 0,1000000)",
+                "     if __nx.ox_activate_cached2(__lease,#__lease,os.time(),__lsn,__rn,__mk,__le)==0 then",
+                -- The module caps the count when it was built with a budget;
+                -- counting here is just the bookkeeping half of the same deal.
+                "      __gran=1 __wr(__h,__lsn,__rn+1,__lease)",
+                "     end",
                 "    end end end",
                 " end end",
             })

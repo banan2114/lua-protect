@@ -66,6 +66,12 @@
 #ifndef OX_ACTIVATION_GRACE
 #define OX_ACTIVATION_GRACE 0u
 #endif
+/* How many starts a cached lease may pay for without the server. 0 = no cap
+ * (the pre-2026 behaviour): the cache then works until the lease and its grace
+ * run out, as often as the user launches the artifact. */
+#ifndef OX_OFFLINE_LIMIT
+#define OX_OFFLINE_LIMIT 0u
+#endif
 #ifndef OX_BUILD_TAG
 #define OX_BUILD_TAG {0, 0, 0, 0, 0, 0, 0, 0}
 #endif
@@ -83,7 +89,7 @@
 extern "C" {
 #endif
 
-#define OX_ABI 0x0002000Eu
+#define OX_ABI 0x0002000Fu
 #define OX_MOD 2147483647u
 
 /* Offline lease: a build can be told to stop working after a moment in time.
@@ -102,6 +108,14 @@ static uint32_t load32_le(const unsigned char *p)
 {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |
            ((uint32_t)p[3] << 24);
+}
+
+static void store32_le(unsigned char *p, uint32_t v)
+{
+    p[0] = (unsigned char)(v & 0xffu);
+    p[1] = (unsigned char)((v >> 8) & 0xffu);
+    p[2] = (unsigned char)((v >> 16) & 0xffu);
+    p[3] = (unsigned char)((v >> 24) & 0xffu);
 }
 
 static void quarter(uint32_t *s, int a, int b, int c, int d)
@@ -844,6 +858,96 @@ OX_API int ox_activate_cached(const unsigned char *lease, size_t n, uint32_t now
     if (expiry) *expiry = 0;
     if (g_guard < 0) return -1;
     if (!lease || n != OX_LEASE_LEN) return -2;
+    exp = load32_le(lease + 4);
+    limit = exp;
+    if (last_seen != 0 && now != 0 && now + 5u < last_seen) return -9;
+    if (exp != 0) limit = (uint32_t)((uint64_t)exp + (uint64_t)OX_ACTIVATION_GRACE);
+    rc = lease_verify(lease, n, now, limit, (const unsigned char *)0);
+    if (rc != 0) return rc;
+    g_lease_ok = 1;
+    g_lease_expiry = exp;
+    if (expiry) *expiry = exp;
+    return 0;
+}
+
+/*
+ * The offline budget.
+ *
+ * A cached lease is what makes an artifact start with the network gone, and
+ * "gone" used to mean "as often as the user starts it until the lease plus
+ * grace runs out": a month of grace was a month of unlimited starts. The count
+ * lives in the cache file the loader writes, so the module seals it -- a 16-byte
+ * MAC over (lease, epoch, runs) under the activation key. Editing the counter
+ * back to 0 therefore does not buy a free start, it makes the cache unreadable
+ * and sends the user online once.
+ *
+ * The cap itself is compiled in (OX_OFFLINE_LIMIT, from --activate-offline), not
+ * passed by the caller, for the same reason the grace is: the Lua side of the
+ * artifact is the part an attacker gets to rewrite.
+ */
+static void cache_state_mac(const unsigned char *lease, size_t n,
+                            uint32_t runs, uint32_t epoch,
+                            unsigned char out[16])
+{
+    unsigned char key[32], mac[32], buf[OX_LEASE_LEN + 8];
+    size_t len = 0;
+
+    if (n > OX_LEASE_LEN) n = OX_LEASE_LEN;
+    memcpy(buf, lease, n);
+    len = n;
+    store32_le(buf + len, runs); len += 4;
+    store32_le(buf + len, epoch); len += 4;
+    activation_key(key);
+    hmac_sha256(key, 32, buf, len, mac);
+    memset(key, 0, sizeof(key));
+    memcpy(out, mac, 16);
+}
+
+/* Seal a cache state: called by the loader after an online grant (runs = 0) and
+ * after it has counted an offline start, before the file is rewritten. */
+OX_API int ox_cache_seal(const unsigned char *lease, size_t n, uint32_t runs,
+                         uint32_t epoch, unsigned char *out)
+{
+    if (g_guard < 0) return -1;
+    if (!lease || n != OX_LEASE_LEN || !out) return -2;
+    cache_state_mac(lease, n, runs, epoch, out);
+    return 0;
+}
+
+/* The cap this module was built with, 0 when it has none. */
+OX_API uint32_t ox_offline_limit(void) { return OX_OFFLINE_LIMIT; }
+
+/* The grace this module was built with. The builder compares both numbers with
+ * what the artifact asks for: the header says what the run time expects, the
+ * module says what it will do, and a stale module is the case where they differ
+ * -- silently, before this call existed. */
+OX_API uint32_t ox_activation_grace(void) { return OX_ACTIVATION_GRACE; }
+
+/*
+ * ox_activate_cached() with the budget: `runs` offline starts have already been
+ * paid for, `seal` is the 16 bytes the module produced for (lease, epoch, runs).
+ * With OX_OFFLINE_LIMIT == 0 the seal and the count are ignored and this behaves
+ * exactly like ox_activate_cached().
+ *   -12 -- the cache state is not the one this module sealed
+ *   -13 -- the offline budget is spent
+ */
+OX_API int ox_activate_cached2(const unsigned char *lease, size_t n, uint32_t now,
+                               uint32_t last_seen, uint32_t runs,
+                               const unsigned char *seal, uint32_t *expiry)
+{
+    uint32_t exp, limit;
+    unsigned char mac[16];
+    int rc;
+
+    if (expiry) *expiry = 0;
+    if (g_guard < 0) return -1;
+    if (!lease || n != OX_LEASE_LEN) return -2;
+    if (OX_OFFLINE_LIMIT != 0) {
+        if (!seal) return -12;
+        cache_state_mac(lease, n, runs, last_seen, mac);
+        if (!constant_time_equal(mac, seal, 16)) return -12;
+        if (runs >= OX_OFFLINE_LIMIT) return -13;
+    }
     exp = load32_le(lease + 4);
     limit = exp;
     if (last_seen != 0 && now != 0 && now + 5u < last_seen) return -9;

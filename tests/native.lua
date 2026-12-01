@@ -195,7 +195,7 @@ else
     test("C and Lua derive the same key", function()
         build_module(LIB, SECRET)
         local lib = ffi.load(LIB)
-        assert(lib.ox_abi() == 0x0002000E, "unexpected ABI: " .. lib.ox_abi())
+        assert(lib.ox_abi() == 0x0002000F, "unexpected ABI: " .. lib.ox_abi())
         local secret = assert(native.read_secret(SECRET))
         -- ox_open() only derives a usable key after a passed guard.
         assert(lib.ox_guard() == 0, "clean process failed the guard")
@@ -603,7 +603,7 @@ else
             assert(not ok, "a module with another ABI was packaged (embed=" .. tostring(embed) .. ")")
             err = tostring(err)
             assert(err:find("ABI", 1, true), "wrong message: " .. err)
-            assert(err:find("0x0002000d", 1, true) and err:find("0x0002000e", 1, true),
+            assert(err:find("0x0002000d", 1, true) and err:find("0x0002000f", 1, true),
                 "the message does not name both ABIs: " .. err)
             assert(err:find("rebuild", 1, true), "the message does not say what to do: " .. err)
         end

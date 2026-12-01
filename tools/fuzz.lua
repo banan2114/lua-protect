@@ -212,6 +212,11 @@ else
     local native_rows = {
         { name = "native/lib", options = { preset = "balanced", native_lib = LIB }, mode = "vm" },
         { name = "native/lib+guard", options = { preset = "max", native_lib = LIB, native_guard = true }, mode = "vm" },
+        { name = "native/lib+reader", options = { preset = "max", native_lib = LIB, anti_reader = true }, mode = "vm" },
+        { name = "native/lib+reader+embed", options = {
+            preset = "max", native_lib = LIB, anti_reader = true, native_embed = true }, mode = "vm" },
+        { name = "native/lib+reader+guard", options = {
+            preset = "max", native_lib = LIB, anti_reader = true, native_guard = true }, mode = "vm" },
         { name = "native/lib+embed", options = { preset = "max", native_lib = LIB, native_embed = true }, mode = "vm" },
         { name = "native/lib+source", options = { preset = "fast", vm = "off", native_lib = LIB }, mode = "source" },
     }
@@ -352,6 +357,8 @@ local refusals = {
     { name = "activate_offline without activate_url", options = {
         preset = "balanced", activate_offline = 3 },
       expect = "activate_offline only applies" },
+    { name = "anti_reader without a module", options = { preset = "max", anti_reader = true },
+      expect = "native_lib" },
 }
 for _, row in ipairs(refusals) do
     local options = {}

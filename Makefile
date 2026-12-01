@@ -24,6 +24,7 @@ test: ## Прогнать smoke-, VM-, обфускатор-, release-builder-, 
 	$(LUAJIT) tests/embed.lua
 	$(LUAJIT) tests/native.lua
 	$(LUAJIT) tests/activation.lua
+	$(LUAJIT) tests/reader.lua
 
 native-test: ## Только тесты нативного модуля
 	$(LUAJIT) tests/native.lua

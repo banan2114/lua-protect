@@ -97,7 +97,7 @@ artifact.lua ──ffi.load──► libox.so/dll
 
 ```c
 // реальный API M1–M2 + нативный загрузчик
-uint32_t ox_abi(void);                                     // 0x0002000F
+uint32_t ox_abi(void);                                     // 0x00020010
 int ox_open(const uint8_t *salt, size_t n, uint32_t extra,
             uint32_t *out);                                // 0 = успех
 void ox_close(void);
@@ -126,6 +126,12 @@ int ox_vstr(const uint8_t *pool, size_t pool_len,
 // первом), на выходе — ключ. Схема отвечает только на ожидаемый id, каждый
 // ровно один раз и только по порядку
 int ox_step(uint32_t id, uint32_t *io);                     // 0 = вызов принят
+
+// --anti-reader: липкая метка "нас читают". После неё ox_open()/ox_step()
+// отвечают неправильным ключом, а ox_guard() возвращает -6; причина хранится
+// только для инструментов и ни с чем не сравнивается
+void ox_taint(uint32_t reason);
+uint32_t ox_taint_reason(void);
 
 // --vm off --native-lib: ключ наружного декодера вместо ключа payload
 uint32_t ox_strkey(const uint8_t *salt, size_t n,

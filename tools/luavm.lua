@@ -73,7 +73,7 @@ local B32_SEPS = { "-", "_", ".", "~", "+", "/" }
 
 -- ABI version exported by native/ox.c (ox_abi()). Bump both together when the
 -- exports or the KDF change: a stale module must be rejected, not misread.
-local NATIVE_ABI = 0x0002000F
+local NATIVE_ABI = 0x00020010
 -- The builder reads it too: a module from an older tree only fails at run time
 -- ("native module mismatch"), on a machine that cannot rebuild anything, so
 -- tools/luaprotect.lua asks the module before it packages it.
@@ -1604,8 +1604,62 @@ local function emit(program, source_name, options)
         chain_walk = "local function __chain_to(id) if id>__NPROTOS then id=__NPROTOS end; while __ck_ready<id do local p=__protos[__ck_ready]; if p and not __code_cache[p] then __decode_core(p) end; __ck_ready=__ck_ready+1 end end "
         chain_hook = "if not proto.__F_dyn then __chain_to(proto.__F_id) end; "
     end
+    -- Reader detection (--anti-reader).
+    --
+    -- What a reader wants is the running program: the dispatch loop, the decoded
+    -- prototypes, the step function. Three ways in, three answers:
+    --   1. the environment was hooked before the artifact started (string.dump
+    --      or a debug primitive is a Lua wrapper, not the C function it is in a
+    --      stock host) -- taint immediately, the payload never opens;
+    --   2. the reader touches one of our closures (string.dump, debug.getupvalue,
+    --      debug.getinfo, jit.util.funcbc) -- return nothing useful and taint;
+    --   3. our wrapper was replaced to get it out of the way -- noticed on the
+    --      next prototype decode, which taints.
+    -- Tainting is sticky in the module (ox_taint): the key that would open the
+    -- payload is gone, so the run ends as "damaged payload" instead of
+    -- continuing under the reader. It cannot un-take a dump that already
+    -- happened -- docs/anti-reader.md says so plainly.
+    -- __ours is always there: __make_closure registers into it, and a build
+    -- without --anti-reader pays one empty table.
+    local reader_block = "local __ours=setmetatable({},{__mode='k'})\n"
+    if options.native and options.native.reader then
+        reader_block = reader_block .. table.concat({
+            "local __watch={} local __tainted=0 local __rtick,__rver=512,0\n",
+            "local function __taint(why) if __tainted~=0 then return end __tainted=1 if __TAINT then __TAINT(why) end end\n",
+            -- Called from the wrappers themselves: the run stops where the read
+            -- happened, with the error a corrupted payload produces, and the key
+            -- stays poisoned for whatever comes next in this process.
+            "local function __deny(why) __taint(why) error('damaged payload',0) end\n",
+            "local function __verify() if __tainted~=0 then return end for __i=1,#__watch do local __w=__watch[__i] if __w[1]()~=__w[2] then __taint(9) return end end end\n",
+            -- Layer 2: the wrappers themselves.
+            "local __sd=string.dump\n",
+            "if type(__sd)=='function' then string.dump=function(f) if __ours[f] then __deny(2) end return __sd(f) end\n",
+            " __watch[#__watch+1]={function() return string.dump end,string.dump} end\n",
+            "if __host_debug then\n",
+            " local function __w(name,why) local o=__host_debug[name] if type(o)~='function' then return end\n",
+            "  local w=function(x,...) if __ours[x] then __deny(why) end return o(x,...) end\n",
+            "  __host_debug[name]=w __watch[#__watch+1]={function() return __host_debug[name] end,w} end\n",
+            " __w('getupvalue',3) __w('setupvalue',3) __w('getlocal',3) __w('setlocal',3) __w('getinfo',3)\n",
+            -- A debug hook sees every line, call and return of the run: it is a
+            -- reader by construction, whatever its stated purpose.
+            " local __hs=__host_debug.sethook if type(__hs)=='function' then local w=function() __deny(4) end\n",
+            "  __host_debug.sethook=w __watch[#__watch+1]={function() return __host_debug.sethook end,w} end\n",
+            "end\n",
+            "if type(jit)=='table' and type(jit.util)=='table' then\n",
+            " for _,n in ipairs({'funcbc','funcinfo'}) do local o=jit.util[n]\n",
+            "  if type(o)=='function' then local w=function(f,...) if __ours[f] then __deny(5) end return o(f,...) end\n",
+            "   jit.util[n]=w __watch[#__watch+1]={function() return jit.util[n] end,w} end end\n",
+            "end\n",
+            -- Layer 3: re-check on every prototype decode. Replacing a wrapper is
+            -- how a reader gets it out of the way; unnoticed, this would be the
+            -- cheapest bypass of the whole block.
+            "if __STEP then local __s0=__STEP __STEP=function(i) __verify() return __s0(i) end __ours[__STEP]=true end\n",
+            "if __BEAT then __ours[__BEAT]=true end if __CHUNK then __ours[__CHUNK]=true end\n",
+        })
+    end
+
     local runtime=table.concat({
-        "return function(__PB,__RD,__PS,__PD,__ENV,__CHUNK,__BEAT,__STEP,__nx,__ffi)\nlocal __blob,__blob_alpha=__PB,",
+        "return function(__PB,__RD,__PS,__PD,__ENV,__CHUNK,__BEAT,__STEP,__nx,__ffi,__TAINT)\nlocal __blob,__blob_alpha=__PB,",
         b32_literal(b32_alphabet),
         "\nlocal __blob_key=(", tostring(runtime_key_base), "+__RD)%2147483647\nif __blob_key==0 then __blob_key=1 end\nlocal __blob_size,__blob_digest=__PS,__PD\nlocal __dig_key=", tostring(payload_digest_key), "\n",
         "local __need_step=", tostring(step_base and true or false), "\nlocal __max_steps=", tostring(math.floor(max_steps)), "\nlocal __seed=", tostring(seed), "\nlocal __debug_symbols=", tostring(debug_symbols), "\nlocal __anti=", tostring(options.anti_debug and true or false), "\n",
@@ -1732,6 +1786,7 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
         "local function __vm_debug_getlocal(level,n,extra) local frames; if type(level)=='thread' then frames=__frame_map[level] or {}; level,n=n,extra else frames=__getframes() end; local f=frames[#frames-level+1]; if not f then return nil end; local name=__protos[f.proto].__F_local_names[n]; if not name or name:sub(1,1)=='(' then return nil end; return name,f.locals[n] and f.locals[n].v end\n",
         "local function __vm_debug_setlocal(level,n,value,extra) local frames; if type(level)=='thread' then frames=__frame_map[level] or {}; level,n,value=n,value,extra else frames=__getframes() end; local f=frames[#frames-level+1]; if not f then return nil end; local name=__protos[f.proto].__F_local_names[n]; if not name or name:sub(1,1)=='(' then return nil end; if f.locals[n] then f.locals[n].v=value end; return name end\n",
         "local function __vm_traceback(message,level,extra) local frames; if type(message)=='thread' then frames=__frame_map[message] or {}; message,level=level,extra else frames=__getframes() end; local out={}; if message~=nil then out[1]=tostring(message) end; out[#out+1]='stack traceback:'; local skip=tonumber(level) or 1; local first=#frames-skip+1; if first>#frames then first=#frames end; for i=first,1,-1 do local f=frames[i]; local p=__protos[f.proto]; out[#out+1]=string.format('\\n\\t%s:%d: in %s',p.__F_name or 'source',f.line or 0,f.proto==1 and 'main chunk' or 'virtual function') end; return table.concat(out,'\\n') end\n",
+        reader_block,
         "if __host_debug then __debug_proxy={}; for k,v in pairs(__host_debug) do __debug_proxy[k]=v end; __debug_proxy.getinfo=__vm_debug_getinfo; __debug_proxy.getupvalue=__vm_debug_getupvalue; __debug_proxy.setupvalue=__vm_debug_setupvalue; __debug_proxy.getlocal=__vm_debug_getlocal; __debug_proxy.setlocal=__vm_debug_setlocal; __debug_proxy.traceback=__vm_traceback end\n",
         id_table,
         "local __guard_msg=",quote("instrumentation detected"),"\n",
@@ -1810,6 +1865,14 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
         "  __budget.steps=__budget.steps+1; if __max_steps>0 and __budget.steps>__max_steps then error('instruction limit exceeded') end; if __anti and __budget.steps%8192==0 then __guard() if __budget.steps%65536==0 then __guard_core() end end",
         (options.native and options.native.beat and "; if __BEAT and __budget.steps%131072==0 then __BEAT() end" or ""),
         (self_hash_steps > 0 and "; if __budget.steps%__self_every==0 then __self_check(__loop) end" or ""),
+        (options.native and options.native.reader and
+            -- A taint found between two decodes has to stop the run quickly, and
+            -- the loop is the hot path: a countdown (one subtraction, one compare)
+            -- instead of a modulo, the check every 64 instructions, and the
+            -- wrapper re-check every 16th of those (layer 3).
+            "; __rtick=__rtick-1 if __rtick<=0 then __rtick=512" ..
+            " if __tainted~=0 then error('damaged payload') end" ..
+            " __rver=__rver+1 if __rver>=4 then __rver=0 __verify() if __tainted~=0 then error('damaged payload') end end end" or ""),
         "\n",
         "  ",dispatch,"\n",
         " end end\n",
@@ -1817,7 +1880,7 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
         " __frames[#__frames]=nil\n",
         " if not __result[1] then local err=__result[2]; if type(err)~='string' then __host_error(err,0) end; if __self_name~='' and err:sub(1,#__self_name+1)==__self_name..':' then err=err:sub(#__self_name+2):gsub('^%d+: ','',1); local ln=__proto.__F_lines[__frame.pc or 1] or 1; err=(__proto.__F_name or 'source')..':'..ln..': '..err end; if not __debug_symbols then err=err:gsub([[attempt to index local '[^']*' %((.-)%)]],[[attempt to index %1]]):gsub([[attempt to call local '[^']*' %((.-)%)]],[[attempt to call %1]]):gsub([[attempt to perform arithmetic on local '[^']*' %((.-)%)]],[[attempt to perform arithmetic on %1]]) end; __host_error(err,0) end\n",
         " return __unpack(__result,2,__result.n)\nend\n",
-        "__make_closure=function(id,env,up,budget) local state={env=env,up=up,proto=id}; local fn; fn=function(...) return __run(id,state.env,up,__pack(...),budget,fn,state) end; __vm_functions[fn]=state; return fn end\n",
+        "__make_closure=function(id,env,up,budget) local state={env=env,up=up,proto=id}; local fn; fn=function(...) return __run(id,state.env,up,__pack(...),budget,fn,state) end; __vm_functions[fn]=state; __ours[fn]=true; return fn end\n",
         dynamic_compiler and ("local __dynamic_compiler; if __host_loadstring then local chunk=__host_loadstring(__compiler_source," .. quote(embedded_name) .. "); if chunk then __dynamic_compiler=chunk() end end\n") or "",
         dynamic_compiler and "local function __writeu(out,v) v=math.floor(v); repeat local b=v%128; v=math.floor(v/128); if v>0 then b=b+128 end; out[#out+1]=string.char(b) until v==0 end\n" or "",
         dynamic_compiler and ("local __append_program; if __host_loadstring then local __af=__host_loadstring(__append_source," .. quote(append_chunk_name) .. "); if __af then local __mk=__af(); if __mk then __append_program=__mk(__protos,__constants,__opcodes,__seed,__debug_symbols,__writeu) end end end\n") or "",
@@ -1829,6 +1892,12 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
         -- The entry point receives whatever the loader was called with, and the
         -- main chunk is a vararg function in Lua: `local a = ...` must see the
         -- same arguments the plain script would.
+        -- Registered here, not where they are defined: __run is declared further
+        -- down, and a nil key in __ours is a crash, not a no-op.
+        (options.native and options.native.reader) and
+            "do __ours[__run]=true __ours[__make_closure]=true __ours[__vm_loadstring]=true" ..
+            " __ours[__vm_load]=true __ours[__vm_loadfile]=true __ours[__decode_core]=true end\n" ..
+            "__verify()\n" or "",
         "local __argv={n=select('#',...)}\nfor __i=1,__argv.n do __argv[__i]=select(__i,...) end\n",
         "if __anti and __host_debug and __host_debug.gethook then local __hok,__hook=__host_pcall(__host_debug.gethook); if __hok and __hook~=nil then error(__prefix..'instrumentation detected',0) end end; if __anti and __host_debug and __host_debug.getinfo then local __gi=__host_debug.getinfo; if __host_loadstring then local __ok,__d=__host_pcall(__gi,__host_loadstring,'S'); if __ok and __d and __d.what~='C' then error(__prefix..'instrumentation detected',0) end end; if __host_load and __host_load~=__host_loadstring then local __ok,__d=__host_pcall(__gi,__host_load,'S'); if __ok and __d and __d.what~='C' then error(__prefix..'instrumentation detected',0) end end; local __pok,__pd=__host_pcall(__gi,pcall,'S'); if __pok and __pd and __pd.what~='C' then error(__prefix..'instrumentation detected',0) end end; local __env=__ENV or __global_env; local __chunk_fn=__CHUNK; local __budget={steps=0}; local __result=__pack(__host_pcall(__run,1,__env,{}, __argv,__budget,__chunk_fn)); if not __result[1] then __host_error(__result[2],0) end; return __unpack(__result,2,__result.n)\n",
         "end\nend\n",
@@ -2094,6 +2163,7 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
             "const uint8_t*,uint32_t*);" ..
             " int ox_cache_seal(const uint8_t*,size_t,uint32_t,uint32_t,uint8_t*);" ..
             " int ox_activation_nonce(uint8_t*); uint32_t ox_lease_until(void);" ..
+            " void ox_taint(uint32_t);" ..
             " uint32_t ox_build_expires(void);" ..
             " int ox_unpack(const uint8_t*,size_t,const uint32_t*,size_t,const uint32_t*,const char*,size_t," ..
             "uint32_t,uint32_t,uint8_t*,size_t,size_t*,uint32_t*);" ..
@@ -2348,11 +2418,36 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
             " if __ok then __ex=tonumber(__v) or 0 end end",
             " if __ex~=0 and __ex<=os.time() then __d=(__d+1)%2147483647 end",
         })
+        if options.native and options.native.reader then
+            -- The detection is Lua, the refusal is the module's: ox_taint() is
+            -- sticky and ox_open()/ox_step() answer with a wrong key afterwards,
+            -- so a reader's run ends as "damaged payload" (docs/anti-reader.md).
+            loader_stmts[#loader_stmts + 1] = table.concat({
+                " __poisoned=false",
+                " __taint=function(__why) if __poisoned then return end __poisoned=true",
+                "  if __nx and __nx.ox_taint then __pc(function() __nx.ox_taint(__why or 1) end) end end",
+                -- Layer 1, before the key exists: the stock primitives are C
+                -- functions. A Lua closure in their place is a wrapper somebody
+                -- installed before the artifact started -- the usual way to record
+                -- what a loaded chunk does. Caught here, the payload never opens.
+                " do local function __c(f) if type(f)~='function' then return true end",
+                "  local __ok,__i=__pc(function() return debug.getinfo(f,'S') end)",
+                "  return not (__ok and __i) or __i.what=='C' end",
+                "  if type(debug)=='table' then",
+                "   if not __c(string.dump) or not __c(debug.getupvalue) or not __c(debug.sethook) or not __c(debug.getinfo) then __taint(1) end",
+                "  end",
+                "  if type(jit)=='table' and type(jit.util)=='table' then",
+                "   if not __c(jit.util.funcbc) or not __c(jit.util.funcinfo) then __taint(1) end",
+                "  end end",
+            })
+        end
         loader_stmts[#loader_stmts + 1] = table.concat({
             " if __nx.ox_open(__ns,#__ns,__rd,__nk)~=0 then error('damaged payload') end",
             " __rd=tonumber(__nk[0])",
             " __st=__ff.new('uint32_t[1]')",
-            " __step=function(i) if __nx.ox_step(i,__st)~=0 then error('damaged payload') end return tonumber(__st[0]) end",
+            " __step=function(i) " .. ((options.native and options.native.reader) and
+                "if __poisoned then error('damaged payload') end " or "") ..
+                "if __nx.ox_step(i,__st)~=0 then error('damaged payload') end return tonumber(__st[0]) end",
         })
         if native.license or native.guard then
             local beat = { "__beat=function()" }
@@ -2361,6 +2456,10 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
             end
             if native.license then
                 beat[#beat + 1] = " if __nx.ox_beat(os.time())~=0 then error('invalid VM opcode') end"
+            end
+            if options.native and options.native.reader then
+                -- A beat reaches the check on a long run that decodes nothing.
+                beat[#beat + 1] = " if __nx.ox_guard()~=0 then error('invalid VM opcode') end"
             end
             beat[#beat + 1] = " end"
             loader_stmts[#loader_stmts + 1] = table.concat(beat)
@@ -2401,7 +2500,8 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
     local loader_tail = "return __mk(" .. quote(payload_blob) .. ",__rd," .. tostring(payload_size) .. "," ..
         tostring(payload_sum) .. ",__env,__cfn," .. ((options.native and options.native.beat) and "__beat" or "nil") ..
         "," .. (step_base and "__step" or "nil") ..
-        "," .. (native_strings and "__nx,__ff" or "nil,nil") .. ")(...)\n"
+        "," .. (native_strings and "__nx,__ff" or "nil,nil") ..
+        "," .. ((options.native and options.native.reader) and "__taint" or "nil") .. ")(...)\n"
 
     -- Bind the loader's own calls to the early reads, but never inside a string
     -- literal: anti-emulator checks travel as quoted expressions, and rewriting

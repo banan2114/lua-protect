@@ -443,9 +443,23 @@ test("dispatch mode is validated", function()
 end)
 
 test("native key holder options are validated", function()
-    local ok, err = pcall(protect.protect, "return 1", { preset = "fast", native_lib = "ox.so" })
+    -- Source mode now accepts the module for its string key, but the parts that
+    -- need a payload or a VM stay refused.
+    local ok, err = pcall(protect.protect, "return 1", {
+        preset = "fast", native_lib = "ox.so", native_loader = true,
+    })
     assert(not ok and tostring(err):find("VM mode", 1, true),
-        "source mode accepted a native key holder: " .. tostring(err))
+        "source mode accepted the native loader: " .. tostring(err))
+    local ok2, err2 = pcall(protect.protect, "return 1", {
+        preset = "fast", native_lib = "ox.so", native_guard = true,
+    })
+    assert(not ok2 and tostring(err2):find("VM mode", 1, true),
+        "source mode accepted the guard: " .. tostring(err2))
+    local ok3, err3 = pcall(protect.protect, "return 1", {
+        preset = "fast", native_lib = "ox.so", license = string.rep("00", 64),
+    })
+    assert(not ok3 and tostring(err3):find("VM mode", 1, true),
+        "source mode accepted a licence: " .. tostring(err3))
 
     local ok2, err2 = pcall(protect.protect, "return 1", {
         preset = "max", native_lib = "ox.so", native_secret = "does/not/exist.key",

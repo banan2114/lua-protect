@@ -50,7 +50,7 @@
 extern "C" {
 #endif
 
-#define OX_ABI 0x00020007u
+#define OX_ABI 0x00020008u
 #define OX_MOD 2147483647u
 
 /* Offline lease: a build can be told to stop working after a moment in time.
@@ -915,7 +915,43 @@ OX_API int ox_guard(void)
     return 0;
 }
 
-/* Session-less by design; present so callers can wipe anything they cached. */
+/* --------------------------------------------- string key for source builds */
+
+/*
+ * A VM build derives its payload key inside the module, but a source build
+ * (`--vm off`) has no payload: its literals are the artifact, and the ChaCha
+ * key that opens them used to sit in the file as eight words. With
+ * --native-lib in source mode the key comes from here instead, so the artifact
+ * carries no key material at all -- only salt and calls.
+ *
+ * Domain-separated from ox_kdf by the counter (same secret, another stream).
+ * Poisoned, not rejected, when the guard has not passed: the artifact then
+ * builds garbage strings exactly like a corrupted release.
+ */
+#define OX_STRK_DOMAIN 0x5354524Bu   /* "STRK" */
+
+static void ox_strkey_words(const unsigned char salt[16], uint32_t key[8])
+{
+    unsigned char block[64];
+    int i;
+    chacha_block(OX_SECRET, salt, load32_le(salt + 12) ^ OX_STRK_DOMAIN, block);
+    for (i = 0; i < 8; ++i) key[i] = load32_le(block + 4 * i);
+    memset(block, 0, sizeof(block));
+}
+
+OX_API uint32_t ox_strkey(const unsigned char *salt, size_t salt_len, uint32_t index)
+{
+    uint32_t key[8];
+    uint32_t word;
+    if (index >= 8) return 0u;
+    if (!salt || salt_len != 16 || g_guard != 1)
+        return 0x9E3779B9u ^ (index * 0x85EBCA6Bu);
+    ox_strkey_words(salt, key);
+    word = key[index];
+    memset(key, 0, sizeof(key));
+    return word;
+}
+
 /* ------------------------------------------------------- VM string literals */
 
 /*
@@ -945,6 +981,7 @@ OX_API int ox_vstr(const unsigned char *pool, size_t pool_len, uint32_t off,
     return 0;
 }
 
+/* Session-less by design; present so callers can wipe anything they cached. */
 OX_API void ox_close(void) { }
 
 #ifdef __cplusplus

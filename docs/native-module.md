@@ -97,7 +97,7 @@ artifact.lua ──ffi.load──► libox.so/dll
 
 ```c
 // реальный API M1–M2 + нативный загрузчик
-uint32_t ox_abi(void);                                     // 0x0002000C
+uint32_t ox_abi(void);                                     // 0x0002000D
 int ox_open(const uint8_t *salt, size_t n, uint32_t extra,
             uint32_t *out);                                // 0 = успех
 void ox_close(void);
@@ -363,7 +363,10 @@ luajit tools\luaprotect.lua app.lua -o dist/app.win.lua --preset max \
 
 ABI → `0x0002000C`: появился экспорт `ox_runtime`, и артефакт проверяет
 `ox_abi()` до первого вызова — модуль, собранный из старого дерева, отвергается
-явно (`native module mismatch`), а не молча отвечает «нет интерпретатора».
+явно (`native module mismatch`), а не молча отвечает «нет интерпретатора»;
+`0x0002000D` — после аудита раунда 4: ключевой поток кадров перестал быть
+`key % 256` (см. `docs/audit.md`), формат блоба изменился, старый модуль
+отвергается по ABI.
 
 Где артефакт ищет модуль (правка по итогам аудита): в `.lua` попадает **только
 имя файла**, а порядок поиска — каталог запущенного скрипта (`arg[0]`), каталог

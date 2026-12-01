@@ -61,7 +61,7 @@
 extern "C" {
 #endif
 
-#define OX_ABI 0x0002000Cu
+#define OX_ABI 0x0002000Du
 #define OX_MOD 2147483647u
 
 /* Offline lease: a build can be told to stop working after a moment in time.
@@ -854,6 +854,8 @@ static int unpack_core(const unsigned char *blob, size_t blob_len,
         size_t want = (size_t)sizes[i];
         size_t groups = (want + 4) / 5;
         size_t g;
+        uint32_t x = k % OX_MOD;              /* keystream state for this frame */
+        if (x == 0) x = 1;
         for (g = 0; g < groups; ++g) {
             uint64_t v = 0;
             unsigned char bytes[5];
@@ -870,10 +872,14 @@ static int unpack_core(const unsigned char *blob, size_t blob_len,
             }
             for (c = 5; c > 0; --c) { bytes[c - 1] = (unsigned char)(v & 0xFFu); v >>= 8; }
             for (c = 0; c < 5 && g * 5 + c < want; ++c) {
-                /* xor descramble; the index restarts at 1 for every frame */
-                size_t at = g * 5 + c + 1;
-                int b = ((int)bytes[c] - (int)(k & 0xFFu) - (int)((at * 17u) % 256u)) & 0xFF;
-                out[cursor++] = (unsigned char)b;
+                /* xorshift32 stream over the whole key, one step per byte; it
+                   restarts for every frame, exactly like the builder's
+                   xor_bytes() in tools/luavm.lua. A plain "byte - key % 256"
+                   here would make the key an 8-bit mask. */
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                out[cursor++] = (unsigned char)(bytes[c] ^ (unsigned char)(x & 0xFFu));
             }
         }
         if (ox_digest(out + cursor - want, want, digest_key) != digests[i]) return 1;

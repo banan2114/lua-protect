@@ -73,7 +73,7 @@ local B32_SEPS = { "-", "_", ".", "~", "+", "/" }
 
 -- ABI version exported by native/ox.c (ox_abi()). Bump both together when the
 -- exports or the KDF change: a stale module must be rejected, not misread.
-local NATIVE_ABI = 0x0002000C
+local NATIVE_ABI = 0x0002000D
 
 -- Varints are unsigned and must stay inside the exact-integer range; a negative
 -- or fractional value used to encode garbage (or spin forever) instead of
@@ -355,10 +355,16 @@ end
 
 local DECODE_SOURCE = B32_SOURCE .. [==[
 local function __desc(s,key)
+  local bxor,lshift,rshift=bit.bxor,bit.lshift,bit.rshift
   local out,n,block,bn={},0,{},0
+  local x=key%4294967296
+  if x==0 then x=1 end
   for i=1,#s do
+    x=bxor(x,lshift(x,13))
+    x=bxor(x,rshift(x,17))
+    x=bxor(x,lshift(x,5))
     bn=bn+1
-    block[bn]=(s:byte(i)-key-(i*17)%256)%256
+    block[bn]=bxor(s:byte(i),x%256)
     if bn==256 then
       n=n+1
       out[n]=string.char(unpack(block,1,256))
@@ -1321,9 +1327,23 @@ local function emit(program, source_name, options)
         runtime_chunk_name = runtime_chunk_name .. alphabet:sub(at, at)
     end
 
+    -- Key stream for the payload and the runtime blob. The old form was
+    -- (byte + key + (i*17)%256) % 256, which reduces to key%256: an 8-bit key,
+    -- so anyone could try 256 values and open a payload without the module,
+    -- the licence or the host binding. Every byte now comes from a xorshift32
+    -- stream seeded with the whole key, the same primitive the per-prototype
+    -- records use, and the C mirror in unpack_core() has to stay identical.
     local function xor_bytes(s,key)
+        local bxor,lshift,rshift=bit.bxor,bit.lshift,bit.rshift
         local out={}
-        for i=1,#s do out[i]=string.char((s:byte(i)+key+(i*17)%256)%256) end
+        local x=key%4294967296
+        if x==0 then x=1 end
+        for i=1,#s do
+            x=bxor(x,lshift(x,13))
+            x=bxor(x,rshift(x,17))
+            x=bxor(x,lshift(x,5))
+            out[i]=string.char(bxor(s:byte(i),x%256))
+        end
         return table.concat(out)
     end
     -- The program payload is split into chained frames: frame i is scrambled

@@ -81,11 +81,35 @@ end
 
 local VERSIONS = { auto = true, on = true, off = true }
 
+-- Every option the builder reads. A misspelt key used to be copied into the
+-- table and then ignored, so `{ proto_chian = true }` produced a build that
+-- looked configured and was not: the same silent no-op class as a check that
+-- disables itself.
+local OPTION_KEYS = {}
+for _, key in ipairs({
+    "vm", "string_mode", "line_numbers", "dispatch", "dirt", "self_hash",
+    "proto_chain", "payload_frames", "layers", "junk_protos", "junk_count",
+    "vm_strings", "string_cache", "code_cache", "mangle_numbers", "shuffle_blocks",
+    "encrypt_strings", "rename_locals", "superops", "hide_runtime",
+    "obfuscate_loader", "debug_symbols", "anti_debug", "anti_emulator", "flow",
+    "strings", "seed", "max_steps", "dynamic_compiler", "bind_probe", "bind_expect",
+    "bind_auto", "bind_roots", "bind_tolerate", "native_lib", "native_secret",
+    "native_embed", "native_guard", "native_loader", "native", "license",
+    "license_tag", "name", "source_name", "validate",
+}) do
+    OPTION_KEYS[key] = true
+end
+
 local function resolve_options(options)
     options = options or {}
     local resolved = M.preset(options.preset or "balanced")
     for key, value in pairs(options) do
-        if key ~= "preset" then resolved[key] = value end
+        if key ~= "preset" then
+            if not OPTION_KEYS[key] then
+                error("unknown option '" .. tostring(key) .. "'", 3)
+            end
+            resolved[key] = value
+        end
     end
     if not VERSIONS[resolved.vm or "auto"] then
         error("vm must be 'auto', 'on' or 'off'", 2)
@@ -471,6 +495,23 @@ end
 function M.protect(source, options)
     assert(type(source) == "string", "source must be a string")
     local resolved = resolve_options(options)
+
+    -- Syntax errors have to point at the file the author wrote. The pipeline
+    -- rewrites the source (junk blocks, number mangling, dirt) before the VM
+    -- compiler sees it, so a compile error used to quote a column in a
+    -- synthetic copy ("luavm:1:550: expected expression") instead of the
+    -- author's line. The host parser is the same one the artifact has to
+    -- satisfy, so it gets the first word.
+    if resolved.validate ~= false then
+        local checked = source
+        if checked:sub(1, 3) == "\239\187\191" then checked = checked:sub(4) end
+        if checked:sub(1, 1) == "#" then checked = checked:gsub("^[^\n]*\n", "") end
+        local label = tostring(resolved.name or "input"):gsub("^=", "")
+        local chunk, err = loadstring(checked, "@" .. label)
+        if not chunk then
+            error("input does not compile: " .. tostring(err), 2)
+        end
+    end
 
     local native
     if resolved.native_lib then

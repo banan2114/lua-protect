@@ -1242,5 +1242,55 @@ return f6(9)
     assert(not ok2, "a wrong chain base still decoded the program")
 end)
 
+test("unary operators bind tighter than every binary operator", function()
+    -- `not` used to parse its operand with the precedence of a comparison, so
+    -- `not x == y` compiled as `not (x == y)`: valid Lua, wrong answer.
+    local cases = {
+        "return not not 1 == 1",
+        "return not not nil == false",
+        "return not 1 == 1",
+        "return not true == false",
+        "return not (1 == 1)",
+        "local a, b = true, false return not a and b",
+        "local a, b = false, true return not a or b",
+        "local t = {} return not t.x == nil",
+        "return -2^2",
+        "return -2 ^ 2 + 1",
+        "local a = 2 return -a ^ 2",
+        "return 2 ^ -1",
+        "return #'abc' + 1",
+        "local a = 1 return not a + 1",
+        "local x = 5 return not x > 3",
+    }
+    local function outcome(fn)
+        local ok, value = pcall(fn)
+        if not ok then return "error" end
+        return tostring(value)
+    end
+    for _, source in ipairs(cases) do
+        local host = outcome(assert(loadstring(source, "@host")))
+        local guest = outcome(assert(loadstring(vm.emit(vm.compile(source), "prec.lua", { seed = 61 }))))
+        assert(host == guest, source .. " -> host " .. host .. ", VM " .. guest)
+    end
+end)
+
+test("hex floats compile and the chunk keeps its own arguments", function()
+    assert(run("return 0x1p4", { seed = 62 }) == 16, "0x1p4 was rejected")
+    assert(run("return 0x1.8p1", { seed = 62 }) == 3, "0x1.8p1 was rejected")
+    assert(run("return 0x1p-2", { seed = 62 }) == 0.25, "0x1p-2 was rejected")
+    assert(run("return 0x10 + 1", { seed = 62 }) == 17, "plain hex broke")
+
+    -- A chunk is a vararg function: `local a = ...` must see what the loader
+    -- was called with, as dofile/loadfile users expect.
+    local chunk = assert(loadstring(vm.emit(vm.compile("return select('#', ...), ..."),
+        "args.lua", { seed = 63 })))
+    local got = pack(chunk("a", nil, "c"))
+    assert(got.n == 4, "expected 1 + 3 values, got " .. tostring(got.n))
+    assert(got[1] == 3 and got[2] == "a" and got[3] == nil and got[4] == "c",
+        "the chunk did not receive its arguments")
+    local empty = pack(chunk())
+    assert(empty.n == 1 and empty[1] == 0, "an argument-less call must see no varargs")
+end)
+
 print(string.format("\n%d/%d VM tests passed", total - failed, total))
 if failed > 0 then os.exit(1) end

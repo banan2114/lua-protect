@@ -182,10 +182,15 @@ test("source mode renames locals and keeps table fields intact", function()
     assert(evaluate(output) == 5, "renaming changed behavior")
 end)
 
-test("invalid input is rejected loudly", function()
-    local ok, err = pcall(protect.protect, "return ((( ", { seed = 112 })
+test("invalid input is rejected loudly, with the author's position", function()
+    local ok, err = pcall(protect.protect, "return ((( ", { seed = 112, name = "bad.lua" })
     assert(not ok, "invalid Lua was accepted")
-    assert(tostring(err):find("failed", 1, true), "unexpected error: " .. tostring(err))
+    local text = tostring(err)
+    assert(text:find("input does not compile", 1, true), "unexpected error: " .. text)
+    -- The pipeline rewrites the source before the VM compiler sees it, so the
+    -- old message quoted a column in a synthetic copy. It has to name the file
+    -- the author wrote.
+    assert(text:find("bad.lua:1:", 1, true), "position does not name the input: " .. text)
 end)
 
 test("option typos are rejected instead of silently ignored", function()
@@ -198,6 +203,7 @@ test("option typos are rejected instead of silently ignored", function()
         { "payload_frames", 2.5, "payload_frames must be" },
         { "string_mode", "nope", "string_mode must be" },
         { "vm", "maybe", "vm must be" },
+        { "proto_chian", true, "unknown option" },
     }
     for _, case in ipairs(cases) do
         local ok, err = pcall(protect.protect, "return 1", { [case[1]] = case[2], seed = 113 })

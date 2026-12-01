@@ -105,7 +105,8 @@ local function lex(source)
             else add("name", word, l, cc) end
         elseif c:match("%d") or (c == "." and source:sub(i+1,i+1):match("%d")) then
             local l, cc = line, col
-            local num = source:match("^(0[xX][%da-fA-F]+)", i)
+            local num = source:match("^(0[xX]%x*%.?%x*[pP][%+%-]?%d+)", i)
+                or source:match("^(0[xX]%x+)", i)
                 or source:match("^(%d+%.?%d*[eE][%+%-]?%d+)", i)
                 or source:match("^(%.%d+[eE][%+%-]?%d+)", i)
                 or source:match("^(%d+%.?%d*)", i)
@@ -201,7 +202,7 @@ local function parse(source)
         elseif t.value=="(" then local inner=expr(1); expect(")"); node={tag="Paren",x=inner,line=t.line}
         elseif t.value=="{" then node=table_constructor(t)
         elseif t.value=="function" then node=function_body(t,false)
-        elseif t.value=="-" or t.value=="not" or t.value=="#" then node={tag="Unary",op=t.value,x=expr(t.value=="not" and 3 or 7),line=t.line}
+        elseif t.value=="-" or t.value=="not" or t.value=="#" then node={tag="Unary",op=t.value,x=expr(7),line=t.line}
         else syntax(t,"expected expression") end
 
         while true do
@@ -620,7 +621,13 @@ local function compile_ast(body)
     end
 
     local rootctx={proto=root,parent=nil,scopes={},next_slot=0,line=1,loops={}}
-    scope_push(rootctx); emit_block(rootctx,body,false); emit(rootctx,"RETURN",0); root.slots=rootctx.next_slot
+    scope_push(rootctx)
+    -- The main chunk is a vararg function in Lua: `...` holds the arguments a
+    -- loader was called with (script arguments, or whatever dofile passed).
+    -- Without this the VM rejected perfectly valid code like `local a = ...`.
+    root.vararg = true
+    root.vararg_slot = define(rootctx, "...")
+    emit_block(rootctx,body,false); emit(rootctx,"RETURN",0); root.slots=rootctx.next_slot
     return {protos=protos,entry=1}
 end
 

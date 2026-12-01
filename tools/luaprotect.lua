@@ -1052,6 +1052,25 @@ function M.protect(source, options)
         resolved.bind_probe, resolved.bind_expect = M.bind_expression(bind_roots, tolerate)
     end
 
+    -- Things the build can tell the human but not refuse: a cache path that
+    -- cannot work here is usually a typo, yet the same build may be made on a
+    -- host where an installer creates that directory on the target machine.
+    local warnings = {}
+    if resolved.activate_cache then
+        local dir = resolved.activate_cache:match("^(.*)[/\\][^/\\]*$") or "."
+        local probe = (dir == "" and "/" or dir) .. "/.lua-protect-probe"
+        local file = io.open(probe, "wb")
+        if file then
+            file:close()
+            os.remove(probe)
+        else
+            warnings[#warnings + 1] = "activate_cache: cannot write into " ..
+                (dir == "" and "/" or dir) .. ", so this build will never cache a " ..
+                "lease there (a relative path is read on the user's machine, " ..
+                "not on this one)"
+        end
+    end
+
     local dynamic_compiler = resolved.dynamic_compiler
     if dynamic_compiler == nil and resolved.vm ~= "off" then
         dynamic_compiler = mentions_dynamic_loading(source)
@@ -1111,6 +1130,7 @@ function M.protect(source, options)
                 ai_marks = marks,
                 stego = resolved.stego,
                 shape = shape_info,
+                warnings = warnings,
             }
         end
         fallback = info
@@ -1196,6 +1216,7 @@ function M.protect(source, options)
         ai_marks = marks,
         stego = resolved.stego,
         shape = shape_info,
+        warnings = warnings,
     }
 end
 
@@ -1596,6 +1617,9 @@ if ... ~= "tools.luaprotect" then
         end
         if info.fallback then
             summary = summary .. "\nluaprotect: VM unavailable, used source obfuscation: " .. info.fallback
+        end
+        for _, warning in ipairs(info.warnings or {}) do
+            summary = summary .. "\nluaprotect: warning: " .. warning
         end
         io.stderr:write(summary .. "\n")
     end

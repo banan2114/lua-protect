@@ -35,6 +35,9 @@ usage: luajit tools/activate.lua <command> [options]
                     --grace N        skip leases, only echoed into the reply line
                                     (the artifact's grace is compiled into the
                                     module, see --activate-grace)
+                    --nonce-log P    remember accepted nonces in P: a replayed
+                                    request line answers "LPACT1 error=replay"
+                    --nonce-window S how long a nonce is remembered (default 600)
 
   issue             same, but the request comes from flags or a file:
                     --request FILE   read the request line from a file
@@ -73,6 +76,45 @@ local function secret_from(argv)
     local secret, err = native.read_secret(path)
     if not secret then die(err) end
     return secret
+end
+
+--- Replay window for `handle`: the request line carries a nonce the module
+--- draws for this run, so a captured line is only good once anyway (the next
+--- run needs another nonce). Remembering the nonces closes the last hole: a
+--- man in the middle who replays the pair during *the same* run would otherwise
+--- still get one start out of it.
+---
+--- The store is one line per nonce ("<hex> <unix time>"), rewritten atomically.
+--- It is a reference implementation: a deployment with several workers wants a
+--- shared store instead of this file.
+local function nonce_load(path, now, window)
+    local seen, keep = {}, {}
+    local file = io.open(path, "rb")
+    if file then
+        for line in file:lines() do
+            local hex, stamp = line:match("^(%x+)%s+(%d+)")
+            stamp = tonumber(stamp)
+            if hex and stamp and stamp > now - window then
+                seen[hex] = true
+                keep[#keep + 1] = hex .. " " .. stamp
+            end
+        end
+        file:close()
+    end
+    return seen, keep
+end
+
+local function nonce_store(path, keep, nonce, now)
+    keep[#keep + 1] = nonce .. " " .. now
+    local tmp = path .. ".tmp"
+    local file, err = io.open(tmp, "wb")
+    if not file then die("cannot write " .. tmp .. ": " .. tostring(err)) end
+    file:write(table.concat(keep, "\n"), "\n")
+    file:close()
+    if not os.rename(tmp, path) then
+        os.remove(tmp)
+        die("cannot replace " .. path)
+    end
 end
 
 --- Mint a reply line for one request table.
@@ -147,6 +189,22 @@ local function main(argv)
         local text = opts.request and read_file(opts.request) or io.read("*a")
         local request, err = native.parse_activation_request(text)
         if not request then die(err) end
+        if opts["nonce-log"] then
+            local now = os.time()
+            local window = tonumber(opts["nonce-window"]) or 600
+            local seen, keep = nonce_load(opts["nonce-log"], now, window)
+            local hex = native.hex(request.nonce)
+            if seen[hex] then
+                -- The artifact has no reply to parse, so it falls back to its
+                -- cached lease: the replay buys nothing, not even one start.
+                write_out(native.ACTIVATION_PREFIX .. " error=replay", opts.out)
+                return 0
+            end
+            local reply = reply_for(secret, request, opts)
+            nonce_store(opts["nonce-log"], keep, hex, now)
+            write_out(reply, opts.out)
+            return 0
+        end
         local reply = reply_for(secret, request, opts)
         write_out(reply, opts.out)
         return 0

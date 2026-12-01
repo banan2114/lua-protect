@@ -439,6 +439,65 @@ else
         assert(ok, "a normal URL was refused: " .. tostring(err))
     end)
 
+    test("a cache path that cannot work is reported, not shipped silently", function()
+        -- A cache in a directory that does not exist is a cache that never
+        -- works: the artifact just asks the network every time, and the person
+        -- who learns about it is the user, offline. The build says so instead.
+        local function warnings_for(cache)
+            local opts = {
+                preset = "balanced", seed = 7,
+                native_lib = LIB_PATH, native_secret = SECRET_PATH,
+                native_cc = CC, activate_inc = INC_PATH,
+                activate_url = "http://127.0.0.1:9/activate",
+                activate_cache = cache,
+            }
+            local _, info = luaprotect.protect(read_file(ART), opts)
+            return info.warnings or {}
+        end
+        local bad = warnings_for(DIR .. "/no-such-directory/cache.lease")
+        assert(#bad == 1, "a dead cache path produced " .. #bad .. " warnings")
+        assert(bad[1]:find("activate_cache", 1, true) and bad[1]:find("no-such-directory", 1, true),
+            "wrong warning: " .. bad[1])
+        assert(#warnings_for(DIR .. "/cache.lease") == 0, "a working cache path was warned about")
+        -- The probe must not stay behind, in either case.
+        local leftovers = io.popen("ls -A '" .. DIR .. "' 2>/dev/null | grep -c 'lua-protect-probe'"):
+            read("*a"):gsub("%s+$", "")
+        assert(leftovers == "0", "a probe file was left behind")
+    end)
+
+    test("the reference server can refuse a replayed request line", function()
+        -- handle is one line in, one line out, so the window lives in a file.
+        -- Two runs of the same request line: the first gets a lease, the second
+        -- a refusal the artifact cannot mistake for one.
+        local LOG = DIR .. "/nonces.txt"
+        os.remove(LOG)
+        local REQ = DIR .. "/request.txt"
+        write_file(REQ, native.activation_request({
+            hwid = native.machine_hwid(), fingerprint = FP, nonce = ("n"):rep(8), tag = TAG,
+        }))
+        local function handle()
+            local pipe = io.popen("'" .. INTERP .. "' tools/activate.lua handle --secret '" ..
+                SECRET_PATH .. "' --nonce-log '" .. LOG .. "' < '" .. REQ .. "' 2>&1")
+            local out = pipe:read("*a")
+            pipe:close()
+            return (out:gsub("%s+$", ""))
+        end
+        local first = handle()
+        assert(first:match("^LPACT1 lease=%x+$"), "the first request got no lease: " .. first)
+        local second = handle()
+        assert(second == "LPACT1 error=replay", "the replay was not refused: " .. second)
+        assert(read_file(LOG):match("^%x+ %d+\n$"), "the nonce log is not one line: " ..
+            tostring(read_file(LOG)))
+        assert(not read_file(LOG .. ".tmp"), "a temporary nonce log was left behind")
+        -- A different nonce is a different run and must pass.
+        write_file(REQ, native.activation_request({
+            hwid = native.machine_hwid(), fingerprint = FP, nonce = ("m"):rep(8), tag = TAG,
+        }))
+        local third = handle()
+        assert(third:match("^LPACT1 lease=%x+$"), "a fresh nonce was refused: " .. third)
+        assert(select(2, read_file(LOG):gsub("\n", "")) == 2, "the window forgot a live nonce")
+    end)
+
     test("a build that loses the VM cannot silently lose the gate", function()
         -- `goto` is a program the VM builder refuses while the input itself
         -- compiles. With `vm` left on auto, that used to end as a source-level

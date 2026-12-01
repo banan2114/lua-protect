@@ -9,8 +9,8 @@ build.lua            пересборка dist/ из app.lua (нужен реп�
 check.lua            самопроверка: гоняет dist/ и печатает ok/FAIL
 dist/app.plain.lua   незащищённый эталон
 dist/app.fast.lua    source-режим, кэш строк            (×2.2 к размеру)
-dist/app.balanced.lua  VM + ленивые строки              (×19.8)
-dist/app.max.lua     VM + inline строки + anti-debug     (×22.4)
+dist/app.balanced.lua  VM + ленивые строки              (×21.7)
+dist/app.max.lua     VM + inline строки + anti-debug     (×24.6)
 dist/app.source.lua  принудительный source-режим, без VM (×3.1)
 ```
 

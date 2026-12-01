@@ -516,17 +516,20 @@ end
 ---@param options table|nil
 ---@return string output
 ---@return table info  { mode, string_mode, seed, strings, bytes, fallback }
--- Offline lease compiled into the module (ox_build_expires()). Best effort:
--- under plain Lua 5.1 there is no ffi, so the check is skipped and the module
--- still refuses to derive the key at run time.
+-- Offline lease compiled into the module (ox_build_expires()). Returns the
+-- value and, when nothing could be read, why: "ffi" (the builder runs plain Lua,
+-- so there is no module to ask -- best effort by definition), "load" (the
+-- module is resolved at run time relative to the chunk, so this is not fatal
+-- here) or "abi" (the module loaded but does not answer, which means it is not
+-- the module this tool expects: that one is an error, not a silent skip).
 local function module_expires(path)
     local ok, ffi = pcall(require, "ffi")
-    if not ok or type(ffi) ~= "table" then return nil end
+    if not ok or type(ffi) ~= "table" then return nil, "ffi" end
     pcall(ffi.cdef, "uint32_t ox_build_expires(void);")
     local loaded, lib = pcall(ffi.load, path)
-    if not loaded then return nil end
+    if not loaded then return nil, "load" end
     local got, value = pcall(function() return tonumber(lib.ox_build_expires()) end)
-    if not got then return nil end
+    if not got or not value then return nil, "abi" end
     return value
 end
 
@@ -648,7 +651,12 @@ function M.protect(source, options)
             -- ox_step(); deleting that call leaves ciphertext behind.
             step_base = native_mod.step_base(secret, salt),
         }
-        local expires = module_expires(resolved.native_lib)
+        local expires, why = module_expires(resolved.native_lib)
+        if why == "abi" then
+            error(string.format(
+                "native module %s does not report a build lease (ox_build_expires): " ..
+                "rebuild it from this tree (make native)", tostring(resolved.native_lib)), 2)
+        end
         if expires and expires ~= 0 then
             if expires <= os.time() then
                 error(string.format(

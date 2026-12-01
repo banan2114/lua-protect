@@ -50,7 +50,7 @@
 extern "C" {
 #endif
 
-#define OX_ABI 0x00020009u
+#define OX_ABI 0x0002000Au
 #define OX_MOD 2147483647u
 
 /* Offline lease: a build can be told to stop working after a moment in time.
@@ -734,8 +734,9 @@ OX_API int ox_guard(void);
  * here, so the artifact is data, a handful of calls and nothing else.
  *
  *   blob    — the runtime layers, base32 text of all frames concatenated
- *   sizes   — decoded size of every frame (frame i occupies ceil(size/5)*8
- *             characters of `blob`, exactly like the Lua encoder)
+ *   sizes   — decoded size of every frame (frame i carries ceil(size/5)*8
+ *             symbols of `blob`, exactly like the Lua encoder; a separator
+ *             character between symbols does not count)
  *   digests — expected digest of every decoded frame, computed over the
  *             plaintext with `digest_key`
  *   key     — start of the chained xor key; part j+1 uses
@@ -800,12 +801,16 @@ OX_API int ox_unpack(const unsigned char *blob, size_t blob_len,
                      size_t *out_len, uint32_t *blob_digest)
 {
     signed char map[256];
+    signed char sep = -1;
     size_t i, pos = 0, total = 0, cursor = 0;
     uint32_t k = key;
 
     if (!blob || !sizes || !digests || !alphabet || !out_len || !blob_digest)
         return -1;
-    if (alphabet_len != 32 || frames == 0) return -1;
+    /* 32 symbols, or 33 where the last character is the separator the builder
+       drops between symbols (see B32_SEPS in tools/luavm.lua). */
+    if ((alphabet_len != 32 && alphabet_len != 33) || frames == 0) return -1;
+    if (alphabet_len == 33) sep = (signed char)alphabet[32];
 
     for (i = 0; i < frames; ++i) total += (size_t)sizes[i];
     if (!out || out_cap < total) { *out_len = total; return OX_NEED_BUF; }
@@ -833,14 +838,18 @@ OX_API int ox_unpack(const unsigned char *blob, size_t blob_len,
         size_t want = (size_t)sizes[i];
         size_t groups = (want + 4) / 5;
         size_t g;
-        if (pos + groups * 8 > blob_len) return 1;
         for (g = 0; g < groups; ++g) {
             uint64_t v = 0;
             unsigned char bytes[5];
             size_t c;
             for (c = 0; c < 8; ++c) {
-                signed char d = map[ox_lower(blob[pos + g * 8 + c])];
+                signed char d;
+                while (pos < blob_len && sep >= 0 && blob[pos] == (unsigned char)sep)
+                    ++pos;
+                if (pos >= blob_len) return 1;
+                d = map[ox_lower(blob[pos])];
                 if (d < 0) return 1;
+                ++pos;
                 v = v * 32u + (uint64_t)d;
             }
             for (c = 5; c > 0; --c) { bytes[c - 1] = (unsigned char)(v & 0xFFu); v >>= 8; }
@@ -854,7 +863,6 @@ OX_API int ox_unpack(const unsigned char *blob, size_t blob_len,
         if (ox_digest(out + cursor - want, want, digest_key) != digests[i]) return 1;
         k = (uint32_t)(((uint64_t)k * 131u + (uint64_t)digests[i]) % (uint64_t)OX_MOD);
         if (k == 0) k = 1;
-        pos += groups * 8;
     }
     total = cursor;
     *blob_digest = ox_digest(blob, blob_len, digest_key);

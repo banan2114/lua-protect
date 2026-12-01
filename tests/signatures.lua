@@ -136,7 +136,7 @@ test("no literal survives both builds", function()
     end
 end)
 
-test("base32 text no longer matches the upper-case rule", function()
+test("base32 text matches neither the upper-case nor the any-case rule", function()
     -- The encoder lowers a letter into every run, so `[A-Z2-9]{16}` -- the rule
     -- the report used to show at 14/14 -- cannot match a payload or an alphabet.
     local rule = "[A-Z2-9][A-Z2-9][A-Z2-9][A-Z2-9][A-Z2-9][A-Z2-9][A-Z2-9][A-Z2-9]" ..
@@ -145,14 +145,24 @@ test("base32 text no longer matches the upper-case rule", function()
         local hit = release:find(rule)
         assert(not hit, "an upper-case base32 run survives at offset " .. tostring(hit))
     end
-    -- And the honest counterpart: the text is still base32, just cased. That
-    -- rule must fire, or this test would be measuring nothing.
+    -- The honest counterpart used to be "the case-insensitive rule fires 14/14,
+    -- the text is still base32, just cased". It no longer does: the encoder now
+    -- drops a separator into the stream every 8..12 symbols, so there is no run
+    -- of sixteen alphanumeric characters left to match. That is the point of the
+    -- separator, and the cost is ~11% of the artifact.
     local any_case = measure.signature_hits(first)
-    local seen = false
     for _, name in ipairs(any_case) do
-        if name:find("any case", 1, true) then seen = true end
+        assert(not name:find("any case", 1, true),
+            "the case-insensitive base32 rule still fires: the separator is missing")
     end
-    assert(seen, "the case-insensitive rule did not fire, the payload is not base32 any more")
+    -- Still base32 under the separators: the text is one long literal made of
+    -- the alphabet plus one punctuation character.
+    local payload
+    for literal in first:gmatch('"([^"\\]*)"') do
+        if not payload or #literal > #payload then payload = literal end
+    end
+    assert(payload and #payload > 64, "no long payload literal in the release")
+    assert(payload:find("[%-_.~+/]"), "the payload carries no separator at all")
 end)
 
 test("the report measures a release", function()

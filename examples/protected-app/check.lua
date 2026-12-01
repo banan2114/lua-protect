@@ -91,7 +91,8 @@ end
 -- Longest base32 run in the artifact: that is the encrypted payload. The case
 -- of a base32 character carries no information (the builder lowers a letter
 -- into every run so an upper-case signature cannot match), so the search is
--- case-insensitive.
+-- case-insensitive, and the separator the encoder drops between symbols is part
+-- of the run.
 local function find_payload(source)
     local best_at, best_len = nil, 0
     local start = 1
@@ -99,7 +100,7 @@ local function find_payload(source)
         local s = source:find("%a", start)
         if not s then break end
         local e = s
-        while e + 1 <= #source and source:sub(e + 1, e + 1):match("[A-Za-z2-7]") do e = e + 1 end
+        while e + 1 <= #source and source:sub(e + 1, e + 1):match("[A-Za-z2-9%-_.~%+/]") do e = e + 1 end
         if e - s + 1 > best_len then best_at, best_len = s, e - s + 1 end
         start = e + 1
     end
@@ -210,9 +211,14 @@ for _, artifact in ipairs(ARTIFACTS) do
         _G.pcall = function(...) return real_pcall(...) end
         local wrapped, wrap_err = run_source(source, "wrapped", "ALPHA-2026")
         _G.pcall = real_pcall
+        -- The loader spots the wrapper before it decodes anything, so the
+        -- refusal usually reads "damaged payload"; the runtime guard says
+        -- "instrumentation detected" when the loop gets that far.
+        local wrap_message = tostring(wrap_err)
         check(string.format("%s refuses to run with a wrapped pcall", artifact.file),
-            wrapped == nil and tostring(wrap_err):find("instrumentation detected", 1, true) ~= nil,
-            wrapped and "ran anyway" or tostring(wrap_err))
+            wrapped == nil and (wrap_message:find("damaged payload", 1, true) ~= nil or
+                wrap_message:find("instrumentation detected", 1, true) ~= nil),
+            wrapped and "ran anyway" or wrap_message)
 
         local real_char = string.char
         _G.string.char = function(...) return real_char(...) end

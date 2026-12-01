@@ -147,7 +147,15 @@
   `step_mix(step_base, id)`, and `ox_step()` hands the key out one prototype at
   a time while re-running the anti-debug guard. The base is derived from the
   module secret, so deleting the call leaves ciphertext instead of a working
-  build; decoded prototypes live in a bounded `--code-cache` window.
+  build. `ox_step()` is a state machine now: the buffer carries the token from
+  the previous call in and the key out, only the expected id is answered and
+  each id is answered once, so pulling a single prototype out (or replaying one
+  step) returns a key from another base and the records decode to garbage. The
+  runtime therefore walks prototypes in id order, and such builds keep the
+  decoded code (`--code-cache` cannot evict a prototype whose key is spent).
+  Honest limit: a script that walks 1..N in order still collects every key --
+  what is closed is selective extraction and replay, not a full dump. ABI
+  0x0002000B.
 - [x] Per-position opcode rotation: the stored opcode byte is
   `id − delta − token·pk (mod nops)` with `pk` derived from `delta` and the
   prototype id and never stored, so one recovered table decodes one position

@@ -50,7 +50,7 @@
 extern "C" {
 #endif
 
-#define OX_ABI 0x0002000Au
+#define OX_ABI 0x0002000Bu
 #define OX_MOD 2147483647u
 
 /* Offline lease: a build can be told to stop working after a moment in time.
@@ -292,6 +292,8 @@ static uint32_t g_stall_cpu = 0;  /* CPU seconds when the wall clock stopped */
 static uint32_t g_expiry = 0;     /* expiry of the accepted token, 0 = never */
 static uint32_t g_ticket = 0;     /* secret-derived token ticket, see ox_check() */
 static uint32_t g_step_key = 0;   /* per-release step base, see ox_step() */
+static uint32_t g_step_chain = 0; /* token the next ox_step() call must present */
+static uint32_t g_step_next = 1;  /* id the next ox_step() call must ask for */
 
 static void signing_key(unsigned char out[32])
 {
@@ -705,6 +707,9 @@ OX_API int ox_open(const unsigned char *salt, size_t salt_len,
     k = ox_kdf(salt);
     k = (uint32_t)(((uint64_t)k + (uint64_t)extra + (uint64_t)g_ticket) % OX_MOD);
     g_step_key = step_base_from(salt, salt_len);
+    /* Every ox_open() starts the key schedule from the top: token zero, id 1. */
+    g_step_chain = 0;
+    g_step_next = 1;
     if (OX_BUILD_EXPIRES != 0u && (uint64_t)time((time_t *)0) > (uint64_t)OX_BUILD_EXPIRES)
         expired = 1;
     /* A rejected license does not report anything: it derives a stable but
@@ -914,17 +919,38 @@ OX_API int ox_unpack(const unsigned char *blob, size_t blob_len,
  * Key for one prototype's instruction stream. The verdict never reaches Lua:
  * a failed guard yields a wrong key, so the payload decodes to garbage and dies
  * exactly like a corrupted build.
+ *
+ * The schedule is a state machine, not a lookup. `*out` is used in place: on
+ * entry it must hold the token the previous call returned (zero for the first
+ * call after ox_open), and it leaves with the key for `index`. Only the id the
+ * schedule is waiting for is answered; asking for a later one -- the "walk the
+ * ids in a loop" harness, or a dump of one prototype on its own -- gets a key
+ * derived from a different base, so the records decode to garbage. A request
+ * for an id that was already served is answered again only while the caller
+ * still holds the current token: the runtime re-decodes an evicted prototype
+ * that way, and it does not move the chain.
  */
 OX_API int ox_step(uint32_t index, uint32_t *out)
 {
+    uint32_t token, key;
     if (!out) return -1;
+    token = *out;
     if (g_step_key == 0) { *out = step_mix(0x5EED1234u, index); return 0; }
     if (ox_guard() != 0 || g_license < 0) {
         /* Silently wrong: no flag the caller could branch on. */
         *out = step_mix(g_step_key ^ 0xA5A5A5A5u, index);
         return 0;
     }
-    *out = step_mix(g_step_key, index);
+    key = step_mix(g_step_key, index);
+    if (index != g_step_next || token != g_step_chain) {
+        /* Out of order, replayed or wrong token: a stable, wrong key. The chain
+         * is left untouched, so a second attempt with the right token works. */
+        *out = step_mix(g_step_key ^ 0x6A09E667u, index + token);
+        return 0;
+    }
+    ++g_step_next;
+    g_step_chain = key;
+    *out = key;
     return 0;
 }
 

@@ -873,7 +873,8 @@ Usage: luajit tools/luaprotect.lua <input.lua> [-o output.lua] [options]
   --layers N                  chained payload layers, 1..8 (default: 3)
   --string-mode lazy|inline|cache  lazy memoization (default), per-use or startup cache
   --max-steps N               VM instruction budget (VM mode only)
-  --code-cache N              decoded prototypes kept in memory (0 = all, default 256)
+  --code-cache N              decoded prototypes kept in memory (0 = all, default
+                             256; native step builds always keep all of them)
   --vm-strings vm|const       VM string layout: masked pool with the STR handler
                              (default) or plain constants -- debug only, literals
                              travel unpooled

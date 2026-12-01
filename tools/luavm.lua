@@ -73,7 +73,7 @@ local B32_SEPS = { "-", "_", ".", "~", "+", "/" }
 
 -- ABI version exported by native/ox.c (ox_abi()). Bump both together when the
 -- exports or the KDF change: a stale module must be rejected, not misread.
-local NATIVE_ABI = 0x0002000A
+local NATIVE_ABI = 0x0002000B
 
 -- Varints are unsigned and must stay inside the exact-integer range; a negative
 -- or fractional value used to encode garbage (or spin forever) instead of
@@ -1327,10 +1327,16 @@ local function emit(program, source_name, options)
     local self_hash_steps = tonumber(options.self_hash) or 0
     if self_hash_steps < 0 then self_hash_steps = 0 end
     local self_hash_key = rand(2147483646)
+    local step_base = options.native and options.native.step_base
     local code_cache_limit = tonumber(options.code_cache) or 256
+    if step_base and code_cache_limit > 0 then
+        -- The step schedule answers each prototype id once: the key for an
+        -- evicted prototype cannot be requested again without breaking the
+        -- chain, so a step-locked build keeps the code it already decoded.
+        code_cache_limit = 0
+    end
     local string_cache_limit = tonumber(options.string_cache) or 64
     if string_cache_limit < 0 then string_cache_limit = 0 end
-    local step_base = options.native and options.native.step_base
     local payload_key_base=(options.native and options.native.key_base) or rand(2147483646)
     local runtime_key_base=(options.native and options.native.key_base) and 0 or payload_key_base
     local payload_digest_key=rand(2147483646)
@@ -1403,6 +1409,15 @@ local function emit(program, source_name, options)
     -- Chain machinery is emitted only when it is on: a flat build must not
     -- carry dead code that maps out the schema it no longer uses.
     local chain_state, chain_walk, chain_get, chain_unseal, chain_advance, chain_hook = "", "", "", "", "", ""
+    if step_base and not proto_chain then
+        -- ox_step() is a state machine: it answers ids in order, each call
+        -- carrying the key the previous one returned. The runtime therefore has
+        -- to decode prototypes in ascending id order, not in the order they run,
+        -- and it does that with the same walk the chain uses.
+        chain_state = "local __ck_ready=1; local __NPROTOS=" .. tostring(#prototypes) .. "; "
+        chain_walk = "local function __chain_to(id) if id>__NPROTOS then id=__NPROTOS end; while __ck_ready<id do local p=__protos[__ck_ready]; if p and not __code_cache[p] then __decode_core(p) end; __ck_ready=__ck_ready+1 end end "
+        chain_hook = "if not proto.__F_dyn then __chain_to(proto.__F_id) end; "
+    end
     if proto_chain then
         chain_state = "local __ck={[1]=" .. tostring(chain_base) .. "}; local __ck_ready=1; local __NPROTOS=" .. tostring(#prototypes) .. "; "
         chain_get = "if not proto.__F_dyn then ck=__ck[id]; if not ck then error('damaged payload') end end; "
@@ -1970,7 +1985,8 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
         loader_stmts[#loader_stmts + 1] = table.concat({
             " if __nx.ox_open(__ns,#__ns,__rd,__nk)~=0 then error('damaged payload') end",
             " __rd=tonumber(__nk[0])",
-            " __step=function(i) if __nx.ox_step(i,__nk)~=0 then error('damaged payload') end return tonumber(__nk[0]) end",
+            " __st=__ff.new('uint32_t[1]')",
+            " __step=function(i) if __nx.ox_step(i,__st)~=0 then error('damaged payload') end return tonumber(__st[0]) end",
         })
         if native.license or native.guard then
             local beat = { "__beat=function()" }
@@ -2095,7 +2111,7 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
     end
 
     local loader = "local __r,__a,__k,__n,__g,__p,__dk,__d,__rd,__ld,__mk,__env,__cfn,__t,__s,__pc,__er,__ex," ..
-        "__ff,__nx,__ns,__nk,__np,__nb,__nt,__ne,__tk,__tg,__beat\n"
+        "__ff,__nx,__ns,__nk,__np,__nb,__nt,__ne,__tk,__tg,__beat,__st\n"
     if options.obfuscate_loader == false then
         loader = loader .. table.concat(loader_stmts, "\n") .. "\n" .. loader_tail
     else

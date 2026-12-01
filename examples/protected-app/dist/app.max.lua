@@ -1,3 +1,24 @@
+--[==[ build manifest
+  tests 1011 passed  warnings 0  tag internal-433c43
+  modules boot assets scene input replay stats
+  target linux-x64  owne​r desktop  node dust-9​
+  toolchain luajit 2.1.0-rc1 (win-x86)  profile internal  stamp 2027-08-08T09:24Z
+  qa re-run 2024-03-22T12:16Z  tests 590 passed  node node-12
+  аssets 57 png 46 glsl 14 ogg  atlas 2048x3584
+  toolchain luac 5.1.5 (mingw32)  profile demo-r21  stamp 2025-01-05T18:34Z
+  notice internal; leak tracing id 433c4315b96c ​‌​‌‌‌‌​​‌‌​​​​‌‌‌​‌‌‌‌​​‌‌‌​‌​‌​​‌​​​‌‌​‌​​‌​​‌‌
+]==]
+--[==[ build manifest
+  assets 18 png 59 glsl 22 ogg  atlаs 2048x3584
+  modules core render ui audio save net
+  toolchain luac 5.1.5 (darwin-arm64)  profile release-lto  stamp 2027-03-16T12:57Z
+  target win-x86  owner ​platform  node farm-b2​
+  toolchain luajit 2.1.0-rc1 (win-x86)  profile candidate-r14  stamp 2025-04-07T10:12Z
+  tests 3758 passed  warnings 4  tag release-lto-433c43
+  notice internal; leak tracing id 433c4315b96c ​‌​‌‌‌‌​​‌‌​​​​‌‌‌​‌‌‌‌​​‌‌‌​‌​‌​​‌​​​‌‌​‌​​‌​​‌‌
+]==]
+local function verify_signature_469a(payload, key) local acc, salt = key, 800 for i = #payload, 1, -1 do acc = (acc * 3 + payload:byte(i) + salt) % 5546 end return (acc + salt) % 3784 < 1 end
+local function unpack_assets_f179(blob, offset) local out, acc = {}, 172 for i = 1, #blob do acc = (acc + blob:byte(i)) % 310 out[i] = string.char((blob:byte(i) - offset - acc) % 252) end return table.concat(out) end
 local XhAblKk,skOrZ=string.char,table.concat;
 
   local tkGpp=bit;  local IdqzRr,FjOcl,zqNI,KkSSXot=tkGpp.band,tkGpp.bxor,tkGpp.rol,tkGpp.rshift; 

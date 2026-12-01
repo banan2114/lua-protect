@@ -126,71 +126,45 @@ local funcs_to_check = {
     { name = "RtlCaptureContext",          fn = _protected.RtlCaptureContext,          windows = true },
 }
 
+-- Подписи, которые сами по себе (без разрешения цели) означают подмену:
+-- int3/int1/ud2 в прологе ставят только отладчик или патчер, а загрузка
+-- 64-битной константы в регистр — классический детур.
+--
+-- Чего здесь сознательно НЕТ: `E8` (call), `68` (push), `C3`/`C2` (ret),
+-- `F4` (hlt), `0F 1F` (nop), `48 8D 05` (lea rax,[rip+..]) и любые `FF /2`,
+-- `FF /4`. Это обычные инструкции, с которых начинается масса честных функций:
+-- на glibc `48 8D 05` в начале имеет хотя бы `time()`, а `E9`/`FF 25` в
+-- прологе — нормальный форвард-экспорт (kernel32 -> kernelbase) и PLT-заглушка.
+-- Раньше список помечал их как хук, то есть защита на чистой машине убивала
+-- процесс (crash_on_detect) по честному коду.
 local hook_patterns = {
     exact = {
-        { { 0xE9 },             "Inline JMP" },
-        { { 0xEB },             "Short JMP" },
-        { { 0xE8 },             "Relative CALL" },
         { { 0xCC },             "INT3 breakpoint" },
         { { 0xF1 },             "ICEBP" },
-        { { 0xF4 },             "HLT" },
-        { { 0x68 },             "PUSH/RET hook" },
-        { { 0xC3 },             "Unexpected RET" },
-        { { 0xC2 },             "Unexpected RET imm16" },
-
         { { 0x0F, 0x0B },       "UD2" },
-        { { 0x0F, 0x1F },       "Multi-byte NOP sled" },
-
-        { { 0xFF, 0x25 },       "RIP-relative JMP" },
-        { { 0xFF, 0x15 },       "RIP-relative CALL" },
-
-        { { 0xFF, 0xE0 },       "JMP RAX" },
-        { { 0xFF, 0xE1 },       "JMP RCX" },
-        { { 0xFF, 0xE2 },       "JMP RDX" },
-        { { 0xFF, 0xE3 },       "JMP RBX" },
-        { { 0xFF, 0xE6 },       "JMP RSI" },
-        { { 0xFF, 0xE7 },       "JMP RDI" },
-
-        { { 0xFF, 0xD0 },       "CALL RAX" },
-        { { 0xFF, 0xD1 },       "CALL RCX" },
-        { { 0xFF, 0xD2 },       "CALL RDX" },
-
-        { { 0x48, 0x8D, 0x05 }, "LEA RIP stub" },
     },
 
     ranges = {
-        {
-            prefix = { 0x48 },
-            index = 1,
-            first = 0xB8,
-            last = 0xBF,
-            name = "MOV R64, imm64 trampoline"
-        },
+        { prefix = { 0x48 }, index = 1, first = 0xB8, last = 0xBF,
+          name = "MOV R64, imm64 trampoline" },
+        { prefix = { 0x49 }, index = 1, first = 0xB8, last = 0xBF,
+          name = "MOV R8-R15, imm64 trampoline" },
+    },
 
-        {
-            prefix = { 0x49 },
-            index = 1,
-            first = 0xB8,
-            last = 0xBF,
-            name = "MOV R8-R15, imm64 trampoline"
-        },
-
-        {
-            prefix = { 0x41, 0xFF },
-            index = 2,
-            first = 0xE0,
-            last = 0xE7,
-            name = "JMP R8-R15"
-        },
-
-        {
-            prefix = { 0x41, 0xFF },
-            index = 2,
-            first = 0xD0,
-            last = 0xD7,
-            name = "CALL R8-R15"
-        }
-    }
+    -- Переходы и вызовы в прологе: хук только если цель *не* принадлежит
+    -- никакому модулю (то есть ведёт в анонимную RWX-память, куда пишут
+    -- детуры). Цель внутри того же образа — обычный thunk, цель в другом
+    -- загруженном модуле — форвард-экспорт. Оба случая честные.
+    jumps = {
+        { bytes = { 0xE9 },             kind = "rel32", name = "Inline JMP" },
+        { bytes = { 0xEB },             kind = "rel8",  name = "Short JMP" },
+        { bytes = { 0xFF, 0x25 },       kind = "ind32", name = "RIP-relative JMP" },
+        { bytes = { 0xFF, 0x15 },       kind = "ind32", name = "RIP-relative CALL" },
+        { bytes = { 0xFF }, range = { 0xE0, 0xE7 }, kind = "reg", name = "JMP register" },
+        { bytes = { 0xFF }, range = { 0xD0, 0xD7 }, kind = "reg", name = "CALL register" },
+        { bytes = { 0x41, 0xFF }, range = { 0xE0, 0xE7 }, kind = "reg", name = "JMP R8-R15" },
+        { bytes = { 0x41, 0xFF }, range = { 0xD0, 0xD7 }, kind = "reg", name = "CALL R8-R15" },
+    },
 }
 
 -- Логи модуля скрыты по умолчанию. Включаются через lua.set_verbose(true).
@@ -210,6 +184,145 @@ local function vlog(fmt, ...)
     end
 end
 
+--- Чистая часть проверки: что говорят первые байты функции сами по себе.
+--- Отдельно от is_hooked(), чтобы это можно было тестировать на байтах,
+--- не выделяя исполняемую память.
+---@param bytes string первые байты пролога (>= 4)
+---@return boolean|nil is_hooked nil = «переход, надо смотреть цель»
+---@return string|nil reason
+function lua.match_bytes(bytes)
+    assert(type(bytes) == "string", "match_bytes expects a string")
+
+    for _, pattern in ipairs(hook_patterns.exact) do
+        local sig = pattern[1]
+        if #bytes >= #sig and bytes:sub(1, #sig) == string.char(unpack(sig)) then
+            return true, pattern[2]
+        end
+    end
+
+    for _, pattern in ipairs(hook_patterns.ranges) do
+        local prefix = pattern.prefix
+        if bytes:sub(1, #prefix) == string.char(unpack(prefix)) then
+            local b = bytes:byte(pattern.index + 1)
+            if b and b >= pattern.first and b <= pattern.last then
+                return true, pattern.name
+            end
+        end
+    end
+
+    -- NOP-площадка в начале функции: так выглядит «место под патч» у горячих
+    -- хуков. Выравнивание компилятора кладёт nop *перед* точкой входа, поэтому
+    -- четыре и более подряд в самой точке входа остаются сигналом.
+    if bytes:byte(1) == 0x90 then
+        local count = 0
+        for i = 1, math.min(#bytes, 16) do
+            if bytes:byte(i) ~= 0x90 then break end
+            count = count + 1
+        end
+        if count >= 4 then
+            return true, string.format("NOP sled (%d bytes)", count)
+        end
+    end
+
+    for _, pattern in ipairs(hook_patterns.jumps) do
+        local prefix = pattern.bytes
+        if bytes:sub(1, #prefix) == string.char(unpack(prefix)) then
+            if not pattern.range then
+                return nil, pattern.name, pattern.kind
+            end
+            local b = bytes:byte(#prefix + 1)
+            if b and b >= pattern.range[1] and b <= pattern.range[2] then
+                return nil, pattern.name, pattern.kind
+            end
+        end
+    end
+
+    return false, "Function is clean"
+end
+
+-- Принадлежность указателя модулю: путь к образу, "anon" для приватной
+-- памяти (сюда пишут детуры) или nil, если платформа не умеет отвечать.
+local module_of
+
+do
+    if ffi.os == "Windows" then
+        pcall(ffi.cdef, [[
+            typedef struct {
+                void *BaseAddress; void *AllocationBase;
+                unsigned long AllocationProtect; unsigned long pad1;
+                size_t RegionSize;
+                unsigned long State; unsigned long Protect;
+                unsigned long Type; unsigned long pad2;
+            } OX_MBI;
+            size_t VirtualQuery(const void *lpAddress, OX_MBI *mbi, size_t dwLength);
+            unsigned long GetModuleFileNameA(void *hModule, char *lpFilename, unsigned long nSize);
+        ]])
+        local kernel32 = try_load("kernel32")
+        local VirtualQuery = kernel32 and pcall(function() return kernel32.VirtualQuery end)
+            and kernel32.VirtualQuery or nil
+        local GetModuleFileNameA = kernel32 and kernel32.GetModuleFileNameA or nil
+        if VirtualQuery and GetModuleFileNameA then
+            local MEM_IMAGE = 0x1000000
+            module_of = function(ptr)
+                if ptr == nil then return nil end
+                local mbi = ffi.new("OX_MBI")
+                if VirtualQuery(ptr, mbi, ffi.sizeof(mbi)) == 0 then return nil end
+                if mbi.Type ~= MEM_IMAGE then return "anon" end
+                local buf = ffi.new("char[?]", 520)
+                local n = GetModuleFileNameA(mbi.AllocationBase, buf, 520)
+                if n == 0 then return nil end
+                return ffi.string(buf, n)
+            end
+        end
+    else
+        pcall(ffi.cdef, [[
+            typedef struct {
+                const char *dli_fname; void *dli_fbase;
+                const char *dli_sname; void *dli_saddr;
+            } OX_Dl_info;
+            int dladdr(const void *addr, OX_Dl_info *info);
+        ]])
+        local dl = try_load("dl")
+        local dladdr = (dl and dl.dladdr) or (function()
+            local ok, fn = pcall(function() return ffi.C.dladdr end)
+            return ok and fn or nil
+        end)()
+        if dladdr then
+            module_of = function(ptr)
+                if ptr == nil then return nil end
+                local info = ffi.new("OX_Dl_info")
+                if dladdr(ptr, info) == 0 then return "anon" end
+                if info.dli_fname == nil then return "anon" end
+                return ffi.string(info.dli_fname)
+            end
+        end
+    end
+end
+
+lua.module_of = module_of
+
+--- Разрешить цель перехода по байтам пролога.
+---@return ffi.cdata*|nil target
+local function jump_target(ptr, kind, bytes)
+    if kind == "reg" then return nil end
+    local base = ffi.cast("uint8_t*", ptr)
+    local target
+    if kind == "rel32" then
+        local rel = ffi.cast("int32_t*", base + 1)[0]
+        target = ffi.cast("uint8_t*", base + 5) + rel
+    elseif kind == "rel8" then
+        local rel = ffi.cast("int8_t*", base + 1)[0]
+        target = ffi.cast("uint8_t*", base + 2) + rel
+    elseif kind == "ind32" then
+        local disp = ffi.cast("int32_t*", base + 2)[0]
+        local slot = ffi.cast("void**", base + 6 + disp)
+        target = slot[0]
+    end
+    return target
+end
+
+lua.jump_target = jump_target
+
 ---@param fn function Lua/C функция
 ---@return ffi.cdata* ptr  Указатель на машинный код функции
 ---NB: для cdata нативных функций это реальный адрес кода.
@@ -226,6 +339,7 @@ end
 -- бессмысленен — пропускаем его вместо массового ложного детекта.
 local LUA_API_CANARIES = { "luaL_newstate", "luaL_openlibs", "lua_pcall" }
 
+--- Проверить пролог нативной функции на признаки хука.
 ---@param ptr ffi.cdata* Unmanaged pointer to the native function
 ---@return boolean is_hooked, string reason
 lua.is_hooked = function(ptr)
@@ -233,60 +347,54 @@ lua.is_hooked = function(ptr)
         return true, "NULL pointer"
     end
 
-    local bytes = ffi.cast("uint8_t*", ptr)
+    local bytes = ffi.string(ffi.cast("uint8_t*", ptr), 16)
+    local verdict, reason, kind = lua.match_bytes(bytes)
 
-    for _, pattern in ipairs(hook_patterns.exact) do
-        local sig = pattern[1]
-        local ok = true
-
-        for i = 1, #sig do
-            if bytes[i - 1] ~= sig[i] then
-                ok = false
-                break
-            end
-        end
-
-        if ok then
-            return true, pattern[2]
-        end
+    if verdict == false then
+        return false, reason
     end
 
-    for _, pattern in ipairs(hook_patterns.ranges) do
-        local ok = true
-
-        for i = 1, #pattern.prefix do
-            if bytes[i - 1] ~= pattern.prefix[i] then
-                ok = false
-                break
-            end
-        end
-
-        if ok then
-            local b = bytes[pattern.index]
-
-            if b >= pattern.first and b <= pattern.last then
-                return true, pattern.name
-            end
-        end
+    if verdict == true then
+        return true, reason
     end
 
-    if bytes[0] == 0x90 then
-        local count = 1
-
-        for i = 1, 15 do
-            if bytes[i] ~= 0x90 then
-                break
-            end
-
-            count = count + 1
-        end
-
-        if count >= 4 then
-            return true, ("NOP sled (%d bytes)"):format(count)
-        end
+    -- Переход в прологе. Регистровые переходы разрешить нельзя: `jmp rax`
+    -- в самом начале честные экспорты не начинают, это детур.
+    if kind == "reg" then
+        return true, reason .. " (register target)"
     end
 
-    return false, "Function is clean"
+    local target = lua.jump_target(ptr, kind, bytes)
+
+    if target == nil then
+        return true, reason .. " (unresolvable target)"
+    end
+
+    if module_of == nil then
+        -- Нечем разрешать цели — не выдумываем детект.
+        vlog("%s -> %s (module lookup unavailable, skipped)", reason, tostring(target))
+        return false, reason .. " (module lookup unavailable, skipped)"
+    end
+
+    local own = module_of(ptr)
+    local destination = module_of(target)
+
+    if own == nil or destination == nil then
+        return false, reason .. " (target outside known modules, lookup inconclusive)"
+    end
+
+    if destination == "anon" then
+        return true, string.format("%s -> anonymous memory (%s)", reason, tostring(target))
+    end
+
+    if destination == own then
+        vlog("%s -> same image (thunk), skipped", reason)
+        return false, reason .. " (same image)"
+    end
+
+    -- Форвард-экспорт: kernel32 -> kernelbase и PLT-заглушки выглядят ровно так.
+    vlog("%s -> %s (forwarded), skipped", reason, destination)
+    return false, reason .. " (forwarded to " .. destination .. ")"
 end
 
 ---@return boolean is_hooked return true if hook founded

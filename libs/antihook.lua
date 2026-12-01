@@ -28,7 +28,14 @@ local function check_by_hook(fn, args)
 
     -- pcall(fn, ...) без анонимной lua-обёртки: лишний Lua-фрейм исказил бы
     -- захват. Ошибка fn превращается в "inconclusive", а не в ложный детект.
-    -- Хук снимается всегда. Маска 'r' — единственное, что здесь значимо.
+    -- Маска 'r' — единственное, что здесь значимо.
+    --
+    -- Хук хоста сохраняется и возвращается: debug.sethook() без аргументов
+    -- снимает ЧУЖОЙ хук, а на этом стоят профилировщики, покрытие и другие
+    -- защитные слои. Раньше проверка молча выключала их — и это было заметно
+    -- снаружи (шаг «хук исчез» — хороший маркер для того, кто ищет защиту).
+    local hook_fn, hook_mask, hook_count = debug.gethook();
+
     debug.sethook(function(event)
         if event == 'return' then
             saw_return = true
@@ -37,7 +44,11 @@ local function check_by_hook(fn, args)
 
     local ok, err = pcall(fn, unpack(args));
 
-    debug.sethook();
+    if hook_fn ~= nil then
+        debug.sethook(hook_fn, hook_mask, hook_count);
+    else
+        debug.sethook();
+    end
 
     if not ok then
         return nil, err

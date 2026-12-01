@@ -17,7 +17,7 @@
 | `libs/protect.lua` | Оркестратор: конфигурация, пайплайн проверок, реакция на детект |
 | `libs/antidebug.lua` | Анти-отладка: PEB, DR0–DR7 (текущий поток + все свои потоки через SuspendThread), NtQueryInformationProcess, ядерный отладчик (SystemKernelDebuggerInformation), KUSER_SHARED_DATA, VirtualQuery-скан приватных RWX, VEH-проба (эксп.), окна/процессы/модули |
 | `libs/antihook.lua` | Анти-хук стандартных функций Lua (LuaJIT-специфично) |
-| `libs/lua.lua` | Сканирование первых байтов нативных функций хоста на хуки (FF 25, 48 B8…, INT3, …) |
+| `libs/lua.lua` | Сканирование первых байтов нативных функций хоста на хуки: INT3/ICEBP/UD2, `mov r64, imm64`, NOP-площадка, а переходы (`E9`/`EB`/`FF 25`/`FF 15`) разрешаются по цели — детект только если цель уходит в анонимную память, а свой образ и форвард-экспорт (kernel32 → kernelbase) считаются чистыми |
 | `libs/integrity.lua` | Self-integrity: нормализованные string.dump-снапшоты байткода собственных модулей |
 | `main.lua` | Точка входа: `protect.run()` → payload |
 | `dummy.lua` | Демо-payload: периодический watchdog через `protect.loop()` |
@@ -36,7 +36,7 @@
 | `docs/checklist-review.md` | Разбор внешнего чеклиста: что уже сделано (со ссылками на код и тесты), что осталось, какие пункты отклонены и почему |
 | `tools/signatures.lua`, `docs/signatures.md` | Отчёт о статических сигнатурах релиза: доля блобов, что переживает смену seed, похожесть двух сборок, что достаёт `luajit -bl` |
 | `tools/ai.lua`, `docs/anti-ai.md` | Слой против автоматических читателей: пять видов фейковой документации с числовыми противоречиями (манифест, release notes, QA-отчёт, changelog, лицензионные условия), три невидимые метки сборки (build/batch/source), гомоглифы в комментариях, мёртвый «защитный» код (`--ai-decoys`) |
-| `tests/luaobfuscator.lua`, `tests/luavm.lua`, `tests/luaprotect.lua`, `tests/ai.lua`, `tests/signatures.lua`, `tests/activation.lua` | Тесты обфускатора, VM, release-сборки, decoy-слоя, статических сигнатур и онлайн-активации (всего 269 проверок, `make test`) |
+| `tests/luaobfuscator.lua`, `tests/luavm.lua`, `tests/luaprotect.lua`, `tests/ai.lua`, `tests/signatures.lua`, `tests/activation.lua`, `tests/libs.lua` | Тесты обфускатора, VM, release-сборки, decoy-слоя, статических сигнатур, онлайн-активации и хостового слоя `libs/*` (всего 286 проверок, `make test`) |
 
 ## Защита Lua-скриптов (release-сборка)
 
@@ -471,7 +471,7 @@ make check         # test + lint
 Все наборы — обычные Lua-скрипты под LuaJIT, без зависимостей и сети:
 `tests/smoke.lua` (37), `tests/luavm.lua` (78), `tests/luaobfuscator.lua` (33),
 `tests/luaprotect.lua` (38), `tests/ai.lua` (19), `tests/signatures.lua` (9),
-`tests/native.lua` (43) и `tests/activation.lua` (12) — 269 проверок.
+`tests/native.lua` (43), `tests/activation.lua` (12) и `tests/libs.lua` (17) — 286 проверок.
 Windows не требуется: Windows-only части загейчены
 по `ffi.os`. GitHub Actions из репозитория убран — запускайте `make test` локально
 (или в своём раннере с LuaJIT 2.1).

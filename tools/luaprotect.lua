@@ -97,7 +97,8 @@ for _, key in ipairs({
     "bind_auto", "bind_roots", "bind_tolerate", "native_lib", "native_secret",
     "native_embed", "native_guard", "native_loader", "native_strings", "native", "native_key",
     "anti_reader",
-    "native_runtime", "native_inc", "native_cc", "entropy_keys",
+    "native_runtime", "native_payload", "native_inc", "native_payload_inc",
+    "native_cc", "entropy_keys",
     "license",
     "license_tag", "activate_url", "activate_grace", "activate_cache", "activate_offline",
     "activate_transport", "activate_bind", "activate_inc",
@@ -270,6 +271,15 @@ local function resolve_options(options)
     if resolved.native_runtime ~= nil and type(resolved.native_runtime) ~= "boolean" then
         error("native_runtime must be a boolean", 2)
     end
+    if resolved.native_payload ~= nil and type(resolved.native_payload) ~= "boolean" then
+        error("native_payload must be a boolean", 2)
+    end
+    if resolved.native_payload and resolved.native_lib == nil then
+        error("native_payload needs native_lib: the payload lives in the module", 2)
+    end
+    if resolved.native_payload and not resolved.native_loader then
+        error("native_payload needs native_loader: the bytes are decoded by ox_unpack", 2)
+    end
     if resolved.native_inc ~= nil and (type(resolved.native_inc) ~= "string"
         or resolved.native_inc == "") then
         error("native_inc must be a path", 2)
@@ -288,13 +298,25 @@ local function resolve_options(options)
         error("native_runtime with native_embed needs native_cc: the module has to be " ..
             "rebuilt from the generated header before it can be shipped inside the .lua", 2)
     end
+    if resolved.native_payload and resolved.native_embed and not resolved.native_cc then
+        error("native_payload with native_embed needs native_cc: the module has to be " ..
+            "rebuilt from the generated header before it can be shipped inside the .lua", 2)
+    end
+    if resolved.native_payload_inc ~= nil and (type(resolved.native_payload_inc) ~= "string"
+        or resolved.native_payload_inc == "") then
+        error("native_payload_inc must be a path", 2)
+    end
+    if resolved.native_payload_inc ~= nil and not resolved.native_payload then
+        error("native_payload_inc only applies with native_payload: the header is generated there", 2)
+    end
     if resolved.native_inc ~= nil and not resolved.native_runtime then
         error("native_inc only applies with native_runtime: the header is generated there", 2)
     end
-    if resolved.native_cc ~= nil and not (resolved.native_runtime or resolved.native_embed
+    if resolved.native_cc ~= nil and not (resolved.native_runtime or resolved.native_payload
+        or resolved.native_embed
         or resolved.activate_url or resolved.native_lib) then
-        error("native_cc only applies with native_lib, native_runtime, native_embed or " ..
-            "activate_url: there is nothing to rebuild before the build", 2)
+        error("native_cc only applies with native_lib, native_runtime, native_payload, " ..
+            "native_embed or activate_url: there is nothing to rebuild before the build", 2)
     end
     if resolved.activate_url ~= nil then
         if type(resolved.activate_url) ~= "string" or resolved.activate_url == "" then
@@ -664,6 +686,20 @@ local function module_abi(path)
     return value
 end
 
+-- Whether the module carries a payload (--native-payload compiled into
+-- ox_payload.inc). nil means "cannot tell": a module for another OS, or a
+-- builder without ffi -- in that case the artifact's own check decides.
+local function module_has_payload(path)
+    local ok, ffi = pcall(require, "ffi")
+    if not ok or type(ffi) ~= "table" then return nil end
+    pcall(ffi.cdef, "int ox_has_payload(void);")
+    local loaded, lib = pcall(ffi.load, path)
+    if not loaded then return nil end
+    local got, value = pcall(function() return tonumber(lib.ox_has_payload()) end)
+    if not got then return nil end
+    return value
+end
+
 -- Whether the module insists on a lease (OX_REQUIRE_ACTIVATION compiled into
 -- ox_build.inc). Nothing else tells the two kinds apart: they have the same ABI
 -- and the same exports, and a mismatch shows up as "bad payload" with no clue.
@@ -921,6 +957,50 @@ local function apply_native_runtime(resolved, native, info)
     return path, inc
 end
 
+-- --native-payload: write the C header the module is rebuilt from. Same shape as
+-- the interpreter header above; the difference is what moves (the packed
+-- payload instead of the interpreter) and that the module has to be rebuilt
+-- before the artifact can run at all.
+local function apply_native_payload(resolved, native, info)
+    if not (native and native.payload) then return nil end
+    local inc = info and info.payload_inc
+    if not inc then
+        error("native_payload: the emitter produced no header", 2)
+    end
+    local path = resolved.native_payload_inc or "native/ox_payload.inc"
+    local file, err = io.open(path, "wb")
+    if not file then
+        error("native_payload: cannot write " .. path .. ": " .. tostring(err) ..
+            "\n(the header goes next to native/ox.c, so that directory must exist)", 2)
+    end
+    file:write(inc)
+    file:close()
+    if resolved.native_cc then
+        local ok = os.execute(resolved.native_cc)
+        if not (ok == 0 or ok == true) then
+            error("native_payload: `" .. resolved.native_cc ..
+                "` failed, so the module was not rebuilt from " .. path, 2)
+        end
+        local abi = module_abi(resolved.native_lib)
+        local wanted_abi = require("tools.luavm").NATIVE_ABI
+        if abi and abi ~= wanted_abi then
+            error(string.format(
+                "native_payload: the module rebuilt by `%s` is ABI 0x%08x, expected " ..
+                "0x%08x (is %s built from this tree?)", resolved.native_cc, abi, wanted_abi,
+                tostring(resolved.native_lib)), 2)
+        end
+        -- The rebuild has to consume the header: a command that builds some
+        -- other module leaves every start of this artifact at "native module has
+        -- no payload", which is exactly what the flag promises to avoid.
+        if module_has_payload(resolved.native_lib) == false then
+            error("native_payload: `" .. resolved.native_cc ..
+                "` produced a module without the payload; rebuild " ..
+                tostring(resolved.native_lib) .. " from " .. path, 2)
+        end
+    end
+    return path, inc
+end
+
 function M.protect(source, options)
     assert(type(source) == "string", "source must be a string")
     local resolved = resolve_options(options)
@@ -955,6 +1035,9 @@ function M.protect(source, options)
         end
         if resolved.native_runtime then
             error("native_runtime needs VM mode: there is no interpreter to move", 2)
+        end
+        if resolved.native_payload then
+            error("native_payload needs VM mode: there is no payload to move", 2)
         end
         if resolved.native_embed then
             error("native_embed needs VM mode: the loader that unpacks the module " ..
@@ -1122,6 +1205,12 @@ function M.protect(source, options)
                 error("native_runtime: derived key collides with the payload key; rerun", 2)
             end
         end
+        if resolved.native_payload then
+            -- --native-payload: the packed payload moves into the module. The
+            -- artifact keeps the numbers it pairs with (length, digest) and the
+            -- call, nothing else.
+            native.payload = true
+        end
         if resolved.native_guard then
             native.guard = true
             native.beat = true
@@ -1179,7 +1268,7 @@ function M.protect(source, options)
             native.beat = true
         end
         if resolved.native_embed then
-            if native.runtime then
+            if native.runtime or native.payload then
                 -- The module is rebuilt from the header this build generates, so
                 -- the bytes to embed do not exist yet: the build runs twice (see
                 -- apply_native_runtime + the second pass in protect()).
@@ -1238,7 +1327,8 @@ function M.protect(source, options)
         local output, info = build(source, resolved, true, dynamic_compiler, "lazy")
         if output then
             local inc_path, inc_text = apply_native_runtime(resolved, native, info)
-            if inc_path and native.deferred_embed then
+            local pl_path, pl_text = apply_native_payload(resolved, native, info)
+            if (inc_path or pl_path) and native.deferred_embed then
                 -- The module was rebuilt from the header above: embed that one
                 -- and rebuild, so the shipped .lua carries a matching binary.
                 -- The second pass reuses the seed the first one drew, so the
@@ -1253,9 +1343,13 @@ function M.protect(source, options)
                 native.deferred_embed = nil
                 output, info = build(source, resolved, true, dynamic_compiler, "lazy")
                 if not output then error("VM mode failed: " .. tostring(info), 2) end
-                if info.native_inc ~= inc_text then
+                if inc_path and info.native_inc ~= inc_text then
                     error("native_runtime: the second pass produced a different header, so " ..
                         "the embedded module would not match " .. inc_path, 2)
+                end
+                if pl_path and info.payload_inc ~= pl_text then
+                    error("native_payload: the second pass produced a different header, so " ..
+                        "the embedded module would not carry this payload: " .. pl_path, 2)
                 end
             end
             output, shape_info = apply_stego(output, resolved)
@@ -1333,6 +1427,9 @@ function M.protect(source, options)
         end
         if resolved.native_runtime then
             error("native_runtime needs VM mode: there is no interpreter to move", 2)
+        end
+        if resolved.native_payload then
+            error("native_payload needs VM mode: there is no payload to move", 2)
         end
         if resolved.native_embed then
             error("native_embed needs VM mode: the loader that unpacks the module " ..
@@ -1494,6 +1591,13 @@ Usage: luajit tools/luaprotect.lua <input.lua> [-o output.lua] [options]
                              rebuilt from (see --native-inc / --native-cc)
   --native-inc PATH           where --native-runtime writes that header
                              (default: native/ox_rt.inc, next to ox.c)
+  --native-payload           keep the packed payload itself in the module: the
+                             artifact keeps the length, the digest and the call,
+                             nothing to copy (needs --native-lib and
+                             --native-loader; writes a header the module is
+                             rebuilt from, see --native-payload-inc / --native-cc)
+  --native-payload-inc PATH   where --native-payload writes that header
+                             (default: native/ox_payload.inc, next to ox.c)
   --native-cc COMMAND         rebuild the module before it is used, e.g.
                              --native-cc "make native": after writing the header
                              (--native-runtime) and before embedding the bytes
@@ -1675,6 +1779,7 @@ if ... ~= "tools.luaprotect" then
         elseif a == "--native-embed" then opts.native_embed = true
         elseif a == "--native-loader" then opts.native_loader = true
         elseif a == "--native-runtime" then opts.native_runtime = true
+        elseif a == "--native-payload" then opts.native_payload = true
         elseif a == "--native-inc" then
             opts.native_inc = need_value(i, a); i = i + 1
         elseif a == "--native-cc" then

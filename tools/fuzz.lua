@@ -258,6 +258,57 @@ else
     end
 end
 
+-- ---------------------------------------------------------------- payload rows
+-- --native-payload moves the packed payload into the module, so the module is
+-- rebuilt per build (header + cc), exactly like --native-runtime. Both the
+-- sidecar and the embedded delivery are walked: the second one is the two-pass
+-- build, where the header must be written before the bytes are embedded.
+if not COMPILER then
+    print("skip - payload rows (no C compiler)")
+else
+    print("== payload rows")
+    for _, row in ipairs({
+        { name = "native/lib+payload", embed = false },
+        { name = "native/lib+payload+embed", embed = true },
+    }) do
+        local dir = DIR .. "/payload" .. (row.embed and "-embed" or "")
+        sh("mkdir -p '" .. dir .. "'")
+        write_file(dir .. "/ox.c", read_file("native/ox.c"))
+        write_file(dir .. "/ox_secret.h", native.header(SECRET))
+        os.remove(dir .. "/ox_payload.inc")
+        local options = {
+            preset = "max", seed = 921, native_secret = secret_path,
+            native_lib = dir .. "/libox.so", native_loader = true,
+            native_payload = true, native_payload_inc = dir .. "/ox_payload.inc",
+            native_embed = row.embed or nil,
+            native_cc = COMPILER .. " -O2 -fPIC -shared -o '" .. dir ..
+                "/libox.so' '" .. dir .. "/ox.c'",
+        }
+        local label = row.name .. " seed 921"
+        local built, output, info = pcall(protect.protect, SOURCE, options)
+        if not built then
+            bad(label, "build failed: " .. tostring(output))
+        elseif info.mode ~= "vm" then
+            bad(label, "asked for vm, got " .. tostring(info.mode))
+        else
+            local run_dir = DIR .. (row.embed and "/run-payload-embed" or "/run-payload")
+            sh("mkdir -p '" .. run_dir .. "' && rm -f '" .. run_dir ..
+                "/*.lua' '" .. run_dir .. "/libox.so'")
+            local path = run_dir .. "/app.lua"
+            write_file(path, output)
+            if not row.embed then
+                sh("cp '" .. dir .. "/libox.so' '" .. run_dir .. "/libox.so'")
+            end
+            local text = run(path)
+            if text ~= EXPECTED then
+                bad(label, "the artifact prints something else: " .. text:gsub("\n", " / "))
+            else
+                ok(label .. " (" .. #output .. " B)")
+            end
+        end
+    end
+end
+
 -- ------------------------------------------------------------- activation rows
 if not COMPILER then
     print("skip - activation rows (no C compiler)")

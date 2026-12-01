@@ -106,6 +106,7 @@ luajit tools/luaprotect.lua game/script.lua -o dist/script.lua --preset max \
 | `--native-strings` / `--no-native-strings` | собирать строковые литералы VM в модуле (по умолчанию **вкл** при `--native-lib`); `--no-` оставляет Lua-декодер для сравнения |
 | `--native-runtime` | держать в модуле сам интерпретатор: артефакт несёт только payload и зовёт `ox_runtime()` (см. раздел выше) |
 | `--native-inc PATH` | куда писать заголовок с интерпретатором (по умолчанию `native/ox_rt.inc`, рядом с `ox.c`) |
+| `--activate-url URL` | онлайн-активация: сборщик пишет `native/ox_build.inc` (затвор `OX_REQUIRE_ACTIVATION`, грейс, тег, отпечаток сборки) и пересобирает модуль, так что без принятого лиза `ox_open()` не выдаёт ключ. Контракт — `docs/activation.md` |
 | `--native-cc COMMAND` | пересобрать модуль после записи заголовка, например `--native-cc "make native"`; обязателен вместе с `--native-embed` |
 
 ## Как это работает в артефакте

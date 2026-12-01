@@ -73,7 +73,7 @@ local B32_SEPS = { "-", "_", ".", "~", "+", "/" }
 
 -- ABI version exported by native/ox.c (ox_abi()). Bump both together when the
 -- exports or the KDF change: a stale module must be rejected, not misread.
-local NATIVE_ABI = 0x0002000D
+local NATIVE_ABI = 0x0002000E
 
 -- Varints are unsigned and must stay inside the exact-integer range; a negative
 -- or fractional value used to encode garbage (or spin forever) instead of
@@ -352,6 +352,12 @@ local function __b32(s,alpha)
   return table.concat(out)
 end
 ]==]
+
+-- Hex for file names derived from build bytes (never a secret: the
+-- fingerprint names the build, the salt names the release).
+local function native_mod_hex(text)
+    return (text:gsub(".", function(c) return string.format("%02x", c:byte()) end))
+end
 
 local DECODE_SOURCE = B32_SOURCE .. [==[
 local function __desc(s,key)
@@ -1973,6 +1979,10 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
             " int ox_check(const uint8_t*,size_t,const uint8_t*,size_t); int ox_beat(uint32_t);" ..
             " int ox_guard(void); int ox_step(uint32_t,uint32_t*);" ..
             " int ox_vstr(const uint8_t*,size_t,uint32_t,uint32_t,uint32_t,uint8_t*,size_t,size_t*);" ..
+            " int ox_hwid(uint8_t*);" ..
+            " int ox_activate(const uint8_t*,size_t,uint32_t,const uint8_t*,uint32_t*);" ..
+            " int ox_activate_cached(const uint8_t*,size_t,uint32_t,uint32_t,uint32_t*);" ..
+            " int ox_activation_nonce(uint8_t*); uint32_t ox_lease_until(void);" ..
             " uint32_t ox_build_expires(void);" ..
             " int ox_unpack(const uint8_t*,size_t,const uint32_t*,size_t,const uint32_t*,const char*,size_t," ..
             "uint32_t,uint32_t,uint8_t*,size_t,size_t*,uint32_t*);" ..
@@ -2120,6 +2130,53 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
             for _, stmt in ipairs(native_setup) do
                 loader_stmts[#loader_stmts + 1] = stmt
             end
+        end
+        if native.activate then
+            -- Online activation (--activate-url). The exchange runs after the
+            -- guard and before the key: the module was built for this artifact
+            -- with OX_REQUIRE_ACTIVATION, so without an accepted lease ox_open()
+            -- poisons the key no matter what this Lua code decides -- deleting
+            -- the block below leaves the payload dead instead of open.
+            local act = native.activate
+            local fp_lit, tag_lit = quote(act.fingerprint), quote(act.tag)
+            loader_stmts[#loader_stmts + 1] = table.concat({
+                "__gran=0",
+                " do local __hn=__ff.new('uint8_t[16]') local __nn=__ff.new('uint8_t[8]')",
+                " if __nx.ox_hwid(__hn)==0 and __nx.ox_activation_nonce(__nn)==0 then",
+                "  local function __hx(s) return (s:gsub('.',function(c) return string.format('%02x',c:byte()) end)) end",
+                "  local __fp=", fp_lit, " local __tg=", tag_lit, " __le=__ff.new('uint32_t[1]')",
+                "  local __body='LPACT1 hwid='..__hx(__ff.string(__hn,16))..' fp='..__hx(__fp)",
+                "   ..' nonce='..__hx(__ff.string(__nn,8))..' tag='..__hx(__tg)..' now='..os.time()",
+                "  local __home=os.getenv('HOME') or os.getenv('USERPROFILE') or os.getenv('APPDATA') or '.'",
+                "  local __cp=__home..'/'..", quote(".lua-protect-" .. native_mod_hex(act.fingerprint) .. ".lease"),
+                act.cache and ("  __cp=" .. quote(act.cache)) or "",
+                "  local __reply=nil",
+                act.transport == "curl" and table.concat({
+                    "  local __tmp=__cp..'.req'",
+                    "  do local __f=io.open(__tmp,'wb') if __f then __f:write(__body) __f:close()",
+                    "   local __p=io.popen(string.format('curl -sS -m 10 --data-binary @%q %q',__tmp,", quote(act.url), "))",
+                    "   if __p then __reply=__p:read('*a') __p:close() end os.remove(__tmp) end",
+                }) or table.concat({
+                    "  local __fn=rawget(_G,'__lp_activate') if type(__fn)=='function' then",
+                    "   local __ok,__v=pcall(__fn,", quote(act.url), ",__body)",
+                    "   if __ok and type(__v)=='string' then __reply=__v end end",
+                }),
+                "  if __reply then",
+                "   local __p,__h=__reply:match('^(%S+)%s+lease=(%S+)%s*$')",
+                "   if __p=='LPACT1' and __h and #__h==152 then",
+                "    local __lease=(__h:gsub('%x%x',function(h) return string.char(tonumber(h,16)) end))",
+                "    if __nx.ox_activate(__lease,#__lease,os.time(),__nn,__le)==0 then __gran=1",
+                "     do local __f=io.open(__cp,'wb') if __f then __f:write(__h,string.char(10),tostring(os.time())) __f:close() end end",
+                "    end end end",
+                "  if __gran==0 then",
+                "   local __f=io.open(__cp,'rb') if __f then local __t=__f:read('*a') __f:close()",
+                "    local __h,__ls=__t:match('^(%x+)%s*(%d*)')",
+                "    if __h and #__h==152 then",
+                "     local __lease=(__h:gsub('%x%x',function(h) return string.char(tonumber(h,16)) end))",
+                "     if __nx.ox_activate_cached(__lease,#__lease,os.time(),tonumber(__ls) or 0,__le)==0 then __gran=1 end",
+                "    end end end",
+                " end end",
+            })
         end
         if native.license then
             -- The verdict never reaches Lua as a flag: a rejected token simply

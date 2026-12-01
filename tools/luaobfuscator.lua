@@ -755,8 +755,14 @@ function M.obfuscate(source, options)
         bitlib = module
         if native_key then
             -- The module derives the key at run time; the builder only needs the
-            -- same bytes to encrypt with.
+            -- same bytes to encrypt with. The nonces do not come from the key,
+            -- so they are still drawn per build: without this the native-key
+            -- path hit a nil nonce source on every unseeded build.
             key = native_key.words
+            if not reproducible then
+                random_nonces = secure_random_bytes(#values * 12)
+                if not random_nonces then error("secure random source unavailable for ChaCha20 nonces", 2) end
+            end
         elseif reproducible then
             key = make_key(seed, source)
         else

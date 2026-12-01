@@ -51,6 +51,28 @@
 #  endif
 #endif
 
+/* The builder writes ox_build.inc for artifacts that use --activate: it tells
+ * this module to withhold every payload key until a lease has been accepted,
+ * and pins the tag/fingerprint that lease has to name. Compiled in, so deleting
+ * the Lua-side activation call does not help: ox_open() refuses on its own. */
+#if defined(__has_include)
+#  if __has_include("ox_build.inc")
+#    include "ox_build.inc"
+#  endif
+#endif
+#ifndef OX_REQUIRE_ACTIVATION
+#define OX_REQUIRE_ACTIVATION 0
+#endif
+#ifndef OX_ACTIVATION_GRACE
+#define OX_ACTIVATION_GRACE 0u
+#endif
+#ifndef OX_BUILD_TAG
+#define OX_BUILD_TAG {0, 0, 0, 0, 0, 0, 0, 0}
+#endif
+#ifndef OX_BUILD_FP
+#define OX_BUILD_FP {0, 0, 0, 0, 0, 0, 0, 0}
+#endif
+
 #if defined(_WIN32)
 #define OX_API __declspec(dllexport)
 #else
@@ -61,7 +83,7 @@
 extern "C" {
 #endif
 
-#define OX_ABI 0x0002000Du
+#define OX_ABI 0x0002000Eu
 #define OX_MOD 2147483647u
 
 /* Offline lease: a build can be told to stop working after a moment in time.
@@ -302,6 +324,7 @@ static uint32_t g_last_seen = 0;  /* highest wall clock seen by ox_beat */
 static uint32_t g_stall_cpu = 0;  /* CPU seconds when the wall clock stopped */
 static uint32_t g_expiry = 0;     /* expiry of the accepted token, 0 = never */
 static uint32_t g_ticket = 0;     /* secret-derived token ticket, see ox_check() */
+static unsigned char g_tag[8];    /* build tag of the accepted token */
 static uint32_t g_step_key = 0;   /* per-release step base, see ox_step() */
 static uint32_t g_step_chain = 0; /* token the next ox_step() call must present */
 static uint32_t g_step_next = 1;  /* id the next ox_step() call must ask for */
@@ -640,6 +663,8 @@ OX_API int ox_check(const unsigned char *token, size_t n,
     g_license = (rc == 0) ? 1 : -1;
     g_expiry = (rc == 0) ? load32_le(token + 4) : 0;
     g_ticket = (rc == 0) ? token_ticket(token, n) : 0;
+    memset(g_tag, 0, sizeof(g_tag));
+    if (rc == 0) memcpy(g_tag, tag, 8);
     if (rc == 0) g_last_seen = 0;
     return rc;
 }
@@ -702,6 +727,173 @@ OX_API int ox_beat(uint32_t now)
     return 0;
 }
 
+/* --------------------------------------------------------------- activation */
+
+/*
+ * Online activation, opt-in per build (--activate-url). The lease is minted by
+ * the vendor's server and carried back as text; nothing in the artifact can
+ * produce one, because the MAC key lives only in this binary and in the server.
+ *
+ * Lease, 76 bytes:
+ *   0..2   "LA1"
+ *   3      flags (reserved)
+ *   4..7   expiry, unix seconds, little endian (0 = never)
+ *   8..11  not before, unix seconds, little endian (0 = no lower bound)
+ *   12..19 build fingerprint (ties the lease to one artifact)
+ *   20..35 machine id (the box the lease was issued for)
+ *   36..43 nonce echoed from the request (one activation per nonce)
+ *   44..75 HMAC-SHA256(activation key, bytes 0..43)
+ *
+ * The gate is here, not in Lua: with OX_REQUIRE_ACTIVATION the module refuses
+ * to derive a payload key until a lease has been accepted, so a patched loader
+ * that skips the exchange ends up with a wrong key instead of a working one.
+ */
+#define OX_LEASE_LEN 76
+
+static int g_lease_ok = 0;
+static uint32_t g_lease_expiry = 0;
+
+static void activation_key(unsigned char out[32])
+{
+    static const char label[] = "LP1-activate";
+    static const unsigned char tag[8] = OX_BUILD_TAG;
+    unsigned char material[32 + sizeof(label) - 1 + 8];
+    size_t n = 0;
+
+    memcpy(material, OX_SECRET, 32);
+    n = 32;
+    memcpy(material + n, label, sizeof(label) - 1);
+    n += sizeof(label) - 1;
+    memcpy(material + n, tag, 8);
+    n += 8;
+    sha256(material, n, out);
+    memset(material, 0, sizeof(material));
+}
+
+/* Checks shared by the online and the cached path. `limit` is the last moment
+ * the lease may be used: the lease expiry, or that minus/plus the grace. */
+static int lease_verify(const unsigned char *lease, size_t n, uint32_t now,
+                        uint32_t limit, const unsigned char *nonce)
+{
+    unsigned char key[32], mac[32], hwid[16];
+    static const unsigned char fp[8] = OX_BUILD_FP;
+    uint32_t not_before;
+
+    if (!lease || n != OX_LEASE_LEN) return -2;
+    if (lease[0] != 'L' || lease[1] != 'A' || lease[2] != '1') return -3;
+
+    activation_key(key);
+    hmac_sha256(key, 32, lease, 44, mac);
+    memset(key, 0, sizeof(key));
+    if (!constant_time_equal(mac, lease + 44, 32)) return -4;
+
+    /* The lease names the artifact it was issued for; the fingerprint comes
+     * from this binary, not from the caller, so passing someone else's lease
+     * does not work. */
+    if (!constant_time_equal(lease + 12, fp, 8)) return -5;
+
+    machine_id(hwid);
+    if (!constant_time_equal(hwid, lease + 20, 16)) return -6;
+
+    /* A lease is honoured in the exchange it was minted for: the server echoes
+     * the per-run nonce, so a captured lease cannot be replayed later. The
+     * cached path passes no nonce, its lease is meant to be reused. */
+    if (nonce && !constant_time_equal(lease + 36, nonce, 8)) return -10;
+
+    not_before = load32_le(lease + 8);
+    if (not_before != 0 && now != 0 && now < not_before) return -7;
+    if (limit != 0 && now != 0 && (uint64_t)now > (uint64_t)limit) return -8;
+    return 0;
+}
+
+/*
+ * Accept a lease obtained from the activation server. Returns 0 on success; a
+ * failure leaves the module without a grant, which is what ox_open() looks at.
+ *   now     -- unix time as the artifact sees it
+ *   nonce   -- the 8 bytes this run asked the server for, or NULL to skip
+ *   expiry  -- receives the lease expiry (0 = never)
+ */
+OX_API int ox_activate(const unsigned char *lease, size_t n, uint32_t now,
+                       const unsigned char *nonce, uint32_t *expiry)
+{
+    uint32_t exp;
+    int rc;
+    if (expiry) *expiry = 0;
+    if (g_guard < 0) return -1;
+    if (!lease || n != OX_LEASE_LEN) return -2;
+    exp = load32_le(lease + 4);
+    rc = lease_verify(lease, n, now, exp, nonce);
+    if (rc != 0) return rc;
+    g_lease_ok = 1;
+    g_lease_expiry = exp;
+    if (expiry) *expiry = exp;
+    return 0;
+}
+
+/*
+ * Same, for a lease that was cached during an earlier online activation: an
+ * unexpired lease is accepted as is, an expired one only within the build's
+ * grace window, and never if the clock went backwards since `last_seen` (that
+ * is the cheapest way to make an expired lease look fresh).
+ */
+OX_API int ox_activate_cached(const unsigned char *lease, size_t n, uint32_t now,
+                              uint32_t last_seen, uint32_t *expiry)
+{
+    uint32_t exp, limit;
+    int rc;
+    if (expiry) *expiry = 0;
+    if (g_guard < 0) return -1;
+    if (!lease || n != OX_LEASE_LEN) return -2;
+    exp = load32_le(lease + 4);
+    limit = exp;
+    if (last_seen != 0 && now != 0 && now + 5u < last_seen) return -9;
+    if (exp != 0) limit = (uint32_t)((uint64_t)exp + (uint64_t)OX_ACTIVATION_GRACE);
+    rc = lease_verify(lease, n, now, limit, (const unsigned char *)0);
+    if (rc != 0) return rc;
+    g_lease_ok = 1;
+    g_lease_expiry = exp;
+    if (expiry) *expiry = exp;
+    return 0;
+}
+
+/* Expiry of the accepted lease, 0 when never or when no lease was accepted. */
+OX_API uint32_t ox_lease_until(void) { return g_lease_ok ? g_lease_expiry : 0; }
+
+/* 1 when this module was built for an artifact that requires activation. */
+OX_API int ox_require_activation(void) { return OX_REQUIRE_ACTIVATION; }
+
+/*
+ * Per-run nonce for the activation request (8 bytes). It is not a secret, it
+ * only has to be unique per run and hard to guess in advance, so the server can
+ * tell a fresh exchange from a replayed one. Built from the clocks, an address,
+ * a counter and the module secret.
+ */
+OX_API int ox_activation_nonce(unsigned char *out)
+{
+    static uint32_t counter = 0;
+    unsigned char material[32 + 8 + 8 + 8 + 8];
+    unsigned char digest[32];
+    uint32_t now = (uint32_t)time(NULL);
+    uint32_t cpu = cpu_seconds();
+    uint64_t addr = (uint64_t)(size_t)&counter;
+    size_t n = 0;
+    int i;
+
+    if (!out) return -1;
+    counter += 1u;
+    memcpy(material, OX_SECRET, 32);
+    n = 32;
+    for (i = 0; i < 4; ++i) material[n++] = (unsigned char)(now >> (8 * i));
+    for (i = 0; i < 4; ++i) material[n++] = (unsigned char)(cpu >> (8 * i));
+    for (i = 0; i < 8; ++i) material[n++] = (unsigned char)(addr >> (8 * i));
+    for (i = 0; i < 4; ++i) material[n++] = (unsigned char)(counter >> (8 * i));
+    sha256(material, n, digest);
+    memcpy(out, digest, 8);
+    memset(material, 0, sizeof(material));
+    memset(digest, 0, sizeof(digest));
+    return 0;
+}
+
 /*
  * Derive the payload key for one release.
  *   salt  — 16 bytes, public (it travels in the artifact)
@@ -731,7 +923,8 @@ OX_API int ox_open(const unsigned char *salt, size_t salt_len,
      * loader that deleted the ox_guard() call altogether (g_guard == 0).
      * Without this an attacker could drop the anti-debug call and keep a
      * working key — the check would only be a Lua-level if(). */
-    if (g_license < 0 || g_guard != 1 || expired)
+    if (g_license < 0 || g_guard != 1 || expired ||
+        (OX_REQUIRE_ACTIVATION && !g_lease_ok))
         k = (uint32_t)(((uint64_t)k * 7919u + 104729u) % OX_MOD);
     if (k == 0) k = 1;
     *out = k;

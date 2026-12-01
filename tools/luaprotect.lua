@@ -99,6 +99,9 @@ local function resolve_options(options)
             error("line_numbers must be 'exact', 'proto' or 'none'", 2)
         end
     end
+    if resolved.dispatch ~= nil and resolved.dispatch ~= "tree" and resolved.dispatch ~= "chain" then
+        error("dispatch must be 'tree' or 'chain'", 2)
+    end
     if resolved.payload_frames ~= nil then
         local frames = resolved.payload_frames
         if type(frames) ~= "number" or frames % 1 ~= 0 or frames < 1 or frames > 32 then
@@ -404,6 +407,7 @@ local function obfuscate_options(resolved, flow, dynamic_compiler, string_mode)
         layers = resolved.layers,
         obfuscate_loader = resolved.obfuscate_loader,
         superops = resolved.superops,
+        dispatch = resolved.dispatch,
         bind_probe = resolved.bind_probe,
         bind_expect = resolved.bind_expect,
         anti_emulator = resolved.anti_emulator,
@@ -649,6 +653,8 @@ Usage: luajit tools/luaprotect.lua <input.lua> [-o output.lua] [options]
   --no-shuffle-blocks         keep VM basic blocks in order
   --no-superops               keep one VM instruction per primitive (fused
                              opcodes are on by default)
+  --dispatch tree|chain        opcode dispatch: balanced comparison tree over
+                             scattered keys (default) or the flat 1..N chain
   --no-dynamic-compiler       drop the embedded dynamic compiler (VM mode)
   --bind-auto                  unknown-host binding: gate the payload on the globals
                              the script itself dereferences (no API names needed)
@@ -745,6 +751,13 @@ if ... ~= "tools.luaprotect" then
         elseif a == "--no-rename-locals" then opts.rename_locals = false
         elseif a == "--no-mangle-numbers" then opts.mangle_numbers = false
         elseif a == "--no-shuffle-blocks" then opts.shuffle_blocks = false
+        elseif a == "--dispatch" then
+            local value = arg[i + 1]
+            if value ~= "tree" and value ~= "chain" then
+                io.stderr:write("--dispatch expects tree or chain\n"); os.exit(2)
+            end
+            opts.dispatch = value
+            i = i + 1
         elseif a == "--no-superops" then opts.superops = false
         elseif a == "--superops" then opts.superops = true
         elseif a == "--no-dynamic-compiler" then opts.dynamic_compiler = false

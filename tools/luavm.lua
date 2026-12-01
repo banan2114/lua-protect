@@ -1147,18 +1147,71 @@ local function emit(program, source_name, options)
     local runtime_key_base=(options.native and options.native.key_base) and 0 or payload_key_base
     local payload_digest_key=rand(2147483646)
 
-    -- The dispatch chain carries no opcode numbers: it switches on a slot
-    -- index ("__sp") that comes from a table built at load time out of the
-    -- packed opcode map, and the slot order (decoys included) is shuffled.
+    -- Dispatch. The opcode numbers never reach the comparison chain: the loop
+    -- switches on a slot key ("__sp") that comes from a table built at load
+    -- time out of the packed opcode map, and the slot order (decoys included)
+    -- is shuffled.
+    --
+    -- The switch itself is a balanced comparison tree over *scattered* keys,
+    -- not a flat `== 1`, `== 2`, ... chain. A run of equality tests against
+    -- consecutive small integers is the most recognisable marker of a bytecode
+    -- dispatcher, both for a human and for a deobfuscator's pattern list; the
+    -- tree compares ~log2(nops) times against a key set that looks arbitrary,
+    -- and it walks fewer tests per instruction than the chain does. The old
+    -- shape is still reachable with --dispatch chain, for measurements.
     for i=nops,2,-1 do local j=rand(i); slots[i],slots[j]=slots[j],slots[i] end
+    local dispatch_mode = options.dispatch or "tree"
+    if dispatch_mode ~= "chain" then dispatch_mode = "tree" end
+    local slot_key={}
+    do
+        -- Tree keys are spread over a wide, arbitrary set instead of being the
+        -- slot numbers 1..nops: the leaves are emitted in key order, so wide
+        -- keys also mean the handler bodies appear in a shuffled order. Nothing
+        -- is drawn from the RNG here, so every other part of the artefact
+        -- stays identical between the two dispatchers.
+        local strides={7,11,13,17,19,23,29,31,37,41}
+        local stride=strides[seed%#strides+1]
+        local base=seed%97+11
+        for i=1,nops do
+            if dispatch_mode=="tree" then
+                slot_key[i]=(slots[i].id-1)*stride+base
+            else
+                slot_key[i]=i
+            end
+        end
+    end
     local id_list={}
     for i=1,nops do id_list[i]=tostring(slots[i].id) end
-    local dispatch={}
-    for i=1,nops do
-        dispatch[i]=string.format("%s __sp == %d then %s",i==1 and "if" or "elseif",i,slots[i].body)
+    local key_list={}
+    for i=1,nops do key_list[i]=tostring(slot_key[i]) end
+    local dispatch
+    if dispatch_mode=="chain" then
+        local lines={}
+        for i=1,nops do
+            lines[i]=string.format("%s __sp == %d then %s",i==1 and "if" or "elseif",slot_key[i],slots[i].body)
+        end
+        lines[#lines+1]="else __bad(__sp) end"
+        dispatch=table.concat(lines,"\n  ")
+    else
+        local order={}
+        for i=1,nops do order[i]=i end
+        table.sort(order,function(x,y) return slot_key[x]<slot_key[y] end)
+        local function node(lo,hi,depth)
+            local pad=string.rep("  ",depth)
+            if lo==hi then
+                local i=order[lo]
+                return string.format("%sif __sp == %d then %s else __bad(__sp) end",pad,slot_key[i],slots[i].body)
+            end
+            local mid=math.floor((lo+hi)/2)
+            return pad..string.format("if __sp <= %d then",slot_key[order[mid]]).."\n"
+                ..node(lo,mid,depth+1).."\n"
+                ..pad.."else\n"
+                ..node(mid+1,hi,depth+1).."\n"
+                ..pad.."end"
+        end
+        dispatch=node(1,nops,1)
     end
-    dispatch[#dispatch+1]="else error('invalid VM opcode ' .. tostring(op)) end"
-    local id_table="local __ids={"..table.concat(id_list,",").."}\nlocal __nops="..nops.."\nlocal __map={}\nfor i=1,__nops do __map[__ids[i]]=i end\n"
+    local id_table="local __ids={"..table.concat(id_list,",").."}\nlocal __keys={"..table.concat(key_list,",").."}\nlocal __nops="..nops.."\nlocal __map={}\nfor i=1,__nops do __map[__ids[i]]=__keys[i] end\n"
     local runtime=table.concat({
         "return function(__PB,__RD,__PS,__PD,__ENV,__CHUNK,__BEAT,__STEP)\nlocal __blob,__blob_alpha=__PB,",
         quote(b32_alphabet),
@@ -1280,6 +1333,7 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
         "if __host_debug then __debug_proxy={}; for k,v in pairs(__host_debug) do __debug_proxy[k]=v end; __debug_proxy.getinfo=__vm_debug_getinfo; __debug_proxy.getupvalue=__vm_debug_getupvalue; __debug_proxy.setupvalue=__vm_debug_setupvalue; __debug_proxy.getlocal=__vm_debug_getlocal; __debug_proxy.setlocal=__vm_debug_setlocal; __debug_proxy.traceback=__vm_traceback end\n",
         id_table,
         "local __guard_msg=",quote("instrumentation detected"),"\n",
+        "local function __bad(o) error('invalid VM opcode ' .. tostring(o)) end\n",
         -- Cheap second signal, independent of debug.getinfo: only Lua closures
         -- can be dumped, C functions cannot. A Lua wrapper on string.char or
         -- table.concat (the usual way to harvest decrypted literals) shows up
@@ -1321,12 +1375,12 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
         " local function __return(n) local r=values(n); return __unpack(r,1,r.n) end\n",
         " local __prefix=",quote(error_prefix),"\n",
         " local __result=__pack(__host_pcall(function() while true do\n",
-        "  local pc=__pc; local ins=__cache[pc]; if not ins then local __o,__a=__decode(__proto,pc,__code); if not __o then return nil end; __o=(__o-1+__delta+(pc*((__delta*7+(__proto.__F_id or 1)*13)%__nops))%__nops)%__nops+1; local __sp=__map[__o]; if not __sp then error('invalid VM opcode ' .. tostring(__o)) end; ins={__sp,__a}; local __cn=__cache[true] or 0; if __cn>=__INS_LIMIT then __cache={}; __ins_cache[__proto]=__cache; __cn=0 end; __cache[pc]=ins; __cache[true]=__cn+1 end; local __sp=ins[1]; local args=ins[2]; local a,b,c,d,e,f=args[1],args[2],args[3],args[4],args[5],args[6]; __frame.pc=pc; __frame.line=__proto.__F_lines[pc] or 0; __pc=__next[pc]\n",
+        "  local pc=__pc; local ins=__cache[pc]; if not ins then local __o,__a=__decode(__proto,pc,__code); if not __o then return nil end; __o=(__o-1+__delta+(pc*((__delta*7+(__proto.__F_id or 1)*13)%__nops))%__nops)%__nops+1; local __sp=__map[__o]; if not __sp then __bad(__o) end; ins={__sp,__a}; local __cn=__cache[true] or 0; if __cn>=__INS_LIMIT then __cache={}; __ins_cache[__proto]=__cache; __cn=0 end; __cache[pc]=ins; __cache[true]=__cn+1 end; local __sp=ins[1]; local args=ins[2]; local a,b,c,d,e,f=args[1],args[2],args[3],args[4],args[5],args[6]; __frame.pc=pc; __frame.line=__proto.__F_lines[pc] or 0; __pc=__next[pc]\n",
         (emitted_line_tracking or "  __frame.pc=pc"),
         "  __budget.steps=__budget.steps+1; if __max_steps>0 and __budget.steps>__max_steps then error('instruction limit exceeded') end; if __anti and __budget.steps%8192==0 then __guard() if __budget.steps%65536==0 then __guard_core() end end",
         (options.native and options.native.beat and "; if __BEAT and __budget.steps%131072==0 then __BEAT() end" or ""),
         "\n",
-        "  ",table.concat(dispatch,"\n  "),"\n",
+        "  ",dispatch,"\n",
         " end end))\n",
         " __frames[#__frames]=nil\n",
         " if not __result[1] then local err=__result[2]; if type(err)~='string' then __host_error(err,0) end; if __self_name~='' and err:sub(1,#__self_name+1)==__self_name..':' then err=err:sub(#__self_name+2):gsub('^%d+: ','',1); local ln=__proto.__F_lines[__frame.pc or 1] or 1; err=(__proto.__F_name or 'source')..':'..ln..': '..err end; if not __debug_symbols then err=err:gsub([[attempt to index local '[^']*' %((.-)%)]],[[attempt to index %1]]):gsub([[attempt to call local '[^']*' %((.-)%)]],[[attempt to call %1]]):gsub([[attempt to perform arithmetic on local '[^']*' %((.-)%)]],[[attempt to perform arithmetic on %1]]) end; __host_error(err,0) end\n",

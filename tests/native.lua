@@ -1162,6 +1162,130 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
             assert(output:find("embedded%s+42"), "wrong output: " .. output)
         end)
 
+        test("a null buffer is a size query, not a write", function()
+            -- The exported call with no buffer must only report the size. It
+            -- used to substitute a one-byte dummy and decode straight into it.
+            local artifact, where = runtime_build("nullbuf")
+            local inc = assert(read_file(where .. "/ox_rt.inc"))
+            build_module(where .. "/libox.so", SECRET, "", inc)
+            local lib = ffi.load(where .. "/libox.so")
+            assert(lib.ox_guard() == 0, "clean process failed the guard")
+            local len, dg = ffi.new("size_t[1]"), ffi.new("uint32_t[1]")
+            assert(lib.ox_runtime(nil, 1 << 20, len, dg) == 2,
+                "a null buffer with a generous cap was not treated as a query")
+            assert(tonumber(len[0]) > 1024,
+                "implausible interpreter size: " .. tostring(len[0]))
+            assert(lib.ox_runtime(nil, 0, nil, dg) == -1 and lib.ox_runtime(nil, 0, len, nil) == -1,
+                "missing out parameters were accepted")
+            -- And the ordinary two-step still decodes, digest included.
+            local size = tonumber(len[0])
+            local buf = ffi.new("uint8_t[?]", size)
+            local rc = lib.ox_runtime(buf, size, len, dg)
+            if rc == 2 then
+                size = tonumber(len[0])
+                buf = ffi.new("uint8_t[?]", size)
+                rc = lib.ox_runtime(buf, size, len, dg)
+            end
+            assert(rc == 0, "decode failed with rc " .. tostring(rc))
+            assert(ffi.string(buf, tonumber(len[0])):find("^return function"),
+                "the interpreter text is not the expected chunk")
+            local code = run(artifact)
+            assert(code == 0, "artifact failed: " .. tostring(code))
+        end)
+
+        test("the artifact finds its module next to itself, not at the build path", function()
+            local artifact, where = runtime_build("reloc")
+            local inc = assert(read_file(where .. "/ox_rt.inc"))
+            build_module(where .. "/libox.so", SECRET, "", inc)
+            local ship = DIR .. "/runtime/ship"
+            sh("mkdir -p '" .. ship .. "'")
+            sh("cp '" .. artifact .. "' '" .. ship .. "/app.lua'")
+            sh("cp '" .. where .. "/libox.so' '" .. ship .. "/libox.so'")
+            -- The build tree is gone: only the copy that travels with the .lua.
+            sh("rm -rf '" .. where .. "'")
+            local code, output = run(ship .. "/app.lua")
+            assert(code == 0, "a relocated artifact failed: " .. output)
+            assert(output:find("sum%s+55"), "wrong output: " .. output)
+            -- Started from the module's own directory, by its bare name.
+            local pipe = io.popen("cd '" .. ship .. "' && '" .. INTERP ..
+                "' app.lua 2>&1; echo \"__rc=$?\"")
+            local got = pipe:read("*a")
+            pipe:close()
+            assert(got:find("sum%s+55") and got:find("__rc=0"),
+                "a relative start failed: " .. got)
+            local text = assert(read_file(ship .. "/app.lua"))
+            assert(not text:find(where, 1, true),
+                "the build directory is baked into the artifact")
+        end)
+
+        test("native_cc rebuilds the module before it is embedded", function()
+            -- Without the runtime the build has nothing to generate, but the
+            -- bytes to embed still have to be this build's bytes: a module left
+            -- from another secret must not be shipped silently.
+            local dir = DIR .. "/runtime/rebuild"
+            local good = dir .. "/good"
+            sh("mkdir -p '" .. good .. "'")
+            sh("cp native/ox.c '" .. good .. "/ox.c'")
+            write_file(good .. "/ox_secret.h",
+                native.header(assert(native.read_secret(SECRET))))
+            sh("cp native/ox.c '" .. dir .. "/ox.c'")
+            write_file(dir .. "/ox_secret.h",
+                native.header(assert(native.read_secret(OTHER_KEY))))
+            assert(sh(COMPILER .. " -O2 -fPIC -shared -o '" .. dir .. "/libox.so' '" ..
+                dir .. "/ox.c'"), "compiler failed for the stale module")
+
+            local options = {
+                preset = "max", seed = 63, anti_debug = false, native_secret = SECRET,
+                native_lib = dir .. "/libox.so", native_embed = true,
+            }
+            local stale = dir .. "/stale.lua"
+            write_file(stale, protect.protect('print("embedded", 6 * 7)', options))
+            local code = run(stale)
+            assert(code ~= 0, "a module from another secret was embedded and worked")
+
+            options.native_cc = COMPILER .. " -O2 -fPIC -shared -o '" .. dir ..
+                "/libox.so' '" .. good .. "/ox.c'"
+            local fresh = dir .. "/fresh.lua"
+            write_file(fresh, protect.protect('print("embedded", 6 * 7)', options))
+            local ok, output = run(fresh)
+            assert(ok == 0, "the rebuilt module was not embedded: " .. output)
+            assert(output:find("embedded%s+42"), "wrong output: " .. output)
+        end)
+
+        test("native_cc rebuilds a module whose lease ran out", function()
+            -- The build refuses an expired module, but with a build command it
+            -- is the command that fixes it, so the lease is checked after the
+            -- rebuild instead of before it.
+            local dir = DIR .. "/runtime/lease"
+            sh("mkdir -p '" .. dir .. "'")
+            sh("cp native/ox.c '" .. dir .. "/ox.c'")
+            write_file(dir .. "/ox_secret.h",
+                native.header(assert(native.read_secret(SECRET))))
+            local lib = dir .. "/libox.so"
+            build_module(lib, SECRET, "-DOX_BUILD_EXPIRES=" .. (os.time() - 60))
+            local artifact = dir .. "/app.lua"
+            write_file(artifact, protect.protect('print("leased", 6 * 7)', {
+                preset = "max", seed = 73, anti_debug = false, native_secret = SECRET,
+                native_lib = lib, native_embed = true,
+                native_cc = COMPILER .. " -O2 -fPIC -shared -o '" .. lib .. "' '" ..
+                    dir .. "/ox.c'",
+            }))
+            local code, output = run(artifact)
+            assert(code == 0, "the rebuilt module was not used: " .. output)
+            assert(output:find("leased%s+42"), "wrong output: " .. output)
+        end)
+
+        test("native_inc and native_cc are checked against the mode", function()
+            local ok, err = pcall(protect.protect, "return 1",
+                { preset = "max", native_inc = DIR .. "/nowhere.h" })
+            assert(not ok and tostring(err):find("native_inc only applies", 1, true),
+                "a header path without the runtime was accepted: " .. tostring(err))
+            local ok2, err2 = pcall(protect.protect, "return 1",
+                { preset = "max", native_cc = "true" })
+            assert(not ok2 and tostring(err2):find("native_cc only applies", 1, true),
+                "a build command with nothing to rebuild was accepted: " .. tostring(err2))
+        end)
+
         test("a stale module from another build is refused", function()
             local first = select(2, runtime_build("stale_a"))
             local artifact, second = runtime_build("stale_b")

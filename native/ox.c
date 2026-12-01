@@ -960,13 +960,14 @@ OX_API int ox_unpack(const unsigned char *blob, size_t blob_len,
 OX_API int ox_runtime(unsigned char *out, size_t out_cap, size_t *out_len, uint32_t *digest)
 {
 #if defined(OX_RT_INC) && OX_RT_INC
-    unsigned char dummy = 0;
     if (!out_len || !digest) return -1;
     if (g_guard != 1) {
         if (out && out_cap) memset(out, 0, out_cap < 64 ? out_cap : 64);
         return 1;
     }
-    if (!out) out = &dummy;
+    /* A NULL buffer is a size query: force the capacity down, so the decoder
+       takes its "tell me how much" path and cannot write through the pointer. */
+    if (!out) out_cap = 0;
     return unpack_core((const unsigned char *)g_rt_blob, sizeof(g_rt_blob) - 1,
                        g_rt_sizes, (size_t)OX_RT_FRAMES, g_rt_digests,
                        (const char *)g_rt_alpha, sizeof(g_rt_alpha) - 1,

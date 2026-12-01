@@ -287,6 +287,17 @@
   without VM mode is an error, and a VM fallback with a lease or token gate is an
   error instead of an ungated artifact. `tests/activation.lua` 12 → 17, first
   end-to-end coverage of the curl branch with a stand-in `curl` in `PATH`.
+- [x] Replay window in the reference server and a build-time warning for a dead
+  cache path: `tools/activate.lua handle --nonce-log P [--nonce-window S]`
+  remembers accepted nonces (one line each, atomic rewrite, single writer) and
+  answers `LPACT1 error=replay`, so a captured request/reply pair buys not even
+  the one run it used to; `protect` now returns `info.warnings` and the CLI
+  prints them, the first user being a cache directory that cannot be written.
+- [x] Constant-time MAC compare measured, not added: LuaJIT interns strings up to
+  40 bytes and hashes a fresh string over all its bytes, so `==` on a 32-byte
+  MAC is a pointer/hash compare with no early-exit signal (160 000 comparisons:
+  mismatch at byte 1 vs byte 32 differ by 1.10x, inside run-to-run noise). A
+  byte loop would only be slower; the C side keeps its own comparison.
 - [x] Static signature test (`tools/signatures.lua`, `docs/signatures.md`): build
   a matrix of releases and measure what a defender sees without running
   anything. Numbers: 72.6% of a demo/max release is opaque literals, 27.4% is

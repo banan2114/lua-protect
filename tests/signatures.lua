@@ -60,12 +60,15 @@ local function build(seed)
     }))
 end
 
+-- Thresholds are the measured numbers with room to spare: the residue is the
+-- VM loader skeleton (~60 B), not the string decoder, which used to be the
+-- universal 111-byte fragment.
 local function fail_share(a, b, what)
     local length = measure.longest_common(a, b)
-    assert(length <= 200, string.format("%s share a %d byte run", what, length))
+    assert(length <= 100, string.format("%s share a %d byte run", what, length))
     local shared, windows = measure.shared_windows(a, b, 32)
     local share = windows > 0 and shared / windows or 0
-    assert(share <= 0.03, string.format("%s share %.2f%% of 32-byte windows", what, share * 100))
+    assert(share <= 0.01, string.format("%s share %.2f%% of 32-byte windows", what, share * 100))
 end
 
 local first = build(101)
@@ -94,6 +97,18 @@ end)
 
 test("the same source and seed stay byte-identical", function()
     assert(build(101) == first, "a rebuild of the same input is not reproducible")
+end)
+
+test("the string decoder carries no constants and no template", function()
+    -- The decoder's text is generated per build, so neither the ChaCha sigma
+    -- words nor their decimal spellings may survive as literals.
+    local forbidden = {
+        "61707865", "3320646e", "79622d32", "6b206574",
+        "1634760805", "857760878", "2036477234", "1797285236",
+    }
+    for _, word in ipairs(forbidden) do
+        assert(not first:find(word, 1, true), "'" .. word .. "' is readable in the release")
+    end
 end)
 
 test("no literal survives both builds", function()

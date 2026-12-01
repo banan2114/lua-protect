@@ -269,11 +269,19 @@
   from 6 148 B to **111 B** and shared 32-byte windows from 18.5% to **0.8%** —
   the same residue two different seeds leave. The same source and seed still
   produces byte-identical output; `tests/signatures.lua` guards both.
-- [ ] Signatures follow-up, in order of measured effect: (1) get the string
-  decoder out of the clear (111-byte universal fragment plus four ChaCha
-  constants) by shipping it as a blob and writing the constants as arithmetic;
-  (2) `2147483647`/`5381` as expressions instead of literals; (3) break the
-  base32-run and `while true do` shapes; (4) `string.dump` via a computed name.
+- [x] The string decoder is no longer a template: it cannot move into a blob
+  (it opens the blobs), so its *text* is generated per build instead -- local
+  names, the order of the quarter-rounds, the loop shapes, statement layout and
+  the ChaCha sigma words (written as per-build expressions, never as
+  `0x61707865`) all come from the seed. Two builds went from 111 B of shared
+  text to 60-63 B (and 0.8% to 0.1% of shared 32-byte windows); the residue is
+  the VM loader skeleton. `chacha constant` fires 0/14 instead of 14/14, only
+  three numbers survive every build, size +0.7%. Correctness was checked by
+  building and running 300 seeds against a reference output (empty string,
+  ASCII, quotes/newlines, 300 bytes = five blocks).
+- [ ] Signatures follow-up, in order of measured effect: (1) `2147483647` and
+  `5381` as expressions instead of literals; (2) break the base32-run and
+  `while true do` shapes; (3) `string.dump` via a computed name.
 - [ ] `goto`/labels in the VM compiler. Today the parser rejects `::label::`
   and `goto`, so `vm = "auto"` falls back to source-level obfuscation for any
   script that uses the idiom — a silent downgrade of the strongest mode (the

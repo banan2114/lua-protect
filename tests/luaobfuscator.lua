@@ -354,5 +354,25 @@ test("dirt never touches a shebang or hex literals", function()
     assert(dirty:find("0x10", 1, true), "hex literal was rewritten or lost")
 end)
 
+test("every generated decoder variant decrypts the same text", function()
+    -- The decoder's text is generated per build (names, loop shapes, order of
+    -- the quarter-rounds, loop layout, arithmetic instead of constants), so a
+    -- broken variant would only show up on the seeds that select it.
+    local long = string.rep("abcdefghij", 30)
+    local values = { "", "a", "hello world", 'quote " and \n newline', long }
+    local source = {"local t={"}
+    for i = 1, #values do source[#source + 1] = string.format("%q", values[i]) .. "," end
+    source[#source + 1] = "}\nlocal out={}\nfor i=1,#t do out[i]=(#t[i])..\":\"..t[i] end\nreturn table.concat(out, \"|\")"
+    source = table.concat(source)
+    local want = {}
+    for i = 1, #values do want[i] = #values[i] .. ":" .. values[i] end
+    want = table.concat(want, "|")
+    for seed = 1, 48 do
+        local artifact = assert(obfuscator.obfuscate(source, { seed = seed, encrypt_strings = true }))
+        local got = evaluate(artifact)
+        assert(got == want, "seed " .. seed .. " decoded the strings wrong")
+    end
+end)
+
 print(string.format("\n%d/%d obfuscator tests passed", total - failed, total))
 if failed > 0 then os.exit(1) end

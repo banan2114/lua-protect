@@ -320,7 +320,7 @@ Source-режим (`--vm off`) пути через пул не имеет; ег�
 уходит в модуль:
 
 ```
-key[i] = load32_le(chacha_block(OX_SECRET, salt[0..11], load32_le(salt+12) ^ "STRK") + 4i)
+key[i] = load32_le(chacha_block(ox_secret(), salt[0..11], load32_le(salt+12) ^ "STRK") + 4i)
 ```
 
 - счётчик блока — не соль целиком, а её хвост, смешанный с меткой `STRK`: домен

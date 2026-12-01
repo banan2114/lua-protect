@@ -353,8 +353,15 @@
   so is payload in the module (`docs/audit.md`, round 6: `--native-payload`,
   `--native-runtime --native-loader` 129 627 -> 18 810 B on a 300-function
   program, artifact size no longer follows program size; the dynamic path --
-  `docs/oracle.md` -- is unchanged and says so). Open: lazy handler delivery from
-  the module, live decoys, MBA with a measurement.
+  `docs/oracle.md` -- is unchanged and says so). The module itself was next: the
+  build key used to sit in the `.so` as a plain `OX_SECRET[32]` (a `grep` away,
+  and it opens every artifact of that key); it is now three shares combined at
+  load, wiped, and locked out of core dumps, and `--native-secret auto` gives
+  every build its own key and module, so a leaked module opens one artifact
+  (`docs/audit.md`, round 7: 25/25 -> 0/25 eight-byte chunks, ABI `0x00020012`).
+  Open: lazy handler delivery from the module, live decoys, MBA with a
+  measurement, and the rest of the module hardening (stripped symbols, per-build
+  export names, CFF in the KDF).
 - [x] Reader detection (`--anti-reader`): the artifact wraps `string.dump`,
   `debug.getupvalue/setupvalue/getlocal/setlocal/getinfo`, `debug.sethook` and
   `jit.util.funcbc/funcinfo`; pointing any of them at the runtime raises the

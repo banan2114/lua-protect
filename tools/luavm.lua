@@ -73,7 +73,7 @@ local B32_SEPS = { "-", "_", ".", "~", "+", "/" }
 
 -- ABI version exported by native/ox.c (ox_abi()). Bump both together when the
 -- exports or the KDF change: a stale module must be rejected, not misread.
-local NATIVE_ABI = 0x00020011
+local NATIVE_ABI = 0x00020012
 -- The builder reads it too: a module from an older tree only fails at run time
 -- ("native module mismatch"), on a machine that cannot rebuild anything, so
 -- tools/luaprotect.lua asks the module before it packages it.

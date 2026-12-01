@@ -98,7 +98,7 @@ for _, key in ipairs({
     "native_embed", "native_guard", "native_loader", "native_strings", "native", "native_key",
     "anti_reader",
     "native_runtime", "native_payload", "native_inc", "native_payload_inc",
-    "native_cc", "entropy_keys",
+    "native_secret_header", "native_cc", "entropy_keys",
     "license",
     "license_tag", "activate_url", "activate_grace", "activate_cache", "activate_offline",
     "activate_transport", "activate_bind", "activate_inc",
@@ -241,7 +241,20 @@ local function resolve_options(options)
         error("native_lib must be a module path", 2)
     end
     if resolved.native_secret ~= nil and type(resolved.native_secret) ~= "string" then
-        error("native_secret must be a path", 2)
+        error("native_secret must be a path or \"auto\"", 2)
+    end
+    if resolved.native_secret_header ~= nil then
+        if type(resolved.native_secret_header) ~= "string" or resolved.native_secret_header == "" then
+            error("native_secret_header must be a path", 2)
+        end
+        if resolved.native_secret ~= "auto" then
+            error("native_secret_header only applies with native_secret \"auto\": " ..
+                "there is no generated header otherwise", 2)
+        end
+    end
+    if resolved.native_secret == "auto" and not resolved.native_cc then
+        error("native_secret auto needs native_cc: the module has to be rebuilt with the " ..
+            "new key, or every artifact built with it fails at \"bad payload\"", 2)
     end
     if resolved.native_embed ~= nil and type(resolved.native_embed) ~= "boolean" then
         error("native_embed must be a boolean", 2)
@@ -1001,6 +1014,45 @@ local function apply_native_payload(resolved, native, info)
     return path, inc
 end
 
+-- The build key. `auto` is the per-build mode: a fresh 32-byte key goes into
+-- the generated header and the module is rebuilt with it, so a leaked module
+-- opens one artifact instead of every artifact that shares the key. The trade
+-- is explicit: the module is per build, and the key file on disk is rewritten.
+local function resolve_secret(resolved, warnings)
+    local native_mod = require("tools.native")
+    if resolved.native_secret == "auto" then
+        local secret = native_mod.random_secret()
+        local path = resolved.native_secret_header or "native/ox_secret.h"
+        local file, err = io.open(path, "wb")
+        if not file then
+            error("native_secret auto: cannot write " .. path .. ": " .. tostring(err) ..
+                "\n(the header goes next to native/ox.c, so that directory must exist)", 2)
+        end
+        file:write(native_mod.header(secret))
+        file:close()
+        local ok = os.execute(resolved.native_cc)
+        if not (ok == 0 or ok == true) then
+            error("native_secret auto: `" .. resolved.native_cc ..
+                "` failed, so the module was not rebuilt from " .. path, 2)
+        end
+        if warnings then
+            warnings[#warnings + 1] = "native_secret auto: " .. path .. " was rewritten with a " ..
+                "fresh key and the module was rebuilt, so every other artifact that ships " ..
+                tostring(resolved.native_lib) .. " stops opening (\"bad payload\"); keep one " ..
+                "module per build"
+        end
+        return secret
+    end
+    local path = resolved.native_secret or "native/secret.key"
+    local secret, err = native_mod.read_secret(path)
+    if not secret then
+        error("native module: " .. tostring(err) ..
+            "\ncreate it with `luajit tools/native.lua gen " .. path ..
+            "` and rebuild the module (see native/README.md)", 2)
+    end
+    return secret
+end
+
 function M.protect(source, options)
     assert(type(source) == "string", "source must be a string")
     local resolved = resolve_options(options)
@@ -1059,13 +1111,7 @@ function M.protect(source, options)
     local native
     if resolved.native_lib then
         local native_mod = require("tools.native")
-        local secret_path = resolved.native_secret or "native/secret.key"
-        local secret, secret_err = native_mod.read_secret(secret_path)
-        if not secret then
-            error("native module: " .. tostring(secret_err) ..
-                "\ncreate it with `luajit tools/native.lua gen " .. secret_path ..
-                "` and rebuild the module (see native/README.md)", 2)
-        end
+        local secret = resolve_secret(resolved, warnings)
         local salt = native_mod.new_salt()
         native = {
             -- Only the file name goes into the artifact: the loader looks next
@@ -1443,13 +1489,7 @@ function M.protect(source, options)
                 "protect and no step schedule to poison", 2)
         end
         local native_mod = require("tools.native")
-        local secret_path = resolved.native_secret or "native/secret.key"
-        local secret, secret_err = native_mod.read_secret(secret_path)
-        if not secret then
-            error("native module: " .. tostring(secret_err) ..
-                "\ncreate it with `luajit tools/native.lua gen " .. secret_path ..
-                "` and rebuild the module (see native/README.md)", 2)
-        end
+        local secret = resolve_secret(resolved, nil)
         local salt = native_mod.new_salt()
         resolved.native_key = {
             lib = resolved.native_lib,
@@ -1581,7 +1621,12 @@ Usage: luajit tools/luaprotect.lua <input.lua> [-o output.lua] [options]
   --native-lib PATH            native key holder (ox.so/ox.dll); the payload key
                              lives there, not in the artifact. With --vm off it
                              holds the string decoder's key instead
-  --native-secret PATH         build-time secret (default: native/secret.key)
+  --native-secret PATH|auto    build-time secret (default: native/secret.key);
+                             `auto` draws a fresh key per build and rebuilds the
+                             module with it (needs --native-cc): a leaked module
+                             then opens one artifact instead of all of them
+  --native-secret-header PATH where --native-secret auto writes that header
+                             (default: native/ox_secret.h, next to ox.c)
   --native-embed              ship the module inside the .lua and unpack at start
   --native-loader             decode the interpreter blob in C: the artifact keeps
                              no base32/xor/LZSS decoder (needs --native-lib)
@@ -1776,6 +1821,8 @@ if ... ~= "tools.luaprotect" then
             opts.native_lib = need_value(i, a); i = i + 1
         elseif a == "--native-secret" then
             opts.native_secret = need_value(i, a); i = i + 1
+        elseif a == "--native-secret-header" then
+            opts.native_secret_header = need_value(i, a); i = i + 1
         elseif a == "--native-embed" then opts.native_embed = true
         elseif a == "--native-loader" then opts.native_loader = true
         elseif a == "--native-runtime" then opts.native_runtime = true

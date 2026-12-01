@@ -9,6 +9,24 @@
 --
 -- CLI:
 --   luajit tools/luaprotect.lua input.lua -o output.lua --preset balanced
+-- Run from any directory: resolve `tools.*` against the repository root
+-- instead of the current working directory. native\build-windows.bat starts
+-- inside native\, and `cd` elsewhere broke every require.
+do
+    local info = debug and debug.getinfo and debug.getinfo(1, "S")
+    local source = info and info.source or ""
+    if source:sub(1, 1) == "@" then
+        local dir = source:sub(2):match("^(.*)[/\\][^/\\]*$")
+        -- `tools/x.lua` -> ".", `../tools/x.lua` -> "..", bare `x.lua` -> ".."
+        local root = dir and (dir:match("^(.*)[/\\][^/\\]*$") or ".") or ".."
+        if root == "" then root = "." end
+        local prefix = root .. "/?.lua;" .. root .. "/?/init.lua;"
+        if not package.path:find(prefix, 1, true) then
+            package.path = prefix .. package.path
+        end
+    end
+end
+
 local M = {}
 
 local obfuscator = require("tools.luaobfuscator")

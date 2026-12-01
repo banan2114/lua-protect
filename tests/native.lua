@@ -172,6 +172,18 @@ else
             "a 15-byte salt was accepted")
     end)
 
+    test("the build tooling works from any directory", function()
+        -- native/build-windows.bat does `cd native` and then calls
+        -- tools/native.lua, which used to resolve tools.* against the current
+        -- directory and fail with "module 'tools.chacha' not found".
+        local target = DIR .. "/cwd.key"
+        local ok = sh(string.format("cd native && '%s' ../tools/native.lua gen '%s' >/dev/null 2>&1",
+            INTERP, target))
+        assert(ok, "tools/native.lua failed when started from native/")
+        local secret = read_file(target)
+        assert(secret and #secret == 32, "the secret was not written")
+    end)
+
     test("C and Lua unpack the same runtime blob", function()
         local lib = ffi.load(LIB)
         assert(lib.ox_guard() == 0, "clean process failed the guard")

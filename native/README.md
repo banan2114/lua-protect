@@ -23,7 +23,9 @@ cd native
 luajit ..\tools\native.lua header secret.key ox_secret.h
 cl /LD /O2 ox.c /Fe:ox.dll
 # или MinGW:
-gcc -shared -O2 ox.c -o ox.dll
+gcc -shared -O2 -static-libgcc ox.c -o ox.dll
+#   -static-libgcc: артефакт пишет модуль в %TEMP% и грузит его оттуда, а
+#   Windows ищет зависимости рядом с DLL, а не рядом с gcc
 ```
 
 В репозитории есть `native/build-windows.bat` — то же самое одной командой.

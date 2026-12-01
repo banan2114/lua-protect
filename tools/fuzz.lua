@@ -264,6 +264,7 @@ else
     local rows_act = {
         { name = "activate/host", transport = "host" },
         { name = "activate/host+cache", transport = "host", cache = DIR .. "/cache.lease" },
+        { name = "activate/host+offline", transport = "host", offline = 2 },
         { name = "activate/curl", transport = "curl", build_only = true },
         { name = "activate/curl+grace", transport = "curl", grace = 86400, build_only = true },
     }
@@ -296,7 +297,7 @@ else
             native_cc = cc, activate_inc = inc,
             activate_url = "http://127.0.0.1:9/activate",
             activate_transport = row.transport, activate_cache = row.cache,
-            activate_grace = row.grace,
+            activate_grace = row.grace, activate_offline = row.offline,
         }
         local built, output, info = pcall(protect.protect, SOURCE, options)
         if not built then
@@ -348,6 +349,9 @@ local refusals = {
     { name = "activate_transport without activate_url", options = {
         preset = "balanced", activate_transport = "curl" },
       expect = "activate_transport only applies" },
+    { name = "activate_offline without activate_url", options = {
+        preset = "balanced", activate_offline = 3 },
+      expect = "activate_offline only applies" },
 }
 for _, row in ipairs(refusals) do
     local options = {}

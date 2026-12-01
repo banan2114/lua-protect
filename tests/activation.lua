@@ -671,7 +671,12 @@ else
             for name in listing:gmatch("%S+") do files[#files + 1] = name end
             assert(#files == 1, "$HOME got more than the lease: " .. listing)
             assert(files[1]:match("^%.lua%-protect%-.+%.lease$"), "unexpected file in $HOME: " .. listing)
-            assert(read_file(HOME_DIR .. "/" .. files[1]):match("^%x+\n%d+$"), "the lease cache was malformed")
+            -- Four lines since the offline budget: lease, epoch, offline runs,
+            -- and the module's seal over the first three.
+            local cached = assert(read_file(HOME_DIR .. "/" .. files[1]))
+            local hex, epoch, runs, seal = cached:match("^(%x+)\n(%d+)\n(%d+)\n(%x+)$")
+            assert(hex and #hex == 152 and #seal == 32, "the lease cache was malformed: " .. cached)
+            assert(runs == "0", "a fresh grant should start the offline count at zero: " .. runs)
         end)
 
         test("a dead curl costs one run, not a leftover request body", function()
@@ -727,7 +732,8 @@ else
             assert(not listing:find("%.req"), "a request body survived: " .. listing)
             local name = listing:match("(%S+)")
             local cached = assert(read_file(HOME_DIR .. "/" .. name))
-            assert(cached:match("^%x+\n%d+$"), "the cache stopped being one hex lease and a time: " .. cached)
+            assert(cached:match("^%x+\n%d+\n%d+\n%x+$"),
+                "the cache stopped being a lease, a time, a count and a seal: " .. cached)
             local hex = cached:match("^(%x+)")
             assert(#hex == 152, "the cache no longer holds a whole lease")
             assert(hex ~= lease:match("^(%x+)"), "the cache was not refreshed by the new lease")
@@ -735,6 +741,111 @@ else
     else
         skip("the curl transport keeps $HOME free of the request body", "POSIX shell only")
     end
+
+    -- ------------------------------------------------------- the offline budget
+    -- A cached lease is what starts the artifact with the network gone. Until
+    -- 2026 that meant "as often as the user launches it": a month of grace was a
+    -- month of unlimited starts on a machine that never comes back online.
+    local CACHE_BUDGET = DIR .. "/budget.lease"
+    local BUDGETED = DIR .. "/budgeted.lua"
+    local budget_ok, budget_err = pcall(function()
+        local text = luaprotect.protect(read_file(ART), {
+            preset = "balanced", seed = 7,
+            native_lib = LIB_PATH, native_secret = SECRET_PATH,
+            native_cc = CC, activate_inc = INC_PATH,
+            activate_url = "http://127.0.0.1:9/activate",
+            activate_cache = CACHE_BUDGET,
+            activate_offline = 1,
+        })
+        write_file(BUDGETED, text)
+    end)
+    assert(budget_ok, "budget build failed: " .. tostring(budget_err))
+
+    local function cached_fields(path)
+        local text = assert(read_file(path))
+        local hex, epoch, runs, seal = text:match("^(%x+)\n(%d+)\n(%d+)\n(%x+)$")
+        assert(hex, "the cache is not lease/epoch/runs/seal: " .. text)
+        return hex, tonumber(epoch), tonumber(runs), seal
+    end
+
+    test("the offline budget is spent once, then the artifact needs the server", function()
+        -- One online start: the grant is cached and the count starts at zero.
+        local first = run(BUDGETED, HOOK)
+        assert(first:find("activated", 1, true), "the budgeted artifact did not start online: " .. first)
+        assert(select(3, cached_fields(CACHE_BUDGET)) == 0, "the online grant did not reset the count")
+        -- One offline start: the count is the only thing that changes, and the
+        -- seal has to cover it or the next run would not know the difference.
+        local hex, epoch, runs, seal = cached_fields(CACHE_BUDGET)
+        local offline = run(BUDGETED, SILENT)
+        assert(offline:find("activated", 1, true), "the paid offline start did not work: " .. offline)
+        local hex2, epoch2, runs2, seal2 = cached_fields(CACHE_BUDGET)
+        assert(hex2 == hex and epoch2 == epoch, "the offline start rewrote the lease or its epoch")
+        assert(runs2 == runs + 1, "the offline start was not counted: " .. tostring(runs2))
+        assert(seal2 ~= seal, "the seal did not follow the count")
+        -- The budget is spent: the next offline start is a dead payload, not a
+        -- longer grace.
+        local spent = run(BUDGETED, SILENT)
+        assert(spent:find("bad payload", 1, true),
+            "an offline start beyond the budget was accepted: " .. spent)
+        assert(select(3, cached_fields(CACHE_BUDGET)) == runs2, "a refused start was counted anyway")
+    end)
+
+    test("editing the offline counter back to zero does not buy a start", function()
+        local hex, epoch, runs, seal = cached_fields(CACHE_BUDGET)
+        write_file(CACHE_BUDGET, hex .. "\n" .. epoch .. "\n0\n" .. seal)
+        local out = run(BUDGETED, SILENT)
+        assert(out:find("bad payload", 1, true), "a rewritten counter was trusted: " .. out)
+        -- The way out is an online grant, which reseals the state from zero.
+        local back = run(BUDGETED, HOOK)
+        assert(back:find("activated", 1, true), "an online grant did not fix the cache: " .. back)
+        assert(select(3, cached_fields(CACHE_BUDGET)) == 0, "the grant did not reset the count")
+        assert(run(BUDGETED, SILENT):find("activated", 1, true),
+            "the resealed cache did not pay for the start it is allowed")
+    end)
+
+    test("without --activate-offline the cache is not capped", function()
+        local CACHE_PLAIN = DIR .. "/unlimited.lease"
+        local UNLIMITED = DIR .. "/unlimited.lua"
+        local ok, err = pcall(function()
+            local text = luaprotect.protect(read_file(ART), {
+                preset = "balanced", seed = 7,
+                native_lib = LIB_PATH, native_secret = SECRET_PATH,
+                native_cc = CC, activate_inc = INC_PATH,
+                activate_url = "http://127.0.0.1:9/activate",
+                activate_cache = CACHE_PLAIN,
+            })
+            write_file(UNLIMITED, text)
+        end)
+        assert(ok, "the uncapped build failed: " .. tostring(err))
+        assert(run(UNLIMITED, HOOK):find("activated", 1, true), "the uncapped build did not start")
+        for i = 1, 3 do
+            local out = run(UNLIMITED, SILENT)
+            assert(out:find("activated", 1, true),
+                "offline start " .. i .. " was refused without a budget: " .. out)
+        end
+        -- The count still moves (it is what a later capped rebuild reads), it is
+        -- the module that decides whether the number means anything.
+        assert(select(3, cached_fields(CACHE_PLAIN)) == 3, "the offline starts were not counted")
+    end)
+
+    test("a module without the budget is refused instead of silently uncapped", function()
+        -- The cap is compiled in. A module left from an earlier build has 0,
+        -- which would read as "no cap" while the summary claims one.
+        local ok, err = pcall(luaprotect.protect, read_file(ART), {
+            preset = "balanced", seed = 7,
+            native_lib = LIB_PATH, native_secret = SECRET_PATH,
+            activate_inc = INC_PATH,
+            -- A "rebuild" that does nothing: exactly a stale native/libox.so.
+            native_cc = "true",
+            activate_url = "http://127.0.0.1:9/activate",
+            activate_offline = 5,
+        })
+        assert(not ok, "a module that cannot honour the cap was packaged")
+        err = tostring(err)
+        assert(err:find("offline=0", 1, true) and err:find("offline=5", 1, true),
+            "the message does not name both caps: " .. err)
+        assert(err:find("rebuild", 1, true), "the message does not say what to do: " .. err)
+    end)
 end
 
 print(string.format("\n%d/%d activation tests passed, %d skipped", passed, passed + failed, skipped))

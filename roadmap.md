@@ -317,6 +317,23 @@
   ChaCha constants, `2147483647`, `5381`, `65521`, base32 runs, the
   `while true do` loader shape, `string.dump` in `max` (all of these were
   live at the time; the constants below are gone now).
+- [x] The offline cache has a budget (`--activate-offline N`): a cached lease
+  starts the artifact at most N times without the server, where "offline" used
+  to mean "as often as the user launches it until the lease plus grace runs
+  out" (a month of grace = a month of unlimited starts). The count lives in the
+  cache file and is sealed by the module -- 16 bytes of
+  `HMAC(activation key, lease ‖ epoch ‖ runs)` -- so editing it back to zero
+  yields a refused cache (−12), not a free start; the cap itself is compiled in
+  (`OX_OFFLINE_LIMIT`), and the builder refuses a module that was not rebuilt
+  with the numbers it asks for (that also covers the grace, which could be
+  silently absent before). ABI `0x0002000F`. `tests/activation.lua` 21 → 25.
+- [x] A build that would silently degrade is now an error, and a fuzzer walks the
+  flag matrix (`make fuzz`, 22 builds, ~5 s): `vm auto` without `--allow-fallback`
+  refuses to turn a `goto` into an 8 KB source artifact, `--activate-cache`/
+  `--activate-transport` without `--activate-url` are refused instead of ignored,
+  and each combination is checked as a product (mode matches the flags, output
+  matches the source, impossible flags stop the build). Re-introducing either
+  historical bug (the unbalanced curl loader, a stale module) fails it in seconds.
 - [x] A reused seed no longer makes two releases relatives: the source digest is
   mixed into the obfuscator's cosmetic seed (`source_digest` → generated names,
   junk blocks) and the compiled program's fingerprint shifts the VM emitter RNG

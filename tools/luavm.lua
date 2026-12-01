@@ -299,38 +299,55 @@ end
 local STEP_XOR_SOURCE = [==[
 local function __xor_stream(s,k)
   local bxor,lshift,rshift=bit.bxor,bit.lshift,bit.rshift
-  local out={}
+  local out,n={},0
   local x=k%4294967296
   for i=1,#s do
     x=bxor(x,lshift(x,13))
     x=bxor(x,rshift(x,17))
     x=bxor(x,lshift(x,5))
-    out[i]=string.char(bxor(s:byte(i),x%256))
+    n=n+1
+    out[n]=bxor(s:byte(i),x%256)
   end
-  return table.concat(out)
+  return string.char(unpack(out,1,n))
 end
 ]==]
 local xor_stream = assert(loadstring(STEP_XOR_SOURCE .. "\nreturn __xor_stream"))()
 
 local B32_SOURCE = [==[
+-- Bytes, not substrings: one string.byte per symbol instead of a substring plus a
+-- table lookup, and one string.char per five decoded bytes instead of five. Same
+-- alphabet rules as before (an alphabet whose symbols differ only in case is
+-- still refused, the 33rd character is still the separator).
 local function __b32(s,alpha)
   local map={}
-  local sep=#alpha>32 and alpha:sub(33,33) or nil
-  local core=alpha:sub(1,32):lower()
-  for i=1,32 do local k=core:sub(i,i); if map[k] then error('bad payload') end; map[k]=i-1 end
-  if sep then local kept={} for i=1,#s do local c=s:sub(i,i) if c~=sep then kept[#kept+1]=c end end s=table.concat(kept) end
-  if #s%8~=0 then error('bad payload') end
-  local out={}
-  for i=1,#s,8 do
-    local v=0
-    for k=0,7 do
-      local d=map[s:sub(i+k,i+k):lower()]
-      if not d then error('bad payload') end
-      v=v*32+d
+  local sep=#alpha>32 and alpha:byte(33) or nil
+  for i=1,32 do
+    local c=alpha:byte(i)
+    if c>=97 and c<=122 then c=c-32 end
+    if map[c] then error('bad payload') end
+    map[c]=i-1
+    if c>=65 and c<=90 then
+      if map[c+32] then error('bad payload') end
+      map[c+32]=i-1
     end
-    local b={}
-    for k=5,1,-1 do b[k]=v%256; v=math.floor(v/256) end
-    for k=1,5 do out[#out+1]=string.char(b[k]) end
+  end
+  local out,n,p,len={},0,1,#s
+  while p<=len do
+    local v,got=0,0
+    while got<8 do
+      local c=s:byte(p)
+      if not c then error('bad payload') end
+      p=p+1
+      if c~=sep then
+        local d=map[c]
+        if not d then error('bad payload') end
+        v=v*32+d
+        got=got+1
+      end
+    end
+    n=n+1
+    out[n]=string.char(math.floor(v/4294967296)%256,math.floor(v/16777216)%256,
+      math.floor(v/65536)%256,math.floor(v/256)%256,v%256)
   end
   return table.concat(out)
 end
@@ -338,29 +355,37 @@ end
 
 local DECODE_SOURCE = B32_SOURCE .. [==[
 local function __desc(s,key)
-  local out={}
-  for i=1,#s do out[i]=string.char((s:byte(i)-key-(i*17)%256)%256) end
+  local out,n,block,bn={},0,{},0
+  for i=1,#s do
+    bn=bn+1
+    block[bn]=(s:byte(i)-key-(i*17)%256)%256
+    if bn==256 then
+      n=n+1
+      out[n]=string.char(unpack(block,1,256))
+      block,bn={},0
+    end
+  end
+  if bn>0 then n=n+1; out[n]=string.char(unpack(block,1,bn)) end
   return table.concat(out)
 end
 local function __dig(s,key) local h=5381; key=key or 0; for i=1,#s do h=(h*31+s:byte(i)+key)%2147483647 end; return h end
 local function __lz(s)
-  local out,i,n={},1,#s
-  while i<=n do
+  local out,n,i,len={},0,1,#s
+  while i<=len do
     local flags=s:byte(i); i=i+1
     local mask=128
-    while mask>=1 and i<=n do
+    while mask>=1 and i<=len do
       if flags>=mask then
         flags=flags-mask
-        out[#out+1]=s:sub(i,i); i=i+1
+        n=n+1
+        out[n]=s:sub(i,i); i=i+1
       else
         local b1,b2=s:byte(i,i+1)
         if not b2 then error('bad payload') end
         i=i+2
-        local off=b1*16+(b2-b2%16)/16
-        local len=b2%16+3
-        local start=#out-off+1
+        local start=n-(b1*16+(b2-b2%16)/16)+1
         if start<1 then error('bad payload') end
-        for k=0,len-1 do out[#out+1]=out[start+k] end
+        for k=0,b2%16+2 do n=n+1; out[n]=out[start+k] end
       end
       mask=mask/2
     end
@@ -725,15 +750,6 @@ local function emit(program, source_name, options)
         -- with --no-superops the runtime text stays exactly as it was.
         source = source:gsub("__CRDECL", carry_decl)
         return source
-    end
-
-    local function encode_code(s, proto_id)
-        local out = {}
-        for i = 1, #s do
-            local key = (seed + proto_id * mix_id + i * mix_i + mix_off) % 256
-            out[i] = string.char((s:byte(i) + key) % 256)
-        end
-        return table.concat(out)
     end
 
     -- Per-record masking: the keystream depends on the record's position in
@@ -1518,8 +1534,8 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
         .. "local raw={}; local h=5381; "
         .. "for k=1,#s do local rec=s[k]; "
         .. "if key then rec=__xor_stream(rec,(key+k*2654435761)%2147483647) end; "
-        .. "local o={}; for j=1,#rec do o[j]=string.char((rec:byte(j)-((__seed+id*__MIX_ID+k*__MIX_I+j*__MIX_OFF)%256))%256) end; "
-        .. "local one=table.concat(o); "
+        .. "local o,on={},0; for j=1,#rec do on=on+1; o[on]=(rec:byte(j)-((__seed+id*__MIX_ID+k*__MIX_I+j*__MIX_OFF)%256))%256 end; "
+        .. "local one=string.char(unpack(o,1,on)); "
         .. chain_unseal
         .. "raw[k]=one end; "
         .. chain_advance
@@ -2117,18 +2133,44 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
     else
         loader = loader .. flatten_loader(loader_stmts) .. loader_tail
     end
-    if options.rename_runtime ~= false then
-        local ok, polished = pcall(require("tools.luavm.polish").rename_runtime, loader, name_seed + 313)
-        if ok then loader = polished end
-    end
-    if options.obfuscate_loader ~= false then
-        local ok, mangled = pcall(function()
-            local lexer = require("tools.lexer")
-            local tokens = lexer.lex(loader)
-            require("tools.luaobfuscator.numbers").mutate(tokens, seed + 991)
-            return lexer.to_source(tokens)
-        end)
-        if ok and loadstring(mangled) then loader = mangled end
+    -- Renaming the runtime and rewriting its integer literals used to be two
+    -- separate lex/rewrite/unlex cycles over the same ~20 KB of loader text.
+    -- They are the same token stream, so both passes run on one lex when both
+    -- are enabled; a failure in either falls back to the single-pass forms.
+    if options.rename_runtime ~= false and options.obfuscate_loader ~= false then
+        local ok, combined = pcall(require("tools.luavm.polish").rename_runtime,
+            loader, name_seed + 313, seed + 991)
+        if ok and loadstring(combined) then
+            loader = combined
+        else
+            if options.rename_runtime ~= false then
+                local ok2, polished = pcall(require("tools.luavm.polish").rename_runtime, loader, name_seed + 313)
+                if ok2 then loader = polished end
+            end
+            if options.obfuscate_loader ~= false then
+                local ok3, mangled = pcall(function()
+                    local lexer = require("tools.lexer")
+                    local tokens = lexer.lex(loader)
+                    require("tools.luaobfuscator.numbers").mutate(tokens, seed + 991)
+                    return lexer.to_source(tokens)
+                end)
+                if ok3 and loadstring(mangled) then loader = mangled end
+            end
+        end
+    else
+        if options.rename_runtime ~= false then
+            local ok, polished = pcall(require("tools.luavm.polish").rename_runtime, loader, name_seed + 313)
+            if ok then loader = polished end
+        end
+        if options.obfuscate_loader ~= false then
+            local ok, mangled = pcall(function()
+                local lexer = require("tools.lexer")
+                local tokens = lexer.lex(loader)
+                require("tools.luaobfuscator.numbers").mutate(tokens, seed + 991)
+                return lexer.to_source(tokens)
+            end)
+            if ok and loadstring(mangled) then loader = mangled end
+        end
     end
 
     return loader

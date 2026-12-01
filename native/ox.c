@@ -831,12 +831,12 @@ OX_API int ox_unpack(const unsigned char *blob, size_t blob_len,
        keyed and looked up in lower case. */
     memset(map, -1, sizeof(map));
     for (i = 0; i < 32; ++i) {
-        unsigned char key = ox_lower((unsigned char)alphabet[i]);
+        unsigned char sym = ox_lower((unsigned char)alphabet[i]);
         /* Case carries no information, so two symbols that differ only in case
            would be the same symbol: reject such an alphabet instead of decoding
            it into garbage. */
-        if (map[key] != -1) return -1;
-        map[key] = (signed char)i;
+        if (map[sym] != -1) return -1;
+        map[sym] = (signed char)i;
     }
 
     for (i = 0; i < frames; ++i) {

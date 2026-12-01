@@ -117,14 +117,26 @@ test("KDF is deterministic and stays inside the key space", function()
     assert(native.kdf(other, salt) ~= a, "different secrets gave the same key")
 end)
 
-test("generated header carries the secret as bytes, not text", function()
+test("generated header carries the secret as shares, not bytes", function()
     local secret = assert(native.read_secret(SECRET))
     local header = native.header(secret)
-    assert(header:find("OX_SECRET%[32%]"), "header has no OX_SECRET array")
-    assert(not header:find(secret, 1, true), "header leaks the raw secret")
+    assert(not header:find("OX_SECRET%["), "the header still carries a plain key array")
+    for _, name in ipairs({ "OX_S_A", "OX_S_B", "OX_S_C" }) do
+        assert(header:find("static unsigned char " .. name .. "%[32%]"),
+            "the header has no " .. name)
+    end
+    assert(not header:find(secret, 1, true), "the header leaks the raw key")
     local count = 0
     for _ in header:gmatch("0x%x%x") do count = count + 1 end
-    assert(count == 32, "expected 32 byte literals, got " .. count)
+    assert(count == 96, "expected 96 byte literals (three shares), got " .. count)
+    -- The Lua mirror of ox_secret_init(): if these two drift apart, every build
+    -- is silently wrong, so the round trip is the test.
+    for _ = 1, 3 do
+        assert(native.header_secret(native.header(secret)) == secret,
+            "the shared header does not rebuild the key")
+    end
+    -- Shares have to differ per call, or the masks would be a constant.
+    assert(native.header(secret) ~= header, "two headers for one key are identical")
 end)
 
 test("license tokens round-trip through the Lua mirror", function()
@@ -205,7 +217,7 @@ else
     test("C and Lua derive the same key", function()
         build_module(LIB, SECRET)
         local lib = ffi.load(LIB)
-        assert(lib.ox_abi() == 0x00020011, "unexpected ABI: " .. lib.ox_abi())
+        assert(lib.ox_abi() == 0x00020012, "unexpected ABI: " .. lib.ox_abi())
         local secret = assert(native.read_secret(SECRET))
         -- ox_open() only derives a usable key after a passed guard.
         assert(lib.ox_guard() == 0, "clean process failed the guard")
@@ -613,7 +625,7 @@ else
             assert(not ok, "a module with another ABI was packaged (embed=" .. tostring(embed) .. ")")
             err = tostring(err)
             assert(err:find("ABI", 1, true), "wrong message: " .. err)
-            assert(err:find("0x0002000d", 1, true) and err:find("0x00020011", 1, true),
+            assert(err:find("0x0002000d", 1, true) and err:find("0x00020012", 1, true),
                 "the message does not name both ABIs: " .. err)
             assert(err:find("rebuild", 1, true), "the message does not say what to do: " .. err)
         end
@@ -835,6 +847,84 @@ os.exit(ok and 0 or 1)
         local total, same = out2:match("replayed (%d+) keys without running the artifact: (%d+) match")
         assert(total and tonumber(total) > 0, "the replay printed no count: " .. out2)
         assert(total == same, string.format("only %s of %s keys replayed", tostring(same), total))
+    end)
+
+    test("the compiled module does not contain the build key", function()
+        -- The break this replaces: `static const unsigned char OX_SECRET[32]` put
+        -- the key in .rodata, so `grep` on a leaked .so handed over the key to
+        -- every artifact ever built with it. Now the shares are combined at load
+        -- and wiped, and nothing in the file survives the same grep.
+        local dir = DIR .. "/secretgrep"
+        sh("mkdir -p '" .. dir .. "'")
+        local secret = assert(native.read_secret(SECRET))
+        write_file(dir .. "/ox_secret.h", native.header(secret))
+        write_file(dir .. "/ox.c", assert(read_file("native/ox.c")))
+        local lib = dir .. "/libox.so"
+        assert(sh(COMPILER .. " -O2 -fPIC -shared -o '" .. lib .. "' '" .. dir .. "/ox.c'"),
+            "compiler failed")
+        local bytes = assert(read_file(lib))
+        assert(not bytes:find(secret, 1, true), "the 32-byte key is in the module verbatim")
+        for i = 1, #secret - 7 do
+            assert(not bytes:find(secret:sub(i, i + 7), 1, true),
+                string.format("an 8-byte chunk of the key sits in the module (offset %d)", i))
+        end
+    end)
+
+    test("the key is wiped for good once a reader is seen", function()
+        local dir = DIR .. "/wipe"
+        sh("mkdir -p '" .. dir .. "'")
+        write_file(dir .. "/ox_secret.h",
+            native.header(assert(native.read_secret(SECRET))))
+        write_file(dir .. "/ox.c", assert(read_file("native/ox.c")))
+        local lib = dir .. "/libox.so"
+        assert(sh(COMPILER .. " -O2 -fPIC -shared -o '" .. lib .. "' '" .. dir .. "/ox.c'"),
+            "compiler failed")
+        pcall(ffi.cdef, "int ox_secret_state(void); void ox_taint(uint32_t);")
+        local module = ffi.load(lib)
+        assert(module.ox_secret_state() == 1, "the key was not built on demand")
+        module.ox_taint(7)
+        assert(module.ox_secret_state() == -1,
+            "the key survived a detected reader: it has to be gone, not just unused")
+    end)
+
+    test("native_secret auto gives every build its own key and module", function()
+        local root = DIR .. "/autokey"
+        local function build(name)
+            local where = root .. "/" .. name
+            sh("mkdir -p '" .. where .. "'")
+            write_file(where .. "/ox.c", assert(read_file("native/ox.c")))
+            local artifact = where .. "/app.lua"
+            local output, info = protect.protect('print("auto", 6 * 7)', {
+                preset = "max", seed = 71, anti_debug = false, native_secret = "auto",
+                native_lib = where .. "/libox.so",
+                native_secret_header = where .. "/ox_secret.h",
+                native_cc = COMPILER .. " -O2 -fPIC -shared -o '" .. where ..
+                    "/libox.so' '" .. where .. "/ox.c'",
+            })
+            write_file(artifact, output)
+            return artifact, where, info
+        end
+        local first, first_dir, first_info = build("one")
+        local second, second_dir = build("two")
+        local code1, out1 = run(first)
+        assert(code1 == 0, "the first auto-key artifact failed: " .. out1)
+        assert(out1:find("auto%s+42"), "wrong output: " .. out1)
+        local code2, out2 = run(second)
+        assert(code2 == 0, "the second auto-key artifact failed: " .. out2)
+        assert(read_file(first_dir .. "/libox.so") ~= read_file(second_dir .. "/libox.so"),
+            "two builds drew the same module")
+        assert(read_file(first_dir .. "/ox_secret.h") ~= read_file(second_dir .. "/ox_secret.h"),
+            "two builds drew the same key header")
+        -- The warning has to say it out loud: the module is now per build.
+        local said = false
+        for _, message in ipairs(first_info.warnings or {}) do
+            if tostring(message):find("native_secret auto", 1, true) then said = true end
+        end
+        assert(said, "the build did not warn that the module is per build")
+        -- And the module of one build must not open the artifact of the other.
+        sh("cp '" .. second_dir .. "/libox.so' '" .. first_dir .. "/libox.so'")
+        local code3, out3 = run(first)
+        assert(code3 ~= 0, "an artifact opened with another build's key: " .. out3)
     end)
 
     test("licensed builds open with a good token and refuse a foreign tag", function()

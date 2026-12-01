@@ -309,6 +309,46 @@ else
     end
 end
 
+-- ------------------------------------------------------------ auto-key row
+-- --native-secret auto: a fresh key per build, its own header, the module
+-- rebuilt from it, and a warning that this module now belongs to one artifact.
+if not COMPILER then
+    print("skip - auto-key row (no C compiler)")
+else
+    print("== auto-key row")
+    local dir = DIR .. "/autosecret"
+    sh("mkdir -p '" .. dir .. "'")
+    write_file(dir .. "/ox.c", read_file("native/ox.c"))
+    local built, output, info = pcall(protect.protect, SOURCE, {
+        preset = "max", seed = 931, native_lib = dir .. "/libox.so",
+        native_secret = "auto", native_secret_header = dir .. "/ox_secret.h",
+        native_cc = COMPILER .. " -O2 -fPIC -shared -o '" .. dir ..
+            "/libox.so' '" .. dir .. "/ox.c'",
+    })
+    if not built then
+        bad("native/lib+auto-secret", "build failed: " .. tostring(output))
+    else
+        local said = false
+        for _, message in ipairs((info or {}).warnings or {}) do
+            if tostring(message):find("native_secret auto", 1, true) then said = true end
+        end
+        local run_dir = DIR .. "/run-auto"
+        sh("mkdir -p '" .. run_dir .. "' && rm -f '" .. run_dir .. "/*.lua' '" .. run_dir .. "/libox.so'")
+        write_file(run_dir .. "/app.lua", output)
+        sh("cp '" .. dir .. "/libox.so' '" .. run_dir .. "/libox.so'")
+        local text = run(run_dir .. "/app.lua")
+        if text ~= EXPECTED then
+            bad("native/lib+auto-secret", "the artifact prints something else: " .. text:gsub("\n", " / "))
+        elseif not said then
+            bad("native/lib+auto-secret", "no warning that the module is per build")
+        elseif not read_file(dir .. "/ox_secret.h") then
+            bad("native/lib+auto-secret", "no key header was written")
+        else
+            ok("native/lib+auto-secret (" .. #output .. " B)")
+        end
+    end
+end
+
 -- ------------------------------------------------------------- activation rows
 if not COMPILER then
     print("skip - activation rows (no C compiler)")

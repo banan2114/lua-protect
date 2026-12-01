@@ -36,9 +36,87 @@
 #include <windows.h>
 #else
 #include <unistd.h>
+#include <sys/mman.h>
 #endif
 
 #include "ox_secret.h"
+
+/* ------------------------------------------------------------------ secret --
+ * The key is not in this binary as bytes. native/ox_secret.h carries three
+ * arrays that only mean something together plus the two constants the loop
+ * below uses; ox_secret_init() rebuilds the key once, wipes the shares and
+ * keeps the result on a page that is locked and kept out of core dumps.
+ *
+ * This hides no algorithm -- the source is open, and a human reading
+ * ox_secret_init() will rebuild the key in minutes. What it removes is the
+ * ten-second break: `grep`/`strings` on a leaked .so used to hand over the 32
+ * bytes that open *every* artifact ever built with them.
+ */
+static unsigned char g_secret[32];
+static int g_secret_state = 0;      /* 0 = not built yet, 1 = live, -1 = wiped */
+static void *g_secret_page = NULL;
+static size_t g_secret_page_len = 0;
+
+static void secret_zero(void *p, size_t n)
+{
+    volatile unsigned char *q = (volatile unsigned char *)p;
+    while (n--) *q++ = 0;
+}
+
+static void secret_lock_page(void)
+{
+#if defined(_WIN32)
+    (void)VirtualLock(g_secret, sizeof(g_secret));
+#else
+    long page = sysconf(_SC_PAGESIZE);
+    uintptr_t start, end;
+    if (page <= 0) return;
+    start = (uintptr_t)g_secret & ~(uintptr_t)(page - 1);
+    end = ((uintptr_t)g_secret + sizeof(g_secret) + (uintptr_t)page - 1)
+          & ~(uintptr_t)(page - 1);
+    g_secret_page = (void *)start;
+    g_secret_page_len = (size_t)(end - start);
+    (void)mlock(g_secret_page, g_secret_page_len);
+#if defined(MADV_DONTDUMP)
+    /* A core dump of a crashed run otherwise carries the key off the machine. */
+    (void)madvise(g_secret_page, g_secret_page_len, MADV_DONTDUMP);
+#endif
+#endif
+}
+
+static void ox_secret_init(void)
+{
+    unsigned char tmp[32];
+    unsigned i;
+    for (i = 0; i < 32; ++i) {
+        unsigned a = OX_S_A[i];
+        unsigned b = OX_S_B[(i * OX_S_MUL + 7u) % 32u];
+        unsigned c = OX_S_C[(i * 11u + 13u) % 32u];
+        unsigned v = ((a ^ b) + c) & 0xffu;
+        tmp[i] = (unsigned char)(((v << OX_S_ROT) | (v >> (8 - OX_S_ROT))) & 0xffu);
+    }
+    memcpy(g_secret, tmp, sizeof(tmp));
+    secret_zero(tmp, sizeof(tmp));
+    secret_zero(OX_S_A, sizeof(OX_S_A));
+    secret_zero(OX_S_B, sizeof(OX_S_B));
+    secret_zero(OX_S_C, sizeof(OX_S_C));
+    secret_lock_page();
+    g_secret_state = 1;
+}
+
+static const unsigned char *ox_secret(void)
+{
+    if (g_secret_state == 0) ox_secret_init();
+    return g_secret;                /* zeros once wiped */
+}
+
+/* Reader detected or hard tamper: the key is gone for good, so every later
+ * ox_open()/ox_step() answers with the wrong bytes instead of a hint. */
+static void ox_secret_wipe(void)
+{
+    secret_zero(g_secret, sizeof(g_secret));
+    g_secret_state = -1;
+}
 
 /* --native-runtime: the interpreter itself, baked into this binary instead of
  * travelling in the artifact. The builder writes ox_rt.inc (blob, frames,
@@ -101,7 +179,7 @@
 extern "C" {
 #endif
 
-#define OX_ABI 0x00020011u
+#define OX_ABI 0x00020012u
 #define OX_MOD 2147483647u
 
 /* Offline lease: a build can be told to stop working after a moment in time.
@@ -182,7 +260,7 @@ static uint32_t ox_kdf(const unsigned char salt[16])
     unsigned char block[64];
     uint32_t w1, w2, k;
 
-    chacha_block(OX_SECRET, salt, load32_le(salt + 12), block);
+    chacha_block(ox_secret(), salt, load32_le(salt + 12), block);
     w1 = load32_le(block);
     w2 = load32_le(block + 4);
     k = w1 % OX_MOD;
@@ -359,7 +437,7 @@ static void signing_key(unsigned char out[32])
 {
     static const char label[] = "LP1-license";
     unsigned char material[32 + sizeof(label) - 1];
-    memcpy(material, OX_SECRET, 32);
+    memcpy(material, ox_secret(), 32);
     memcpy(material + 32, label, sizeof(label) - 1);
     sha256(material, sizeof(material), out);
     memset(material, 0, sizeof(material));
@@ -791,7 +869,7 @@ static void activation_key(unsigned char out[32])
     unsigned char material[32 + sizeof(label) - 1 + 8];
     size_t n = 0;
 
-    memcpy(material, OX_SECRET, 32);
+    memcpy(material, ox_secret(), 32);
     n = 32;
     memcpy(material + n, label, sizeof(label) - 1);
     n += sizeof(label) - 1;
@@ -1002,7 +1080,7 @@ OX_API int ox_activation_nonce(unsigned char *out)
 
     if (!out) return -1;
     counter += 1u;
-    memcpy(material, OX_SECRET, 32);
+    memcpy(material, ox_secret(), 32);
     n = 32;
     for (i = 0; i < 4; ++i) material[n++] = (unsigned char)(now >> (8 * i));
     for (i = 0; i < 4; ++i) material[n++] = (unsigned char)(cpu >> (8 * i));
@@ -1303,6 +1381,15 @@ OX_API int ox_runtime(unsigned char *out, size_t out_cap, size_t *out_len, uint3
 /* Whether this module carries a payload. The builder asks right after the
  * rebuild: a build command that ignored ox_payload.inc would otherwise ship an
  * artifact that cannot start ("native module has no payload"). */
+/* State of the build key: 0 = not built yet, 1 = live, -1 = wiped (a reader was
+ * detected). Exported so a test can prove the wipe happened; it tells an
+ * attacker nothing they could not learn by calling ox_open twice. */
+OX_API int ox_secret_state(void)
+{
+    if (g_secret_state == 0) ox_secret_init();
+    return g_secret_state;
+}
+
 OX_API int ox_has_payload(void)
 {
 #if defined(OX_PAYLOAD_INC) && OX_PAYLOAD_INC
@@ -1444,7 +1531,11 @@ static void erase_host_headers(void)
  * under the reader. Sticky by design: removing the wrapper afterwards does not
  * clear the flag, and the reason is kept for tools, never compared against.
  */
-OX_API void ox_taint(uint32_t reason) { if (!g_taint) g_taint = reason ? reason : 1; }
+OX_API void ox_taint(uint32_t reason)
+{
+    if (!g_taint) g_taint = reason ? reason : 1;
+    ox_secret_wipe();
+}
 OX_API uint32_t ox_taint_reason(void) { return g_taint; }
 
 /*
@@ -1517,7 +1608,7 @@ static void ox_strkey_words(const unsigned char salt[16], uint32_t key[8])
 {
     unsigned char block[64];
     int i;
-    chacha_block(OX_SECRET, salt, load32_le(salt + 12) ^ OX_STRK_DOMAIN, block);
+    chacha_block(ox_secret(), salt, load32_le(salt + 12) ^ OX_STRK_DOMAIN, block);
     for (i = 0; i < 8; ++i) key[i] = load32_le(block + 4 * i);
     memset(block, 0, sizeof(block));
 }

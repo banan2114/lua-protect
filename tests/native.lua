@@ -58,14 +58,18 @@ end
 
 local COMPILER = have_compiler() and (sh("cc --version >/dev/null 2>&1") and "cc" or "gcc") or nil
 
-local function build_module(out_path, secret_path, define)
-    -- The header must sit next to the .c file: "ox_secret.h" is a quoted include.
+local function build_module(out_path, secret_path, define, inc)
+    -- The headers must sit next to the .c file: both are quoted includes.
     local work = DIR .. "/build"
     local key = read_file(secret_path)
     assert(key and #key == 32, "secret missing")
     sh("mkdir -p '" .. work .. "'")
     write_file(work .. "/ox_secret.h", native.header(key))
     write_file(work .. "/ox.c", read_file("native/ox.c"))
+    -- No stale interpreter from an earlier test: the module must be built from
+    -- exactly the header this build generated.
+    os.remove(work .. "/ox_rt.inc")
+    if inc then write_file(work .. "/ox_rt.inc", inc) end
     assert(sh(COMPILER .. " -O2 -fPIC -shared " .. (define or "") .. " -o '" .. out_path ..
         "' '" .. work .. "/ox.c'"),
         "compiler failed for " .. out_path)
@@ -123,6 +127,23 @@ test("license tokens round-trip through the Lua mirror", function()
         "token accepted on a foreign machine")
 end)
 
+test("native_runtime is refused when it cannot work", function()
+    local function fails(options, pattern)
+        local ok, err = pcall(protect.protect, "return 1", options)
+        assert(not ok, "build was accepted")
+        assert(tostring(err):find(pattern, 1, true),
+            "wrong error: " .. tostring(err))
+    end
+    fails({ native_runtime = true }, "needs native_lib")
+    fails({ native_runtime = true, native_lib = "ox.so", hide_runtime = false },
+        "needs the hidden runtime")
+    fails({ native_runtime = true, native_lib = "ox.so", native_embed = true },
+        "needs native_cc")
+    fails({ native_runtime = true, native_lib = "ox.so", vm = "off" },
+        "needs VM mode")
+    fails({ native_runtime = "yes" }, "must be a boolean")
+end)
+
 if not COMPILER then
     skip("C and Lua derive the same key", "no C compiler")
     skip("native build refuses to open without its module", "no C compiler")
@@ -145,6 +166,7 @@ else
         int ox_unpack(const uint8_t*, size_t, const uint32_t*, size_t, const uint32_t*,
                       const char*, size_t, uint32_t, uint32_t,
                       uint8_t*, size_t, size_t*, uint32_t*);
+        int ox_runtime(uint8_t*, size_t, size_t*, uint32_t*);
         int fork(void);
         long ptrace(int, int, void*, void*);
         int waitpid(int, int*, int);
@@ -154,7 +176,7 @@ else
     test("C and Lua derive the same key", function()
         build_module(LIB, SECRET)
         local lib = ffi.load(LIB)
-        assert(lib.ox_abi() == 0x0002000B, "unexpected ABI: " .. lib.ox_abi())
+        assert(lib.ox_abi() == 0x0002000C, "unexpected ABI: " .. lib.ox_abi())
         local secret = assert(native.read_secret(SECRET))
         -- ox_open() only derives a usable key after a passed guard.
         assert(lib.ox_guard() == 0, "clean process failed the guard")
@@ -1038,6 +1060,125 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
         assert(text and not text:find("TOP-SECRET-LITERAL-VALUE", 1, true),
             "the literal sits in the artifact text in clear form")
     end)
+
+    -- --native-runtime: the interpreter itself moves into the module. The
+    -- artifact keeps the program payload and the calls, nothing that explains
+    -- how the payload is laid out.
+    do
+        local dir = DIR .. "/runtime"
+        sh("mkdir -p '" .. dir .. "'")
+        local SOURCE = 'local n=0 for i=1,10 do n=n+i end print("sum", n)'
+
+        local function runtime_build(name, extra)
+            local options = {
+                preset = "max", seed = 61, anti_debug = false,
+                native_lib = dir .. "/" .. name .. "/libox.so",
+                native_secret = SECRET,
+                native_runtime = true,
+                native_inc = dir .. "/" .. name .. "/ox_rt.inc",
+            }
+            for key, value in pairs(extra or {}) do options[key] = value end
+            sh("mkdir -p '" .. dir .. "/" .. name .. "'")
+            local artifact = dir .. "/" .. name .. "/app.lua"
+            write_file(artifact, protect.protect(SOURCE, options))
+            return artifact, dir .. "/" .. name
+        end
+
+        test("the interpreter can live in the module instead of the artifact", function()
+            local artifact, where = runtime_build("match")
+            local inc = assert(read_file(where .. "/ox_rt.inc"), "no header was written")
+            assert(inc:find("g_rt_blob", 1, true) and inc:find("g_rt_salt", 1, true),
+                "the header does not carry the packed interpreter")
+            build_module(where .. "/libox.so", SECRET, "", inc)
+            local code, output = run(artifact)
+            assert(code == 0, "artifact failed: " .. output)
+            assert(output:find("sum%s+55"), "wrong output: " .. output)
+
+            local text = assert(read_file(artifact))
+            assert(not text:find("__desc", 1, true) and not text:find("__b32", 1, true),
+                "the artifact still carries the base32/LZSS decoder")
+            assert(text:find("ox_runtime", 1, true), "the artifact does not call ox_runtime")
+            -- Control: the same program with the interpreter in the artifact.
+            -- Two things have to change: the file gets much smaller and the
+            -- longest literal is no longer interpreter-sized.
+            local plain = protect.protect(SOURCE, {
+                preset = "max", seed = 61, anti_debug = false,
+            })
+            local function longest_literal(body)
+                local longest = 0
+                for _, token in ipairs(require("tools.signatures").measure.literals_of(body)) do
+                    if #token.raw > longest then longest = #token.raw end
+                end
+                return longest
+            end
+            local here, there = longest_literal(text), longest_literal(plain)
+            assert(here < there * 0.8,
+                string.format("longest literal %d B is not smaller than %d B", here, there))
+            assert(#text < #plain * 0.6,
+                string.format("artifact %d B is not much smaller than %d B", #text, #plain))
+        end)
+
+        test("a module built without that header refuses the artifact", function()
+            local artifact, where = runtime_build("noinc")
+            sh("rm -f '" .. where .. "/ox_rt.inc'")
+            build_module(where .. "/libox.so", SECRET)
+            local code, output = run(artifact)
+            assert(code ~= 0, "a module with no interpreter served the artifact: " .. output)
+            assert(output:find("damaged payload", 1, true),
+                "expected a damaged payload, got: " .. output)
+        end)
+
+        test("a module from another secret cannot open the baked interpreter", function()
+            local artifact, where = runtime_build("otherkey")
+            local inc = assert(read_file(where .. "/ox_rt.inc"))
+            build_module(where .. "/libox.so", OTHER_KEY, "", inc)
+            local code, output = run(artifact)
+            assert(code ~= 0, "a foreign module opened the interpreter: " .. output)
+            assert(output:find("damaged payload", 1, true),
+                "expected a damaged payload, got: " .. output)
+        end)
+
+        test("the rebuilt module can be shipped inside the artifact", function()
+            -- Two passes: the header is written, native_cc rebuilds the module,
+            -- the second pass embeds that binary. Nothing but the .lua ships.
+            local dir = DIR .. "/runtime/embed"
+            sh("mkdir -p '" .. dir .. "'")
+            sh("cp native/ox.c '" .. dir .. "/ox.c'")
+            write_file(dir .. "/ox_secret.h",
+                native.header(assert(native.read_secret(SECRET))))
+            local cc = COMPILER .. " -O2 -fPIC -shared -o '" .. dir .. "/libox.so' '" ..
+                dir .. "/ox.c'"
+            local text = protect.protect('print("embedded", 6 * 7)', {
+                preset = "max", seed = 62, anti_debug = false, native_secret = SECRET,
+                native_lib = dir .. "/libox.so", native_runtime = true,
+                native_inc = dir .. "/ox_rt.inc", native_cc = cc, native_embed = true,
+            })
+            local artifact = dir .. "/app.lua"
+            write_file(artifact, text)
+            assert(read_file(dir .. "/ox_rt.inc"), "no header was written")
+            sh("rm -f '" .. dir .. "/libox.so' '" .. dir .. "/ox_rt.inc'")
+            local code, output = run(artifact)
+            assert(code == 0, "embedded artifact failed: " .. output)
+            assert(output:find("embedded%s+42"), "wrong output: " .. output)
+        end)
+
+        test("a stale module from another build is refused", function()
+            local first = select(2, runtime_build("stale_a"))
+            local artifact, second = runtime_build("stale_b")
+            local a = assert(read_file(first .. "/ox_rt.inc"))
+            local b = assert(read_file(second .. "/ox_rt.inc"))
+            assert(a ~= b, "two builds share an identical interpreter header")
+            assert(a:find("OX_RT_FRAMES 3") ~= nil, "the header lost its frame count")
+            -- The usual real-world mistake: the artifact was rebuilt but the
+            -- module was not. The build digest of the baked blob catches it.
+            build_module(first .. "/libox.so", SECRET, "", a)
+            sh("cp '" .. first .. "/libox.so' '" .. second .. "/libox.so'")
+            local code, output = run(artifact)
+            assert(code ~= 0, "a module from an older build served a newer artifact: " .. output)
+            assert(output:find("damaged payload", 1, true),
+                "expected a damaged payload, got: " .. output)
+        end)
+    end
 end
 
 os.execute("rm -rf '" .. DIR .. "'")

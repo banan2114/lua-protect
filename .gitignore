@@ -20,6 +20,8 @@ builds/
 # Нативный ключ: секрет, сгенерированный заголовок и собранные модули
 native/secret.key
 native/ox_secret.h
+# --native-runtime: интерпретатор одной сборки, вшиваемый в модуль
+native/ox_rt.inc
 native/*.so
 native/*.dll
 native/*.dylib

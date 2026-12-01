@@ -96,6 +96,7 @@ for _, key in ipairs({
     "strings", "seed", "max_steps", "dynamic_compiler", "bind_probe", "bind_expect",
     "bind_auto", "bind_roots", "bind_tolerate", "native_lib", "native_secret",
     "native_embed", "native_guard", "native_loader", "native_strings", "native", "native_key",
+    "native_runtime", "native_inc", "native_cc", "entropy_keys",
     "license",
     "license_tag", "name", "source_name", "validate",
 }) do
@@ -262,6 +263,27 @@ local function resolve_options(options)
     end
     if resolved.native_loader and resolved.native_lib == nil then
         error("native_loader needs native_lib: the decoder lives in the module", 2)
+    end
+    if resolved.native_runtime ~= nil and type(resolved.native_runtime) ~= "boolean" then
+        error("native_runtime must be a boolean", 2)
+    end
+    if resolved.native_inc ~= nil and (type(resolved.native_inc) ~= "string"
+        or resolved.native_inc == "") then
+        error("native_inc must be a path", 2)
+    end
+    if resolved.native_cc ~= nil and (type(resolved.native_cc) ~= "string"
+        or resolved.native_cc == "") then
+        error("native_cc must be a command", 2)
+    end
+    if resolved.native_runtime and resolved.native_lib == nil then
+        error("native_runtime needs native_lib: the interpreter lives in the module", 2)
+    end
+    if resolved.native_runtime and resolved.hide_runtime == false then
+        error("native_runtime needs the hidden runtime: there is no blob to move", 2)
+    end
+    if resolved.native_runtime and resolved.native_embed and not resolved.native_cc then
+        error("native_runtime with native_embed needs native_cc: the module has to be " ..
+            "rebuilt from the generated header before it can be shipped inside the .lua", 2)
     end
     if resolved.native_guard and resolved.native_lib == nil then
         error("native_guard needs native_lib: the checks live in the module", 2)
@@ -496,6 +518,7 @@ local function obfuscate_options(resolved, flow, dynamic_compiler, string_mode)
         native = resolved.native,
         native_key = resolved.native_key,
         name = resolved.name,
+        entropy_keys = resolved.entropy_keys,
     }
     return options
 end
@@ -610,6 +633,52 @@ local function decoy_prefix(output, resolved, source, mode)
     return blocks .. "\n" .. dead .. "\n" .. output
 end
 
+-- Bytes of the module for --native-embed. Separate because with --native-runtime
+-- the module only exists after the build that generates its header, so the same
+-- helper runs between the two passes.
+local function embed_native_module(native, resolved, native_mod)
+    local module_file, module_err = io.open(resolved.native_lib, "rb")
+    if not module_file then
+        error("native_embed needs the module at build time: " .. tostring(module_err), 2)
+    end
+    local bytes = module_file:read("*a")
+    module_file:close()
+    if not bytes or #bytes < 64 then
+        error("native module looks empty: " .. resolved.native_lib, 2)
+    end
+    native.embedded = bytes
+    native.lib = resolved.native_lib:match("[^/\\]+$")
+    native.temp_name = "ox_" .. native_mod.hex(native.salt) ..
+        (resolved.native_lib:match("%.[%a]+$") or ".so")
+end
+
+-- --native-runtime: write the C header the module is rebuilt from. Returned
+-- together with its text, so the second pass (needed when the module ships
+-- inside the .lua) can prove the rebuild used exactly this header.
+local function apply_native_runtime(resolved, native, info)
+    if not (native and native.runtime) then return nil end
+    local inc = info and info.native_inc
+    if not inc then
+        error("native_runtime: the emitter produced no header", 2)
+    end
+    local path = resolved.native_inc or "native/ox_rt.inc"
+    local file, err = io.open(path, "wb")
+    if not file then
+        error("native_runtime: cannot write " .. path .. ": " .. tostring(err) ..
+            "\n(the header goes next to native/ox.c, so that directory must exist)", 2)
+    end
+    file:write(inc)
+    file:close()
+    if resolved.native_cc then
+        local ok = os.execute(resolved.native_cc)
+        if not (ok == 0 or ok == true) then
+            error("native_runtime: `" .. resolved.native_cc ..
+                "` failed, so the module was not rebuilt from " .. path, 2)
+        end
+    end
+    return path, inc
+end
+
 function M.protect(source, options)
     assert(type(source) == "string", "source must be a string")
     local resolved = resolve_options(options)
@@ -671,6 +740,21 @@ function M.protect(source, options)
             -- artifact ships no decoder to read.
             native.loader = true
         end
+        if resolved.native_runtime then
+            -- --native-runtime: the interpreter itself moves into the module.
+            -- Its blob is keyed by KDF(secret, salt) with a salt that only lives
+            -- in the generated header, so the artifact cannot decode it and does
+            -- not carry it: the module hands back the source text.
+            native.runtime = true
+            native.rt_salt = native_mod.new_salt()
+            native.rt_key = native_mod.kdf(secret, native.rt_salt)
+            if native.rt_key == native.key_base then
+                -- Two different salts cannot collide except on a hash clash;
+                -- refuse rather than ship a build whose interpreter key equals
+                -- the payload key.
+                error("native_runtime: derived key collides with the payload key; rerun", 2)
+            end
+        end
         if resolved.native_guard then
             native.guard = true
             native.beat = true
@@ -722,19 +806,14 @@ function M.protect(source, options)
             native.beat = true
         end
         if resolved.native_embed then
-            local module_file, module_err = io.open(resolved.native_lib, "rb")
-            if not module_file then
-                error("native_embed needs the module at build time: " .. tostring(module_err), 2)
+            if native.runtime then
+                -- The module is rebuilt from the header this build generates, so
+                -- the bytes to embed do not exist yet: the build runs twice (see
+                -- apply_native_runtime + the second pass in protect()).
+                native.deferred_embed = true
+            else
+                embed_native_module(native, resolved, native_mod)
             end
-            local bytes = module_file:read("*a")
-            module_file:close()
-            if not bytes or #bytes < 64 then
-                error("native module looks empty: " .. resolved.native_lib, 2)
-            end
-            native.embedded = bytes
-            native.lib = resolved.native_lib:match("[^/\\]+$")
-            native.temp_name = "ox_" .. native_mod.hex(salt) ..
-                (resolved.native_lib:match("%.[%a]+$") or ".so")
         end
         resolved.native = native
     end
@@ -767,6 +846,27 @@ function M.protect(source, options)
         -- cost: __getconst memoizes the result anyway. Force lazy there.
         local output, info = build(source, resolved, true, dynamic_compiler, "lazy")
         if output then
+            local inc_path, inc_text = apply_native_runtime(resolved, native, info)
+            if inc_path and native.deferred_embed then
+                -- The module was rebuilt from the header above: embed that one
+                -- and rebuild, so the shipped .lua carries a matching binary.
+                -- The second pass reuses the seed the first one drew, so the
+                -- interpreter header comes out identical; without --seed the key
+                -- material is drawn fresh anyway, because a 31-bit seed is not a
+                -- key and only the *structure* has to match here.
+                if resolved.seed == nil then
+                    resolved.seed = info.seed
+                    resolved.entropy_keys = true
+                end
+                embed_native_module(native, resolved, require("tools.native"))
+                native.deferred_embed = nil
+                output, info = build(source, resolved, true, dynamic_compiler, "lazy")
+                if not output then error("VM mode failed: " .. tostring(info), 2) end
+                if info.native_inc ~= inc_text then
+                    error("native_runtime: the second pass produced a different header, so " ..
+                        "the embedded module would not match " .. inc_path, 2)
+                end
+            end
             output = decoy_prefix(output, resolved, source, "vm")
             local decoys, marks = decoys_info(resolved, source, "vm")
             return output, {
@@ -784,6 +884,7 @@ function M.protect(source, options)
                 bind_tolerate = resolved.bind_tolerate or 0,
                 anti_emulator = resolved.anti_emulator,
                 native = native,
+                native_inc = inc_path,
                 fallback = nil,
                 ai_decoys = decoys,
                 ai_mark = marks and marks.build or nil,
@@ -812,6 +913,9 @@ function M.protect(source, options)
     if resolved.native_lib then
         if resolved.native_loader then
             error("native_loader needs VM mode: there is no interpreter blob to unpack", 2)
+        end
+        if resolved.native_runtime then
+            error("native_runtime needs VM mode: there is no interpreter to move", 2)
         end
         if resolved.native_embed then
             error("native_embed needs VM mode: the loader that unpacks the module " ..
@@ -926,6 +1030,15 @@ Usage: luajit tools/luaprotect.lua <input.lua> [-o output.lua] [options]
   --native-embed              ship the module inside the .lua and unpack at start
   --native-loader             decode the interpreter blob in C: the artifact keeps
                              no base32/xor/LZSS decoder (needs --native-lib)
+  --native-runtime            keep the interpreter itself in the module: the
+                             artifact carries only the program payload and calls
+                             ox_runtime(). Writes the C header the module is
+                             rebuilt from (see --native-inc / --native-cc)
+  --native-inc PATH           where --native-runtime writes that header
+                             (default: native/ox_rt.inc, next to ox.c)
+  --native-cc COMMAND         rebuild the module after writing the header, e.g.
+                             --native-cc "make native"; required with
+                             --native-embed, because the module ships inside .lua
   --native-guard              anti-debug in C (tracer, PEB/flags, debug registers,
                              patched prologues), re-checked from the VM loop
   --[no-]native-strings        rebuild string literals inside the module (default:
@@ -1067,6 +1180,11 @@ if ... ~= "tools.luaprotect" then
             opts.native_secret = need_value(i, a); i = i + 1
         elseif a == "--native-embed" then opts.native_embed = true
         elseif a == "--native-loader" then opts.native_loader = true
+        elseif a == "--native-runtime" then opts.native_runtime = true
+        elseif a == "--native-inc" then
+            opts.native_inc = need_value(i, a); i = i + 1
+        elseif a == "--native-cc" then
+            opts.native_cc = need_value(i, a); i = i + 1
         elseif a == "--native-guard" then opts.native_guard = true
         elseif a == "--no-native-strings" then opts.native_strings = false
         elseif a == "--native-strings" then opts.native_strings = true
@@ -1143,6 +1261,15 @@ if ... ~= "tools.luaprotect" then
             end
             if info.native.guard then
                 summary = summary .. "\nluaprotect: anti-debug guard in C, re-checked every 131072 VM steps"
+            end
+            if info.native.runtime then
+                summary = summary .. string.format(
+                    "\nluaprotect: interpreter inside the module (ox_runtime), header %s",
+                    tostring(info.native_inc or "native/ox_rt.inc"))
+                if not opts.native_cc then
+                    summary = summary .. "\nluaprotect: rebuild the module from that header " ..
+                        "(make native) or the artifact will refuse to start"
+                end
             end
             if info.native.license then
                 summary = summary .. string.format("\nluaprotect: license tag %q, checks in C%s; key bound to the token ticket",

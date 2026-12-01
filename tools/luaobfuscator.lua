@@ -633,7 +633,11 @@ function M.obfuscate(source, options)
     options = options or {}
     local supplied_seed = tonumber(options.seed)
     if options.seed ~= nil and not supplied_seed then error("seed must be numeric", 2) end
-    local reproducible = supplied_seed ~= nil
+    -- A seed usually means "reproducible build", and then the string key and
+    -- nonces are derived from it. Callers that only pin the structure (the
+    -- second pass of --native-runtime, which must reproduce the same interpreter
+    -- header) ask for fresh key material instead: a 31-bit seed is not a key.
+    local reproducible = supplied_seed ~= nil and not options.entropy_keys
     local seed = supplied_seed or random_seed(source)
     seed = math.floor(math.abs(seed)) % 2147483647
     if seed == 0 then seed = 1 end
@@ -647,13 +651,14 @@ function M.obfuscate(source, options)
         source = to_source(source_tokens)
     end
 
+    local emit_info
     if options.flow then
         -- Dirt goes in before compilation, so it ends up inside the payload
         -- instead of next to it in the wrapper.
         source = require("tools.luaobfuscator.dirt").apply(source, seed, options.dirt or "light")
         local vm = require("tools.luavm")
         local program = vm.compile(source)
-        source = vm.emit(program, options.name or "=(obfuscated)", {
+        source, emit_info = vm.emit(program, options.name or "=(obfuscated)", {
             seed = seed,
             max_steps = options.max_steps,
             debug_symbols = options.debug_symbols,
@@ -873,6 +878,9 @@ function M.obfuscate(source, options)
         strings = #values,
         names = names,
         key = key,
+        -- --native-runtime: the C header that carries the interpreter into the
+        -- module; the caller writes it next to native/ox.c.
+        native_inc = emit_info and emit_info.native_inc or nil,
         -- Which stream the string decoder got: "chacha" or "xtea" (nil when the
         -- artifact carried no strings at all).
         cipher = cipher and cipher.kind or nil,

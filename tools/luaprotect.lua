@@ -100,7 +100,7 @@ for _, key in ipairs({
     "license",
     "license_tag", "activate_url", "activate_grace", "activate_cache",
     "activate_transport", "activate_bind", "activate_inc",
-    "name", "source_name", "validate", "stego",
+    "name", "source_name", "validate", "stego", "allow_fallback",
 }) do
     OPTION_KEYS[key] = true
 end
@@ -321,6 +321,15 @@ local function resolve_options(options)
             and (type(resolved.activate_cache) ~= "string" or resolved.activate_cache == "") then
             error("activate_cache must be a path", 2)
         end
+    end
+    -- The same rule as activate_grace/activate_bind: a flag that only exists for
+    -- the exchange must not be silently ignored when the exchange is not there --
+    -- "--activate-cache was accepted" reads like a working offline cache.
+    if resolved.activate_cache ~= nil and resolved.activate_url == nil then
+        error("activate_cache only applies with activate_url", 2)
+    end
+    if resolved.activate_transport ~= nil and resolved.activate_url == nil then
+        error("activate_transport only applies with activate_url", 2)
     end
     if resolved.activate_grace ~= nil then
         if resolved.activate_url == nil then
@@ -1215,6 +1224,19 @@ function M.protect(source, options)
         if resolved.vm == "on" then
             error("VM mode failed: " .. tostring(fallback), 2)
         end
+        if resolved.allow_fallback ~= true then
+            -- Falling back used to be silent apart from one summary line (hidden
+            -- by --quiet): a program with `goto` -- an ordinary `continue` --
+            -- left as source obfuscation, 8 KB instead of 60 KB, and the build
+            -- still said "done". The two are different products, so the build
+            -- has to say which one it made.
+            error("VM mode failed: " .. tostring(fallback) ..
+                "\nThe build would fall back to source-level obfuscation, which is a " ..
+                "different product (no virtualization, no payload). Pass " ..
+                "--allow-fallback (option allow_fallback = true) to accept it, or fix " ..
+                "the input: ::label::/goto is the usual cause and the VM compiler does " ..
+                "not support it yet.", 2)
+        end
         if resolved.activate_url or resolved.license then
             -- A fallback is only a stronger obfuscation of the same program
             -- until a gate is involved: the activation exchange and the token
@@ -1304,6 +1326,10 @@ Usage: luajit tools/luaprotect.lua <input.lua> [-o output.lua] [options]
 
   --preset fast|balanced|max   starting point (default: balanced)
   --vm auto|on|off             VM virtualization policy (default: auto)
+  --allow-fallback             if the VM cannot take the input, build the
+                             source-level artifact instead of failing. Without
+                             this flag such a build is an error: a silent
+                             fallback is a different product, not a slower one
   --seed N                    reproducible build (still not a secret)
   --junk N                    decoy blocks, 0..100
   --junk-protos N             unreachable decoy prototypes (default: 6% of protos, max 16)
@@ -1421,8 +1447,10 @@ Usage: luajit tools/luaprotect.lua <input.lua> [-o output.lua] [options]
   --quiet                     no summary line on stderr
   -h, --help                  show this help
 
-"auto" falls back to source-level obfuscation when the input uses syntax the
-VM subset does not support, so a build never fails just because of that.
+"auto" means "virtualize unless the input uses syntax the VM subset does not
+support" -- and since 2026-11 that is an error, not a silent downgrade to
+source obfuscation (a different product: no virtualization, no payload).
+--allow-fallback accepts the downgrade on purpose.
 ]])
 end
 
@@ -1449,6 +1477,8 @@ if ... ~= "tools.luaprotect" then
             opts.preset = need_value(i, a); i = i + 1
         elseif a == "--vm" then
             opts.vm = need_value(i, a); i = i + 1
+        elseif a == "--allow-fallback" then
+            opts.allow_fallback = true
         elseif a == "--seed" then
             opts.seed = tonumber(need_value(i, a)); i = i + 1
             if not opts.seed then io.stderr:write("--seed requires a number\n"); os.exit(2) end

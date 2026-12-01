@@ -25,7 +25,7 @@
 | `tests/smoke.lua` | Smoke-тесты защиты (Windows не требуется) |
 | `tools/luaobfuscator.lua` | Минификатор, scope-aware переименование local, ChaCha20-строки, динамический junk (см. [`tools/luaobfuscator.md`](tools/luaobfuscator.md)) |
 | `tools/luavm.lua`, `tools/luavm/compiler.lua`, `tools/luavm/polish.lua` | Source-to-bytecode Lua-виртуализатор и пост-обработка его выхода (см. [`tools/luavm/README.md`](tools/luavm/README.md)) |
-| `tools/luaprotect.lua` | **Release-сборка скрипта**: пресеты, VM + авто-fallback, шифрование строк, обфускация (см. ниже) |
+| `tools/luaprotect.lua` | **Release-сборка скрипта**: пресеты, VM, отказ от тихого fallback (`--allow-fallback` — осознанный), шифрование строк, обфускация (см. ниже) |
 | `tools/lexer.lua`, `tools/chacha.lua`, `tools/xtea.lua` | Общий token-aware лексер и потоковые примитивы (ChaCha20 и XTEA-CTR) для инструментов |
 | `tools/luavm/antiemu.lua`, `tools/hostcheck.lua` | Батарея проверок «настоящий ли это LuaJIT» для `--anti-emulator` и self-test хоста |
 | `native/ox.c`, `tools/native.lua` | Нативный держатель ключа: `.so`/`.dll` с секретом внутри, KDF, ключ строк для source-сборок (`ox_strkey`), лицензии (HMAC-токены, срок, HWID, heartbeat) и сборка (`make native`). Сборщик сверяет ABI модуля со своим (`ox_abi()`), поэтому модуль от старого чекаута — ошибка сборки, а не `native module mismatch` у получателя |
@@ -37,7 +37,8 @@
 | `tools/signatures.lua`, `docs/signatures.md` | Отчёт о статических сигнатурах релиза: доля блобов, что переживает смену seed, похожесть двух сборок, что достаёт `luajit -bl` |
 | `tools/ai.lua`, `docs/anti-ai.md` | Слой против автоматических читателей: пять видов фейковой документации с числовыми противоречиями (манифест, release notes, QA-отчёт, changelog, лицензионные условия), три невидимые метки сборки (build/batch/source), гомоглифы в комментариях, мёртвый «защитный» код (`--ai-decoys`) |
 | `tools/shape.lua`, `docs/shape.md` | Форма артефакта (`--stego shape`): отступы, переносы, длинные литералы строками по 200 Б, рамка модуля с одной точкой входа. Только раскладка, байткод тот же; +8…14% размера, +0.04 мс на разбор |
-| `tests/luaobfuscator.lua`, `tests/luavm.lua`, `tests/luaprotect.lua`, `tests/ai.lua`, `tests/signatures.lua`, `tests/activation.lua`, `tests/libs.lua`, `tests/shape.lua`, `tests/embed.lua` | Тесты обфускатора, VM, release-сборки, decoy-слоя, статических сигнатур, онлайн-активации и хостового слоя `libs/*` (всего 320 проверок, `make test`) |
+| `tests/luaobfuscator.lua`, `tests/luavm.lua`, `tests/luaprotect.lua`, `tests/ai.lua`, `tests/signatures.lua`, `tests/activation.lua`, `tests/libs.lua`, `tests/shape.lua`, `tests/embed.lua` | Тесты обфускатора, VM, release-сборки, decoy-слоя, статических сигнатур, онлайн-активации и хостового слоя `libs/*` (всего 321 проверка, `make test`) |
+| `tools/fuzz.lua` | Матрица комбинаций флагов (`make fuzz`): режим сборки соответствует заказу, артефакт печатает то же, что исходник, невозможные флаги — отказ |
 
 ## Защита Lua-скриптов (release-сборка)
 
@@ -147,7 +148,7 @@ luajit dist/script.lua     # обычный запуск, аргументы и 
 | Карта строк | По умолчанию (`line_numbers = "proto"`) все инструкции прототипа ссылаются на строку его объявления: ошибки указывают на функцию (`file:12:`), но не выдают построчную структуру исходника. `--line-numbers exact` возвращает точные номера (нужно для отладки), `none` убирает и это. |
 | Идентификаторы | Scope-aware переименование local/параметров (в source-режиме), арифметическая маскировка целых литералов, шумовые junk-блоки. Константы алгоритмов (`2147483647`, `5381`, `65521`, Knuth) в готовой сборке записаны выражениями с множителями от сборки — в тексте артефакта их нет, а LuaJIT сворачивает арифметику при загрузке, так что ни скорость, ни байткод не меняются. |
 | Адаптивный компилятор | Встроенный динамический компилятор (`load`/`loadstring`/`loadfile`) добавляется только если исходник действительно упоминает эти глобалы. Его исходник и карта opcode'ов лежат внутри payload, поэтому в тексте артефакта их нет; без динамической загрузки payload ещё и меньше. |
-| Авто-fallback | Если исходник использует синтаксис вне VM-подмножества (например, `goto`), сборка не падает: применяется source-обфускация, причина пишется в stderr. Строгий режим — `--vm on`. |
+| Отказ от fallback по умолчанию | Если исходник использует синтаксис вне VM-подмножества (например, `goto` — обычный `continue`), сборка **падает**: `VM mode failed: …` и подсказка, чем это лечится. Тихий откат в source-обфускацию — это другой продукт (без виртуализации и payload), а не медленная версия того же; раньше он печатал одну строку в summary, которую `--quiet` скрывал, и 8 КБ вместо 60 КБ уходили как «готово». Принять откат осознанно — `--allow-fallback` (в API `allow_fallback = true`): тогда режим `source`, причина в `info.fallback` и в stderr. Строгий режим по-прежнему `--vm on`. |
 | Проверка | Готовый артефакт компилируется `loadstring` перед записью (не исполняется). `--no-validate` отключает. |
 
 Пресеты (`--preset`):
@@ -467,15 +468,28 @@ Watchdog в цикле — `protect.loop()` (однократный проход
 ### Тесты
 
 ```sh
-make test          # smoke + VM + obfuscator + release-builder, ~6 секунд
+make test          # 321 проверка по слоям, ~45 секунд
+make fuzz          # 22 сборки по матрице флагов (SEEDS=3 — по три сида), ~5 секунд
 make lint          # luacheck . (нужен установленный luacheck)
 make check         # test + lint
 ```
 
+`make fuzz` — не про слои, а про **комбинации флагов**: каждая пара
+«флаги → продукт» проверяется целиком (пресет × VM × модуль × вшивание ×
+активация × форма файла × откат). Сборка обязана дать именно тот режим, который
+заказали (`--activate-url` без VM — ошибка, а не source-артефакт без гейта),
+артефакт обязан напечатать то же, что и исходник, а флаг, который ничего не
+включает (`--activate-cache` без `--activate-url`), — отказаться, а не
+игнорироваться. Фаззер появился после двух багов, которые ни один слой не
+видел: `--activate-transport curl` эмитил несбалансированный лоадер (чанк не
+компилировался → `vm auto` откатывался в source-артефакт без гейта) и модуль
+чужого ABI (пакетировался молча, падал у получателя с `native module
+mismatch`). Оба теперь падают за секунды.
+
 Все наборы — обычные Lua-скрипты под LuaJIT, без зависимостей и сети:
 `tests/smoke.lua` (37), `tests/luavm.lua` (78), `tests/luaobfuscator.lua` (33),
-`tests/luaprotect.lua` (38), `tests/ai.lua` (19), `tests/signatures.lua` (9),
-`tests/native.lua` (44), `tests/activation.lua` (21), `tests/libs.lua` (17), `tests/shape.lua` (18) и `tests/embed.lua` (6) — 320 проверок.
+`tests/luaprotect.lua` (39), `tests/ai.lua` (19), `tests/signatures.lua` (9),
+`tests/native.lua` (44), `tests/activation.lua` (21), `tests/libs.lua` (17), `tests/shape.lua` (18) и `tests/embed.lua` (6) — 321 проверка.
 Windows не требуется: Windows-only части загейчены
 по `ffi.os`. GitHub Actions из репозитория убран — запускайте `make test` локально
 (или в своём раннере с LuaJIT 2.1).

@@ -83,8 +83,18 @@ test("VM output no longer carries generator signatures", function()
     end
 end)
 
-test("unsupported syntax falls back to source obfuscation instead of failing", function()
-    local output, info = protect.protect(UNSUPPORTED_SOURCE, { seed = 103 })
+test("unsupported syntax fails the build unless the fallback is asked for", function()
+    -- `goto`, an ordinary `continue`, is not supported by the VM compiler. That
+    -- used to end as a source artifact with one line in the summary: 8 KB
+    -- instead of 60 KB and no virtualization, which is a different product, not
+    -- a slower build of the same one.
+    local ok, err = pcall(protect.protect, UNSUPPORTED_SOURCE, { seed = 103 })
+    assert(not ok, "a silent fallback build was produced")
+    err = tostring(err)
+    assert(err:find("VM mode failed", 1, true), "wrong message: " .. err)
+    assert(err:find("--allow-fallback", 1, true), "the message does not offer the way out: " .. err)
+
+    local output, info = protect.protect(UNSUPPORTED_SOURCE, { seed = 103, allow_fallback = true })
     assert(info.mode == "source", "expected source mode, got " .. tostring(info.mode))
     assert(type(info.fallback) == "string", "fallback reason was not reported")
     assert(evaluate(output) == evaluate(UNSUPPORTED_SOURCE), "fallback output changed behavior")
@@ -536,6 +546,27 @@ test("string cipher option is validated", function()
     for _, kind in ipairs({ "auto", "chacha", "xtea" }) do
         local out = protect.protect("local s = \"hello\" return s", { preset = "fast", string_cipher = kind })
         assert(type(out) == "string" and #out > 0, kind .. " build produced nothing")
+    end
+end)
+
+test("activation-only flags are refused without activate_url", function()
+    -- A flag that silently does nothing reads like a working feature:
+    -- --activate-cache accepted without --activate-url meant the user thought
+    -- there was an offline cache behind a build that had no exchange at all.
+    for _, options in ipairs({
+        { activate_cache = "/tmp/x.lease" },
+        { activate_transport = "curl" },
+        { activate_grace = 60 },
+        { activate_bind = "tag" },
+    }) do
+        local ok, err = pcall(protect.protect, "return 1", { preset = "fast" })
+        assert(ok, "the control build failed")
+        local name = next(options)
+        local accepted, message = pcall(protect.protect, "return 1", {
+            preset = "fast", [name] = options[name] })
+        assert(not accepted, name .. " was silently accepted without activate_url")
+        assert(tostring(message):find("only applies with activate_url", 1, true),
+            name .. ": wrong message: " .. tostring(message))
     end
 end)
 

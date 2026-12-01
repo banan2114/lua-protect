@@ -517,14 +517,25 @@ else
         end
         local ok, err = attempt()
         assert(not ok, "a fallback build with activation was accepted")
-        assert(tostring(err):find("unprotected", 1, true), "wrong message: " .. tostring(err))
+        assert(tostring(err):find("--allow-fallback", 1, true),
+            "the strict default did not fire first: " .. tostring(err))
+        -- Even when the fallback is asked for explicitly, a gate turns it into
+        -- an error: this one is not a different product, it is no gate at all.
+        local allowed, allowed_err = attempt({ allow_fallback = true })
+        assert(not allowed, "a fallback build with activation was accepted under --allow-fallback")
+        assert(tostring(allowed_err):find("unprotected", 1, true),
+            "wrong message: " .. tostring(allowed_err))
         local ok_off, err_off = attempt({ vm = "off" })
         assert(not ok_off, "activate_url was accepted with the VM switched off")
+        -- The control at the bottom is unaffected: a plain build with a `goto`
+        -- still falls back when asked to.
+
         assert(tostring(err_off):find("activate_url needs VM mode", 1, true),
             "wrong message: " .. tostring(err_off))
         -- The same program without a gate is still allowed to fall back: that
         -- is the documented behaviour of a plain build.
-        local plain_ok = pcall(luaprotect.protect, source, { preset = "balanced", seed = 7 })
+        local plain_ok = pcall(luaprotect.protect, source, {
+            preset = "balanced", seed = 7, allow_fallback = true })
         assert(plain_ok, "a gateless fallback was refused")
     end)
 

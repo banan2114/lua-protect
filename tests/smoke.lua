@@ -128,11 +128,13 @@ test("lua.is_hooked detects synthetic hooks and clean prologues", function()
         return lua.is_hooked(ffi.cast("void*", buf))
     end
 
+    -- Причина теперь несёт класс цели: «Inline JMP -> anonymous memory (…)»,
+    -- потому что переход в анонимную память — хук, а в другой модуль — нет.
     local det, reason = scan("\xE9\x90\x00\x00\x00")          -- Inline JMP
-    assert_true(det == true and reason == "Inline JMP", tostring(reason))
+    assert_true(det == true and reason:find("Inline JMP", 1, true) == 1, tostring(reason))
 
     det, reason = scan("\xCC")                                  -- INT3
-    assert_true(det == true and reason == "INT3 breakpoint", tostring(reason))
+    assert_true(det == true and reason:find("INT3 breakpoint", 1, true) == 1, tostring(reason))
 
     det, reason = scan("\x90\x90\x90\x90\x90")                -- NOP sled
     assert_true(det == true and reason:find("NOP sled", 1, true) == 1, tostring(reason))

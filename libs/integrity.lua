@@ -236,4 +236,9 @@ function integrity.verify()
     return false, string.format("integrity verified (%d functions)", #watched)
 end
 
+-- Нормализатор нужен тестам (fuzz на мусоре и усечённых дампах): он разбирает
+-- формат байткода вручную, поэтому любая его ошибка — это либо падение в
+-- рантайме, либо тихо принятый мусор. Публичным API это не считается.
+integrity._normalize = normalize
+
 return integrity

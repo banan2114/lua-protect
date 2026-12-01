@@ -241,6 +241,15 @@
   Cost: +47 bytes of artifact. A host without `string.dump` disables the check
   instead of failing, and the test flips a byte in the dump of a live build and
   expects it to die with `instrumentation detected`.
+- [x] Cross-keys between prototypes (`--proto-chain`, on in `max`): prototype
+  i is sealed under a key derived from prototype i-1's plaintext, and the next
+  key is the digest of the records just decrypted, so the runtime can only move
+  forward (`__chain_to` opens 1..N-1 before N) and a skipped link dies with
+  `damaged payload` instead of decoding garbage. One dumped prototype no longer
+  opens its neighbours, decoys (`--junk-protos`) take part in the chain, and
+  dynamic prototypes stay outside it. Cost: +745 B (+1.7%) on the loop
+  benchmark, no measurable startup cost. Tests patch the walk out and expect a
+  failure, and patch the chain base and expect a failure.
 - [x] License ticket folded into the payload key (`HMAC(secret, "OXTK"+token)`):
   deleting the `ox_check` call now yields a wrong key, so a licence is no
   longer a removable `if`. Offline lease (`make native EXPIRES=...`) ships

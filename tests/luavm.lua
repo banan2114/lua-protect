@@ -1196,5 +1196,51 @@ test("error() with a number keeps a position prefix, like the host", function()
     assert(tostring(text):match(": 42$"), "missing position prefix: " .. tostring(text))
 end)
 
+test("prototype keys are chained, so one dump does not open the next", function()
+    -- main() calls the *last* defined function first, so a build that decoded
+    -- ids on demand would touch 4, 5, 6 before 2 and 3. The chain forces the
+    -- walk through every id below the one being opened.
+    local source = [[
+local function f3(x) return x * 3 end
+local function f2(x) return f3(x) + 1 end
+local function f4(x) return x - 7 end
+local function f5(x) return f2(x) * f4(x) end
+local function f6(n) local s = 0 for i = 1, n do s = s + f5(i) end return s end
+return f6(9)
+]]
+    local chain = assert(vm.emit(vm.compile(source), "chain.lua",
+        { seed = 77, hide_runtime = false, rename_runtime = false, proto_chain = true }))
+    local flat = assert(vm.emit(vm.compile(source), "chain.lua",
+        { seed = 77, hide_runtime = false, rename_runtime = false, proto_chain = false }))
+
+    local expected = assert(loadstring(source))()
+    assert(assert(loadstring(chain))() == expected, "the chained build changed the result")
+    assert(assert(loadstring(flat))() == expected, "the flat build changed the result")
+
+    -- The feature has to be in the artifact, or the test would pass on a
+    -- build where the option was silently ignored.
+    assert(chain:find("while __ck_ready<id do", 1, true),
+        "no chain walk in a chained build")
+    assert(not flat:find("__ck_ready", 1, true),
+        "chain machinery leaked into a flat build")
+    assert(chain ~= flat, "the chain changed nothing")
+
+    -- Dropping a link: with the walk disabled a later prototype is decoded
+    -- without its predecessor's key and must not come out as valid code.
+    local skipped = chain:gsub("while __ck_ready<id do", "while false do", 1)
+    assert(skipped ~= chain, "the walk was not patched")
+    local ok, err = pcall(assert(loadstring(skipped)))
+    assert(not ok, "skipping the chain walk still ran the program")
+    assert(tostring(err):find("damaged payload", 1, true), "wrong failure: " .. tostring(err))
+
+    -- A wrong starting key must break the first prototype as well.
+    local base = chain:match("__ck={%[1%]=(%d+)%}")
+    assert(base, "no chain base in the runtime")
+    local wrong = chain:gsub("__ck={%[1%]=" .. base .. "%}", "__ck={[1]=" .. (tonumber(base) + 1) % 2147483647 .. "}", 1)
+    assert(wrong ~= chain, "the chain base was not patched")
+    local ok2 = pcall(assert(loadstring(wrong)))
+    assert(not ok2, "a wrong chain base still decoded the program")
+end)
+
 print(string.format("\n%d/%d VM tests passed", total - failed, total))
 if failed > 0 then os.exit(1) end

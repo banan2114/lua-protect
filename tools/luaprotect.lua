@@ -299,6 +299,14 @@ local function resolve_options(options)
         if type(resolved.activate_url) ~= "string" or resolved.activate_url == "" then
             error("activate_url must be a non-empty string", 2)
         end
+        -- The curl transport builds one shell command line, and the URL is the
+        -- only part of it that does not come from the artifact itself. Refuse
+        -- what a shell would act on instead of quoting it and hoping.
+        local url_bad = resolved.activate_url:match("[%s\"'`\\$]")
+        if url_bad then
+            error("activate_url must not contain whitespace, quotes, a backslash, " ..
+                "a backtick or '$' (found " .. string.format("%q", url_bad) .. ")", 2)
+        end
         if resolved.native_lib == nil then
             error("activate_url needs native_lib: the lease is verified inside the module", 2)
         end
@@ -857,6 +865,14 @@ function M.protect(source, options)
         if resolved.native_guard then
             error("native_guard needs VM mode: the guard is re-checked from the VM loop", 2)
         end
+        if resolved.activate_url then
+            -- The lease is checked by the loader of a virtualized build, and the
+            -- gate itself lives behind ox_open(): a source-level artifact has
+            -- neither, so it would ship with the activation requirement silently
+            -- dropped (the module only guards the string key there).
+            error("activate_url needs VM mode: a source-level build has no " ..
+                "virtualized payload for the lease gate to hold", 2)
+        end
     end
 
     local native
@@ -1100,6 +1116,15 @@ function M.protect(source, options)
         fallback = info
         if resolved.vm == "on" then
             error("VM mode failed: " .. tostring(fallback), 2)
+        end
+        if resolved.activate_url or resolved.license then
+            -- A fallback is only a stronger obfuscation of the same program
+            -- until a gate is involved: the activation exchange and the token
+            -- check are emitted into the VM loader, so source mode would drop
+            -- them and ship the artifact ungated. Refuse instead of degrading.
+            error("VM mode failed, and the lease/token gate is only emitted into " ..
+                "the VM loader: a source-level fallback would ship it unprotected: " ..
+                tostring(fallback), 2)
         end
     end
 

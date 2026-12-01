@@ -2260,10 +2260,16 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
                 act.cache and ("  __cp=" .. quote(act.cache)) or "",
                 "  local __reply=nil",
                 act.transport == "curl" and table.concat({
-                    "  local __tmp=__cp..'.req'",
-                    "  do local __f=io.open(__tmp,'wb') if __f then __f:write(__body) __f:close()",
-                    "   local __p=io.popen(string.format('curl -sS -m 10 --data-binary @%q %q',__tmp,", quote(act.url), "))",
-                    "   if __p then __reply=__p:read('*a') __p:close() end os.remove(__tmp) end",
+                    -- The body carries the hwid, so it does not go next to the
+                    -- lease: os.tmpname() hands out a private file (mkstemp is
+                    -- 0600) outside $HOME, and every path removes it again.
+                    "  local __tmp=select(2,pcall(os.tmpname))",
+                    "  if __tmp then do local __f=io.open(__tmp,'wb')",
+                    "   if __f then __f:write(__body) __f:close()",
+                    "    local __p=io.popen(string.format('curl -sS -m 10 --data-binary @%q %q',__tmp,", quote(act.url), "))",
+                    "    if __p then __reply=__p:read('*a') __p:close() end",
+                    "   end",
+                    "   os.remove(__tmp) end end",
                 }) or table.concat({
                     "  local __fn=rawget(_G,'__lp_activate') if type(__fn)=='function' then",
                     "   local __ok,__v=pcall(__fn,", quote(act.url), ",__body)",
@@ -2274,7 +2280,12 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
                 "   if __p=='LPACT1' and __h and #__h==152 then",
                 "    local __lease=(__h:gsub('%x%x',function(h) return string.char(tonumber(h,16)) end))",
                 "    if __nx.ox_activate(__lease,#__lease,os.time(),__nn,__le)==0 then __gran=1",
-                "     do local __f=io.open(__cp,'wb') if __f then __f:write(__h,string.char(10),tostring(os.time())) __f:close() end end",
+                -- Written beside the cache and renamed over it: a process
+                -- killed mid-write leaves either the old lease or the new one,
+                -- never a truncated file the loader has to refuse.
+                "     do local __t=__cp..'.tmp' local __f=io.open(__t,'wb')",
+                "      if __f then __f:write(__h,string.char(10),tostring(os.time())) __f:close()",
+                "       if not os.rename(__t,__cp) then os.remove(__t) end end end",
                 "    end end end",
                 "  if __gran==0 then",
                 "   local __f=io.open(__cp,'rb') if __f then local __t=__f:read('*a') __f:close()",

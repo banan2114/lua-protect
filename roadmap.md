@@ -276,6 +276,17 @@
   deleting the `ox_check` call now yields a wrong key, so a licence is no
   longer a removable `if`. Offline lease (`make native EXPIRES=...`) ships
   with it. Server-side revocation/activation is still M5.
+- [x] Activation transport no longer leaks or breaks: the `curl` transport used
+  to write the request body (it carries the hwid) next to the lease and to build
+  its command line with Lua quoting, and -- the reason the leak was invisible --
+  its emitted loader did not compile, so the VM build fell back to a 2 KB source
+  artifact **without the gate** and said nothing. Now: the body goes to an
+  `os.tmpname()` file (POSIX `mkstemp`, 0600) outside `$HOME` and is removed on
+  every path, the lease cache is written through `os.rename`, `activate_url` is
+  checked at build time (no whitespace/quotes/`$`/backtick), `activate_url`
+  without VM mode is an error, and a VM fallback with a lease or token gate is an
+  error instead of an ungated artifact. `tests/activation.lua` 12 → 17, first
+  end-to-end coverage of the curl branch with a stand-in `curl` in `PATH`.
 - [x] Static signature test (`tools/signatures.lua`, `docs/signatures.md`): build
   a matrix of releases and measure what a defender sees without running
   anything. Numbers: 72.6% of a demo/max release is opaque literals, 27.4% is

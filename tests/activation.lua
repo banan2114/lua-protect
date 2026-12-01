@@ -62,8 +62,17 @@ write_file(RUNNER, table.concat({
     "print('__r=' .. tostring(result))\n",
 }))
 
-local function run(path, hook_path)
-    local command = "'" .. INTERP .. "' '" .. RUNNER .. "' '"
+local function run(path, hook_path, env)
+    local prefix = ""
+    if env then
+        local names = {}
+        for name in pairs(env) do names[#names + 1] = name end
+        table.sort(names)
+        for _, name in ipairs(names) do
+            prefix = prefix .. name .. "=" .. string.format("%q", env[name]) .. " "
+        end
+    end
+    local command = prefix .. "'" .. INTERP .. "' '" .. RUNNER .. "' '"
         .. (hook_path or "") .. "' '" .. path .. "' 2>&1"
     local pipe = io.popen(command)
     local output = pipe:read("*a")
@@ -402,6 +411,211 @@ else
         local out = run(ACTIVE, SILENT)
         assert(out:find("bad payload", 1, true), "an ancient cached lease was accepted: " .. out)
     end)
+
+    -- -------------------------------------------------- the curl transport
+    -- The artifact shells out to curl, which the tests stand in for: the fake
+    -- curl copies the body file aside (and its mode), then answers with the
+    -- reference server, so the exchange is real while the network is not.
+    test("activate_url is refused at build time when a shell would act on it", function()
+        for _, url in ipairs({
+            "http://x/$(id)", "http://x/a b", "http://x/`id`", "http://x/'q'",
+            "http://x/\\", "http://x/\"q\"",
+        }) do
+            local ok, err = pcall(luaprotect.protect, read_file(ART), {
+                preset = "balanced", seed = 7,
+                native_lib = LIB_PATH, native_secret = SECRET_PATH,
+                native_cc = CC, activate_inc = INC_PATH, activate_url = url,
+            })
+            assert(not ok, "this URL was accepted: " .. url)
+            assert(tostring(err):find("activate_url", 1, true), "wrong message: " .. tostring(err))
+        end
+        -- What a URL may contain still passes: the query string is not lost.
+        local ok, err = pcall(luaprotect.protect, read_file(ART), {
+            preset = "balanced", seed = 7,
+            native_lib = LIB_PATH, native_secret = SECRET_PATH,
+            native_cc = CC, activate_inc = INC_PATH,
+            activate_url = "https://lic.example/licenses?v=2&os=linux#frag",
+        })
+        assert(ok, "a normal URL was refused: " .. tostring(err))
+    end)
+
+    test("a build that loses the VM cannot silently lose the gate", function()
+        -- `goto` is a program the VM builder refuses while the input itself
+        -- compiles. With `vm` left on auto, that used to end as a source-level
+        -- artifact of a couple of kilobytes: no loader, no exchange, and a
+        -- module that only guards its string key -- the gate was gone and the
+        -- build said nothing about it.
+        local source = "do goto done end ::done:: print('ran')\n"
+        local function attempt(extra)
+            local opts = {
+                preset = "balanced", seed = 7,
+                native_lib = LIB_PATH, native_secret = SECRET_PATH,
+                native_cc = CC, activate_inc = INC_PATH,
+                activate_url = "http://127.0.0.1:9/activate",
+            }
+            for key, value in pairs(extra or {}) do opts[key] = value end
+            return pcall(luaprotect.protect, source, opts)
+        end
+        local ok, err = attempt()
+        assert(not ok, "a fallback build with activation was accepted")
+        assert(tostring(err):find("unprotected", 1, true), "wrong message: " .. tostring(err))
+        local ok_off, err_off = attempt({ vm = "off" })
+        assert(not ok_off, "activate_url was accepted with the VM switched off")
+        assert(tostring(err_off):find("activate_url needs VM mode", 1, true),
+            "wrong message: " .. tostring(err_off))
+        -- The same program without a gate is still allowed to fall back: that
+        -- is the documented behaviour of a plain build.
+        local plain_ok = pcall(luaprotect.protect, source, { preset = "balanced", seed = 7 })
+        assert(plain_ok, "a gateless fallback was refused")
+    end)
+
+    if jit and jit.os == "Linux" then
+        local BIN = DIR .. "/bin"
+        local FAKE = DIR .. "/fake"
+        local CURLED = DIR .. "/app.curled.lua"
+        local URL = "http://127.0.0.1:9/activate?v=2&os=linux"
+        sh("mkdir -p '" .. BIN .. "' '" .. FAKE .. "'")
+        local REPO = (function()
+            local pipe = io.popen("pwd")
+            local text = pipe:read("*a")
+            pipe:close()
+            return (text:gsub("%s+$", ""))
+        end)()
+        local LUAJIT = (function()
+            local pipe = io.popen("command -v '" .. INTERP .. "' 2>/dev/null")
+            local text = pipe:read("*a")
+            pipe:close()
+            text = text:gsub("%s+$", "")
+            return text ~= "" and text or INTERP
+        end)()
+        write_file(BIN .. "/curl", table.concat({
+            "#!/bin/sh\n",
+            "# Stand-in for curl: keep the body file and its mode, then answer.\n",
+            "log=\"$FAKE_DIR/log\"\n",
+            "printf '%s\\n' \"$*\" >> \"$log\"\n",
+            "for a in \"$@\"; do\n",
+            "  case \"$a\" in @*) body=\"${a#@}\" ;; esac\n",
+            "done\n",
+            "if [ -n \"$body\" ]; then\n",
+            "  cp \"$body\" \"$FAKE_DIR/body\" || exit 7\n",
+            "  printf '%s\\n' \"$body\" > \"$FAKE_DIR/path\"\n",
+            "  stat -c %a \"$body\" > \"$FAKE_DIR/mode\"\n",
+            "fi\n",
+            "exec \"$FAKE_LUAJIT\" \"$FAKE_REPO/tools/activate.lua\" handle",
+            " --secret \"$FAKE_SECRET\" < \"$body\"\n",
+        }))
+        sh("chmod +x '" .. BIN .. "/curl'")
+
+        local built, build_err = pcall(function()
+            write_file(CURLED, luaprotect.protect(read_file(ART), {
+                preset = "balanced", seed = 7,
+                native_lib = LIB_PATH, native_secret = SECRET_PATH,
+                native_cc = CC, activate_inc = INC_PATH,
+                activate_url = URL, activate_transport = "curl",
+            }))
+        end)
+        assert(built, "curl build failed: " .. tostring(build_err))
+
+        local HOME_DIR = DIR .. "/home"
+        sh("rm -rf '" .. HOME_DIR .. "' '" .. FAKE .. "/*'")
+        sh("mkdir -p '" .. HOME_DIR .. "'")
+        local env = {
+            HOME = HOME_DIR,
+            PATH = BIN .. ":" .. (os.getenv("PATH") or "/usr/bin:/bin"),
+            FAKE_DIR = FAKE, FAKE_SECRET = SECRET_PATH, FAKE_REPO = REPO,
+            FAKE_LUAJIT = LUAJIT,
+        }
+
+        test("the curl transport activates the artifact and keeps $HOME free of it", function()
+            local out = run(CURLED, nil, env)
+            assert(out:find("activated", 1, true), "the curl transport did not activate: " .. out)
+            local log = assert(read_file(FAKE .. "/log"), "curl was never called")
+            assert(log:find("--data-binary @", 1, true), "curl got no body: " .. log)
+            assert(log:find(URL, 1, true), "curl got another URL: " .. log)
+            local body = assert(read_file(FAKE .. "/body"), "the body file was empty or gone too early")
+            assert(body:match("^LPACT1 hwid=%x+ fp=%x+ nonce=%x+ tag=%x+ now=%d+$"), body)
+            -- The body carries the hardware id: 0600 while it lives, and gone
+            -- as soon as curl returns.
+            assert((read_file(FAKE .. "/mode") or ""):gsub("%s+$", "") == "600",
+                "the body file was not private: " .. tostring(read_file(FAKE .. "/mode")))
+            local path = (assert(read_file(FAKE .. "/path")):gsub("%s+$", ""))
+            assert(read_file(path) == nil, "the body file was left behind: " .. path)
+            -- Only the lease cache may appear in $HOME; the request body never
+            -- goes there, and no half-written cache file is left either.
+            local listing = (function()
+                local pipe = io.popen("ls -A '" .. HOME_DIR .. "' | tr '\\n' ' '")
+                local text = pipe:read("*a")
+                pipe:close()
+                return (text:gsub("%s+$", ""))
+            end)()
+            local files = {}
+            for name in listing:gmatch("%S+") do files[#files + 1] = name end
+            assert(#files == 1, "$HOME got more than the lease: " .. listing)
+            assert(files[1]:match("^%.lua%-protect%-.+%.lease$"), "unexpected file in $HOME: " .. listing)
+            assert(read_file(HOME_DIR .. "/" .. files[1]):match("^%x+\n%d+$"), "the lease cache was malformed")
+        end)
+
+        test("a dead curl costs one run, not a leftover request body", function()
+            sh("rm -rf '" .. FAKE .. "/*'")
+            -- A curl that hangs up without answering: the artifact falls back
+            -- to the cache written by the previous test.
+            write_file(BIN .. "/curl", "#!/bin/sh\nexit 28\n")
+            sh("chmod +x '" .. BIN .. "/curl'")
+            local out = run(CURLED, nil, env)
+            assert(out:find("activated", 1, true), "the cached lease did not cover a dead curl: " .. out)
+            local leftovers = (function()
+                local pipe = io.popen("ls -A '" .. HOME_DIR .. "' | tr '\\n' ' '")
+                local text = pipe:read("*a")
+                pipe:close()
+                return (text:gsub("%s+$", ""))
+            end)()
+            assert(not leftovers:find("%.req"), "a request body was left in $HOME: " .. leftovers)
+            assert(not leftovers:find("%.tmp"), "a half-written cache was left in $HOME: " .. leftovers)
+        end)
+
+        test("a second activation rewrites the cache in place, with no leftovers", function()
+            -- A curl that mints a fresh lease: the cache has to be replaced by
+            -- os.rename, so the old lease is never truncated in place and no
+            -- temporary file outlives the run.
+            sh("rm -rf '" .. FAKE .. "/*'")
+            write_file(BIN .. "/curl", table.concat({
+                "#!/bin/sh\n",
+                "for a in \"$@\"; do\n",
+                "  case \"$a\" in @*) body=\"${a#@}\" ;; esac\n",
+                "done\n",
+                "exec \"$FAKE_LUAJIT\" \"$FAKE_REPO/tools/activate.lua\" handle",
+                " --secret \"$FAKE_SECRET\" < \"$body\"\n",
+            }))
+            sh("chmod +x '" .. BIN .. "/curl'")
+            local lease = (function()
+                local name = (function()
+                    local pipe = io.popen("ls -A '" .. HOME_DIR .. "'")
+                    local text = pipe:read("*a")
+                    pipe:close()
+                    return (text:gsub("%s+$", ""))
+                end)()
+                return assert(read_file(HOME_DIR .. "/" .. name))
+            end)()
+            local out = run(CURLED, nil, env)
+            assert(out:find("activated", 1, true), "the artifact did not start: " .. out)
+            local listing = (function()
+                local pipe = io.popen("ls -A '" .. HOME_DIR .. "' | tr '\\n' ' '")
+                local text = pipe:read("*a")
+                pipe:close()
+                return (text:gsub("%s+$", ""))
+            end)()
+            assert(not listing:find("%.tmp"), "a temporary cache file survived: " .. listing)
+            assert(not listing:find("%.req"), "a request body survived: " .. listing)
+            local name = listing:match("(%S+)")
+            local cached = assert(read_file(HOME_DIR .. "/" .. name))
+            assert(cached:match("^%x+\n%d+$"), "the cache stopped being one hex lease and a time: " .. cached)
+            local hex = cached:match("^(%x+)")
+            assert(#hex == 152, "the cache no longer holds a whole lease")
+            assert(hex ~= lease:match("^(%x+)"), "the cache was not refreshed by the new lease")
+        end)
+    else
+        skip("the curl transport keeps $HOME free of the request body", "POSIX shell only")
+    end
 end
 
 print(string.format("\n%d/%d activation tests passed, %d skipped", passed, passed + failed, skipped))

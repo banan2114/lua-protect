@@ -1541,8 +1541,8 @@ if ... ~= "tools.luaprotect" then
         end
         if info.shape then
             summary = summary .. string.format(
-                "\nluaprotect: --stego shape: %d lines (was %d), longest %d bytes, about +%d%% size; " ..
-                "layout only, the artifact is the same artifact",
+                "\nluaprotect: --stego shape: %d lines of code (was %d), longest code line %d bytes, " ..
+                "about +%d%% size; layout only, the artifact is the same artifact",
                 info.shape.lines, info.shape.original_lines or 0, info.shape.longest_line,
                 math.floor(0.5 + 100 * (info.shape.growth or 0)))
         end

@@ -89,7 +89,7 @@
 extern "C" {
 #endif
 
-#define OX_ABI 0x0002000Fu
+#define OX_ABI 0x00020010u
 #define OX_MOD 2147483647u
 
 /* Offline lease: a build can be told to stop working after a moment in time.
@@ -534,6 +534,11 @@ static int license_valid(const unsigned char *token, size_t n,
 #define OX_GUARD_SLOTS 6
 
 static int g_guard = 0;
+/* Reader detection (--anti-reader). Unlike g_guard this is sticky: a later
+ * ox_guard() does not clear it, and it needs no new check of its own -- ox_open
+ * refuses to derive a usable key and ox_step answers with a wrong one, so the
+ * payload dies the way a corrupted build dies. */
+static uint32_t g_taint = 0;
 static int g_text_known = 0;
 /* Guard cadence: the maps scan is heavier than the status check, so it runs on
  * the first call and then every 64th, while the cheap checks run every time. */
@@ -1027,7 +1032,7 @@ OX_API int ox_open(const unsigned char *salt, size_t salt_len,
      * loader that deleted the ox_guard() call altogether (g_guard == 0).
      * Without this an attacker could drop the anti-debug call and keep a
      * working key — the check would only be a Lua-level if(). */
-    if (g_license < 0 || g_guard != 1 || expired ||
+    if (g_license < 0 || g_guard != 1 || g_taint || expired ||
         (OX_REQUIRE_ACTIVATION && !g_lease_ok))
         k = (uint32_t)(((uint64_t)k * 7919u + 104729u) % OX_MOD);
     if (k == 0) k = 1;
@@ -1360,6 +1365,19 @@ static void erase_host_headers(void)
 #endif
 
 /*
+ * Reader detection, reported by the artifact.
+ *
+ * The Lua half of the loader wraps string.dump / debug.getupvalue / sethook /
+ * jit.util and calls this when one of them is pointed at the runtime. It cannot
+ * undo the dump that was already taken, but it takes the payload key away, so
+ * the run that was being read ends as "damaged payload" instead of continuing
+ * under the reader. Sticky by design: removing the wrapper afterwards does not
+ * clear the flag, and the reason is kept for tools, never compared against.
+ */
+OX_API void ox_taint(uint32_t reason) { if (!g_taint) g_taint = reason ? reason : 1; }
+OX_API uint32_t ox_taint_reason(void) { return g_taint; }
+
+/*
  * Run the anti-debug checks. 0 = clean. Anything else also poisons the key
  * derivation, so the payload stops opening without pointing at the guard.
  */
@@ -1367,6 +1385,10 @@ OX_API int ox_guard(void)
 {
     const unsigned char *slots[OX_GUARD_SLOTS];
     int i;
+
+    /* The artifact caught its own code being read: nothing below can change
+     * that, and the loop should stop rather than keep decoding. */
+    if (g_taint) return -6;
 
     slots[0] = (const unsigned char *)&ox_abi;
     slots[1] = (const unsigned char *)&ox_open;

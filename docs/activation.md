@@ -287,6 +287,6 @@ HTTPServer(("0.0.0.0", 8080), Activate).serve_forever()
 | артефакт без активации + модуль с активацией | «bad payload»: ключ не выдаётся. Это нормально, если модуль пересобран под активируемую сборку; сборщик пересобирает его сам |
 | `native/ox_build.inc` в дереве | генерируется; в git не попадает. `make native` пересобирает модуль, если файл изменился |
 
-ABI: `0x0002000F` (добавлены `ox_activate`, `ox_activate_cached`,
+ABI: `0x00020010` (добавлены `ox_activate`, `ox_activate_cached`,
 `ox_activate_cached2`, `ox_cache_seal`, `ox_offline_limit`, `ox_activation_grace`,
 `ox_activation_nonce`, `ox_lease_until`, `ox_require_activation`).

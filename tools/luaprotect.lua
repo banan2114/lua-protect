@@ -96,6 +96,7 @@ for _, key in ipairs({
     "strings", "seed", "max_steps", "dynamic_compiler", "bind_probe", "bind_expect",
     "bind_auto", "bind_roots", "bind_tolerate", "native_lib", "native_secret",
     "native_embed", "native_guard", "native_loader", "native_strings", "native", "native_key",
+    "anti_reader",
     "native_runtime", "native_inc", "native_cc", "entropy_keys",
     "license",
     "license_tag", "activate_url", "activate_grace", "activate_cache", "activate_offline",
@@ -361,6 +362,15 @@ local function resolve_options(options)
     end
     if resolved.native_guard and resolved.native_lib == nil then
         error("native_guard needs native_lib: the checks live in the module", 2)
+    end
+    if resolved.anti_reader ~= nil and type(resolved.anti_reader) ~= "boolean" then
+        error("anti_reader must be a boolean", 2)
+    end
+    if resolved.anti_reader and resolved.native_lib == nil then
+        -- The detection itself could live in Lua, but the answer cannot: what
+        -- stops a reader is the payload key, and that one is in the module.
+        error("anti_reader needs native_lib: detection is Lua, the refusal is in " ..
+            "the module (ox_taint)", 2)
     end
     if resolved.string_cipher ~= nil then
         local allowed = { auto = true, chacha = true, xtea = true }
@@ -1116,6 +1126,12 @@ function M.protect(source, options)
             native.guard = true
             native.beat = true
         end
+        if resolved.anti_reader then
+            native.reader = true
+            -- The wrappers are re-checked on every prototype decode; a beat
+            -- makes the same check happen during long runs that decode nothing.
+            native.beat = true
+        end
         -- Literals are rebuilt by the module instead of string.char(): a hook
         -- on the string library then sees the interpreter work, not the text.
         -- On by default, since it costs one C call per literal.
@@ -1325,6 +1341,10 @@ function M.protect(source, options)
         if resolved.native_guard then
             error("native_guard needs VM mode: the guard is re-checked from the VM loop", 2)
         end
+        if resolved.anti_reader then
+            error("anti_reader needs VM mode: a source build has no payload to " ..
+                "protect and no step schedule to poison", 2)
+        end
         local native_mod = require("tools.native")
         local secret_path = resolved.native_secret or "native/secret.key"
         local secret, secret_err = native_mod.read_secret(secret_path)
@@ -1480,6 +1500,13 @@ Usage: luajit tools/luaprotect.lua <input.lua> [-o output.lua] [options]
                              (--native-embed); required with both flags together
   --native-guard              anti-debug in C (tracer, PEB/flags, debug registers,
                              patched prologues), re-checked from the VM loop
+  --anti-reader               catch the run being read: wrap string.dump, the
+                             debug readers and jit.util, refuse to hand out our
+                             own closures, and poison the payload key when any of
+                             them is pointed at the runtime (or when a wrapper is
+                             removed). Detection is Lua; the refusal is
+                             ox_taint() in the module, so it needs --native-lib
+                             and VM mode (docs/anti-reader.md)
   --[no-]native-strings        rebuild string literals inside the module (default:
                              on with --native-lib) so hooks on string.char,
                              string.byte and table.concat see no literal bytes
@@ -1653,6 +1680,7 @@ if ... ~= "tools.luaprotect" then
         elseif a == "--native-cc" then
             opts.native_cc = need_value(i, a); i = i + 1
         elseif a == "--native-guard" then opts.native_guard = true
+        elseif a == "--anti-reader" then opts.anti_reader = true
         elseif a == "--no-native-strings" then opts.native_strings = false
         elseif a == "--native-strings" then opts.native_strings = true
         elseif a == "--license" then

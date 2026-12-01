@@ -334,6 +334,21 @@
   and each combination is checked as a product (mode matches the flags, output
   matches the source, impossible flags stop the build). Re-introducing either
   historical bug (the unbalanced curl loader, a stale module) fails it in seconds.
+- [x] Reader detection (`--anti-reader`): the artifact wraps `string.dump`,
+  `debug.getupvalue/setupvalue/getlocal/setlocal/getinfo`, `debug.sethook` and
+  `jit.util.funcbc/funcinfo`; pointing any of them at the runtime raises the
+  standard `damaged payload` and calls `ox_taint()`, which poisons the payload
+  key stickily in the module (`ox_open`/`ox_step` answer with a wrong key
+  afterwards, ABI `0x00020010`). A host that hooked a primitive *before* the
+  artifact started is refused before the payload opens (stock primitives are C
+  functions); a wrapper removed to get it out of the way is caught by a re-check
+  every 512 instructions and on every prototype decode. Ordinary introspection
+  (`debug.getinfo(1,'S')`, `debug.traceback`) still works -- tested, because a
+  false refusal is worse than a missed reader. Cost: +1 334 B (+2.4%) and
+  run-time inside the noise band of a 3M-iteration loop. `docs/anti-reader.md`
+  states the limits plainly: a dump already taken cannot be recalled, a
+  primitive the host captured before load is invisible, and the removal of the
+  Lua hook code itself is only caught by `--self-hash` where that applies.
 - [x] A reused seed no longer makes two releases relatives: the source digest is
   mixed into the obfuscator's cosmetic seed (`source_digest` → generated names,
   junk blocks) and the compiled program's fingerprint shifts the VM emitter RNG

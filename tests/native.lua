@@ -176,7 +176,7 @@ else
     test("C and Lua derive the same key", function()
         build_module(LIB, SECRET)
         local lib = ffi.load(LIB)
-        assert(lib.ox_abi() == 0x0002000C, "unexpected ABI: " .. lib.ox_abi())
+        assert(lib.ox_abi() == 0x0002000D, "unexpected ABI: " .. lib.ox_abi())
         local secret = assert(native.read_secret(SECRET))
         -- ox_open() only derives a usable key after a passed guard.
         assert(lib.ox_guard() == 0, "clean process failed the guard")
@@ -238,9 +238,20 @@ else
             for i = 1, #text do h = (h * 31 + text:byte(i) + (key or 0)) % 2147483647 end
             return h
         end
+        -- Mirror of the builder's key stream (tools/luavm.lua, xor_bytes):
+        -- xorshift32 seeded with the whole key, one step per byte. The old
+        -- additive form was key%256, an eight-bit key in disguise.
         local function xor_bytes(text, key)
+            local bxor, lshift, rshift = bit.bxor, bit.lshift, bit.rshift
             local out = {}
-            for i = 1, #text do out[i] = string.char((text:byte(i) + key + (i * 17) % 256) % 256) end
+            local x = key % 4294967296
+            if x == 0 then x = 1 end
+            for i = 1, #text do
+                x = bxor(x, lshift(x, 13))
+                x = bxor(x, rshift(x, 17))
+                x = bxor(x, lshift(x, 5))
+                out[i] = string.char(bxor(text:byte(i), x % 256))
+            end
             return table.concat(out)
         end
         local function b32(text, alpha)
@@ -352,6 +363,15 @@ else
             assert(rc == 0, "ox_unpack failed with " .. rc)
             assert(ffi.string(buf, tonumber(out_len[0])) == runtime,
                 "decoded text differs from the reference (round " .. round .. ")")
+            -- The key must not collapse to an eight-bit mask: under the old
+            -- (byte + key) % 256 form, key+256 decoded to the very same text,
+            -- so a payload could be opened by trying 256 keys with no module,
+            -- no licence and no host binding at all.
+            local wrong = ffi.new("uint8_t[?]", cap)
+            local rc2 = lib.ox_unpack(blob, #blob, size_arr, count, dig_arr, alphabet, 32,
+                key0 + 256, digest_key, wrong, cap, out_len, blob_dig)
+            assert(rc2 == 1,
+                "a key that differs by 256 decoded the payload (rc " .. tostring(rc2) .. ")")
             assert(tonumber(blob_dig[0]) == digest(blob, digest_key), "blob digest differs")
 
             -- The builder drops a separator into the text every few symbols, and
@@ -652,8 +672,14 @@ else
         write_file(attacked, patched)
         local code2, stdout2 = run(attacked)
         assert(code2 ~= 0, "a build with ox_step neutered still ran")
-        assert(stdout2:find("bad bytecode operand", 1, true) or stdout2:find("invalid VM opcode", 1, true),
-            "expected a decoder failure, got: " .. stdout2)
+        -- Which failure surfaces depends on where in the shuffled loader the
+        -- neutered call sat (the module salt is drawn fresh every build), so
+        -- the known decoder errors and the broken-state index error all count:
+        -- what must not happen is a running program.
+        local known = stdout2:find("bad bytecode operand", 1, true)
+            or stdout2:find("invalid VM opcode", 1, true)
+            or stdout2:find("attempt to index a nil value", 1, true)
+        assert(known, "expected a decoder failure, got: " .. stdout2)
     end)
 
     test("licensed builds open with a good token and refuse a foreign tag", function()

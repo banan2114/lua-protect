@@ -715,6 +715,27 @@ function M.protect(source, options)
         end
     end
 
+    -- The flags that only make sense with a payload are refused before the
+    -- module is touched at all: otherwise a tree without native/secret.key
+    -- answers "no such file" to a question that is really about the mode.
+    -- (A "vm auto" build that later falls back to source mode is caught again
+    -- by the same checks below, after the fallback.)
+    if resolved.native_lib and resolved.vm == "off" then
+        if resolved.native_loader then
+            error("native_loader needs VM mode: there is no interpreter blob to unpack", 2)
+        end
+        if resolved.native_runtime then
+            error("native_runtime needs VM mode: there is no interpreter to move", 2)
+        end
+        if resolved.native_embed then
+            error("native_embed needs VM mode: the loader that unpacks the module " ..
+                "is part of a VM build", 2)
+        end
+        if resolved.native_guard then
+            error("native_guard needs VM mode: the guard is re-checked from the VM loop", 2)
+        end
+    end
+
     local native
     if resolved.native_lib then
         local native_mod = require("tools.native")

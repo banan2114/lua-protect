@@ -254,6 +254,23 @@
   deleting the `ox_check` call now yields a wrong key, so a licence is no
   longer a removable `if`. Offline lease (`make native EXPIRES=...`) ships
   with it. Server-side revocation/activation is still M5.
+- [x] Static signature test (`tools/signatures.lua`, `docs/signatures.md`): build
+  a matrix of releases and measure what a defender sees without running
+  anything. Numbers: 72.3% of a demo/max release is opaque literals, 27.7% is
+  loader text; no literal of 8+ bytes survives two different seeds; no tool name
+  or error text is readable; two seeds share 0.6–0.8% of 32-byte windows and one
+  111-byte run (the string decoder's body, in the clear). What still fires:
+  ChaCha constants, `2147483647`, `5381`, `65521`, base32 runs, the
+  `while true do` loader shape, `string.dump` in `max`. Same seed, different
+  program: 6 148 B shared and 18.5% of windows, because the runtime key comes
+  from the seed alone.
+- [ ] Signatures follow-up, in order of measured effect: (1) mix the payload
+  digest into the layer key so a reused seed does not make two releases
+  relatives; (2) get the string decoder out of the clear (111-byte universal
+  fragment plus four ChaCha constants) by shipping it as a blob and writing the
+  constants as arithmetic; (3) `2147483647`/`5381` as expressions instead of
+  literals; (4) break the base32-run and `while true do` shapes; (5)
+  `string.dump` via a computed name.
 - [ ] `goto`/labels in the VM compiler. Today the parser rejects `::label::`
   and `goto`, so `vm = "auto"` falls back to source-level obfuscation for any
   script that uses the idiom — a silent downgrade of the strongest mode (the

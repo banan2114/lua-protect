@@ -33,7 +33,8 @@
 | `docs/native-module.md` | План выноса ключевого материала и проверок в нативный модуль: что даёт, что нет, этапы и оценки |
 | `docs/host-binding.md` | Как работает `--bind-auto`/`--bind-probe`, где привязка ломается и чем закрывается по-настоящему |
 | `examples/protected-app/` | Демо-набор для внешней проверки: приложение, 4 защищённые сборки и `check.lua` на 19 проверок (см. [`examples/protected-app/README.md`](examples/protected-app/README.md)) |
-| `tests/luaobfuscator.lua`, `tests/luavm.lua`, `tests/luaprotect.lua` | Тесты обфускатора, VM и release-сборки (всего 162 проверки, `make test`) |
+| `tools/signatures.lua`, `docs/signatures.md` | Отчёт о статических сигнатурах релиза: доля блобов, что переживает смену seed, похожесть двух сборок, что достаёт `luajit -bl` |
+| `tests/luaobfuscator.lua`, `tests/luavm.lua`, `tests/luaprotect.lua`, `tests/signatures.lua` | Тесты обфускатора, VM, release-сборки и статических сигнатур (всего 210 проверок, `make test`) |
 
 ## Защита Lua-скриптов (release-сборка)
 
@@ -397,8 +398,9 @@ make check         # test + lint
 ```
 
 Все наборы — обычные Lua-скрипты под LuaJIT, без зависимостей и сети:
-`tests/smoke.lua` (37), `tests/luavm.lua` (56), `tests/luaobfuscator.lua` (23),
-`tests/luaprotect.lua` (15). Windows не требуется: Windows-only части загейчены
+`tests/smoke.lua` (37), `tests/luavm.lua` (78), `tests/luaobfuscator.lua` (29),
+`tests/luaprotect.lua` (35), `tests/signatures.lua` (4), `tests/native.lua` (27).
+Windows не требуется: Windows-only части загейчены
 по `ffi.os`. GitHub Actions из репозитория убран — запускайте `make test` локально
 (или в своём раннере с LuaJIT 2.1).
 

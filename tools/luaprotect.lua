@@ -188,6 +188,12 @@ local function resolve_options(options)
     if resolved.native_guard ~= nil and type(resolved.native_guard) ~= "boolean" then
         error("native_guard must be a boolean", 2)
     end
+    if resolved.native_loader ~= nil and type(resolved.native_loader) ~= "boolean" then
+        error("native_loader must be a boolean", 2)
+    end
+    if resolved.native_loader and resolved.native_lib == nil then
+        error("native_loader needs native_lib: the decoder lives in the module", 2)
+    end
     if resolved.native_guard and resolved.native_lib == nil then
         error("native_guard needs native_lib: the checks live in the module", 2)
     end
@@ -452,6 +458,11 @@ function M.protect(source, options)
             end
             native.expires = expires
         end
+        if resolved.native_loader then
+            -- The base32/xor/LZSS/digest layer is decoded by the module, so the
+            -- artifact ships no decoder to read.
+            native.loader = true
+        end
         if resolved.native_guard then
             native.guard = true
             native.beat = true
@@ -631,6 +642,8 @@ Usage: luajit tools/luaprotect.lua <input.lua> [-o output.lua] [options]
                              lives there, not in the artifact
   --native-secret PATH         build-time secret (default: native/secret.key)
   --native-embed              ship the module inside the .lua and unpack at start
+  --native-loader             decode the interpreter blob in C: the artifact keeps
+                             no base32/xor/LZSS decoder (needs --native-lib)
   --native-guard              anti-debug in C (tracer, PEB/flags, debug registers,
                              patched prologues), re-checked from the VM loop
   --license HEX|@FILE          signed license token (see tools/native.lua issue);
@@ -734,6 +747,7 @@ if ... ~= "tools.luaprotect" then
         elseif a == "--native-secret" then
             opts.native_secret = need_value(i, a); i = i + 1
         elseif a == "--native-embed" then opts.native_embed = true
+        elseif a == "--native-loader" then opts.native_loader = true
         elseif a == "--native-guard" then opts.native_guard = true
         elseif a == "--license" then
             opts.license = need_value(i, a); i = i + 1

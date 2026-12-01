@@ -142,6 +142,9 @@ else
         int ox_beat(uint32_t);
         int ox_hwid(uint8_t*);
         int ox_guard(void);
+        int ox_unpack(const uint8_t*, size_t, const uint32_t*, size_t, const uint32_t*,
+                      const char*, size_t, uint32_t, uint32_t,
+                      uint8_t*, size_t, size_t*, uint32_t*);
         int fork(void);
         long ptrace(int, int, void*, void*);
         int waitpid(int, int*, int);
@@ -151,7 +154,7 @@ else
     test("C and Lua derive the same key", function()
         build_module(LIB, SECRET)
         local lib = ffi.load(LIB)
-        assert(lib.ox_abi() == 0x00020005, "unexpected ABI: " .. lib.ox_abi())
+        assert(lib.ox_abi() == 0x00020006, "unexpected ABI: " .. lib.ox_abi())
         local secret = assert(native.read_secret(SECRET))
         -- ox_open() only derives a usable key after a passed guard.
         assert(lib.ox_guard() == 0, "clean process failed the guard")
@@ -167,6 +170,147 @@ else
         end
         assert(lib.ox_open(native.new_salt(), 15, 0, ffi.new("uint32_t[1]")) ~= 0,
             "a 15-byte salt was accepted")
+    end)
+
+    test("C and Lua unpack the same runtime blob", function()
+        local lib = ffi.load(LIB)
+        assert(lib.ox_guard() == 0, "clean process failed the guard")
+
+        -- Independent encoders, written the way tools/luavm.lua writes them.
+        local POOL = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef"
+        local function digest(text, key)
+            local h = 5381
+            for i = 1, #text do h = (h * 31 + text:byte(i) + (key or 0)) % 2147483647 end
+            return h
+        end
+        local function xor_bytes(text, key)
+            local out = {}
+            for i = 1, #text do out[i] = string.char((text:byte(i) + key + (i * 17) % 256) % 256) end
+            return table.concat(out)
+        end
+        local function b32(text, alpha)
+            local out = {}
+            for i = 1, #text, 5 do
+                local v = 0
+                for k = 0, 4 do v = v * 256 + (text:byte(i + k) or 0) end
+                local chunk = {}
+                for k = 8, 1, -1 do
+                    local idx = v % 32
+                    chunk[k] = alpha:sub(idx + 1, idx + 1)
+                    v = math.floor(v / 32)
+                end
+                out[#out + 1] = table.concat(chunk)
+            end
+            return table.concat(out)
+        end
+        -- Minimal LZSS encoder: literals plus back references. Enough to
+        -- exercise both token kinds against the C decoder.
+        local function lzss(text)
+            local out, pos = {}, 1
+            while pos <= #text do
+                local flags, tokens = 0, {}
+                for slot = 1, 8 do
+                    if pos > #text then break end
+                    local best_off, best_len = 0, 0
+                    for off = 1, math.min(64, pos - 1) do
+                        local len = 0
+                        while len < 18 and pos + len <= #text and
+                            text:byte(pos + len) == text:byte(pos - off + len) do
+                            len = len + 1
+                        end
+                        if len > best_len then best_off, best_len = off, len end
+                    end
+                    flags = flags + 2 ^ (8 - slot)
+                    if best_len >= 3 then
+                        tokens[#tokens + 1] = string.char(math.floor(best_off / 16),
+                            (best_off % 16) * 16 + (best_len - 3))
+                        pos = pos + best_len
+                    else
+                        tokens[#tokens + 1] = text:sub(pos, pos)
+                        pos = pos + 1
+                    end
+                end
+                out[#out + 1] = string.char(flags) .. table.concat(tokens)
+            end
+            return table.concat(out)
+        end
+
+        math.randomseed(20261129)
+        for round = 1, 12 do
+            local alpha = {}
+            for i = 1, 32 do alpha[i] = POOL:sub(i, i) end
+            for i = 32, 2, -1 do local j = math.random(i); alpha[i], alpha[j] = alpha[j], alpha[i] end
+            local alphabet = table.concat(alpha)
+
+            local chars = {}
+            for i = 1, math.random(20, 1200) do chars[i] = string.char(32 + math.random(90)) end
+            local runtime = table.concat(chars)
+            local packed = (round % 2 == 1) and ("\1" .. lzss(runtime)) or ("\0" .. runtime)
+
+            local layers = math.random(1, 4)
+            local part = math.ceil(#packed / layers)
+            local key0 = math.random(1, 2147483646)
+            local digest_key = math.random(1, 2147483646)
+            local sizes, digests, blobs = {}, {}, {}
+            local key = key0
+            for i = 1, layers do
+                local slice = packed:sub((i - 1) * part + 1, i * part)
+                if #slice > 0 then
+                    local d = digest(slice, digest_key)
+                    sizes[#sizes + 1] = #slice
+                    digests[#digests + 1] = d
+                    blobs[#blobs + 1] = b32(xor_bytes(slice, key), alphabet)
+                    key = (key * 131 + d) % 2147483647
+                    if key == 0 then key = 1 end
+                end
+            end
+            local blob = table.concat(blobs)
+            local count, total = #sizes, 0
+            local size_arr = ffi.new("uint32_t[?]", count)
+            local dig_arr = ffi.new("uint32_t[?]", count)
+            for i = 1, count do
+                size_arr[i - 1] = sizes[i]
+                dig_arr[i - 1] = digests[i]
+                total = total + sizes[i]
+            end
+
+            local out_len = ffi.new("size_t[1]")
+            local blob_dig = ffi.new("uint32_t[1]")
+            -- Probe with a buffer that only fits the frames: the C side reports
+            -- the size the expansion needs instead of overrunning it.
+            local probe = ffi.new("uint8_t[?]", total)
+            local rc = lib.ox_unpack(blob, #blob, size_arr, count, dig_arr, alphabet, 32,
+                key0, digest_key, probe, total, out_len, blob_dig)
+            local buf, cap
+            if rc == 2 then
+                -- Compressed data: the probe reports how much the expansion
+                -- needs, then the caller grows the buffer and repeats the call.
+                assert(tonumber(out_len[0]) >= total,
+                    "probe reported a size smaller than the frames: " .. tonumber(out_len[0]))
+                cap = tonumber(out_len[0])
+                buf = ffi.new("uint8_t[?]", cap)
+                rc = lib.ox_unpack(blob, #blob, size_arr, count, dig_arr, alphabet, 32,
+                    key0, digest_key, buf, cap, out_len, blob_dig)
+            else
+                buf, cap = probe, total
+            end
+            assert(rc == 0, "ox_unpack failed with " .. rc)
+            assert(ffi.string(buf, tonumber(out_len[0])) == runtime,
+                "decoded text differs from the reference (round " .. round .. ")")
+            assert(tonumber(blob_dig[0]) == digest(blob, digest_key), "blob digest differs")
+
+            -- One substituted character must be rejected by the frame digest.
+            local at = math.random(#blob)
+            local cur = blob:sub(at, at)
+            local next_char = alphabet:sub((alphabet:find(cur, 1, true) or 0) % 32 + 1,
+                (alphabet:find(cur, 1, true) or 0) % 32 + 1)
+            local broken = blob:sub(1, at - 1) .. next_char .. blob:sub(at + 1)
+            if broken ~= blob then
+                local rc2 = lib.ox_unpack(broken, #broken, size_arr, count, dig_arr, alphabet, 32,
+                    key0, digest_key, buf, cap, out_len, blob_dig)
+                assert(rc2 == 1, "corrupted blob was accepted: " .. tostring(rc2))
+            end
+        end
     end)
 
     test("C verifies tokens exactly like the Lua mirror", function()
@@ -490,6 +634,58 @@ else
         local code2, stdout2 = run(artifact)
         os.rename(DIR .. "/hidden.so", LIB)
         assert(code2 ~= 0, "artifact ran without its module")
+        assert(stdout2:find("native module", 1, true),
+            "missing module should say so, got: " .. stdout2)
+    end)
+
+    test("native loader keeps the decoder out of the artifact", function()
+        local source = [[
+local t = {}
+for i = 1, 6 do t[i] = "nl_" .. i end
+local f = assert(loadstring("return 'dyn-' .. ('x'):rep(2)"))
+print(table.concat(t, ",") .. "|" .. f())
+return 1
+]]
+        local plain_out = assert(protect.protect(source, { preset = "max", seed = 33 }))
+        local native_out = assert(protect.protect(source, {
+            preset = "max", seed = 33, native_lib = LIB, native_secret = SECRET,
+        }))
+        local loader_out = assert(protect.protect(source, {
+            preset = "max", seed = 33, native_lib = LIB, native_secret = SECRET,
+            native_loader = true,
+        }))
+        local plain_path, native_path, loader_path =
+            DIR .. "/nl_plain.lua", DIR .. "/nl_native.lua", DIR .. "/nl_loader.lua"
+        write_file(plain_path, plain_out)
+        write_file(native_path, native_out)
+        write_file(loader_path, loader_out)
+
+        local code, stdout = run(loader_path)
+        assert(code == 0, "native loader build failed: " .. stdout)
+        assert(stdout:find("nl_1,nl_2,nl_3,nl_4,nl_5,nl_6|dyn-xx", 1, true),
+            "native loader build returned: " .. stdout)
+
+        local function count(text, needle)
+            local n, at = 0, 1
+            while true do
+                local found = text:find(needle, at, true)
+                if not found then return n end
+                n, at = n + 1, found + 1
+            end
+        end
+        -- The Lua decoder (base32 map, xor descrambler, digest, LZSS) is a set
+        -- of byte-loop helpers; with --native-loader they must be gone from the
+        -- text, so the artifact carries data and calls only.
+        local changed = count(loader_out, ":byte(") < count(native_out, ":byte(")
+        assert(changed, "decoder loops are still in the artifact text")
+        assert(#loader_out < #native_out,
+            "native loader should drop the decoder text: " .. #loader_out .. " vs " .. #native_out)
+
+        -- Same as any native build: without the module nothing decodes.
+        os.rename(LIB, DIR .. "/hidden2.so")
+        local code2, stdout2 = run(loader_path)
+        os.rename(DIR .. "/hidden2.so", LIB)
+        assert(code2 ~= 0, "native loader artifact ran without its module: " .. stdout2)
         assert(stdout2:find("native module", 1, true),
             "missing module should say so, got: " .. stdout2)
     end)

@@ -75,11 +75,21 @@ artifact.lua ──ffi.load──► libox.so/dll
 **Минимальный API** (чем меньше поверхности, тем меньше подсказок реверсеру):
 
 ```c
-// реальный API M1–M2 (три экспорта)
-uint32_t ox_abi(void);                                     // 0x00020005
+// реальный API M1–M2 + нативный загрузчик
+uint32_t ox_abi(void);                                     // 0x00020006
 int ox_open(const uint8_t *salt, size_t n, uint32_t extra,
             uint32_t *out);                                // 0 = успех
 void ox_close(void);
+
+// --native-loader: раскодировать блоб интерпретатора целиком
+int ox_unpack(const uint8_t *blob, size_t blob_len,        // base32 всех слоёв
+              const uint32_t *sizes, size_t frames,        // размеры кадров
+              const uint32_t *digests,                     // дайджесты кадров
+              const char *alphabet, size_t alphabet_len,   // перемешанный алфавит
+              uint32_t key, uint32_t digest_key,           // ключ и ключ дайджеста
+              uint8_t *out, size_t out_cap, size_t *out_len,
+              uint32_t *blob_digest);                      // 0 ok, 2 нужен буфер
+```
 
 // планировалось в M3–M5 (ещё нет)
 // int ox_verify(const uint8_t token[32], const uint8_t *proof, size_t n);
@@ -107,6 +117,12 @@ luajit tools/luaprotect.lua game/script.lua -o dist/script.lua \
 
 - `--native-lib <path>` — имя/путь модуля; в артефакт вшивается соль, имя и
   `ox_abi`; ключ считает модуль;
+- `--native-loader` — base32-декодер, xor-скремблер, дайджест и LZSS уезжают в
+  модуль (`ox_unpack`). В тексте артефакта не остаётся **ни одной строки**
+  алгоритма распаковки: только данные, вызовы модуля и `loadstring`. Замер на
+  `libs/lua.lua`: −1.1 KB к артефакту и −0.9 мс на загрузку (C-декодер быстрее
+  Lua-цикла). Модуль обязан пройти `ox_guard()` до вызова: провал проверки —
+  отказ декодировать, а не флаг в Lua;
 - fail-closed по умолчанию: без модуля артефакт не открывается вовсе
   (`native module not found`);
 - `--native-embed` — модуль едет внутри `.lua`, распаковывается в `%TEMP%`/`/tmp`

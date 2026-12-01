@@ -224,6 +224,8 @@ function M.obfuscate(source, options)
             line_numbers = options.line_numbers,
             payload_frames = options.payload_frames,
             code_cache = options.code_cache,
+            string_cache = options.string_cache,
+            strings = options.strings,
             junk_protos = options.junk_protos,
             layers = options.layers,
             obfuscate_loader = options.obfuscate_loader,

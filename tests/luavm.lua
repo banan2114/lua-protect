@@ -644,6 +644,7 @@ test("string constants stay masked in memory until first use", function()
         debug.sethook()
         _G.__luavm_take = nil
         local hits = 0
+        local scanned = {}
         for _, fn in ipairs(fns) do
             local i = 1
             while true do
@@ -651,7 +652,10 @@ test("string constants stay masked in memory until first use", function()
                 if not name then break end
                 i = i + 1
                 if type(value) == "string" and value:find(needle, 1, true) then hits = hits + 1 end
-                if type(value) == "table" then
+                -- Closures share storage: a table held by several functions is
+                -- still a single clear-text copy, so count it once.
+                if type(value) == "table" and not scanned[value] then
+                    scanned[value] = true
                     for _, item in pairs(value) do
                         if type(item) == "string" and item:find(needle, 1, true) then hits = hits + 1 end
                     end
@@ -666,6 +670,59 @@ test("string constants stay masked in memory until first use", function()
         "unused constant should stay masked, found " .. cold_hits .. " clear-text copies")
     local value, warm_hits = probe(true)
     assert(value == needle and warm_hits == 1, "constant should be decoded exactly once, hits=" .. warm_hits)
+end)
+
+test("a zero string cache leaves no decoded literal behind", function()
+    local needle = "needle_transient_7"
+    local source = [[
+        if _G.__luavm_take then return "needle_transient_7" end
+        return 1
+    ]]
+    _G.__luavm_take = true
+    local output = vm.emit(vm.compile(source), "transient.lua", { seed = 503, string_cache = 0 })
+    assert(not output:find(needle, 1, true), "literal leaked into the artifact text")
+    local seen, fns = {}, {}
+    debug.sethook(function()
+        local info = debug.getinfo(2, "f")
+        if info and info.func and not seen[info.func] then
+            seen[info.func] = true
+            fns[#fns + 1] = info.func
+        end
+    end, "c")
+    local value = assert(loadstring(output, "@transient"))()
+    debug.sethook()
+    _G.__luavm_take = nil
+    assert(value == needle, "transient pool decode broke the literal")
+    local hits, scanned = 0, {}
+    for _, fn in ipairs(fns) do
+        local i = 1
+        while true do
+            local name, slot = debug.getupvalue(fn, i)
+            if not name then break end
+            i = i + 1
+            if type(slot) == "string" and slot:find(needle, 1, true) then hits = hits + 1 end
+            if type(slot) == "table" and not scanned[slot] then
+                scanned[slot] = true
+                for _, item in pairs(slot) do
+                    if type(item) == "string" and item:find(needle, 1, true) then hits = hits + 1 end
+                end
+            end
+        end
+    end
+    assert(hits == 0, "transient mode kept a clear-text copy, hits=" .. hits)
+end)
+
+test("string pool can be disabled for compatibility builds", function()
+    local source = [[
+        local t = {}
+        for i = 1, 3 do t[i] = "compat_" .. i end
+        return table.concat(t, "-")
+    ]]
+    local pooled = vm.emit(vm.compile(source), "pooled.lua", { seed = 507 })
+    local plain = vm.emit(vm.compile(source), "plain.lua", { seed = 507, strings = "const" })
+    assert(assert(loadstring(pooled))() == "compat_1-compat_2-compat_3", "pooled strings broke the program")
+    assert(assert(loadstring(plain))() == "compat_1-compat_2-compat_3", "const string mode broke the program")
+    assert(#pooled ~= #plain, "string mode should change the packed descriptor table")
 end)
 
 test("anti-debug builds refuse to run under an installed hook", function()

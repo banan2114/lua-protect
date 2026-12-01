@@ -39,6 +39,7 @@ local PRESETS = {
         vm = "auto",
         junk_count = 24,
         string_mode = "inline",
+        string_cache = 0,
         mangle_numbers = true,
         debug_symbols = false,
         shuffle_blocks = true,
@@ -96,6 +97,15 @@ local function resolve_options(options)
         local count = resolved.junk_protos
         if type(count) ~= "number" or count % 1 ~= 0 or count < 0 or count > 4096 then
             error("junk_protos must be an integer between 0 and 4096 (0 disables decoys)", 2)
+        end
+    end
+    if resolved.vm_strings ~= nil and resolved.vm_strings ~= "vm" and resolved.vm_strings ~= "const" then
+        error("vm_strings must be 'vm' or 'const'", 2)
+    end
+    if resolved.string_cache ~= nil then
+        local limit = resolved.string_cache
+        if type(limit) ~= "number" or limit % 1 ~= 0 or limit < 0 or limit > 100000 then
+            error("string_cache must be an integer between 0 and 100000 (0 keeps no decoded literal)", 2)
         end
     end
     if resolved.code_cache ~= nil then
@@ -364,6 +374,8 @@ local function obfuscate_options(resolved, flow, dynamic_compiler, string_mode)
         line_numbers = resolved.line_numbers,
         payload_frames = resolved.payload_frames,
         code_cache = resolved.code_cache,
+        string_cache = resolved.string_cache,
+        strings = resolved.vm_strings,
         junk_protos = resolved.junk_protos,
         layers = resolved.layers,
         obfuscate_loader = resolved.obfuscate_loader,
@@ -598,6 +610,8 @@ Usage: luajit tools/luaprotect.lua <input.lua> [-o output.lua] [options]
   --string-mode lazy|inline|cache  lazy memoization (default), per-use or startup cache
   --max-steps N               VM instruction budget (VM mode only)
   --code-cache N              decoded prototypes kept in memory (0 = all, default 256)
+  --vm-strings vm|const       VM string pool (default vm) or plain constant table
+  --string-cache N            decoded literals kept in memory, 0 = none (default 64)
   --name NAME                 source name embedded in runtime errors
   --no-encrypt-strings        keep string literals in clear text
   --no-rename-locals          keep local/parameter names
@@ -686,6 +700,11 @@ if ... ~= "tools.luaprotect" then
         elseif a == "--code-cache" then
             opts.code_cache = tonumber(need_value(i, a)); i = i + 1
             if not opts.code_cache then io.stderr:write("--code-cache requires a number\n"); os.exit(2) end
+        elseif a == "--vm-strings" then
+            opts.vm_strings = need_value(i, a); i = i + 1
+        elseif a == "--string-cache" then
+            opts.string_cache = tonumber(need_value(i, a)); i = i + 1
+            if not opts.string_cache then io.stderr:write("--string-cache requires a number\n"); os.exit(2) end
         elseif a == "--name" then
             opts.name = need_value(i, a); i = i + 1
         elseif a == "--no-encrypt-strings" then opts.encrypt_strings = false

@@ -165,6 +165,16 @@
   extra instructions and the wrong operand count; recovering the program needs
   the reachable-token set and the constant of that particular build. Cost: +4%
   to the artifact, no measurable slowdown.
+- [x] Virtualised strings: literals leave the constant table for a masked pool
+  with packed `(offset, length, selector)` descriptors and decoy ids, and the
+  `STR` handler rebuilds the bytes inside the dispatcher, so there is no
+  decoder function to wrap, log or read an upvalue from. `--string-cache N`
+  (default 64, `0` = nothing survives the instruction) bounds what a post-run
+  dump can read; `--vm-strings const` keeps the old layout for comparison.
+  Cost: +8% artifact (the pool loses cross-literal prefixes, so LZSS cannot
+  shrink it), up to 2x on literal-per-iteration loops with a zero cache.
+  Dynamic chunks still build constants through `addconst`: their text comes
+  from `compiler_source` at runtime, so a pool there would hide nothing.
 - [x] Split `__F_offsets` + code into per-instruction records so a dump cannot
   reconstruct even the current proto by concatenation: each instruction is its
   own masked record, the offsets table is gone, and the junk tail is glued to a

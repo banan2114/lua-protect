@@ -4,6 +4,10 @@
 - ~~CI: smoke-тесты на Linux + Windows (VM)~~ — был `.github/workflows/ci.yml`
   (matrix `ubuntu-latest` + `windows-latest`); воркфлоу удалён, наборы гоняются
   локально через `make test` (Windows-нога так и не проверялась)
+- ~~Сервер лицензий: активация/отзыв~~ — сделано (2026-12): опциональная
+  онлайн-активация `--activate-url` (лиз на срок, привязка к машине и к сборке,
+  кэш с грейсом, контракт в `docs/activation.md`); отзыв = не выдавать новый
+  лиз. Осталось у эксплуатации: база `hwid`, лимиты машин, окно nonce
 - Покрыть Windows-специфичные пути (PEB, GetThreadContext) unit-тестами в VM
 
 # Antidebug

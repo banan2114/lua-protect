@@ -270,6 +270,159 @@ function M.verify(secret, token, tag_label, hwid, now)
     return true
 end
 
+--- --------------------------------------------------------------- activation
+--- Online activation (opt-in, `--activate-url`). One contract, three users:
+--- the artifact (asks), the vendor's server (answers) and the tests (both).
+---
+--- Request, one ASCII line:
+---   LPACT1 hwid=<32 hex> fp=<16 hex> nonce=<16 hex> tag=<16 hex> now=<unix>
+--- Reply, one ASCII line:
+---   LPACT1 lease=<152 hex>          (76 bytes, see native/ox.c "activation")
+---
+--- The lease MAC key is derived from the module secret and the build tag, so
+--- only the holder of the secret can mint one, and only for that product.
+M.LEASE_LEN = 76
+M.ACTIVATION_PREFIX = "LPACT1"
+
+--- MAC key for leases, byte-identical to activation_key() in native/ox.c.
+---@param secret string 32 bytes
+---@param tag string 8 bytes
+---@return string 32 bytes
+function M.activation_key(secret, tag)
+    assert(#secret == M.SECRET_LEN, "secret must be 32 bytes")
+    assert(#tag == 8, "tag must be 8 bytes")
+    return sha256.sha256(secret .. "LP1-activate" .. tag)
+end
+
+--- Mint a lease. Mirrors what the vendor's server does; `tools/activate.lua`
+--- exposes it on the command line.
+---@param secret string 32 bytes
+---@param options table { tag, fingerprint, hwid, nonce, not_before, expires }
+---@return string 76 bytes
+function M.issue_lease(secret, options)
+    options = options or {}
+    assert(#secret == M.SECRET_LEN, "secret must be 32 bytes")
+    local tag = options.tag
+    local fp = options.fingerprint
+    local hwid = options.hwid or M.machine_hwid()
+    local nonce = options.nonce
+    assert(type(tag) == "string" and #tag == 8, "lease needs an 8-byte tag")
+    assert(type(fp) == "string" and #fp == 8, "lease needs an 8-byte fingerprint")
+    assert(type(hwid) == "string" and #hwid == 16, "lease needs a 16-byte machine id")
+    assert(type(nonce) == "string" and #nonce == 8, "lease needs an 8-byte nonce")
+    local expires = tonumber(options.expires) or 0
+    local not_before = tonumber(options.not_before) or 0
+    local body = "LA1" .. "\0" .. le32(expires) .. le32(not_before) .. fp .. hwid .. nonce
+    assert(#body == 44, "lease body must be 44 bytes")
+    return body .. sha256.hmac_sha256(M.activation_key(secret, tag), body)
+end
+
+---@param lease string 76 bytes
+---@return table|nil layout, string|nil reason
+function M.inspect_lease(lease)
+    if type(lease) ~= "string" or #lease ~= M.LEASE_LEN then
+        return nil, "lease must be 76 bytes, got " .. tostring(type(lease) == "string" and #lease or type(lease))
+    end
+    if lease:sub(1, 3) ~= "LA1" then return nil, "bad lease magic" end
+    return {
+        flags = lease:byte(4),
+        expiry = le32_to_int(lease, 5),
+        not_before = le32_to_int(lease, 9),
+        fingerprint = lease:sub(13, 20),
+        hwid = lease:sub(21, 36),
+        nonce = lease:sub(37, 44),
+        mac = lease:sub(45, 76),
+    }
+end
+
+--- Lua mirror of lease_verify() in native/ox.c; used by tests and `verify`.
+---@return boolean ok, string|nil reason, table|nil layout
+function M.verify_lease(secret, lease, options)
+    options = options or {}
+    local layout, err = M.inspect_lease(lease)
+    if not layout then return false, err end
+    local tag = options.tag
+    local mac = sha256.hmac_sha256(M.activation_key(secret, tag), lease:sub(1, 44))
+    if mac ~= layout.mac then return false, "lease signature mismatch" end
+    if options.fingerprint and layout.fingerprint ~= options.fingerprint then
+        return false, "lease was issued for another build"
+    end
+    if options.hwid and layout.hwid ~= options.hwid then
+        return false, "lease was issued for another machine"
+    end
+    if options.nonce and layout.nonce ~= options.nonce then
+        return false, "lease was issued for another nonce"
+    end
+    local now = options.now or os.time()
+    if layout.not_before ~= 0 and now < layout.not_before then return false, "lease is not valid yet" end
+    local limit = layout.expiry
+    if limit ~= 0 and options.grace then limit = limit + options.grace end
+    if limit ~= 0 and now > limit then return false, "lease expired" end
+    return true, nil, layout
+end
+
+--- The request line an artifact sends.
+function M.activation_request(options)
+    local parts = {
+        M.ACTIVATION_PREFIX,
+        "hwid=" .. M.hex(options.hwid),
+        "fp=" .. M.hex(options.fingerprint),
+        "nonce=" .. M.hex(options.nonce),
+        "tag=" .. M.hex(options.tag),
+        "now=" .. tostring(math.floor(options.now or os.time())),
+    }
+    return table.concat(parts, " ")
+end
+
+--- Parse a request line (server side).
+---@return table|nil fields, string|nil reason
+function M.parse_activation_request(text)
+    if type(text) ~= "string" then return nil, "request must be a string" end
+    local fields = {}
+    local prefix, rest = text:match("^(%S+)%s+(.*)$")
+    if prefix ~= M.ACTIVATION_PREFIX then return nil, "bad request prefix" end
+    for key, value in rest:gmatch("(%a+)=(%S+)") do fields[key] = value end
+    local function bytes(name, len)
+        local value = fields[name]
+        if not value or #value ~= len * 2 or not value:match("^%x+$") then return nil end
+        return M.unhex(value)
+    end
+    local now = tonumber(fields.now)
+    if not now then return nil, "request has no clock" end
+    local request = {
+        hwid = bytes("hwid", 16),
+        fingerprint = bytes("fp", 8),
+        nonce = bytes("nonce", 8),
+        tag = bytes("tag", 8),
+        now = math.floor(now),
+    }
+    if not (request.hwid and request.fingerprint and request.nonce and request.tag) then
+        return nil, "request fields are malformed"
+    end
+    return request
+end
+
+--- Build a reply line from a lease.
+function M.activation_reply(lease)
+    return M.ACTIVATION_PREFIX .. " lease=" .. M.hex(lease)
+end
+
+--- Parse a reply line (artifact side).
+---@return string|nil lease, string|nil reason
+function M.parse_activation_reply(text)
+    if type(text) ~= "string" then return nil, "reply must be a string" end
+    local prefix, hex = text:match("^(%S+)%s+lease=(%S+)%s*$")
+    if prefix ~= M.ACTIVATION_PREFIX then return nil, "bad reply prefix" end
+    if #hex ~= M.LEASE_LEN * 2 or not hex:match("^%x+$") then return nil, "reply lease is malformed" end
+    return M.unhex(hex)
+end
+
+--- Fingerprint that ties a lease to one artifact: first 8 bytes of the sha256
+--- of the build salt (the salt is public; this is binding, not a secret).
+function M.build_fingerprint(salt)
+    return sha256.sha256(salt):sub(1, 8)
+end
+
 --- Machine id of this box, computed exactly like machine_id() in native/ox.c
 --- for the current platform (Windows uses the module instead).
 function M.machine_hwid()
@@ -294,6 +447,10 @@ end
 
 function M.hex(bytes)
     return (bytes:gsub(".", function(c) return string.format("%02x", c:byte()) end))
+end
+
+function M.unhex(text)
+    return (text:gsub("%x%x", function(h) return string.char(tonumber(h, 16)) end))
 end
 
 local function flag(argv, name, default)

@@ -1,0 +1,373 @@
+#!/usr/bin/env luajit
+-- Build-matrix fuzzer.
+--
+-- The tests check layers one at a time; this walks the *options* instead: every
+-- combination is built, the artifact is run, and its output has to equal the
+-- plain run. It exists because of two bugs that no per-layer test could see:
+--
+--   * --activate-transport curl emitted an unbalanced loader, the chunk did not
+--     compile, and `vm auto` fell back to a 6 KB source artifact with no
+--     activation gate at all -- the build said "done";
+--   * a module left from an older checkout (another OX_ABI) packaged fine and
+--     died on the target with "native module mismatch".
+--
+-- Both are "built, but not what was asked for", and both fail here in seconds.
+--
+--   luajit tools/fuzz.lua            # the matrix, one seed per row
+--   luajit tools/fuzz.lua 3          # three seeds per row
+--   make fuzz                        # the same through make
+--
+-- Needs a C compiler (native/cc rows build a module) and native/secret.key; it
+-- generates the secret if the tree has none, in its own temporary copy.
+
+package.path = "./?.lua;" .. package.path
+
+local native = require("tools.native")
+local protect = require("tools.luaprotect")
+
+local SEEDS = tonumber(arg and arg[1]) or 1
+local INTERP = (arg and arg[-1]) or "luajit"
+
+local passed, failed = 0, 0
+local function ok(name)
+    passed = passed + 1
+    print("ok   - " .. name)
+end
+local function bad(name, why)
+    failed = failed + 1
+    print("FAIL - " .. name .. ": " .. tostring(why))
+end
+
+local DIR = (os.tmpname()):gsub("[/\\][^/\\]*$", "") .. "/lua-protect-fuzz"
+os.execute("rm -rf '" .. DIR .. "' && mkdir -p '" .. DIR .. "'")
+
+local function sh(command)
+    local result = os.execute(command)
+    return result == 0 or result == true
+end
+
+local function read_file(path)
+    local file = io.open(path, "rb")
+    if not file then return nil end
+    local data = file:read("*a")
+    file:close()
+    return data
+end
+
+local function write_file(path, data)
+    local file, err = io.open(path, "wb")
+    assert(file, err)
+    file:write(data)
+    file:close()
+end
+
+local function have_compiler()
+    return sh("cc --version >/dev/null 2>&1") or sh("gcc --version >/dev/null 2>&1")
+end
+local COMPILER = have_compiler() and (sh("cc --version >/dev/null 2>&1") and "cc" or "gcc") or nil
+
+-- The program has to print enough shapes that a mode change, a lost literal or
+-- a broken activation cannot hide behind identical output.
+local SOURCE = table.concat({
+    "local acc, words = 0, {}",
+    "for i = 1, 12 do acc = acc + i * 3 end",
+    "local function make(tag)",
+    "  return function(n) return tag .. ':' .. tostring(n + acc) end",
+    "end",
+    "local label = make('fuzz')",
+    "for _, w in ipairs({ 'alpha', 'beta', 'gamma' }) do words[#words + 1] = label(#w) end",
+    "local t = { x = 7, y = { z = 'deep' } }",
+    "print('acc', acc)",
+    "print('words', table.concat(words, ','))",
+    "print('nested', t.x, t.y.z)",
+    "print('fmt', string.format('%05.2f|%d', 3.14159, acc))",
+    "print('ok')",
+    "",
+}, "\n")
+
+local ART = DIR .. "/program.lua"
+write_file(ART, SOURCE)
+
+local function run(path, env_prefix)
+    local command = (env_prefix or "") .. "'" .. INTERP .. "' '" .. path .. "' 2>&1"
+    local pipe = io.popen(command)
+    local output = pipe:read("*a")
+    pipe:close()
+    return (output:gsub("%s+$", ""))
+end
+
+local EXPECTED = run(ART)
+assert(EXPECTED:find("acc\t234", 1, true), "the reference program does not run: " .. EXPECTED)
+
+local secret_path = DIR .. "/secret.key"
+local SECRET = native.write_secret(secret_path)
+
+local function build_module(out_path, inc_text)
+    local work = DIR .. "/build"
+    sh("mkdir -p '" .. work .. "'")
+    write_file(work .. "/ox_secret.h", native.header(SECRET))
+    write_file(work .. "/ox.c", read_file("native/ox.c"))
+    os.remove(work .. "/ox_rt.inc")
+    if inc_text then
+        write_file(work .. "/ox_build.inc", inc_text)
+    else
+        os.remove(work .. "/ox_build.inc")
+    end
+    assert(COMPILER, "no C compiler")
+    assert(sh(COMPILER .. " -O2 -fPIC -shared -o '" .. out_path .. "' '" .. work .. "/ox.c'"),
+        "compiler failed for " .. out_path)
+    return out_path
+end
+
+-- ----------------------------------------------------------------- the matrix
+-- Each row: name, options, what must be true afterwards. `mode` is the product
+-- the flags were supposed to produce; anything else means a silent downgrade.
+local rows = {
+    { name = "source/fast", options = { preset = "fast", vm = "off" }, mode = "source" },
+    { name = "vm/balanced", options = { preset = "balanced" }, mode = "vm" },
+    { name = "vm/max", options = { preset = "max" }, mode = "vm" },
+    { name = "vm/max+shape", options = { preset = "max", stego = "shape" }, mode = "vm" },
+    { name = "vm/max+plain-loader", options = { preset = "max", obfuscate_loader = false }, mode = "vm" },
+    { name = "vm/max+no-hide-runtime", options = { preset = "max", hide_runtime = false }, mode = "vm" },
+    { name = "vm/xtea", options = { preset = "balanced", string_cipher = "xtea" }, mode = "vm" },
+    { name = "fallback/goto+allow", options = {
+        preset = "balanced", allow_fallback = true,
+        source = "do goto out end ::out:: print('fell back')\n" }, mode = "source" },
+}
+
+local function options_for(row, seed)
+    local options = {}
+    for key, value in pairs(row.options) do options[key] = value end
+    options.seed = seed
+    options.name = "fuzz"
+    return options
+end
+
+local function check_row(row, seed)
+    local label = row.name .. " seed " .. seed
+    local source = row.options.source or SOURCE
+    local options = options_for(row, seed)
+    options.source = nil
+
+    local built, output, info = pcall(protect.protect, source, options)
+    if not built then
+        bad(label, "build failed: " .. tostring(output))
+        return
+    end
+    if info.mode ~= row.mode then
+        bad(label, string.format("asked for %s, got %s (%s)", row.mode,
+            tostring(info.mode), tostring(info.fallback)))
+        return
+    end
+    -- The fallback row is the only one allowed to report a reason.
+    local expect_fallback = row.options.allow_fallback == true and row.mode == "source"
+    if expect_fallback ~= (info.fallback ~= nil) then
+        bad(label, "fallback reason disagrees with the mode: " .. tostring(info.fallback))
+        return
+    end
+    if options.stego == "shape" and not info.shape then
+        bad(label, "--stego shape produced no shape info")
+        return
+    end
+
+    if row.build_only then
+        -- The curl transport needs a server; what this row guards is the build,
+        -- not the exchange: an unbalanced loader there once compiled to nothing
+        -- and left a source artifact with no gate (mode would say "source").
+        ok(label .. " (" .. #output .. " B, " .. info.mode .. ", build only)")
+        return
+    end
+    if row.options.source then
+        -- A row that carries its own program prints its own output; the point of
+        -- the row is the mode it was built in, which is checked above.
+        ok(label .. " (" .. #output .. " B, " .. info.mode .. ")")
+        return
+    end
+    local path = DIR .. "/out-" .. row.name:gsub("[^%w]", "_") .. ".lua"
+    write_file(path, output)
+    local text = run(path)
+    if text ~= EXPECTED then
+        bad(label, "the artifact prints something else:\n  want: " .. EXPECTED:gsub("\n", " / ") ..
+            "\n  got : " .. text:gsub("\n", " / "))
+        return
+    end
+    ok(label .. " (" .. #output .. " B)")
+end
+
+print(string.format("== plain matrix (%d rows x %d seed(s))", #rows, SEEDS))
+for _, row in ipairs(rows) do
+    for seed = 1, SEEDS do
+        check_row(row, 700 + seed)
+    end
+end
+
+-- --------------------------------------------------------------- native rows
+if not COMPILER then
+    print("skip - native rows (no C compiler)")
+else
+    print("== native rows")
+    local MODDIR = DIR .. "/mod"
+    sh("mkdir -p '" .. MODDIR .. "'")
+    local LIB = build_module(MODDIR .. "/libox.so", nil)
+    local native_rows = {
+        { name = "native/lib", options = { preset = "balanced", native_lib = LIB }, mode = "vm" },
+        { name = "native/lib+guard", options = { preset = "max", native_lib = LIB, native_guard = true }, mode = "vm" },
+        { name = "native/lib+embed", options = { preset = "max", native_lib = LIB, native_embed = true }, mode = "vm" },
+        { name = "native/lib+source", options = { preset = "fast", vm = "off", native_lib = LIB }, mode = "source" },
+    }
+    for _, row in ipairs(native_rows) do
+        for seed = 1, SEEDS do
+            local label = row.name .. " seed " .. (800 + seed)
+            local options = options_for(row, 800 + seed)
+            options.native_secret = secret_path
+            local built, output, info = pcall(protect.protect, SOURCE, options)
+            if not built then
+                bad(label, "build failed: " .. tostring(output))
+            elseif info.mode ~= row.mode then
+                bad(label, string.format("asked for %s, got %s", row.mode, tostring(info.mode)))
+            else
+                -- Two run directories: the sidecar rows get the module next to
+                -- the artifact, the embedded row gets nothing but the .lua.
+                local dir = DIR .. (row.options.native_embed and "/run-embedded" or "/run-linked")
+                sh("mkdir -p '" .. dir .. "' && rm -f '" .. dir .. "/*.lua' '" .. dir .. "/libox.so'")
+                local path = dir .. "/app.lua"
+                write_file(path, output)
+                if not row.options.native_embed then
+                    sh("cp '" .. LIB .. "' '" .. dir .. "/libox.so'")
+                end
+                local text = run(path)
+                if text ~= EXPECTED then
+                    bad(label, "the artifact prints something else: " .. text:gsub("\n", " / "))
+                else
+                    local listed = io.popen("ls -A '" .. dir .. "' | tr '\n' ' '")
+                    local files = (listed:read("*a"):gsub("%s+$", ""))
+                    listed:close()
+                    if row.options.native_embed and files ~= "app.lua" then
+                        bad(label, "the embedded build left something beside the artifact: " .. files)
+                    else
+                        ok(label .. " (" .. #output .. " B)")
+                    end
+                end
+            end
+        end
+    end
+end
+
+-- ------------------------------------------------------------- activation rows
+if not COMPILER then
+    print("skip - activation rows (no C compiler)")
+else
+    print("== activation rows")
+    local inc = DIR .. "/build/ox_build.inc"
+    local gated = DIR .. "/libox_gated.so"
+    local cc = COMPILER .. " -O2 -fPIC -shared -o '" .. gated .. "' '" .. DIR .. "/build/ox.c'"
+    local rows_act = {
+        { name = "activate/host", transport = "host" },
+        { name = "activate/host+cache", transport = "host", cache = DIR .. "/cache.lease" },
+        { name = "activate/curl", transport = "curl", build_only = true },
+        { name = "activate/curl+grace", transport = "curl", grace = 86400, build_only = true },
+    }
+    local HOOK = DIR .. "/hook.lua"
+    write_file(HOOK, table.concat({
+        "package.path = './?.lua;' .. package.path\n",
+        "local native = require('tools.native')\n",
+        "local secret = assert(native.read_secret(", string.format("%q", secret_path), "))\n",
+        "_G.__lp_activate = function(url, body)\n",
+        "    local request = assert(native.parse_activation_request(body))\n",
+        "    local lease = native.issue_lease(secret, {\n",
+        "        tag = request.tag, fingerprint = request.fingerprint,\n",
+        "        hwid = request.hwid, nonce = request.nonce, expires = os.time() + 3600,\n",
+        "    })\n",
+        "    return native.activation_reply(lease)\n",
+        "end\n",
+    }))
+    local RUNNER = DIR .. "/runner.lua"
+    write_file(RUNNER, table.concat({
+        "local hook, target = ...\n",
+        "if hook and hook ~= '' then dofile(hook) end\n",
+        "assert(loadfile(target))()\n",
+    }))
+
+    for _, row in ipairs(rows_act) do
+        local label = row.name .. " seed 900"
+        local options = {
+            preset = "max", seed = 900, name = "fuzz",
+            native_lib = gated, native_secret = secret_path,
+            native_cc = cc, activate_inc = inc,
+            activate_url = "http://127.0.0.1:9/activate",
+            activate_transport = row.transport, activate_cache = row.cache,
+            activate_grace = row.grace,
+        }
+        local built, output, info = pcall(protect.protect, SOURCE, options)
+        if not built then
+            bad(label, "build failed: " .. tostring(output))
+        elseif info.mode ~= "vm" then
+            -- The curl fail-open of 2026-11: a chunk that does not compile used
+            -- to end here, as a source artifact with no exchange at all.
+            bad(label, "an activation build is not a VM build: " .. tostring(info.mode))
+        elseif row.build_only then
+            ok(label .. " (" .. #output .. " B, build only)")
+        else
+            local path = DIR .. "/act-" .. row.transport .. ".lua"
+            write_file(path, output)
+            os.execute("cp '" .. gated .. "' '" .. DIR .. "/' 2>/dev/null")
+            local pipe = io.popen("'" .. INTERP .. "' '" .. RUNNER .. "' '" .. HOOK ..
+                "' '" .. path .. "' 2>&1")
+            local text = (pipe:read("*a"):gsub("%s+$", ""))
+            pipe:close()
+            if text ~= EXPECTED then
+                bad(label, "the activated artifact prints something else: " .. text:gsub("\n", " / "))
+            else
+                ok(label .. " (" .. #output .. " B)")
+            end
+        end
+    end
+end
+
+-- ------------------------------------------------------------ refusals, not builds
+-- Flags that cannot be honoured must stop the build with a message, not produce
+-- an artifact that quietly does less.
+print("== refusals")
+local refusals = {
+    { name = "activate_url without VM", options = {
+        preset = "balanced", vm = "off", native_lib = DIR .. "/libox.so",
+        native_secret = secret_path, activate_url = "http://127.0.0.1:9/x" },
+      expect = "needs VM mode" },
+    { name = "activate_grace without activate_url", options = { preset = "balanced", activate_grace = 60 },
+      expect = "activate_url" },
+    { name = "native_embed without VM", options = {
+        preset = "balanced", vm = "off", native_lib = DIR .. "/libox.so",
+        native_secret = secret_path, native_embed = true }, expect = "needs VM mode" },
+    { name = "native_embed with native_runtime and no native_cc", options = {
+        preset = "balanced", native_lib = DIR .. "/mod/libox.so",
+        native_secret = secret_path, native_embed = true, native_runtime = true },
+      expect = "native_cc" },
+    { name = "activate_cache without activate_url", options = {
+        preset = "balanced", activate_cache = DIR .. "/cache.lease" },
+      expect = "activate_cache only applies" },
+    { name = "activate_transport without activate_url", options = {
+        preset = "balanced", activate_transport = "curl" },
+      expect = "activate_transport only applies" },
+}
+for _, row in ipairs(refusals) do
+    local options = {}
+    for key, value in pairs(row.options) do options[key] = value end
+    options.seed = 901
+    local built, err = pcall(protect.protect, SOURCE, options)
+    if row.expect == nil then
+        if not built then
+            bad(row.name, "a valid combination was refused: " .. tostring(err))
+        else
+            ok(row.name .. " (accepted)")
+        end
+    elseif built then
+        bad(row.name, "the build was accepted")
+    elseif not tostring(err):find(row.expect, 1, true) then
+        bad(row.name, "wrong message: " .. tostring(err))
+    else
+        ok(row.name)
+    end
+end
+
+print(string.format("\n%d/%d fuzz build(s) behaved, %d failed", passed, passed + failed, failed))
+if failed > 0 then os.exit(1) end

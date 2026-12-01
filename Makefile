@@ -10,7 +10,7 @@ EXPIRES ?= 0
 NATIVE_DIR ?= native
 NATIVE_LIB ?= $(NATIVE_DIR)/libox.so
 
-.PHONY: test lint check native native-force native-secret native-test
+.PHONY: test lint check fuzz native native-force native-secret native-test
 
 test: ## Прогнать smoke-, VM-, обфускатор-, release-builder-, decoy-, сигнатурные, embed- и нативные тесты
 	$(LUAJIT) tests/smoke.lua
@@ -27,6 +27,9 @@ test: ## Прогнать smoke-, VM-, обфускатор-, release-builder-, 
 
 native-test: ## Только тесты нативного модуля
 	$(LUAJIT) tests/native.lua
+
+fuzz: ## Перебрать комбинации флагов: каждая сборка обязана быть тем, что заказали
+	$(LUAJIT) tools/fuzz.lua $(SEEDS)
 
 lint: ## Статический анализ (требуется luacheck)
 	$(LUACHECK) .

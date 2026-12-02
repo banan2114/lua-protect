@@ -31,7 +31,18 @@ jobs:
           luajit tools/luaprotect.lua --version
 
       - name: tests
-        run: make test
+        run: |
+          set -o pipefail
+          make test 2>&1 | tee /tmp/tests.log
+
+      - name: what failed
+        if: failure()
+        run: |
+          # Annotations are readable through the API, the raw log is not
+          # (it lives on another host). The failing lines are the point.
+          grep -E "^FAIL|error|Error|not found" /tmp/tests.log | head -15 | while IFS= read -r line; do
+            echo "::error::${line}"
+          done || true
 
       - name: fuzz
         run: make fuzz
@@ -71,7 +82,7 @@ jobs:
       - uses: step-security/msvc-dev-cmd@v1
 
       # Windows only: the LuaJIT action builds with MSVC, and so does the module.
-      - uses: step-security/msvc-dev-cmd@v1
+      - uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
 

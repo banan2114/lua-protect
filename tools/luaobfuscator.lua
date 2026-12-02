@@ -672,6 +672,7 @@ function M.obfuscate(source, options)
             string_cache = options.string_cache,
             strings = options.strings,
             junk_protos = options.junk_protos,
+            live_decoys = options.live_decoys,
             layers = options.layers,
             obfuscate_loader = options.obfuscate_loader,
             bind_probe = options.bind_probe,

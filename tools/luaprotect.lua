@@ -88,7 +88,7 @@ local VERSIONS = { auto = true, on = true, off = true }
 local OPTION_KEYS = {}
 for _, key in ipairs({
     "vm", "string_mode", "line_numbers", "dispatch", "dirt", "self_hash",
-    "proto_chain", "payload_frames", "layers", "junk_protos", "junk_count",
+    "proto_chain", "payload_frames", "layers", "junk_protos", "junk_count", "live_decoys",
     "vm_strings", "string_cache", "code_cache", "mangle_numbers", "shuffle_blocks",
     "encrypt_strings", "rename_locals", "superops", "hide_runtime", "string_cipher",
     "string_literal", "ai_decoys", "ai_plain", "ai_mark",
@@ -165,6 +165,15 @@ local function resolve_options(options)
         if type(count) ~= "number" or count % 1 ~= 0 or count < 1 or count > 8 then
             error("layers must be an integer between 1 and 8", 2)
         end
+    end
+    if resolved.live_decoys ~= nil and type(resolved.live_decoys) ~= "boolean" then
+        error("live_decoys must be a boolean", 2)
+    end
+    if resolved.live_decoys and resolved.vm == "off" then
+        error("live_decoys needs VM mode: decoys are prototypes of the payload", 2)
+    end
+    if resolved.live_decoys and resolved.junk_protos == 0 then
+        error("live_decoys needs decoys to run: junk_protos is 0", 2)
     end
     if resolved.junk_protos ~= nil then
         local count = resolved.junk_protos
@@ -714,6 +723,7 @@ local function obfuscate_options(resolved, flow, dynamic_compiler, string_mode)
         string_cipher = resolved.string_cipher,
         string_literal = resolved.string_literal,
         junk_protos = resolved.junk_protos,
+        live_decoys = resolved.live_decoys,
         layers = resolved.layers,
         obfuscate_loader = resolved.obfuscate_loader,
         superops = resolved.superops,
@@ -1769,6 +1779,10 @@ Usage: luajit tools/luaprotect.lua <input.lua> [-o output.lua] [options]
   --seed N                    reproducible build (still not a secret)
   --junk N                    decoy blocks, 0..100
   --junk-protos N             unreachable decoy prototypes (default: 6% of protos, max 16)
+  --live-decoys               run those decoys once, after the chunk returns: same
+                             decode path, sandbox environment, instruction cap, so
+                             a trace no longer separates them from real code.
+                             VM mode, needs decoys (--junk-protos > 0)
   --layers N                  chained payload layers, 1..8 (default: 3)
   --activate-url URL          opt-in online activation: the artifact asks this
                              endpoint for a lease and the module refuses to hand
@@ -1976,6 +1990,7 @@ if ... ~= "tools.luaprotect" then
         elseif a == "--layers" then
             opts.layers = tonumber(need_value(i, a)); i = i + 1
             if not opts.layers then io.stderr:write("--layers requires a number\n"); os.exit(2) end
+        elseif a == "--live-decoys" then opts.live_decoys = true
         elseif a == "--junk-protos" then
             opts.junk_protos = tonumber(need_value(i, a)); i = i + 1
             if not opts.junk_protos then io.stderr:write("--junk-protos requires a number\n"); os.exit(2) end

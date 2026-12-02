@@ -541,6 +541,37 @@ else
     end
 end
 
+-- ------------------------------------------------------ live decoys row
+-- --live-decoys: the decoy prototypes used to be dead in both traces -- never
+-- decoded, never run -- so one trace separated the program from the noise. With
+-- the flag the loader walks them after the chunk returns, through the same decode
+-- path a call takes, under an instruction cap. Checked from the outside: the
+-- artifact still prints the reference output and still exits (the cap is what
+-- keeps a copied `while true do end` from hanging the pass).
+do
+    print("== live decoys row")
+    local dir = DIR .. "/livedecoys"
+    sh("mkdir -p '" .. dir .. "'")
+    local built, output, info = pcall(protect.protect, SOURCE, {
+        preset = "max", seed = 971, live_decoys = true, junk_protos = 8,
+    })
+    if not built then
+        bad("vm/live+decoys", "build failed: " .. tostring(output))
+    else
+        local run_dir = DIR .. "/run-live"
+        sh("mkdir -p '" .. run_dir .. "' && rm -f '" .. run_dir .. "/*.lua'")
+        write_file(run_dir .. "/app.lua", output)
+        -- A hang here would hang the fuzzer, so the row runs under a timeout.
+        local text = run(run_dir .. "/app.lua", "timeout 30 ")
+        if text ~= EXPECTED then
+            bad("vm/live+decoys", "the artifact prints something else: " ..
+                text:gsub("\n", " / "))
+        else
+            ok("vm/live+decoys (" .. #output .. " B)")
+        end
+    end
+end
+
 -- ------------------------------------------------------------- activation rows
 if not COMPILER then
     print("skip - activation rows (no C compiler)")

@@ -381,9 +381,17 @@
   the same words as the straight-line KDF; cost +0.09 us (+4%) on `ox_open`, and
   the `volatile` state is what stops `-O2` from folding the machine back (+16 B
   and no dispatcher without it). MBA was measured first and dropped: +64 B for
-  320 exprs per block, folded back at `-O1`/`-O0`, nothing hidden. Open: lazy
-  handler delivery, live decoys, random per-build code paths (rejected for now:
-  unverifiable branching in the crypto).
+  320 exprs per block, folded back at `-O1`/`-O0`, nothing hidden. Live decoys
+  followed (`docs/audit.md`, round 12): the decoy prototypes were dead in both
+  traces (3 of 11 ids decoded or run), and the two defects found on the way
+  explain it -- in chain builds they were sealed twice and decrypted to garbage,
+  without the chain their opcodes were rotated for the source's id (`while true
+  do end` came out a `for` loop). Both fixed; `--live-decoys` walks the decoys
+  after the chunk returns, sandboxed and under an instruction cap (without it a
+  copied infinite loop hangs the artifact): 11 of 11 ids now execute, +0.6% size,
+  no measurable run-time. Open: interleaving the decoy ids with the real ones
+  (needs re-encoding every prototype), lazy handler delivery, random per-build
+  code paths (rejected for now: unverifiable branching in the crypto).
 - [x] Reader detection (`--anti-reader`): the artifact wraps `string.dump`,
   `debug.getupvalue/setupvalue/getlocal/setlocal/getinfo`, `debug.sethook` and
   `jit.util.funcbc/funcinfo`; pointing any of them at the runtime raises the

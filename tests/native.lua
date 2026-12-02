@@ -7,8 +7,17 @@ local native = require("tools.native")
 
 local total, failed, skipped = 0, 0, 0
 
+-- LP_TEST_TRACE prints the name before the body runs: when a suite dies instead
+-- of failing, the last name on stdout is the test that killed the process (an
+-- "ok" line only appears afterwards).
+local TRACE = os.getenv("LP_TEST_TRACE") ~= nil and os.getenv("LP_TEST_TRACE") ~= ""
+
 local function test(name, fn)
     total = total + 1
+    if TRACE then
+        io.write("run  - " .. name .. "\n")
+        io.stdout:flush()
+    end
     local ok, err = pcall(fn)
     if ok then print("ok   - " .. name)
     else failed = failed + 1; print("FAIL - " .. name .. ": " .. tostring(err)) end

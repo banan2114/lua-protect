@@ -40,7 +40,9 @@ jobs:
             out="$(mktemp)"
             # stdbuf: a redirected stdout is block-buffered, so a crash loses the
             # last lines -- exactly the ones that name the failing test.
-            if stdbuf -oL -eL luajit "tests/${suite}.lua" >"$out" 2>&1; then
+            trace=""
+            if [ "$suite" = "native" ]; then trace="LP_TEST_TRACE=1"; fi
+            if env $trace stdbuf -oL -eL luajit "tests/${suite}.lua" >"$out" 2>&1; then
               echo "ok: ${suite}"
             else
               status=$?
@@ -104,20 +106,30 @@ jobs:
           if [ -z "$luajit_bin" ]; then echo "::error::no LuaJIT on PATH"; exit 1; fi
           echo "LUAJIT=$luajit_bin" >> "$GITHUB_ENV"
           "$luajit_bin" -v
-          "$luajit_bin" tools/luaprotect.lua --version
+          "$luajit_bin" tools/luaprotect.lua --version 2>&1 | tee /tmp/v.log || { tail -10 /tmp/v.log | sed 's/^/::error::/'; exit 1; }
 
       # The host layer: every Windows-only branch in libs/* runs here for real.
       - name: host layer tests
         shell: bash
         run: |
-          "$LUAJIT" tests/smoke.lua
-          "$LUAJIT" tests/libs.lua
+          for suite in smoke libs; do
+            if ! "$LUAJIT" "tests/$suite.lua" > "/tmp/$suite.log" 2>&1; then
+              echo "::error::suite $suite failed"
+              tail -n 20 "/tmp/$suite.log" | sed 's/^/::error::/'
+              exit 1
+            fi
+          done
 
       - name: builder tests
         shell: bash
         run: |
-          stdbuf -oL -eL "$LUAJIT" tests/luaprotect.lua
-          stdbuf -oL -eL "$LUAJIT" tests/signatures.lua
+          for suite in luaprotect signatures; do
+            if ! "$LUAJIT" "tests/$suite.lua" > "/tmp/$suite.log" 2>&1; then
+              echo "::error::suite $suite failed"
+              tail -n 20 "/tmp/$suite.log" | sed 's/^/::error::/'
+              exit 1
+            fi
+          done
 
       - name: native module
         shell: cmd

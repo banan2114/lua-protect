@@ -1,5 +1,21 @@
 -- Tests for the end-to-end release builder (tools/luaprotect.lua).
 local protect = require("tools.luaprotect")
+
+-- io.popen on Windows runs the line through cmd.exe, which does not understand
+-- the MSYS path bash puts in arg[-1] (/d/a/... instead of D:\a\...). Fix the
+-- path once here instead of teaching every call site.
+local IS_WINDOWS = package.config:sub(1, 1) == "\\"
+
+local function interpreter()
+    local path = (arg and arg[-1]) or "luajit"
+
+    if IS_WINDOWS then
+        path = path:gsub("^/(%a)/", "%1:/"):gsub("/", "\\")
+    end
+
+    return path
+end
+
 local total, failed = 0, 0
 
 -- The mode checks below run after the builder has read the module secret, so
@@ -132,7 +148,7 @@ test("--vm-strings const declares itself a debug layout", function()
     assert(pooled.vm_strings == "vm", "default layout is not the pool")
 
     -- The warning has to reach the person running the CLI, not just the docs.
-    local interp = (arg and arg[-1]) or "luajit"
+    local interp = interpreter()
     local input = os.tmpname() .. ".lua"
     local output = os.tmpname() .. "-const.lua"
     local file = assert(io.open(input, "wb"))
@@ -737,8 +753,7 @@ test("--version prints the version the rockspec names", function()
     -- And the CLI has to answer without a checkout: same number, own process.
     -- Double quotes, not single: io.popen goes through cmd.exe on Windows, where
     -- single quotes are ordinary characters and the command is simply not found.
-    local interpreter = (arg and arg[-1]) or "luajit"
-    local pipe = assert(io.popen('"' .. interpreter .. '" tools/luaprotect.lua --version 2>&1'))
+    local pipe = assert(io.popen('"' .. interpreter() .. '" tools/luaprotect.lua --version 2>&1'))
     local answer = pipe:read("*a")
     pipe:close()
     assert(answer:find(protect._VERSION, 1, true), "the CLI answered " .. answer)

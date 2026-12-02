@@ -1,5 +1,13 @@
 # lua-protect
 
+[![CI](https://github.com/banan2114/lua-protect/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/banan2114/lua-protect/actions/workflows/ci.yml)
+[![release](https://img.shields.io/github/v/release/banan2114/lua-protect)](https://github.com/banan2114/lua-protect/releases)
+[![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![LuaJIT 2.1+](https://img.shields.io/badge/LuaJIT-2.1%2B-black.svg)](https://luajit.org)
+
+Lua/LuaJIT code protection: a builder that compiles a script into a custom
+bytecode VM, a native key and licence module, and Windows x64 anti-debug checks.
+
 Версия 0.2.0, лицензия MIT, история изменений — [`CHANGELOG.md`](CHANGELOG.md).
 
 Защита Lua-кода и рантайма от чтения и правки.
@@ -214,4 +222,6 @@ README.
   четыре сборки и `check.lua`.
 - [`CHANGELOG.md`](CHANGELOG.md) — что менялось между версиями.
 - [`roadmap.md`](roadmap.md) — что дальше.
+- [`SECURITY.md`](SECURITY.md) — что считается уязвимостью и как сообщить о ней.
+- [`CONTRIBUTING.md`](CONTRIBUTING.md) — как гонять тесты и что приветствуется.
 - [`LICENSE`](LICENSE) — MIT.

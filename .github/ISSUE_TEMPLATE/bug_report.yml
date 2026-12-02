@@ -1,0 +1,59 @@
+name: Баг
+description: Что-то сломалось, ведёт себя не так или ложно срабатывает
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Спасибо за отчёт. Минимальное воспроизведение экономит неделю.
+
+        Если это **обход защиты** — не пишите здесь, см. [SECURITY.md](../blob/main/SECURITY.md).
+  - type: textarea
+    id: what
+    attributes:
+      label: Что произошло
+      description: Ожидаемое и полученное поведение, текст ошибки целиком.
+      placeholder: |
+        Ждал: артефакт печатает 42.
+        Получил: `damaged payload`.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Как воспроизвести
+      description: Команда сборки и запуска, флаги, `--seed`. Минимальный скрипт приложите текстом.
+      placeholder: |
+        luajit tools/luaprotect.lua t.lua -o out/t.lua --preset max --seed 7
+        luajit out/t.lua
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Окружение
+      description: ОС и архитектура, версия LuaJIT (`luajit -v`), версия проекта (`luaprotect --version` или коммит).
+      placeholder: Windows 11 x64, LuaJIT 2.1.0-beta3, 0.2.0
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Что задето
+      options:
+        - сборщик (`tools/luaprotect.lua`)
+        - VM (`tools/luavm/*`)
+        - хост-слой (`libs/*`, анти-отладка)
+        - нативный модуль (`native/ox.c`)
+        - CI, тесты, линт
+        - документация
+    validations:
+      required: true
+  - type: checkboxes
+    id: honesty
+    attributes:
+      label: Проверьте до отправки
+      options:
+        - label: Я приложил минимальный скрипт, а не весь проект
+        - label: Я не прикладываю чужой код, который пытаюсь распаковать
+        - label: Я прочитал «Честные пределы» в README и это не они

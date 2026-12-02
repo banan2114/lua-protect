@@ -17,12 +17,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # No-op outside Windows; on Windows the LuaJIT action needs MSVC first.
+      - uses: step-security/msvc-dev-cmd@v1
+
       - name: LuaJIT and luarocks
-        uses: leafo/gh-actions-lua@v10
+        uses: leafo/gh-actions-lua@v13
         with:
           luaVersion: "luajit-2.1"
 
-      - uses: leafo/gh-actions-luarocks@v4
+      - uses: leafo/gh-actions-luarocks@v6.1.1
 
       - name: versions
         run: |
@@ -67,12 +70,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # No-op outside Windows; on Windows the LuaJIT action needs MSVC first.
+      - uses: step-security/msvc-dev-cmd@v1
+
       - name: LuaJIT and luarocks
-        uses: leafo/gh-actions-lua@v10
+        uses: leafo/gh-actions-lua@v13
         with:
           luaVersion: "luajit-2.1"
 
-      - uses: leafo/gh-actions-luarocks@v4
+      - uses: leafo/gh-actions-luarocks@v6.1.1
 
       - name: versions
         run: |
@@ -89,11 +95,6 @@ jobs:
         run: |
           luajit tests/luaprotect.lua
           luajit tests/signatures.lua
-
-      - name: MSVC on PATH
-        uses: ilammy/msvc-dev-cmd@v1
-        with:
-          arch: x64
 
       - name: native module
         shell: cmd

@@ -2031,6 +2031,147 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
         end)
     end
 
+    -- --native-constants: the three tables that name the algorithm before
+    -- anything else does ("expand 32-byte k", SHA-256's K and its IV). They are
+    -- stored masked with a keystream derived from the module's secret, so a byte
+    -- scan of the file finds none of them, while the module still computes the
+    -- same ChaCha20 and SHA-256 as before.
+    do
+        local dir = DIR .. "/consts"
+        sh("mkdir -p '" .. dir .. "'")
+        local SOURCE = 'print("consts", 6 * 7)'
+        local HARDEN = " -fno-ident -fno-asynchronous-unwind-tables" ..
+            " -fno-unwind-tables -Wl,--build-id=none"
+
+        local function write_module(where, consts)
+            sh("mkdir -p '" .. where .. "'")
+            write_file(where .. "/ox.c", assert(read_file("native/ox.c")))
+            write_file(where .. "/ox_secret.h", native.header(assert(read_file(SECRET)),
+                consts and { consts = true } or nil))
+        end
+
+        local function consts_cc(where)
+            return COMPILER .. " -O2 -fPIC -shared -s" .. HARDEN .. " -o '" .. where ..
+                "/libox.so' '" .. where .. "/ox.c'"
+        end
+
+        local function consts_build(name, extra)
+            local where = dir .. "/" .. name
+            write_module(where, false)
+            local options = {
+                preset = "max", seed = 89, anti_debug = false,
+                native_lib = where .. "/libox.so",
+                native_secret = SECRET,
+                native_secret_header = where .. "/ox_secret.h",
+                native_constants = true,
+                native_cc = consts_cc(where),
+            }
+            for key, value in pairs(extra or {}) do options[key] = value end
+            local artifact = where .. "/app.lua"
+            write_file(artifact, protect.protect(SOURCE, options))
+            return artifact, where
+        end
+
+        test("a stock module still names its algorithm, the masked one does not", function()
+            -- The control: the same source, the same secret, the flag left out.
+            local control = dir .. "/control"
+            write_module(control, false)
+            assert(sh(consts_cc(control)), "compiler failed")
+            local stock = assert(read_file(control .. "/libox.so"))
+            local before = native.consts_found(stock)
+            assert(#before >= 3, "the control module has no constants to hide (" ..
+                #before .. " found)")
+
+            local artifact, where = consts_build("hidden")
+            local hidden = assert(read_file(where .. "/libox.so"))
+            local after = native.consts_found(hidden)
+            assert(#after == 0, "the masked module still contains " .. table.concat(after, ", "))
+            -- And it is still the same algorithm: the artifact opens and runs.
+            local code, output = run(artifact)
+            assert(code == 0, "a build with masked constants failed: " .. output)
+            assert(output:find("consts%s+42"), "wrong output: " .. output)
+        end)
+
+        test("the masked words come back exactly, and only with their own secret", function()
+            local secret = assert(read_file(SECRET))
+            local header = native.header(secret, { consts = true })
+            assert(header:find("#define OX_CONSTS_MASKED", 1, true),
+                "the header does not switch the masked tables on")
+            assert(header:find("OX_CONSTS_SALT", 1, true), "the header has no salt")
+            local sigma, sha_k, sha_iv = native.consts_unmask(header, secret)
+            for i = 1, 4 do
+                assert(sigma[i] == native.CHA_SIGMA[i], "sigma word " .. i .. " is wrong")
+            end
+            for i = 1, 64 do
+                assert(sha_k[i] == native.SHA_K[i], "SHA-256 K word " .. i .. " is wrong")
+            end
+            for i = 1, 8 do
+                assert(sha_iv[i] == native.SHA_IV[i], "SHA-256 IV word " .. i .. " is wrong")
+            end
+            -- A foreign secret does not unmask them, and the module's startup
+            -- check is the same question: the tables would be wrong, so it wipes
+            -- the key instead of deriving from them.
+            local foreign = string.rep("\7", 32)
+            local wrong = { native.consts_unmask(header, foreign) }
+            assert(wrong[1] ~= native.CHA_SIGMA[1],
+                "a foreign secret unmasked the same tables")
+            -- The salt is drawn per build: the same secret masks to other words.
+            local again = native.header(secret, { consts = true })
+            assert(again:match("#define OX_CONSTS_SALT%s+(0x%x+)") ~=
+                header:match("#define OX_CONSTS_SALT%s+(0x%x+)"),
+                "two builds drew the same salt")
+        end)
+
+        test("the hardened compile leaves no compiler name in the module", function()
+            -- What the Makefile and build-windows.bat do: -fno-ident alone does not
+            -- remove .comment (the startup objects carry it), so the section is
+            -- dropped after the link.
+            local where = dir .. "/hardened"
+            write_module(where, false)
+            assert(sh(consts_cc(where)), "compiler failed")
+            if sh("command -v objcopy >/dev/null 2>&1") then
+                assert(sh("objcopy --remove-section=.comment '" .. where .. "/libox.so'"),
+                    "objcopy failed")
+            end
+            local module = assert(read_file(where .. "/libox.so"))
+            assert(not module:find("GCC:", 1, true),
+                "the module still names the compiler that built it")
+            assert(not module:find(".note.gnu.build-id", 1, true),
+                "the module still carries a build id")
+        end)
+
+        test("a module that keeps its constants is refused, not shipped", function()
+            -- native_cc that does not compile anything: the header was written,
+            -- the module was not rebuilt, so the flag bought nothing. The build
+            -- has to say so instead of writing a summary that claims otherwise.
+            local where = dir .. "/stale"
+            write_module(where, false)
+            assert(sh("cc -O2 -fPIC -shared -s -o '" .. where .. "/libox.so' '" ..
+                where .. "/ox.c'"), "compiler failed")
+            local ok, err = pcall(protect.protect, SOURCE, {
+                preset = "max", seed = 90, anti_debug = false,
+                native_lib = where .. "/libox.so", native_secret = SECRET,
+                native_secret_header = where .. "/ox_secret.h",
+                native_constants = true, native_cc = "true",
+            })
+            assert(not ok, "the build was accepted with the constants still in the module")
+            assert(tostring(err):find("still contains", 1, true), "wrong error: " .. tostring(err))
+        end)
+
+        test("native_constants refuses what cannot work", function()
+            local function fails(options, pattern)
+                local ok, err = pcall(protect.protect, "return 1", options)
+                assert(not ok, "build was accepted: " .. pattern)
+                assert(tostring(err):find(pattern, 1, true), "wrong error: " .. tostring(err))
+            end
+            fails({ native_constants = true }, "needs native_lib")
+            fails({ native_constants = true, native_lib = "ox.so" }, "needs native_cc")
+            fails({ native_constants = "yes", native_lib = "ox.so", native_cc = "cc" },
+                "must be a boolean")
+            fails({ native_secret_header = "x.h" }, "only applies with native_secret")
+        end)
+    end
+
     -- --native-payload: the packed payload moves into the module as well, so a
     -- leaked .lua keeps the numbers it pairs with and the call, nothing to copy.
     -- What it does not do is change who can ask the module for the bytes: the
@@ -2165,6 +2306,46 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
             assert(code == 0, "embedded payload artifact failed: " .. output)
             assert(output:find("acc%s+1640"), "wrong output: " .. output)
         end)
+
+        -- Round 13: the guard covers the whole executable segment, not the six
+        -- prologues it used to. A byte patched in the middle of a function that
+        -- is never called still has to be noticed -- on a private copy of the
+        -- module, because the poisoning is sticky for the whole process.
+        if io.open("/proc/self/maps") then
+            test("a byte patched in the middle of the code is caught by the sweep", function()
+                local where = DIR .. "/sweep"
+                sh("mkdir -p '" .. where .. "'")
+                write_file(where .. "/ox.c", assert(read_file("native/ox.c")))
+                write_file(where .. "/ox_secret.h", native.header(assert(read_file(SECRET))))
+                assert(sh(COMPILER .. " -O2 -fPIC -shared -o '" .. where .. "/libox.so' '" ..
+                    where .. "/ox.c'"), "compiler failed")
+                ffi.cdef("int mprotect(void *addr, size_t len, int prot);")
+                local module = ffi.load(where .. "/libox.so")
+                assert(module.ox_guard() == 0, "the clean copy did not pass its guard")
+                -- Somewhere inside machine_id(), well past the prologue and in a
+                -- function this test never calls.
+                local addr = tonumber(ffi.cast("uintptr_t", module.ox_hwid)) + 128
+                local page = 4096
+                local start = addr - addr % page
+                assert(ffi.C.mprotect(ffi.cast("void *", start), page, 7) == 0,
+                    "mprotect RWX failed")
+                local byte = ffi.cast("unsigned char *", addr)
+                byte[0] = (byte[0] + 1) % 256
+                ffi.C.mprotect(ffi.cast("void *", start), page, 5)
+                local detected, calls = nil, 0
+                for i = 1, 5000 do
+                    local code = module.ox_guard()
+                    calls = i
+                    if code ~= 0 then detected = code; break end
+                end
+                assert(detected, "the sweep did not notice a patched byte in " .. calls .. " calls")
+                assert(detected == -5, "the guard answered " .. detected .. " instead of -5")
+                assert(calls > 1, "the patch was reported without a single sweep")
+            end)
+        else
+            skip("a byte patched in the middle of the code is caught by the sweep",
+                "needs /proc/self/maps")
+        end
     end
 end
 

@@ -21,7 +21,9 @@ if %errorlevel%==0 goto :mingw
 goto :find_gcc
 
 :msvc
-cl /nologo /LD /O2 /W3 /DOX_BUILD_EXPIRES=%EXPIRES% ox.c /Fe:ox.dll || goto :error
+rem /Brepro: no timestamp in the image, so a rebuild of the same tree gives the
+rem same bytes instead of a different file with a different date in it.
+cl /nologo /LD /O2 /W3 /Brepro /DOX_BUILD_EXPIRES=%EXPIRES% ox.c /Fe:ox.dll || goto :error
 echo built native\ox.dll with MSVC
 exit /b 0
 
@@ -44,7 +46,13 @@ goto :mingw
 rem -static-libgcc keeps libgcc out of the imports: the artifact writes this DLL
 rem to %TEMP% and loads it there, and Windows looks for dependencies next to the
 rem DLL, not next to gcc.
-gcc -shared -O2 -fvisibility=hidden -static-libgcc -DOX_BUILD_EXPIRES=%EXPIRES% -o ox.dll ox.c || goto :error
+rem -fno-ident: no "GCC: (Rev...)" string in the image. The rest of the flags
+rem drop the unwind tables, the build-id note and the section that names the
+rem compiler, so a byte scan of the DLL says nothing about how it was built.
+gcc -shared -O2 -fvisibility=hidden -static-libgcc -fno-ident ^
+    -fno-asynchronous-unwind-tables -fno-unwind-tables -Wl,--build-id=none ^
+    -DOX_BUILD_EXPIRES=%EXPIRES% -o ox.dll ox.c || goto :error
+strip --remove-section=.comment ox.dll 2>nul
 echo built native\ox.dll with MinGW
 exit /b 0
 

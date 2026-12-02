@@ -186,9 +186,14 @@ jobs:
           done
 
       - name: native module
-        shell: cmd
+        shell: bash
         run: |
-          call native\build-windows.bat
-          if not exist native\ox.dll exit /b 1
+          # The build script decides which compiler to use, so its own output is
+          # the only useful diagnostic when it says no.
+          if ! cmd //c "native\\build-windows.bat" > native-build.log 2>&1; then
+            tr -d '\r' < native-build.log | tail -n 8 | while IFS= read -r line; do echo "::error::$line"; done
+            exit 1
+          fi
+          tail -n 3 native-build.log
+          test -f native/ox.dll || { echo "::error::no native/ox.dll after the build"; exit 1; }
           luajit -e "local ffi=require('ffi') ffi.cdef('unsigned int ox_abi(void);') local m=ffi.load('native/ox.dll') print(string.format('abi 0x%08x', m.ox_abi()))"
-          if errorlevel 1 exit /b 1

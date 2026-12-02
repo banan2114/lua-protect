@@ -17,32 +17,34 @@ local function interpreter()
         i = i - 1
     end
 
-    if path and IS_WINDOWS then
-        path = path:gsub("^/(%a)/", "%1:/"):gsub("/", "\\")
+    return path or "luajit"
+end
 
-        -- cmd.exe не дописывает .exe к процитированному пути с каталогом:
-        -- '"D:\...\luajit"' он ищет файл без расширения и не находит.
-        if path:find("\\") and not path:match("%.[A-Za-z0-9]+$") then
-            path = path .. ".exe"
-        end
+-- Путь к интерпретатору так, как его ждёт cmd.exe: bash отдаёт нам /d/a/...,
+-- а cmd понимает только D:\a\... и без дописывания .exe к пути с каталогом.
+local function windows_path()
+    local path = interpreter():gsub("^/(%a)/", "%1:/"):gsub("/", "\\")
+
+    if path:find("\\") and not path:match("%.[A-Za-z0-9]+$") then
+        path = path .. ".exe"
     end
 
-    return path or "luajit"
+    return path
 end
 
 -- Запустить CLI отдельным процессом и вернуть его вывод.
 --
--- На Windows есть два подводных камня, оба про cmd.exe (io.popen идёт через него):
---   * интерпретатор, которым запущен тест, лежит вне PATH, поэтому голое
---     "luajit" не находится;
---   * cmd /c снимает первую и последнюю кавычку в строке, если путь в кавычках
---     один, — и путь становится частью имени программы.
--- Поэтому пробуем два написания и оба интерпретатора, а в тексте отказа
--- остаются все попытки: молчаливый откат спрятал бы сломанный --version.
+-- На Windows io.popen идёт через cmd.exe, а он либо снимает первую и последнюю
+-- кавычку строки (и путь становится частью имени программы), либо не находит
+-- файл по абсолютному пути. Драться с его разбором бессмысленно: CI-шаг и так
+-- работает под bash, поэтому первым делом зовём bash — кавычки и пути у него
+-- обычные. В тексте отказа остаются все попытки: молчаливый откат спрятал бы
+-- сломанный --version.
 local SHELL_NOISE = {
     "is not recognized as an internal or external command",
     "operable program or batch file",
     "The filename, directory name, or volume label syntax is incorrect",
+    "command not found",
 }
 
 local function shell_noise(text)
@@ -55,23 +57,26 @@ local function shell_noise(text)
     return false
 end
 
+local function sh_quote(text)
+    return "'" .. text:gsub("'", [['\'']]) .. "'"
+end
+
 local function cli(args)
     local tried, fallback = {}, ""
-    local rest = " tools/luaprotect.lua " .. args .. " 2>&1"
+    local line_args = "tools/luaprotect.lua " .. args .. " 2>&1"
+    local lines
 
-    for _, exe in ipairs({ interpreter(), "luajit" }) do
-        local line
+    if IS_WINDOWS then
+        lines = {
+            "bash -c " .. sh_quote(interpreter() .. " " .. line_args),
+            windows_path() .. " " .. line_args,
+            "luajit " .. line_args,
+        }
+    else
+        lines = { sh_quote(interpreter()) .. " " .. line_args }
+    end
 
-        if IS_WINDOWS then
-            if exe:find(" ", 1, true) then
-                line = '""' .. exe .. '"' .. rest .. '"'
-            else
-                line = exe .. rest
-            end
-        else
-            line = '"' .. exe .. '"' .. rest
-        end
-
+    for _, line in ipairs(lines) do
         local pipe = io.popen(line)
 
         if pipe then

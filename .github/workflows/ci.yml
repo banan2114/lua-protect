@@ -40,7 +40,7 @@ jobs:
         run: |
           # Annotations are readable through the API, the raw log is not
           # (it lives on another host). The failing lines are the point.
-          grep -E "^FAIL|error|Error|not found" /tmp/tests.log | head -15 | while IFS= read -r line; do
+          tail -n 40 /tmp/tests.log | while IFS= read -r line; do
             echo "::error::${line}"
           done || true
 
@@ -78,10 +78,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # No-op outside Windows; on Windows the LuaJIT action needs MSVC first.
-      - uses: step-security/msvc-dev-cmd@v1
-
-      # Windows only: the LuaJIT action builds with MSVC, and so does the module.
+      # The LuaJIT action builds with MSVC here, and so does the module below.
       - uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64

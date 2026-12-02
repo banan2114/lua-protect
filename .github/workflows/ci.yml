@@ -17,9 +17,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # No-op outside Windows; on Windows the LuaJIT action needs MSVC first.
-      - uses: step-security/msvc-dev-cmd@v1
-
       - name: LuaJIT and luarocks
         uses: leafo/gh-actions-lua@v13
         with:
@@ -72,6 +69,11 @@ jobs:
 
       # No-op outside Windows; on Windows the LuaJIT action needs MSVC first.
       - uses: step-security/msvc-dev-cmd@v1
+
+      # Windows only: the LuaJIT action builds with MSVC, and so does the module.
+      - uses: step-security/msvc-dev-cmd@v1
+        with:
+          arch: x64
 
       - name: LuaJIT and luarocks
         uses: leafo/gh-actions-lua@v13

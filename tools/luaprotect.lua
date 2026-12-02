@@ -32,7 +32,7 @@ local M = {}
 local obfuscator = require("tools.luaobfuscator")
 local lexer = require("tools.lexer")
 
-M._VERSION = "0.1.0"
+M._VERSION = "0.2.0"
 
 -- Presets are starting points; explicit options always win.
 --   fast     - source level only, cached strings: fastest runtime
@@ -2146,6 +2146,7 @@ Usage: luajit tools/luaprotect.lua <input.lua> [-o output.lua] [options]
   --debug-symbols             keep original local/upvalue names (VM mode)
   --no-validate               skip the final loadstring() compile check
   --quiet                     no summary line on stderr
+  --version                   print the builder version and exit
   -h, --help                  show this help
 
 "auto" means "virtualize unless the input uses syntax the VM subset does not
@@ -2155,7 +2156,7 @@ source obfuscation (a different product: no virtualization, no payload).
 ]])
 end
 
-if ... ~= "tools.luaprotect" then
+local function cli_main()
     local input, output
     local opts = { validate = true }
     local quiet = false
@@ -2172,7 +2173,13 @@ if ... ~= "tools.luaprotect" then
     local i = 1
     while i <= #arg do
         local a = arg[i]
-        if a == "-o" or a == "--output" then
+        if a == "--version" then
+            -- The first question with a broken build is which build it is, and
+            -- the answer has to be readable from a machine that has the rock
+            -- installed and not the checkout.
+            io.stdout:write("lua-protect " .. M._VERSION .. "\n")
+            os.exit(0)
+        elseif a == "-o" or a == "--output" then
             output = need_value(i, a); i = i + 1
         elseif a == "--preset" then
             opts.preset = need_value(i, a); i = i + 1
@@ -2463,6 +2470,20 @@ if ... ~= "tools.luaprotect" then
         end
         io.stderr:write(summary .. "\n")
     end
+end
+
+if ... ~= "tools.luaprotect" then
+    cli_main()
+end
+
+-- Entry point for the `luaprotect` launcher an installed rock provides
+-- (bin/luaprotect.lua). Same code path as the checkout: one CLI, not two.
+function M.cli(argv)
+    local previous = arg
+    arg = argv or arg or {}
+    local ok, err = pcall(cli_main)
+    arg = previous
+    if not ok then error(err, 0) end
 end
 
 return M

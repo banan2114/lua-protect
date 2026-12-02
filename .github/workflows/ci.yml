@@ -1,0 +1,103 @@
+name: ci
+
+# The tests are cross-platform Lua scripts, so Linux covers almost everything.
+# Windows is the platform the host layer (libs/*) actually ships to, and the
+# MSVC path in native/build-windows.bat is the one that cannot be exercised from
+# a Linux checkout -- that is why it has its own job.
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  linux:
+    name: linux / LuaJIT 2.1
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: LuaJIT and luarocks
+        uses: leafo/gh-actions-lua@v10
+        with:
+          luaVersion: "luajit-2.1"
+
+      - uses: leafo/gh-actions-luarocks@v4
+
+      - name: versions
+        run: |
+          luajit -v
+          luarocks --version
+          luajit tools/luaprotect.lua --version
+
+      - name: tests
+        run: make test
+
+      - name: fuzz
+        run: make fuzz
+
+      - name: native module
+        run: |
+          make native
+          luajit -e '
+            local ffi = require("ffi")
+            ffi.cdef("unsigned int ox_abi(void); int ox_guard(void);")
+            local module = ffi.load("native/libox.so")
+            print(string.format("abi 0x%08x", module.ox_abi()))
+            assert(module.ox_guard() == 0, "a clean module failed its own guard")'
+
+      - name: lint
+        run: |
+          luarocks install luacheck
+          make lint
+
+      # A rock that cannot be built or run is a broken release, and that is the
+      # case nobody notices until a user tries it.
+      - name: rock
+        run: |
+          luarocks make lua-protect-0.2.0-1.rockspec
+          luaprotect --version
+          printf 'local x = 6\nprint("rock", x * 7)\n' > /tmp/rock-in.lua
+          luaprotect /tmp/rock-in.lua -o /tmp/rock-out.lua --preset balanced --seed 3 --quiet
+          luajit /tmp/rock-out.lua
+
+  windows:
+    name: windows / LuaJIT 2.1 / MSVC
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: LuaJIT and luarocks
+        uses: leafo/gh-actions-lua@v10
+        with:
+          luaVersion: "luajit-2.1"
+
+      - uses: leafo/gh-actions-luarocks@v4
+
+      - name: versions
+        run: |
+          luajit -v
+          luajit tools/luaprotect.lua --version
+
+      # The host layer: every Windows-only branch in libs/* runs here for real.
+      - name: host layer tests
+        run: |
+          luajit tests/smoke.lua
+          luajit tests/libs.lua
+
+      - name: builder tests
+        run: |
+          luajit tests/luaprotect.lua
+          luajit tests/signatures.lua
+
+      - name: MSVC on PATH
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: native module
+        shell: cmd
+        run: |
+          call native\build-windows.bat
+          if not exist native\ox.dll exit /b 1
+          luajit -e "local ffi=require('ffi') ffi.cdef('unsigned int ox_abi(void);') local m=ffi.load('native/ox.dll') print(string.format('abi 0x%08x', m.ox_abi()))"

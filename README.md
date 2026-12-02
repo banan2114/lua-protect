@@ -1,5 +1,7 @@
 # lua-protect
 
+Версия 0.2.0, лицензия MIT, история изменений — [`CHANGELOG.md`](CHANGELOG.md).
+
 Защита Lua-кода и рантайма от чтения и правки.
 
 Две независимые части:
@@ -20,10 +22,33 @@
   каждая проверка отвечает `unsupported platform`.
 - `cc` или MSVC — если собираете нативный модуль `native/ox.c`.
 
+## Установка
+
+Чекаут — самодостаточный вариант: инструменты лежат в `tools/`, ничего ставить
+не нужно, кроме LuaJIT.
+
+```sh
+git clone https://github.com/banan2114/lua-protect
+cd lua-protect
+make test
+```
+
+Как rock — если нужен `luaprotect` в PATH и импорт из других проектов:
+
+```sh
+luarocks make lua-protect-0.2.0-1.rockspec
+luaprotect game/script.lua -o dist/script.lua --preset max
+```
+
+Нативный модуль в rock не входит: его секрет принадлежит вашему проекту, а не
+дистрибутиву. Он собирается на месте — `make native` на POSIX,
+`native\build-windows.bat` на Windows, исходник `native/ox.c` едет в rock как
+справочный материал.
+
 ## Быстрый старт
 
 ```sh
-# защита самого кода
+# защита самого кода (после luarocks — просто `luaprotect` без `luajit tools/`)
 luajit tools/luaprotect.lua game/script.lua -o dist/script.lua --preset max
 luajit dist/script.lua
 
@@ -139,8 +164,9 @@ make fuzz    # 36 сборок по матрице флагов, около 16 �
 make lint    # luacheck
 ```
 
-Windows для тестов не нужен: платформенные ветки загейчены по `ffi.os`. CI в
-репозитории нет, запускайте локально или в своём раннере с LuaJIT 2.1.
+Windows для тестов не нужен: платформенные ветки загейчены по `ffi.os`.
+GitHub Actions гоняет `make test`, `make fuzz` и `make lint` на LuaJIT 2.1 под
+Linux, а под Windows — тесты хоста и сборку модуля через MSVC.
 
 `make fuzz` проверяет не слои, а комбинации флагов: сборка обязана дать тот
 режим, который заказали, артефакт — напечатать то же, что исходник, а флаг без
@@ -184,4 +210,6 @@ Windows для тестов не нужен: платформенные ветк
   Lua 5.1.
 - [`examples/protected-app/`](examples/protected-app/README.md) — готовый набор:
   четыре сборки и `check.lua`.
+- [`CHANGELOG.md`](CHANGELOG.md) — что менялось между версиями.
 - [`roadmap.md`](roadmap.md) — что дальше.
+- [`LICENSE`](LICENSE) — MIT.

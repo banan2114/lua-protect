@@ -720,5 +720,29 @@ test("cover option is validated", function()
     assert(full.cover and full.cover.size == "full")
 end)
 
+test("--version prints the version the rockspec names", function()
+    assert(protect._VERSION:match("^%d+%.%d+%.%d+$"), "not a version: " .. tostring(protect._VERSION))
+    -- The rockspec tag and the module version drift apart silently: the rock
+    -- installs, `--version` says one thing, the source tag says another, and the
+    -- bug report arrives with both numbers in it.
+    local name = "lua-protect-" .. protect._VERSION .. "-1.rockspec"
+    local file = assert(io.open(name, "rb"), "no " .. name .. " next to the tests")
+    local text = file:read("*a")
+    file:close()
+    assert(text:find('version = "' .. protect._VERSION .. '-1"', 1, true),
+        name .. " does not declare version " .. protect._VERSION .. "-1")
+    assert(text:find('tag = "v' .. protect._VERSION .. '"', 1, true),
+        name .. " does not point at tag v" .. protect._VERSION)
+
+    -- And the CLI has to answer without a checkout: same number, own process.
+    -- Double quotes, not single: io.popen goes through cmd.exe on Windows, where
+    -- single quotes are ordinary characters and the command is simply not found.
+    local interpreter = (arg and arg[-1]) or "luajit"
+    local pipe = assert(io.popen('"' .. interpreter .. '" tools/luaprotect.lua --version 2>&1'))
+    local answer = pipe:read("*a")
+    pipe:close()
+    assert(answer:find(protect._VERSION, 1, true), "the CLI answered " .. answer)
+end)
+
 print(string.format("\n%d/%d luaprotect tests passed", total - failed, total))
 if failed > 0 then os.exit(1) end

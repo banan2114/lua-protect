@@ -22,7 +22,7 @@ else
 NATIVE_HARDEN ?= -fno-ident -fno-asynchronous-unwind-tables -fno-unwind-tables -Wl,--build-id=none
 endif
 
-.PHONY: test lint check fuzz native native-force native-secret native-test
+.PHONY: test lint check fuzz bench native native-force native-secret native-test
 
 test: ## Прогнать smoke-, VM-, обфускатор-, release-builder-, decoy-, сигнатурные, embed- и нативные тесты
 	$(LUAJIT) tests/smoke.lua
@@ -43,6 +43,9 @@ native-test: ## Только тесты нативного модуля
 
 fuzz: ## Перебрать комбинации флагов: каждая сборка обязана быть тем, что заказали
 	$(LUAJIT) tools/fuzz.lua $(SEEDS)
+
+bench: ## Сравнить plain LuaJIT и сборки по времени исполнения
+	$(LUAJIT) tools/bench.lua $(BENCH_ARGS)
 
 lint: ## Статический анализ (требуется luacheck)
 	$(LUACHECK) --codes --no-color libs tools tests bin

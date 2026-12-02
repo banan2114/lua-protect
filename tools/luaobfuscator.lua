@@ -889,6 +889,9 @@ function M.obfuscate(source, options)
         -- module; the caller writes it next to native/ox.c.
         native_inc = emit_info and emit_info.native_inc or nil,
         payload_inc = emit_info and emit_info.payload_inc or nil,
+        -- The digest that header says the module was built with; the builder
+        -- compares it with the module after the rebuild it asked for.
+        payload_digest = emit_info and emit_info.payload_digest or nil,
         -- Which stream the string decoder got: "chacha" or "xtea" (nil when the
         -- artifact carried no strings at all).
         cipher = cipher and cipher.kind or nil,

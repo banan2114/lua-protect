@@ -2234,6 +2234,42 @@ OX_API int ox_secret_state(void)
     return g_secret_state;
 }
 
+/*
+ * ox_key_tag: four bytes of SHA-256(secret || "LPKT").
+ *
+ * The builder used to trust a file: it read native/secret.key, built the
+ * artifact around that key and assumed the module carried the same one. Two ways
+ * that is wrong happen on a normal day -- a module that `make` considered up to
+ * date (nothing was rebuilt), and `--native-secret auto`, which rewrites
+ * ox_secret.h with a fresh key and leaves secret.key alone. Both end as "bad
+ * payload" on the user's machine, after the artifact has shipped.
+ *
+ * This is the question that can be asked at build time instead: "do you hold the
+ * key I built with?" Four bytes of a hash of the secret answer it and give
+ * nothing away -- the secret is not recoverable from them, and the module that
+ * answers is the module that can already open every artifact of this build.
+ */
+OX_API uint32_t ox_key_tag(void)
+{
+    unsigned char buf[32 + 4];
+    unsigned char out[32];
+    uint32_t tag;
+
+    if (g_secret_state == 0) ox_secret_init();
+    /* -1 means a reader was detected and the key was wiped: there is no tag to
+     * compare, and pretending otherwise would turn a detection into a mismatch. */
+    if (g_secret_state != 1) return 0;
+    memcpy(buf, g_secret, 32);
+    buf[32] = (unsigned char)'L';
+    buf[33] = (unsigned char)'P';
+    buf[34] = (unsigned char)'K';
+    buf[35] = (unsigned char)'T';
+    sha256(buf, sizeof(buf), out);
+    tag = ((uint32_t)out[0] << 24) | ((uint32_t)out[1] << 16) |
+          ((uint32_t)out[2] << 8) | (uint32_t)out[3];
+    return tag;
+}
+
 OX_API int ox_has_payload(void)
 {
 #if defined(OX_PAYLOAD_INC) && OX_PAYLOAD_INC
@@ -2253,7 +2289,9 @@ OX_API int ox_has_payload(void)
  * out of the artifact before. What a leaked .lua contains now is nothing.
  *
  *   out/out_cap -- caller buffer; pass out NULL and out_cap 0 for a size query
- *                  (returns OX_NEED_BUF with *out_len set)
+ *                  (returns OX_NEED_BUF with *out_len and *digest set, and this
+ *                  one answers before the guard: no bytes leave, and the builder
+ *                  asks it about a module that was rebuilt, not about a host)
  *   out_len     -- length of the packed payload
  *   digest      -- digest the builder computed over the packed payload; the
  *                  artifact compares it with its own copy, so an artifact paired
@@ -2268,14 +2306,19 @@ OX_API int ox_payload(unsigned char *out, size_t out_cap, size_t *out_len, uint3
 #if defined(OX_PAYLOAD_INC) && OX_PAYLOAD_INC
     const size_t len = sizeof(g_payload_blob) - 1;
     if (!out_len || !digest) return -1;
-    if (g_guard != 1) {
-        if (out && out_cap) memset(out, 0, out_cap < 64 ? out_cap : 64);
-        return 1;
-    }
+    /* The size query answers before the guard on purpose: it hands out no
+     * payload bytes, and the builder has to be able to ask a module it just
+     * rebuilt which payload it carries -- on the build machine, in a process
+     * where the guard never ran. "Does this .so hold the build I asked for" is
+     * a question about the file, not about the environment. */
     if (!out || out_cap < len) {
         *out_len = len;
         *digest = g_payload_digest;
         return OX_NEED_BUF;
+    }
+    if (g_guard != 1) {
+        if (out && out_cap) memset(out, 0, out_cap < 64 ? out_cap : 64);
+        return 1;
     }
     memcpy(out, g_payload_blob, len);
     *out_len = len;

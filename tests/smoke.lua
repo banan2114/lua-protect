@@ -69,6 +69,18 @@ test("antidebug.check reports unsupported platform off-Windows", function()
     end
 end)
 
+test("the KUSER_SHARED_DATA address keeps every bit", function()
+    -- 0xFFFFF78000000000 without the ULL suffix is a double, and casting a
+    -- double to a pointer overflows: the address comes out 0x8000000000000000,
+    -- which faults on the first read. Windows-only code, but the mistake is in
+    -- the literal, so it can be caught off-Windows.
+    local antidebug = require("libs.antidebug")
+    local address = antidebug.kuser_shared_address()
+    local wanted = (ffi.arch == "x64") and 0xFFFFF78000000000ULL or 0x7FFE0000ULL
+    assert_true(tonumber(ffi.cast("uint64_t", address)) == tonumber(wanted),
+        string.format("the shared page address lost its bits: 0x%016X", tonumber(ffi.cast("uint64_t", address))))
+end)
+
 test("antidebug.process_name_by_pid never crashes and returns proper type", function()
     local antidebug = require("libs.antidebug")
     local name = antidebug.process_name_by_pid(0) -- pid 0: nil или имя, но без падения

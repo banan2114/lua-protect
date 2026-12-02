@@ -8,7 +8,6 @@
 -- report makes about the shape.
 local protect = require("tools.luaprotect")
 local shape = require("tools.shape")
-local lexer = require("tools.lexer")
 
 local total, failed = 0, 0
 

@@ -1990,7 +1990,7 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
             local _, a = cff_build("pair_a")
             local _, b = cff_build("pair_b")
             local one, first = states(a)
-            local two, second = states(b)
+            local _, second = states(b)
             assert(first ~= second, "two builds drew the same state header")
             local seen = {}
             for _, value in ipairs(one) do

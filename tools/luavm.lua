@@ -954,7 +954,7 @@ local function emit(program, source_name, options)
         if const_index[key] then return const_index[key] end
         local i=#constants+1; constants[i]=v; const_index[key]=i; return i
     end
-    local function put_u(out,value)
+    local function put_varint(out,value)
         value=math.floor(value)
         if value~=value or value<0 or value>2^53 then error('varint value out of range: '..tostring(value),3) end
         repeat
@@ -965,10 +965,10 @@ local function emit(program, source_name, options)
     end
     local function encode_operand(out,value)
         if type(value)=="number" then
-            out[#out+1]=string.char(tag_num); put_u(out,value)
+            out[#out+1]=string.char(tag_num); put_varint(out,value)
         elseif type(value)=="table" then
-            out[#out+1]=string.char(tag_tab); put_u(out,#value)
-            for _,v in ipairs(value) do put_u(out,v) end
+            out[#out+1]=string.char(tag_tab); put_varint(out,#value)
+            for _,v in ipairs(value) do put_varint(out,v) end
         else error("unexpected VM operand "..type(value)) end
     end
     local function shuffled_proto(proto, fused, proto_id)

@@ -314,9 +314,8 @@ else
     write_file(ART, 'print("activated", 6 * 7)\n')
     local PLAIN = DIR .. "/app.plain.lua"
     local ACTIVE = DIR .. "/app.active.lua"
-    local LIB_PATH = DIR .. "/shipped" .. (LIB:match("%.[%a]+$") or ".so")
     sh("mkdir -p '" .. DIR .. "/shipped-dir'")
-    LIB_PATH = DIR .. "/shipped-dir/libox.so"
+    local LIB_PATH = DIR .. "/shipped-dir/libox.so"
     -- The header has to sit next to the copy of ox.c the module is built from:
     -- a quoted include looks there first.
     local INC_PATH = DIR .. "/build/ox_build.inc"
@@ -674,7 +673,7 @@ else
             -- Four lines since the offline budget: lease, epoch, offline runs,
             -- and the module's seal over the first three.
             local cached = assert(read_file(HOME_DIR .. "/" .. files[1]))
-            local hex, epoch, runs, seal = cached:match("^(%x+)\n(%d+)\n(%d+)\n(%x+)$")
+            local hex, _, runs, seal = cached:match("^(%x+)\n(%d+)\n(%d+)\n(%x+)$")
             assert(hex and #hex == 152 and #seal == 32, "the lease cache was malformed: " .. cached)
             assert(runs == "0", "a fresh grant should start the offline count at zero: " .. runs)
         end)
@@ -791,7 +790,7 @@ else
     end)
 
     test("editing the offline counter back to zero does not buy a start", function()
-        local hex, epoch, runs, seal = cached_fields(CACHE_BUDGET)
+        local hex, epoch, _, seal = cached_fields(CACHE_BUDGET)
         write_file(CACHE_BUDGET, hex .. "\n" .. epoch .. "\n0\n" .. seal)
         local out = run(BUDGETED, SILENT)
         assert(out:find("bad payload", 1, true), "a rewritten counter was trusted: " .. out)

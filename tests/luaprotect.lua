@@ -504,15 +504,15 @@ test("native key holder options are validated", function()
     assert(not ok3 and tostring(err3):find("VM mode", 1, true),
         "source mode accepted a licence: " .. tostring(err3))
 
-    local ok2, err2 = pcall(protect.protect, "return 1", {
+    local ok_secret, err_secret = pcall(protect.protect, "return 1", {
         preset = "max", native_lib = "ox.so", native_secret = "does/not/exist.key",
     })
-    assert(not ok2 and tostring(err2):find("native module", 1, true),
-        "missing secret accepted: " .. tostring(err2))
+    assert(not ok_secret and tostring(err_secret):find("native module", 1, true),
+        "missing secret accepted: " .. tostring(err_secret))
 
-    local ok3, err3 = pcall(protect.protect, "return 1", { preset = "max", native_embed = true })
-    assert(not ok3 and tostring(err3):find("native_lib", 1, true),
-        "native_embed without native_lib accepted: " .. tostring(err3))
+    local ok_embed, err_embed = pcall(protect.protect, "return 1", { preset = "max", native_embed = true })
+    assert(not ok_embed and tostring(err_embed):find("native_lib", 1, true),
+        "native_embed without native_lib accepted: " .. tostring(err_embed))
 end)
 
 test("native guard needs the module and VM mode", function()
@@ -559,7 +559,7 @@ test("activation-only flags are refused without activate_url", function()
         { activate_grace = 60 },
         { activate_bind = "tag" },
     }) do
-        local ok, err = pcall(protect.protect, "return 1", { preset = "fast" })
+        local ok = pcall(protect.protect, "return 1", { preset = "fast" })
         assert(ok, "the control build failed")
         local name = next(options)
         local accepted, message = pcall(protect.protect, "return 1", {

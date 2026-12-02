@@ -387,8 +387,8 @@ local function shape_report(source)
                 for _ = 1, 5 do
                     local started = os.clock()
                     for _ = 1, 20 do
-                        local chunk = assert(loadstring(text))
-                        if type(chunk) == "function" then chunk = nil end
+                        local compiled = assert(loadstring(text))
+                        assert(type(compiled) == "function", "loadstring returned " .. type(compiled))
                     end
                     local taken = (os.clock() - started) / 20 * 1000
                     if not best or taken < best then best = taken end

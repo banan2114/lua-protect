@@ -823,17 +823,30 @@ end
 --- KUSER_SHARED_DATA (маппинг 0x00007FFE0000 на x86, 0xFFFFF78000000000 на x64).
 --- NtGlobalFlag: те же биты 0x70, что и в PEB, но читается из общей страницы —
 --- у неё иная поверхность подделки, чем у PEB.
+-- Адрес страницы KUSER_SHARED_DATA: 0xFFFFF78000000000 на x64, 0x7FFE0000 на x86.
+--
+-- Литерал ОБЯЗАН быть ULL. Без суффикса LuaJIT читает его как double
+-- (1.8446744e19), а приведение double к указателю переполняет int64: адрес
+-- выходит 0x8000000000000000, и первое же чтение — access violation. Именно так
+-- падала проверка на windows-раннере, пока литерал был без суффикса: под Linux
+-- эта ветка не выполняется, и падение видел только CI.
+local KUSER_SHARED_DATA = (ffi.arch == "x64")
+    and ffi.cast("const uint8_t*", 0xFFFFF78000000000ULL)
+    or ffi.cast("const uint8_t*", 0x7FFE0000)
+
+-- Отдаётся наружу без разыменования: тест проверяет адрес на любой платформе,
+-- потому что ошибка — в преобразовании литерала, а не в чтении страницы.
+function antidebug.kuser_shared_address()
+    return KUSER_SHARED_DATA
+end
+
 function antidebug.check_kuser_shared_data()
     if not LIBS_OK then
         return unsupported()
     end
 
-    -- Литералы точны как double: у x64-адреса младшие 40 бит нулевые.
-    local base = (ffi.arch == "x64")
-        and ffi.cast("const uint8_t*", 0xFFFFF78000000000)
-        or ffi.cast("const uint8_t*", 0x7FFE0000)
     local offset = (ffi.arch == "x64") and 0xBC or 0x68
-    local nt_global_flag = ffi.cast("const uint32_t*", base + offset)[0]
+    local nt_global_flag = ffi.cast("const uint32_t*", KUSER_SHARED_DATA + offset)[0]
 
     if bit.band(nt_global_flag, 0x70) ~= 0 then
         return true, string.format("Debugger detected via KUSER_SHARED_DATA->NtGlobalFlag (0x%X)", nt_global_flag)

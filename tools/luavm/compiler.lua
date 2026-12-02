@@ -381,7 +381,7 @@ local function block_assigns(block, name)
 end
 
 local function compile_ast(chunk_body)
-    local protos, loops={},{}
+    local protos={}
     local emit_expr, emit_block, compile_function, emit_tail
     local function new_proto()
         local p={code={},lines={},upvalues={},upvalue_map={},params={},local_names={},vararg=false,vararg_slot=nil}

@@ -254,7 +254,12 @@ do
                 unsigned long State; unsigned long Protect;
                 unsigned long Type; unsigned long pad2;
             } OX_MBI;
-            size_t VirtualQuery(const void *lpAddress, OX_MBI *mbi, size_t dwLength);
+            /* Буфер объявлен void*, а не OX_MBI*: у LuaJIT на одно имя
+               функции одна сигнатура, и модуль, объявивший VirtualQuery со
+               своей структурой, молча заменяет её — после этого вызов из
+               другого модуля с другой структурой падает на конвертации
+               аргумента, а не на вызове. */
+            size_t VirtualQuery(const void *lpAddress, void *mbi, size_t dwLength);
             unsigned long GetModuleFileNameA(void *hModule, char *lpFilename, unsigned long nSize);
         ]])
         local kernel32 = try_load("kernel32")

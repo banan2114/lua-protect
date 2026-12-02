@@ -228,7 +228,12 @@ ffi.cdef [[
         void*                 ContextRecord;
     } EXCEPTION_POINTERS_MIN;
 
-    size_t VirtualQuery(void* lpAddress, MEMORY_BASIC_INFORMATION* lpBuffer, size_t dwLength);
+    /* void*, а не MEMORY_BASIC_INFORMATION*: у LuaJIT на одно имя функции
+       одна сигнатура на весь процесс. libs/lua.lua объявляет VirtualQuery со
+       своей структурой; кто загрузился последним, тот и определяет сигнатуру,
+       и вызов из другого модуля падает на конвертации аргумента. Так падал
+       windows-CI: проверки libs.antidebug получали ошибку вместо ответа. */
+    size_t VirtualQuery(void* lpAddress, void* lpBuffer, size_t dwLength);
     DWORD  GetCurrentThreadId(void);
     HANDLE OpenThread(DWORD dwDesiredAccess, BOOL bInheritHandle, DWORD dwThreadId);
     DWORD  SuspendThread(HANDLE hThread);

@@ -20,9 +20,9 @@ local function interpreter()
     return path or "luajit"
 end
 
--- Путь к интерпретатору так, как его ждёт cmd.exe: bash отдаёт нам /d/a/...,
--- а cmd понимает только D:\a\... и без дописывания .exe к пути с каталогом.
-local function windows_path()
+-- Путь к интерпретатору так, как его понимает cmd.exe: bash отдаёт /d/a/...,
+-- cmd понимает только D:\a\... и не дописывает .exe к пути с каталогом.
+local function windows_exe()
     local path = interpreter():gsub("^/(%a)/", "%1:/"):gsub("/", "\\")
 
     if path:find("\\") and not path:match("%.[A-Za-z0-9]+$") then
@@ -34,12 +34,12 @@ end
 
 -- Запустить CLI отдельным процессом и вернуть его вывод.
 --
--- На Windows io.popen идёт через cmd.exe, а он либо снимает первую и последнюю
--- кавычку строки (и путь становится частью имени программы), либо не находит
--- файл по абсолютному пути. Драться с его разбором бессмысленно: CI-шаг и так
--- работает под bash, поэтому первым делом зовём bash — кавычки и пути у него
--- обычные. В тексте отказа остаются все попытки: молчаливый откат спрятал бы
--- сломанный --version.
+-- На Windows io.popen идёт через cmd.exe, который ломает строку с путём в
+-- кавычках: то снимает первую и последнюю кавычку, то не находит файл по
+-- абсолютному пути. Вместо того чтобы угадывать его разбор, пробуем четыре
+-- написания, от самого безопасного. Первое вообще без кавычек: кладём каталог
+-- интерпретатора в PATH и зовём его по имени. Ответ, который сам является
+-- руганью оболочки, ответом не считается.
 local SHELL_NOISE = {
     "is not recognized as an internal or external command",
     "operable program or batch file",
@@ -67,9 +67,15 @@ local function cli(args)
     local lines
 
     if IS_WINDOWS then
+        local dir = windows_exe():match("^(.*)\\[^\\]+$") or "."
+        local put_path = dir:find(" ", 1, true)
+            and ('set "PATH=' .. dir .. ';%PATH%"&&')
+            or ('set PATH=' .. dir .. ';%PATH%&&')
+
         lines = {
+            put_path .. " luajit " .. line_args,
             "bash -c " .. sh_quote(interpreter() .. " " .. line_args),
-            windows_path() .. " " .. line_args,
+            windows_exe() .. " " .. line_args,
             "luajit " .. line_args,
         }
     else

@@ -38,7 +38,9 @@ jobs:
           failed=0
           for suite in smoke luavm luaobfuscator luaprotect ai signatures libs shape embed native activation reader; do
             out="$(mktemp)"
-            if luajit "tests/${suite}.lua" >"$out" 2>&1; then
+            # stdbuf: a redirected stdout is block-buffered, so a crash loses the
+            # last lines -- exactly the ones that name the failing test.
+            if stdbuf -oL -eL luajit "tests/${suite}.lua" >"$out" 2>&1; then
               echo "ok: ${suite}"
             else
               status=$?
@@ -94,20 +96,28 @@ jobs:
           luaVersion: "luajit-2.1"
 
       - name: versions
+        shell: bash
         run: |
-          luajit -v
-          luajit tools/luaprotect.lua --version
+          # The action's bin may be `luajit`, `lua` or neither: find it once and
+          # hand the path to every later step instead of guessing.
+          luajit_bin="$(command -v luajit || command -v lua || true)"
+          if [ -z "$luajit_bin" ]; then echo "::error::no LuaJIT on PATH"; exit 1; fi
+          echo "LUAJIT=$luajit_bin" >> "$GITHUB_ENV"
+          "$luajit_bin" -v
+          "$luajit_bin" tools/luaprotect.lua --version
 
       # The host layer: every Windows-only branch in libs/* runs here for real.
       - name: host layer tests
+        shell: bash
         run: |
-          luajit tests/smoke.lua
-          luajit tests/libs.lua
+          "$LUAJIT" tests/smoke.lua
+          "$LUAJIT" tests/libs.lua
 
       - name: builder tests
+        shell: bash
         run: |
-          luajit tests/luaprotect.lua
-          luajit tests/signatures.lua
+          stdbuf -oL -eL "$LUAJIT" tests/luaprotect.lua
+          stdbuf -oL -eL "$LUAJIT" tests/signatures.lua
 
       - name: native module
         shell: cmd
@@ -115,3 +125,4 @@ jobs:
           call native\build-windows.bat
           if not exist native\ox.dll exit /b 1
           luajit -e "local ffi=require('ffi') ffi.cdef('unsigned int ox_abi(void);') local m=ffi.load('native/ox.dll') print(string.format('abi 0x%08x', m.ox_abi()))"
+          if errorlevel 1 exit /b 1

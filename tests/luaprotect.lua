@@ -30,30 +30,66 @@ local function interpreter()
     return path or "luajit"
 end
 
--- Запустить CLI отдельным процессом. На Windows интерпретатор, которым нас
--- запустили, может быть путём в форме, которую cmd.exe не принимает
--- ("The filename, directory name, or volume label syntax is incorrect"), поэтому
--- сначала пробуем голое имя из PATH, потом полный путь. В сообщении об ошибке
+-- Запустить CLI отдельным процессом и вернуть его вывод.
+--
+-- На Windows есть два подводных камня, оба про cmd.exe (io.popen идёт через него):
+--   * интерпретатор, которым запущен тест, лежит вне PATH, поэтому голое
+--     "luajit" не находится;
+--   * cmd /c снимает первую и последнюю кавычку в строке, если путь в кавычках
+--     один, — и путь становится частью имени программы.
+-- Поэтому пробуем два написания и оба интерпретатора, а в тексте отказа
 -- остаются все попытки: молчаливый откат спрятал бы сломанный --version.
-local function cli(args)
-    local tried = {}
-    local first = ""
+local SHELL_NOISE = {
+    "is not recognized as an internal or external command",
+    "operable program or batch file",
+    "The filename, directory name, or volume label syntax is incorrect",
+}
 
-    for _, prefix in ipairs({ '"' .. interpreter() .. '"', "luajit" }) do
-        local pipe = io.popen(prefix .. " tools/luaprotect.lua " .. args .. " 2>&1")
+local function shell_noise(text)
+    for _, marker in ipairs(SHELL_NOISE) do
+        if text:find(marker, 1, true) then
+            return true
+        end
+    end
+
+    return false
+end
+
+local function cli(args)
+    local tried, fallback = {}, ""
+    local rest = " tools/luaprotect.lua " .. args .. " 2>&1"
+
+    for _, exe in ipairs({ interpreter(), "luajit" }) do
+        local line
+
+        if IS_WINDOWS then
+            if exe:find(" ", 1, true) then
+                line = '""' .. exe .. '"' .. rest .. '"'
+            else
+                line = exe .. rest
+            end
+        else
+            line = '"' .. exe .. '"' .. rest
+        end
+
+        local pipe = io.popen(line)
 
         if pipe then
-            local text = pipe:read("*a") or ""
+            local text = (pipe:read("*a") or ""):gsub("%s+$", "")
             pipe:close()
-            text = text:gsub("%s+$", "")
-            tried[#tried + 1] = prefix .. ": " .. text
-            if first == "" and text ~= "" then
-                first = text
+            tried[#tried + 1] = line .. " => " .. text
+
+            if text ~= "" and not shell_noise(text) then
+                return text, tried
+            end
+
+            if fallback == "" and text ~= "" then
+                fallback = text
             end
         end
     end
 
-    return first, tried
+    return fallback, tried
 end
 
 local total, failed = 0, 0

@@ -202,6 +202,25 @@ function integrity.count()
     return #watched
 end
 
+--- Где два нормализованных дампа расходятся: смещение первого различия.
+--- Нужно только для отчёта — по нему видно, разошлись ли флаги прототипа или
+--- сам байткод (и насколько выросли/сжались данные).
+local function first_diff(a, b)
+    local limit = math.min(#a, #b)
+
+    for i = 1, limit do
+        if a:byte(i) ~= b:byte(i) then
+            return i
+        end
+    end
+
+    if #a ~= #b then
+        return limit + 1
+    end
+
+    return 0
+end
+
 --- Переснять все снимки и сравнить с эталоном.
 ---@return boolean detected  true, если найдено расхождение
 ---@return string reason
@@ -224,7 +243,20 @@ function integrity.verify()
         end
 
         if not clean then
-            mismatches[#mismatches + 1] = entry.label .. "." .. entry.key
+            local detail = " (" .. type(current) .. ")"
+
+            if type(current) == "function" then
+                local now = normalized_dump(current)
+
+                if now then
+                    detail = string.format(" (%d vs %d bytes, differs at %d)",
+                        #entry.dump, #now, first_diff(entry.dump, now))
+                else
+                    detail = " (no longer dumpable)"
+                end
+            end
+
+            mismatches[#mismatches + 1] = entry.label .. "." .. entry.key .. detail
         end
     end
 

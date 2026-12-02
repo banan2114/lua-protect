@@ -7,8 +7,14 @@ local ffi = require("ffi")
 local failures = 0
 local total = 0
 
+-- The name is printed before the body runs: a suite that dies inside a C call
+-- takes its buffered stdout with it, and the last line written is the only clue
+-- left about where it died. LP_TEST_TRACE=1 turns it on.
+local TRACE = os.getenv("LP_TEST_TRACE") ~= nil
+
 local function test(name, fn)
     total = total + 1
+    if TRACE then io.stdout:write("run  - " .. name .. "\n"); io.stdout:flush() end
     local ok, err = pcall(fn)
     if ok then
         print("ok   - " .. name)

@@ -96,7 +96,7 @@ jobs:
       - name: lint
         run: |
           luarocks install luacheck
-          if ! luacheck . >/tmp/lint.log 2>&1; then
+          if ! make lint >/tmp/lint.log 2>&1; then
             echo "::error::luacheck failed"
             tail -n 8 /tmp/lint.log | sed 's/^/::error::/'
             exit 1
@@ -154,7 +154,9 @@ jobs:
           echo "::error::using [$luajit_bin]"
           for suite in smoke libs; do
             out="$(mktemp)"; trace="$(mktemp)"
-            if ! { set -x; "$luajit_bin" "tests/$suite.lua"; } >"$out" 2>"$trace"; then
+            # Unbuffered: a segfault takes the buffered stdout with it, which is
+            # how "suite smoke failed" arrived with nothing to read.
+            if ! { set -x; LP_TEST_TRACE=1 "$luajit_bin" -e 'io.stdout:setvbuf("no")' "tests/$suite.lua"; } >"$out" 2>"$trace"; then
               # Windows output carries \r, and an annotation line with it is
               # dropped instead of read.
               { echo "suite $suite failed"; tail -n 6 "$out"; tail -n 4 "$trace"; } |
@@ -168,9 +170,10 @@ jobs:
         run: |
           luajit_bin="$(command -v luajit || command -v lua)"
           for suite in luaprotect signatures; do
-            if ! "$luajit_bin" "tests/$suite.lua" > "/tmp/$suite.log" 2>&1; then
-              echo "::error::suite $suite failed"
-              tail -n 8 "/tmp/$suite.log" | sed 's/^/::error::/'
+            out="$(mktemp)"
+            if ! "$luajit_bin" -e 'io.stdout:setvbuf("no")' "tests/$suite.lua" >"$out" 2>&1; then
+              { echo "suite $suite failed"; tail -n 6 "$out"; } |
+                tr -d '\r' | while IFS= read -r line; do echo "::error::$line"; done
               exit 1
             fi
           done

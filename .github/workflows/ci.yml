@@ -162,9 +162,12 @@ jobs:
               # Windows output carries \r, and an annotation line with it is
               # dropped instead of read. One line says where it stopped: a
               # crash inside a C call leaves nothing else behind.
-              where="$(tr -d '\r' <"$out" | grep -E '^(run  - |  antidebug: |    )' | tail -n 1)"
-              echo "::error::suite $suite failed while running: ${where:-nothing printed}"
-              tr -d '\r' <"$out" | tail -n 3 | while IFS= read -r line; do echo "::error::$line"; done
+              if tr -d '\r' <"$out" | grep -q '^FAIL'; then
+                tr -d '\r' <"$out" | grep '^FAIL' | head -n 5 | while IFS= read -r line; do echo "::error::$line"; done
+              else
+                where="$(tr -d '\r' <"$out" | grep -E '^(run  - |  antidebug: |    )' | tail -n 1)"
+                echo "::error::suite $suite died while running: ${where:-nothing printed}"
+              fi
               exit 1
             fi
           done

@@ -2790,7 +2790,15 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
         payload_inc = render_payload_inc(payload_blob, payload_sum)
     end
     if native_inc or payload_inc then
-        return loader, { native_inc = native_inc, payload_inc = payload_inc }
+        -- payload_digest is what the module has to hand back: the builder
+        -- compares it after the compiler ran, so a module left over from an
+        -- earlier build is a build error instead of a "damaged payload" at
+        -- start (see apply_native_payload in tools/luaprotect.lua).
+        return loader, {
+            native_inc = native_inc,
+            payload_inc = payload_inc,
+            payload_digest = payload_inc and payload_sum or nil,
+        }
     end
     return loader
 end

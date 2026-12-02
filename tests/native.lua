@@ -917,6 +917,12 @@ os.exit(ok and 0 or 1)
         end
         local first, first_dir, first_info = build("one")
         local second, second_dir = build("two")
+        -- The key file follows the header instead of being nailed to
+        -- native/secret.key: a build that keeps its header in a temp dir must
+        -- not rewrite the key of the tree it runs in.
+        assert(read_file(first_dir .. "/secret.key"), "auto wrote no key file next to the header")
+        assert(read_file(first_dir .. "/secret.key") ~= read_file(second_dir .. "/secret.key"),
+            "two builds drew the same key file")
         local code1, out1 = run(first)
         assert(code1 == 0, "the first auto-key artifact failed: " .. out1)
         assert(out1:find("auto%s+42"), "wrong output: " .. out1)
@@ -1117,10 +1123,25 @@ return 1
 
     test("module built from another secret cannot open the artifact", function()
         local other_lib = build_module(DIR .. "/other.so", other_key)
-        local artifact = DIR .. "/app.other.lua"
-        write_file(artifact, protect.protect("return 6 * 7", {
+        -- First the build: the pairing is refused here, while the module is still
+        -- a file on this machine (ox_key_tag answers for the key it holds).
+        local ok, err = pcall(protect.protect, "return 6 * 7", {
             preset = "max", seed = 32, native_lib = other_lib, native_secret = SECRET,
+        })
+        assert(not ok, "the builder paired an artifact with a module of another key")
+        assert(tostring(err):find("was built with key", 1, true),
+            "the wrong error: " .. tostring(err))
+
+        -- Then the run: the same artifact with the module swapped under it after
+        -- the build still refuses to open, and says so the same way.
+        local where = DIR .. "/swap"
+        sh("mkdir -p '" .. where .. "'")
+        local good = build_module(where .. "/libox.so", SECRET)
+        local artifact = where .. "/app.lua"
+        write_file(artifact, protect.protect("return 6 * 7", {
+            preset = "max", seed = 32, native_lib = good, native_secret = SECRET,
         }))
+        sh("cp '" .. other_lib .. "' '" .. where .. "/libox.so'")
         local code, stdout = run(artifact)
         assert(code ~= 0, "artifact opened with a foreign key")
         assert(stdout:find("bad payload", 1, true), "expected a sealed payload, got: " .. stdout)
@@ -1520,10 +1541,13 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
                 preset = "max", seed = 63, anti_debug = false, native_secret = SECRET,
                 native_lib = dir .. "/libox.so", native_embed = true,
             }
-            local stale = dir .. "/stale.lua"
-            write_file(stale, protect.protect('print("embedded", 6 * 7)', options))
-            local code = run(stale)
-            assert(code ~= 0, "a module from another secret was embedded and worked")
+            -- A module from another secret is refused while it is still a file
+            -- (ox_key_tag): embedding it first would ship the wrong bytes and
+            -- only the target machine would notice.
+            local ok_stale, err = pcall(protect.protect, 'print("embedded", 6 * 7)', options)
+            assert(not ok_stale, "a module from another secret was embedded")
+            assert(tostring(err):find("was built with key", 1, true),
+                "the wrong error: " .. tostring(err))
 
             options.native_cc = COMPILER .. " -O2 -fPIC -shared -o '" .. dir ..
                 "/libox.so' '" .. good .. "/ox.c'"
@@ -2300,6 +2324,66 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
             assert(code2 ~= 0, "the artifact ran on another build's payload: " .. output2)
             assert(output2:find("damaged payload", 1, true),
                 "expected a damaged payload, got: " .. output2)
+        end)
+
+        -- The builder used to trust a file: it read the key, built the artifact
+        -- around it and hoped the module carried the same one. Both mismatches
+        -- below ended as "bad payload" on a user's machine, after shipping.
+        test("a module left over from another build is caught at build time", function()
+            local _, where = payload_build("stale")
+            local ok, err = pcall(protect.protect, SOURCE, {
+                preset = "max", seed = 64, anti_debug = false,
+                native_lib = where .. "/libox.so", native_secret = SECRET,
+                native_loader = true, native_payload = true,
+                native_payload_inc = where .. "/ox_payload.inc",
+                -- A command that succeeds and rebuilds nothing: exactly what
+                -- `make` does when it decides the .so is up to date.
+                native_cc = "true",
+            })
+            assert(not ok, "the builder accepted a module that holds another payload")
+            assert(tostring(err):find("still carries payload", 1, true),
+                "the wrong error: " .. tostring(err))
+        end)
+
+        test("the builder refuses a module built with a different key", function()
+            local where = DIR .. "/keys"
+            sh("mkdir -p '" .. where .. "'")
+            local module = build_module(where .. "/libox.so", SECRET, "", nil)
+            local ok, err = pcall(protect.protect, "return 1", {
+                preset = "balanced", native_lib = module, native_secret = OTHER_KEY,
+            })
+            assert(not ok, "a module with another key was accepted")
+            assert(tostring(err):find("was built with key", 1, true),
+                "the wrong error: " .. tostring(err))
+            -- Control: the same module with the key it actually holds builds.
+            local built = protect.protect("return 1", {
+                preset = "balanced", native_lib = module, native_secret = SECRET,
+            })
+            assert(#built > 0, "the matching key was refused")
+        end)
+
+        test("--native-secret auto writes the key file the next build reads", function()
+            local where = DIR .. "/autokey"
+            sh("mkdir -p '" .. where .. "'")
+            write_file(where .. "/ox.c", assert(read_file("native/ox.c")))
+            local options = {
+                preset = "balanced", seed = 71, native_lib = where .. "/libox.so",
+                native_secret = "auto",
+                native_secret_header = where .. "/ox_secret.h",
+                native_secret_file = where .. "/secret.key",
+                native_cc = COMPILER .. " -O2 -fPIC -shared -o '" .. where ..
+                    "/libox.so' '" .. where .. "/ox.c'",
+            }
+            protect.protect("return 1", options)
+            local key = assert(read_file(where .. "/secret.key"), "the key file was not written")
+            assert(#key == 32, "the key file is not 32 bytes")
+            -- The next build without --native-secret reads that file. Before the
+            -- builder wrote it, this one spoke for the old key and died at start.
+            local again = protect.protect("return 1", {
+                preset = "balanced", native_lib = where .. "/libox.so",
+                native_secret = where .. "/secret.key",
+            })
+            assert(#again > 0, "the key written by --native-secret auto does not match")
         end)
 
         test("payload and an embedded module survive the two-pass build", function()

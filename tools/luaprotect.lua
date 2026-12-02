@@ -101,7 +101,7 @@ for _, key in ipairs({
     "native_secret_header", "native_names", "native_names_header",
     "native_marks", "native_marks_header", "native_junk", "native_junk_header",
     "native_cff", "native_cff_header", "native_constants", "native_sealed", "native_sealed_header",
-    "native_cc", "entropy_keys",
+    "native_cc", "native_secret_file", "entropy_keys",
     "license",
     "license_tag", "activate_url", "activate_grace", "activate_cache", "activate_offline",
     "activate_transport", "activate_bind", "activate_inc",
@@ -113,6 +113,9 @@ end
 local function resolve_options(options)
     options = options or {}
     local resolved = M.preset(options.preset or "balanced")
+    -- The name travels with the resolved table: the defaults for max depend on
+    -- "is this a max build", and a table that only carries values cannot answer.
+    resolved.preset = options.preset or "balanced"
     for key, value in pairs(options) do
         if key ~= "preset" then
             if not OPTION_KEYS[key] then
@@ -810,6 +813,137 @@ local function module_symbol(path, names, ctype, name)
     return value
 end
 
+-- Four bytes of SHA-256(secret .. "LPKT"), the same way ox_key_tag() packs them.
+local function key_tag(secret)
+    local hash = require("tools.sha256").sha256(secret .. "LPKT")
+    local a, b, c, d = hash:byte(1, 4)
+    return ((a * 256 + b) * 256 + c) * 256 + d
+end
+
+-- Ask a module about itself, in a child process.
+--
+-- Loading it here would hand back the handle the builder already holds for a file
+-- that was rebuilt on disk since (--native-cc, --native-secret auto): the answer
+-- would describe the old bytes, and in one flow loading it again simply died.
+-- tests/native.lua probes the payload the same way, for the same reason. A child
+-- that cannot be started, or a module that does not answer, gives nil -- and nil
+-- means "cannot tell", never "fine".
+local function probe_interpreter()
+    local forced = os.getenv("LP_INTERP")
+    if forced and forced ~= "" then return forced end
+    -- `luajit -e 'code'` leaves the code in arg[-1] and `luajit script.lua` leaves
+    -- the interpreter there: only a bare path (no spaces, quotes or parentheses)
+    -- is the second case.
+    local guess = arg and arg[-1]
+    if type(guess) == "string" and guess:match("^[%w%._/\\:%-]+$") and not guess:find("%.lua$") then
+        return guess
+    end
+    return "luajit"
+end
+
+local function module_probe(path, names)
+    local interp = probe_interpreter()
+    local function q(v) return string.format("%q", tostring(v)) end
+    local map, keys = {}, {}
+    if names then
+        for key in pairs(names) do keys[#keys + 1] = key end
+        table.sort(keys)
+        for _, key in ipairs(keys) do
+            map[#map + 1] = string.format("[%s]=%s", q(key), q(names[key]))
+        end
+    end
+    local script = table.concat({
+        'local ffi = require("ffi")',
+        'local names = {', table.concat(map, ","), '}',
+        'local function sym(n) return names[n] or n end',
+        'pcall(ffi.cdef, string.format("uint32_t %s(void);", sym("ox_key_tag")))',
+        'pcall(ffi.cdef, string.format(' ..
+            '"int %s(unsigned char*, size_t, size_t*, uint32_t*);", sym("ox_payload")))',
+        'local ok, lib = pcall(ffi.load, ', q(path), ')',
+        'if not ok then io.write("0 0 0 0") return end',
+        'local tag = 0',
+        'pcall(function() tag = tonumber(lib[sym("ox_key_tag")]()) or 0 end)',
+        'local len, dig = ffi.new("size_t[1]"), ffi.new("uint32_t[1]")',
+        'local rc = 0',
+        'pcall(function() rc = tonumber(lib[sym("ox_payload")](nil, 0, len, dig)) or 0 end)',
+        'io.write(string.format("%d %d %d %d", tag, rc, tonumber(len[0]) or 0,' ..
+            ' tonumber(dig[0]) or 0))',
+    }, "\n")
+    local file = os.tmpname()
+    local handle = io.open(file, "wb")
+    if not handle then return nil end
+    handle:write(script)
+    handle:close()
+    local dbg = io.open("/tmp/probe_gen.lua", "wb") dbg:write(script) dbg:close()
+    local pipe = io.popen("'" .. interp .. "' '" .. file .. "' 2>&1")
+    local out = pipe and pipe:read("*a") or ""
+    if pipe then pipe:close() end
+    os.remove(file)
+    -- rc can be negative (-3 "no payload"), so a bare %d+ would never match.
+    local tag, rc, len, digest = tostring(out):match("^([%d-]+) ([%d-]+) ([%d-]+) ([%d-]+)")
+    if not tag then return nil end
+    return {
+        tag = tonumber(tag), rc = tonumber(rc),
+        len = tonumber(len), digest = tonumber(digest),
+    }
+end
+
+-- The tag the module answers for the key it holds (ox_key_tag). nil means
+-- "cannot tell": no ffi in the builder, or a module for another OS.
+local function module_key_tag(path, names)
+    local probe = module_probe(path, names)
+    if not probe or probe.tag == 0 then return nil end
+    return probe.tag
+end
+
+-- Where --native-secret auto leaves the key: next to the header it wrote, so a
+-- tree that keeps its header elsewhere does not rewrite native/secret.key (and
+-- does not hand the next build a key its module was never built with).
+local function key_file_for(options)
+    if options and options.native_secret_file then return options.native_secret_file end
+    local header = (options and options.native_secret_header) or "native/ox_secret.h"
+    local dir = header:match("^(.*)/[^/]*$")
+    return (dir and dir ~= "" and (dir .. "/secret.key")) or "secret.key"
+end
+
+-- Ask the module which key it holds, once every rebuild has run. Done here and
+-- not before the build: --native-names/--native-junk/--native-sealed/--native-embed
+-- rebuild the module at the end, so anything asked earlier is about the file as
+-- it was -- and a stale file is exactly what this check is for
+-- (docs/audit-2026-12-02.md, 3.4). A module that cannot answer (no ffi, another
+-- OS, a renamed export table) is not a reason to fail a build.
+local function verify_native_key(options, names)
+    if type(options) ~= "table" or not options.native_lib then return end
+    local path = options.native_secret
+    if path == "auto" then path = key_file_for(options) end
+    if not path then return end
+    local ok, secret = pcall(require("tools.native").read_secret, path)
+    if not ok or type(secret) ~= "string" or #secret ~= 32 then return end
+    local got = module_key_tag(options.native_lib, names)
+    if not got or got == 0 then return end
+    local want = key_tag(secret)
+    if got ~= want then
+        error(string.format(
+            "native module: %s was built with key 0x%08x, this build uses 0x%08x. " ..
+            "Either it was not rebuilt (`make` looked at timestamps), or another " ..
+            "header wrote the key. Rebuild it (`make native-force`) or pass a " ..
+            "matching --native-secret.", tostring(options.native_lib), got, want), 2)
+    end
+end
+
+-- The payload digest the module carries (--native-payload), or nil when it
+-- cannot tell. The builder writes the same number into ox_payload.inc, so after
+-- the rebuild it asked for there is an answer to "did the compiler actually pick
+-- that header up?": a `.so` that make considered up to date ships an artifact
+-- that dies at start with "damaged payload", on the user's machine, with no clue
+-- (docs/audit-2026-12-02.md, 3.4).
+local function module_payload_digest(path, names)
+    local probe = module_probe(path, names)
+    -- 2 = OX_NEED_BUF: the size query answered, so there is a payload to ask about.
+    if not probe or probe.rc ~= 2 then return nil end
+    return probe.digest, probe.len
+end
+
 -- Offline lease compiled into the module (ox_build_expires()). Returns the
 -- value and, when nothing could be read, why: "ffi" (the builder runs plain Lua,
 -- so there is no module to ask -- best effort by definition), "load" (the
@@ -1164,6 +1298,20 @@ local function apply_native_payload(resolved, native, info)
                 "` produced a module without the payload; rebuild " ..
                 tostring(resolved.native_lib) .. " from " .. path, 2)
         end
+        -- Presence is not enough: the module can carry the payload of an older
+        -- build and still export ox_payload. Ask which one it holds.
+        local want = info and info.payload_digest
+        if want then
+            local got = module_payload_digest(resolved.native_lib, resolved.native_names_map)
+            if got and got ~= want then
+                error(string.format(
+                    "native_payload: %s still carries payload %d, this build is %d. `%s` " ..
+                    "did not rebuild it -- make usually decides that on timestamps, and a " ..
+                    ".so newer than the headers looks up to date. Run it with force " ..
+                    "(--native-cc \"make native-force\") or delete the module first.",
+                    tostring(resolved.native_lib), got, want, resolved.native_cc), 2)
+            end
+        end
     end
     return path, inc
 end
@@ -1184,6 +1332,18 @@ local function resolve_secret(resolved, warnings)
         end
         file:write(native_mod.header(secret, { consts = resolved.native_constants }))
         file:close()
+        -- The same key goes into the key file: a later build without
+        -- --native-secret reads that file, and a header that says one thing
+        -- while the file says another ends as "bad payload" at start.
+        local key_path = key_file_for(resolved)
+        local key_file = io.open(key_path, "wb")
+        if key_file then
+            key_file:write(secret)
+            key_file:close()
+        elseif warnings then
+            warnings[#warnings + 1] = "native_secret auto: cannot write " .. key_path ..
+                "; a later build without --native-secret will assume the old key"
+        end
         local ok = os.execute(resolved.native_cc)
         if not (ok == 0 or ok == true) then
             error("native_secret auto: `" .. resolved.native_cc ..
@@ -1232,6 +1392,30 @@ local function protect_impl(source, options)
     local resolved = resolve_options(options)
     -- Things the build can tell the human but not refuse (see below).
     local warnings = {}
+
+    -- max + a module that is rebuilt on this machine: the module is the boundary,
+    -- so it is exactly the thing that must not be shared between builds. A leaked
+    -- .so then opens one artifact instead of every artifact the customer has
+    -- (docs/audit-2026-12-02.md, П3). Explicit options win; --native-secret PATH
+    -- keeps the old shared-key behaviour on purpose.
+    if resolved.preset == "max" and resolved.native_cc and resolved.native_lib then
+        if resolved.native_secret == nil then
+            resolved.native_secret = "auto"
+            warnings[#warnings + 1] = "max: a fresh secret per build (--native-secret auto); " ..
+                "pass --native-secret PATH to share one module between builds"
+        end
+        if resolved.native_payload == nil and resolved.native_loader then
+            resolved.native_payload = true
+            warnings[#warnings + 1] = "max: the packed payload stays in the module " ..
+                "(--native-payload); the .lua keeps the call and the digest"
+        end
+        if resolved.native_names == nil and resolved.native_junk == nil then
+            warnings[#warnings + 1] = "max: --native-names and --native-junk are the " ..
+                "expensive half of this (module per build, nothing to match on); " ..
+                "they are not on by default because a module built with them answers " ..
+                "only artifacts built with them"
+        end
+    end
 
     -- Syntax errors have to point at the file the author wrote. The pipeline
     -- rewrites the source (junk blocks, number mangling, dirt) before the VM
@@ -1944,6 +2128,7 @@ function M.protect(source, options)
                 "behind?), so nothing was hidden", 2)
         end
     end
+    verify_native_key(options, names)
     return output, info
 end
 
@@ -2097,6 +2282,10 @@ Usage: luajit tools/luaprotect.lua <input.lua> [-o output.lua] [options]
   --native-secret-header PATH the secret header: written by --native-secret auto,
                              and where --native-constants puts the masked tables
                              (default: native/ox_secret.h, next to ox.c)
+  --native-secret-file PATH   the key file --native-secret auto writes as well
+                             (default: secret.key next to the header). A later
+                             build without --native-secret reads it; a header and
+                             a key file that disagree end as "bad payload"
   --native-embed              ship the module inside the .lua and unpack at start
   --native-loader             decode the interpreter blob in C: the artifact keeps
                              no base32/xor/LZSS decoder (needs --native-lib)
@@ -2304,6 +2493,8 @@ local function cli_main()
             opts.native_secret = need_value(i, a); i = i + 1
         elseif a == "--native-secret-header" then
             opts.native_secret_header = need_value(i, a); i = i + 1
+        elseif a == "--native-secret-file" then
+            opts.native_secret_file = need_value(i, a); i = i + 1
         elseif a == "--native-constants" then opts.native_constants = true
         elseif a == "--native-sealed" then opts.native_sealed = true
         elseif a == "--native-sealed-header" then

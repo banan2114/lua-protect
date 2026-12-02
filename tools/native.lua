@@ -473,15 +473,6 @@ end
 local function u64(bytes, at)
     return u32(bytes, at) + u32(bytes, at + 4) * 4294967296
 end
-local function le64(value)
-    local out = {}
-    for i = 1, 8 do
-        out[i] = string.char(value % 256)
-        value = math.floor(value / 256)
-    end
-    return table.concat(out)
-end
-
 M.PF_X = 1
 M.PT_LOAD = 1
 
@@ -648,7 +639,7 @@ function M.header_secret(header)
         return out
     end
     local a, b, c = parse("OX_S_A"), parse("OX_S_B"), parse("OX_S_C")
-    local secret, bytes = {}, {}
+    local bytes = {}
     for i = 0, 31 do
         local j = (i * mul + 7) % 32
         local k = (i * 11 + 13) % 32

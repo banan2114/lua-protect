@@ -297,7 +297,7 @@ local function protect()
         return true, 'builtin: ' .. tostring(msg);
     end;
 
-    local flag, msg = other_check();
+    flag, msg = other_check();
     if flag then
         return true, 'other: ' .. tostring(msg);
     end

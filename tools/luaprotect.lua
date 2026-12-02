@@ -1227,7 +1227,7 @@ end
 local pending_seal = nil
 
 local function protect_impl(source, options)
-    local shape_info, cover_info
+    local cover_info
     assert(type(source) == "string", "source must be a string")
     local resolved = resolve_options(options)
     -- Things the build can tell the human but not refuse (see below).

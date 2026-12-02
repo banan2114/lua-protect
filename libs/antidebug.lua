@@ -502,16 +502,21 @@ function antidebug.scan_windows()
     end
 
     local api = user32
+    local function trace(what)
+        if TRACE then io.stdout:write("    scan_windows: " .. what .. "\n"); io.stdout:flush() end
+    end
 
     -- Уникальные классы: сами по себе достаточны, кросс-проверка не нужна.
     -- В LuaJIT NULL cdata == nil, поэтому сравнение корректно.
     for _, class_name in ipairs(config.window_class_blacklist) do
+        trace("class " .. class_name)
         if api.FindWindowA(class_name, nil) ~= nil then
             return true, "Blacklisted window class detected: " .. class_name
         end
     end
 
     for _, window_name in ipairs(config.window_name_blacklist) do
+        trace("title " .. window_name)
         if api.FindWindowA(nil, window_name) ~= nil then
             return true, "Blacklisted window title detected: " .. window_name
         end
@@ -523,6 +528,7 @@ function antidebug.scan_windows()
     -- (process_name_by_pid): это заметно надёжнее снапшота модулей ЧУЖОГО
     -- процесса, который часто падает (штраф по доступу/WOW64).
     for _, class_name in ipairs(config.window_class_generic) do
+        trace("generic " .. class_name)
         local hwnd = api.FindWindowA(class_name, nil)
 
         if hwnd ~= nil then
@@ -558,6 +564,8 @@ function antidebug.process_check()
     if not LIBS_OK then
         return unsupported()
     end
+
+    if TRACE then io.stdout:write("    process_check\n"); io.stdout:flush() end
 
     local snapshot = ffi.C.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
     if snapshot == INVALID_HANDLE_VALUE then
@@ -597,6 +605,8 @@ function antidebug.check_modules(target_pid)
     end
 
     target_pid = target_pid or ffi.C.GetCurrentProcessId()
+
+    if TRACE then io.stdout:write("    check_modules pid " .. tostring(target_pid) .. "\n"); io.stdout:flush() end
 
     local flags = bit.bor(TH32CS_SNAPMODULE, TH32CS_SNAPMODULE32)
     local snapshot = ffi.C.CreateToolhelp32Snapshot(flags, target_pid)

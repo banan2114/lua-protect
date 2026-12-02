@@ -380,7 +380,7 @@ local function block_assigns(block, name)
     end)
 end
 
-local function compile_ast(body)
+local function compile_ast(chunk_body)
     local protos, loops={},{}
     local emit_expr, emit_block, compile_function, emit_tail
     local function new_proto()
@@ -522,9 +522,8 @@ local function compile_ast(body)
         for _,s in ipairs(body) do
             ctx.line=s.line or ctx.line
             local tag=s.tag
-            if tag=="Empty" then
-            elseif tag=="Local" then
-                local n=#s.names
+            -- "Empty" needs no branch: it produces nothing.
+            if tag=="Local" then
                 if #s.values>0 then emit_values(ctx,s.values,true) end
                 local slots={}
                 for _,name in ipairs(s.names) do slots[#slots+1]=define(ctx,name) end
@@ -627,7 +626,7 @@ local function compile_ast(body)
     -- Without this the VM rejected perfectly valid code like `local a = ...`.
     root.vararg = true
     root.vararg_slot = define(rootctx, "...")
-    emit_block(rootctx,body,false); emit(rootctx,"RETURN",0); root.slots=rootctx.next_slot
+    emit_block(rootctx,chunk_body,false); emit(rootctx,"RETURN",0); root.slots=rootctx.next_slot
     return {protos=protos,entry=1}
 end
 

@@ -2119,17 +2119,17 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
     local runtime_key = native_runtime and native.rt_key or rand(2147483646)
     local runtime_digest_key = rand(2147483646)
     local runtime_blobs, runtime_sizes, runtime_digests = {}, {}, {}
-    local chain_key = runtime_key
+    local layer_key = runtime_key
     for index = 1, layers do
         local from = (index - 1) * part_len + 1
         local part = runtime_packed:sub(from, from + part_len - 1)
         if #part > 0 then
             local digest = payload_digest(part, runtime_digest_key)
-            runtime_blobs[#runtime_blobs + 1] = b32_encode(xor_bytes(part, chain_key), runtime_alphabet, rand, runtime_sep, runtime_gap)
+            runtime_blobs[#runtime_blobs + 1] = b32_encode(xor_bytes(part, layer_key), runtime_alphabet, rand, runtime_sep, runtime_gap)
             runtime_sizes[#runtime_sizes + 1] = #part
             runtime_digests[#runtime_digests + 1] = digest
-            chain_key = (chain_key * 131 + digest) % 2147483647
-            if chain_key == 0 then chain_key = 1 end
+            layer_key = (layer_key * 131 + digest) % 2147483647
+            if layer_key == 0 then layer_key = 1 end
         end
     end
     local runtime_sum = payload_digest(table.concat(runtime_blobs), runtime_digest_key)

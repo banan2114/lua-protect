@@ -373,8 +373,17 @@
   (`docs/audit.md`, round 10): two builds used to produce a byte-identical
   `.text` (0 differing bytes), and `--native-junk` puts a per-build table and a
   per-build guard stride in, so the same measurement reads 6 943 differing bytes.
-  Open: CFF/MBA with a measurement, lazy handler delivery, live decoys, random
-  per-build code paths (rejected for now: unverifiable branching in the crypto).
+  The key functions followed (`docs/audit.md`, round 11): `ox_kdf()` and
+  `signing_key()` are flattened into state machines whose five state numbers are
+  drawn per build (`native/ox_hard.h`), so `.text` 12 209 -> 12 609 B (+3.3%),
+  `ox_open` 172 -> 222 instructions with 13 compares against those numbers where
+  there were none, two builds differ in 6 009 of 26 824 bytes, and 64 salts give
+  the same words as the straight-line KDF; cost +0.09 us (+4%) on `ox_open`, and
+  the `volatile` state is what stops `-O2` from folding the machine back (+16 B
+  and no dispatcher without it). MBA was measured first and dropped: +64 B for
+  320 exprs per block, folded back at `-O1`/`-O0`, nothing hidden. Open: lazy
+  handler delivery, live decoys, random per-build code paths (rejected for now:
+  unverifiable branching in the crypto).
 - [x] Reader detection (`--anti-reader`): the artifact wraps `string.dump`,
   `debug.getupvalue/setupvalue/getlocal/setlocal/getinfo`, `debug.sethook` and
   `jit.util.funcbc/funcinfo`; pointing any of them at the runtime raises the

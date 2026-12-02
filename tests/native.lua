@@ -1895,6 +1895,131 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
         end)
     end
 
+    -- --native-cff: the two key functions stop being a straight run of calls and
+    -- become a state machine whose state numbers are drawn per build. The steps
+    -- and their order stay the same, so every known answer has to stay the same
+    -- too; what changes is that the code no longer reads as "call this, then
+    -- that", and that the compare constants differ between builds, so a signature
+    -- written against one build's code does not match the next.
+    do
+        local dir = DIR .. "/cff"
+        sh("mkdir -p '" .. dir .. "'")
+        local SOURCE = 'local n=0 for i=1,10 do n=n+i end print("sum", n)'
+
+        local function cff_build(name, adjust)
+            local where = dir .. "/" .. name
+            sh("mkdir -p '" .. where .. "'")
+            write_file(where .. "/ox.c", assert(read_file("native/ox.c")))
+            write_file(where .. "/ox_secret.h", native.header(assert(read_file(SECRET))))
+            local options = {
+                preset = "max", seed = 83, anti_debug = false,
+                native_lib = where .. "/libox.so",
+                native_secret = SECRET,
+                native_cff = true,
+                native_cff_header = where .. "/ox_hard.h",
+                native_cc = COMPILER .. " -O2 -fPIC -shared -o '" .. where ..
+                    "/libox.so' '" .. where .. "/ox.c'",
+            }
+            if adjust then adjust(options, where) end
+            local artifact = where .. "/app.lua"
+            write_file(artifact, protect.protect(SOURCE, options))
+            return artifact, where
+        end
+
+        local function states(where)
+            local header = assert(read_file(where .. "/ox_hard.h"), "no state header")
+            assert(header:find("#define OX_CFF 1", 1, true), "the header does not switch it on")
+            local list = {}
+            for value in header:gmatch("#define OX_CFF_[%u%d]+ 0x(%x+)u") do
+                list[#list + 1] = tonumber(value, 16)
+            end
+            return list, header
+        end
+
+        local function le32(value)
+            return string.char(value % 256, math.floor(value / 256) % 256,
+                math.floor(value / 65536) % 256, math.floor(value / 16777216) % 256)
+        end
+
+        test("a flattened key still opens the payload", function()
+            -- ox_kdf() is flattened and ox_open() cannot work without it, so a
+            -- payload that unpacks at all is the known answer of the whole
+            -- sequence: the same key, block order and final word as before.
+            local artifact = cff_build("match")
+            local list = states((artifact:gsub("[^/]+$", "")))
+            assert(#list == 5, "expected five state numbers, got " .. #list)
+            local code, output = run(artifact)
+            assert(code == 0, "the cff build failed: " .. output)
+            assert(output:find("sum%s+55"), "wrong output: " .. output)
+        end)
+
+        test("a flattened signing key still verifies a license", function()
+            -- The second flattened function is the ticket's signing key: a licensed
+            -- build only runs if ox_check() recomputes it exactly as the builder did.
+            local token = native.issue(assert(read_file(SECRET)), { days = 1, tag = "demo" })
+            local artifact = cff_build("license", function(options)
+                options.license = native.hex(token)
+                options.license_tag = "demo"
+            end)
+            local code, output = run(artifact)
+            assert(code == 0, "a licensed cff build failed: " .. output)
+            assert(output:find("sum%s+55"), "wrong output: " .. output)
+        end)
+
+        test("the dispatcher carries the drawn states, and two builds differ", function()
+            local _, a = cff_build("pair_a")
+            local _, b = cff_build("pair_b")
+            local one, first = states(a)
+            local two, second = states(b)
+            assert(first ~= second, "two builds drew the same state header")
+            local seen = {}
+            for _, value in ipairs(one) do
+                assert(value ~= 0, "a state number is zero")
+                assert(not seen[value], "two state numbers are equal")
+                seen[value] = true
+            end
+            -- The numbers are not just notes in a header: each one is a compare
+            -- constant of the dispatcher, so it has to be in the code.
+            local module = assert(read_file(a .. "/libox.so"))
+            for _, value in ipairs(one) do
+                local hits = 0
+                local at = 1
+                while true do
+                    local found = module:find(le32(value), at, true)
+                    if not found then break end
+                    hits = hits + 1
+                    at = found + 1
+                end
+                assert(hits >= 2, string.format(
+                    "state 0x%x is in the header but not in the dispatcher (%d hits)", value, hits))
+            end
+            -- And the machine is what differs between two builds: same source,
+            -- same secret, different code.
+            local other = assert(read_file(b .. "/libox.so"))
+            local differences = 0
+            for i = 1, math.min(#module, #other) do
+                if module:byte(i) ~= other:byte(i) then differences = differences + 1 end
+            end
+            assert(differences > 512,
+                "only " .. differences .. " bytes differ: the states change nothing in the code")
+        end)
+
+        test("native_cff refuses what cannot work", function()
+            local function fails(options, pattern)
+                local ok, err = pcall(protect.protect, "return 1", options)
+                assert(not ok, "build was accepted: " .. pattern)
+                assert(tostring(err):find(pattern, 1, true), "wrong error: " .. tostring(err))
+            end
+            fails({ native_cff = true }, "needs native_lib")
+            fails({ native_cff = true, native_lib = "ox.so" }, "needs native_cc")
+            fails({ native_cff = "yes", native_lib = "ox.so", native_cc = "cc" },
+                "must be a boolean")
+            fails({ native_cff_header = "x.h" }, "only applies with native_cff")
+            fails({ native_cff = true, native_lib = "ox.so", native_cc = "cc", vm = "off" },
+                "needs VM mode")
+        end)
+    end
+
     -- --native-payload: the packed payload moves into the module as well, so a
     -- leaked .lua keeps the numbers it pairs with and the call, nothing to copy.
     -- What it does not do is change who can ask the module for the bytes: the

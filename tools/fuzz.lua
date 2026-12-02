@@ -486,6 +486,61 @@ else
     end
 end
 
+-- -------------------------------------------------------------- cff row
+-- --native-cff: the key functions run as a state machine whose state numbers are
+-- drawn per build, so the straight-line shape is gone and the compare constants
+-- are not a constant of the tool.
+if not COMPILER then
+    print("skip - cff row (no C compiler)")
+else
+    print("== cff row")
+    local dir = DIR .. "/cff"
+    sh("mkdir -p '" .. dir .. "'")
+    write_file(dir .. "/ox.c", read_file("native/ox.c"))
+    write_file(dir .. "/ox_secret.h", require("tools.native").header(assert(read_file(secret_path))))
+    local built, output, info = pcall(protect.protect, SOURCE, {
+        preset = "max", seed = 953, native_lib = dir .. "/libox.so",
+        native_secret = secret_path, native_cff = true,
+        native_cff_header = dir .. "/ox_hard.h",
+        native_cc = COMPILER .. " -O2 -fPIC -shared -o '" .. dir ..
+            "/libox.so' '" .. dir .. "/ox.c'",
+    })
+    if not built then
+        bad("native/lib+cff", "build failed: " .. tostring(output))
+    else
+        local module = read_file(dir .. "/libox.so") or ""
+        local header = read_file(dir .. "/ox_hard.h") or ""
+        local states = {}
+        for hex in header:gmatch("#define OX_CFF_[%u%d]+ 0x(%x+)u") do
+            states[#states + 1] = tonumber(hex, 16)
+        end
+        local run_dir = DIR .. "/run-cff"
+        sh("mkdir -p '" .. run_dir .. "' && rm -f '" .. run_dir ..
+            "/*.lua' '" .. run_dir .. "/libox.so'")
+        write_file(run_dir .. "/app.lua", output)
+        sh("cp '" .. dir .. "/libox.so' '" .. run_dir .. "/libox.so'")
+        local text = run(run_dir .. "/app.lua")
+        local function le32(value)
+            return string.char(value % 256, math.floor(value / 256) % 256,
+                math.floor(value / 65536) % 256, math.floor(value / 16777216) % 256)
+        end
+        local missing
+        for _, value in ipairs(states) do
+            if not module:find(le32(value), 1, true) then missing = value end
+        end
+        if #states ~= 5 then
+            bad("native/lib+cff", "expected five state numbers, got " .. #states)
+        elseif missing then
+            bad("native/lib+cff", string.format("state 0x%x never reached the code", missing))
+        elseif text ~= EXPECTED then
+            bad("native/lib+cff", "the artifact prints something else: " ..
+                text:gsub("\n", " / "))
+        else
+            ok("native/lib+cff (" .. #output .. " B)")
+        end
+    end
+end
+
 -- ------------------------------------------------------------- activation rows
 if not COMPILER then
     print("skip - activation rows (no C compiler)")

@@ -100,6 +100,7 @@ for _, key in ipairs({
     "native_runtime", "native_payload", "native_inc", "native_payload_inc",
     "native_secret_header", "native_names", "native_names_header",
     "native_marks", "native_marks_header", "native_junk", "native_junk_header",
+    "native_cff", "native_cff_header",
     "native_cc", "entropy_keys",
     "license",
     "license_tag", "activate_url", "activate_grace", "activate_cache", "activate_offline",
@@ -270,6 +271,24 @@ local function resolve_options(options)
     end
     if resolved.native_marks and resolved.native_lib == nil then
         error("native_marks needs native_lib: the marks live in the module", 2)
+    end
+    if resolved.native_cff ~= nil and type(resolved.native_cff) ~= "boolean" then
+        error("native_cff must be a boolean", 2)
+    end
+    if resolved.native_cff and resolved.native_lib == nil then
+        error("native_cff needs native_lib: the flattened functions live in the module", 2)
+    end
+    if resolved.native_cff and not resolved.native_cc then
+        error("native_cff needs native_cc: the module is rebuilt with the header", 2)
+    end
+    if resolved.native_cff_header ~= nil then
+        if type(resolved.native_cff_header) ~= "string" or resolved.native_cff_header == "" then
+            error("native_cff_header must be a path", 2)
+        end
+        if not resolved.native_cff then
+            error("native_cff_header only applies with native_cff: the state numbers " ..
+                "are generated there", 2)
+        end
     end
     if resolved.native_junk ~= nil and type(resolved.native_junk) ~= "boolean" then
         error("native_junk must be a boolean", 2)
@@ -1154,6 +1173,10 @@ local function protect_impl(source, options)
             error("native_junk needs VM mode: the header is written and the module " ..
                 "rebuilt in the VM path only", 2)
         end
+        if resolved.native_cff then
+            error("native_cff needs VM mode: the header is written and the module " ..
+                "rebuilt in the VM path only", 2)
+        end
         if resolved.native_embed then
             error("native_embed needs VM mode: the loader that unpacks the module " ..
                 "is part of a VM build", 2)
@@ -1191,6 +1214,20 @@ local function protect_impl(source, options)
             -- ox_step(); deleting that call leaves ciphertext behind.
             step_base = native_mod.step_base(secret, salt),
         }
+        if resolved.native_cff then
+            -- The state numbers of the flattened key functions: per build, so the
+            -- dispatcher's compare constants and the code around them differ every
+            -- time, while the steps and their order stay exactly the same.
+            native.cff = true
+            local path = resolved.native_cff_header or "native/ox_hard.h"
+            local file, err = io.open(path, "wb")
+            if not file then
+                error("native_cff: cannot write " .. path .. ": " .. tostring(err) ..
+                    "\n(the header goes next to native/ox.c, so that directory must exist)", 2)
+            end
+            file:write(native_mod.hard_header())
+            file:close()
+        end
         if resolved.native_junk then
             -- Bytes that decide nothing and exist so that no two builds are the
             -- same file: a hash or a byte-pattern rule for "the module" does not
@@ -1667,19 +1704,30 @@ function M.protect(source, options)
     local names = info and info.native and info.native.names
     local marks = info and info.native and info.native.marks
     local junk = info and info.native and info.native.junk
-    if names or marks or junk then
+    local cff = info and info.native and info.native.cff
+    if names or marks or junk or cff then
         local cc = type(options) == "table" and options.native_cc or nil
         local lib = type(options) == "table" and options.native_lib or nil
         info.warnings = info.warnings or {}
         local function warn(text) info.warnings[#info.warnings + 1] = text end
         local ok = os.execute(cc)
         if not (ok == 0 or ok == true) then
-            error((names and "native_names" or (marks and "native_marks" or "native_junk")) ..
-                ": `" .. tostring(cc) ..
-                "` failed, so " .. tostring(lib) .. (names and
-                    " does not export the names this artifact calls (ox_abi still answers, " ..
-                    "so the artifact would fail on a missing symbol rather than on a version)"
-                    or " was not rebuilt with the mask"), 2)
+            -- Name the flag that asked for the rebuild and say what the module is
+            -- now missing: the three headers fail in ways that look alike here.
+            local which, missing
+            if names then
+                which, missing = "native_names", "the names this artifact calls" ..
+                    " (ox_abi still answers, so the artifact would fail on a missing" ..
+                    " symbol rather than on a version)"
+            elseif marks then
+                which, missing = "native_marks", "the mask its marks are stored under"
+            elseif junk then
+                which, missing = "native_junk", "the junk table"
+            else
+                which, missing = "native_cff", "the state numbers of the flattened keys"
+            end
+            error(which .. ": `" .. tostring(cc) .. "` failed, so " .. tostring(lib) ..
+                " does not export " .. missing, 2)
         end
         local abi, abi_why = module_abi(lib)
         local wanted = require("tools.luavm").NATIVE_ABI
@@ -1802,6 +1850,12 @@ Usage: luajit tools/luaprotect.lua <input.lua> [-o output.lua] [options]
   --native-lib PATH            native key holder (ox.so/ox.dll); the payload key
                              lives there, not in the artifact. With --vm off it
                              holds the string decoder's key instead
+  --native-cff                flatten the two key functions into state machines
+                             whose state numbers are drawn per build
+                             (native/ox_hard.h, needs --native-cc): the order lives
+                             in a dispatcher, not in the layout of the function
+  --native-cff-header PATH    where --native-cff writes them
+                             (default: native/ox_hard.h, next to ox.c)
   --native-junk               write random bytes into the module (native/ox_junk.h,
                              needs --native-cc): no two builds are the same file,
                              so a hash or a byte-pattern rule stops matching
@@ -2021,6 +2075,9 @@ if ... ~= "tools.luaprotect" then
             opts.native_secret = need_value(i, a); i = i + 1
         elseif a == "--native-secret-header" then
             opts.native_secret_header = need_value(i, a); i = i + 1
+        elseif a == "--native-cff" then opts.native_cff = true
+        elseif a == "--native-cff-header" then
+            opts.native_cff_header = need_value(i, a); i = i + 1
         elseif a == "--native-junk" then opts.native_junk = true
         elseif a == "--native-junk-header" then
             opts.native_junk_header = need_value(i, a); i = i + 1

@@ -162,6 +162,14 @@ static void ox_secret_wipe(void)
 #  endif
 #endif
 
+/* --native-cff: the state numbers the flattened key functions dispatch on (see
+ * the hard section below). */
+#if defined(__has_include)
+#  if __has_include("ox_hard.h")
+#    include "ox_hard.h"
+#  endif
+#endif
+
 /* --native-junk: bytes and a seed that exist so that two builds of this module
  * are not the same file (see the junk section below). */
 #if defined(__has_include)
@@ -237,6 +245,26 @@ static void store32_le(unsigned char *p, uint32_t v)
     p[3] = (unsigned char)((v >> 24) & 0xffu);
 }
 
+/* --------------------------------------------------------------- hard ---
+ *
+ * --native-cff rewrites the two functions that hand out keys as state machines
+ * whose state numbers come from the build header (native/ox_hard.h). The steps
+ * are the same and in the same order; what changes is that the order lives in a
+ * jump table of per-build numbers instead of in the top-to-bottom layout of the
+ * function, and no signature for one build's code matches the next.
+ *
+ * The state lives in a `volatile` local on purpose: with an ordinary local gcc
+ * proves the whole sequence at -O2 and compiles the machine back into the same
+ * straight line (measured: +16 B of .text and no dispatcher at all), which is the
+ * one failure mode control-flow flattening usually has.
+ *
+ * MBA (mixed boolean arithmetic) was tried in the same round and dropped, not for
+ * taste: a + b as (a ^ b) + 2*(a & b) is exact, but in this module gcc folds the
+ * expansion back -- 320 additions per ChaCha block bought +64 B of .text, and the
+ * disassembly showed `and`/`lea` wherever it used to show `add`: nothing hidden
+ * at a cost paid on every block (docs/audit.md, round 11).
+ */
+
 static void quarter(uint32_t *s, int a, int b, int c, int d)
 {
     s[a] += s[b]; s[d] = rotl32(s[d] ^ s[a], 16);
@@ -284,6 +312,46 @@ static void chacha_block(const unsigned char key[32], const unsigned char nonce[
  *   nonce and the last 4 bytes (little endian) the counter. The Lua toolchain
  *   implements the same function in tools/native.lua; tests compare both.
  */
+#ifdef OX_CFF
+/* Same five steps, as a state machine driven by numbers from the build header:
+ * the order is in the jump table, not in the layout of the function. */
+static uint32_t ox_kdf(const unsigned char salt[16])
+{
+    unsigned char block[64];
+    uint32_t w1 = 0, w2 = 0, k = 0;
+    volatile uint32_t state = OX_CFF_S1;
+
+    while (state != OX_CFF_END) {
+        switch (state) {
+        case OX_CFF_S1:
+            chacha_block(ox_secret(), salt, load32_le(salt + 12), block);
+            state = OX_CFF_S2;
+            break;
+        case OX_CFF_S2:
+            w1 = load32_le(block); w2 = load32_le(block + 4);
+            state = OX_CFF_S3;
+            break;
+        case OX_CFF_S3:
+            k = w1 % OX_MOD;
+            k = (uint32_t)(((uint64_t)k * 131u + (w2 % OX_MOD)) % OX_MOD);
+            state = OX_CFF_S4;
+            break;
+        case OX_CFF_S4:
+            memset(block, 0, sizeof(block));
+            if (k == 0) k = 1;
+            state = OX_CFF_END;
+            break;
+        /* Unreachable, present so the table has a branch that looks like the
+         * others: a reader cannot tell which case is the exit. */
+        default:
+            k = 1;
+            state = OX_CFF_END;
+            break;
+        }
+    }
+    return k;
+}
+#else
 static uint32_t ox_kdf(const unsigned char salt[16])
 {
     unsigned char block[64];
@@ -298,6 +366,7 @@ static uint32_t ox_kdf(const unsigned char salt[16])
     if (k == 0) k = 1;
     return k;
 }
+#endif
 
 /* -------------------------------------------------------------- SHA-256 */
 
@@ -583,6 +652,25 @@ static uint32_t g_step_key = 0;   /* per-release step base, see ox_step() */
 static uint32_t g_step_chain = 0; /* token the next ox_step() call must present */
 static uint32_t g_step_next = 1;  /* id the next ox_step() call must ask for */
 
+#ifdef OX_CFF
+static void signing_key(unsigned char out[32])
+{
+    const char *label = ox_mark(OX_M_LICENSE);
+    size_t n = strlen(label);
+    unsigned char material[32 + 16];
+    volatile uint32_t state = OX_CFF_S1;
+
+    while (state != OX_CFF_END) {
+        switch (state) {
+        case OX_CFF_S1: memcpy(material, ox_secret(), 32); state = OX_CFF_S2; break;
+        case OX_CFF_S2: memcpy(material + 32, label, n); state = OX_CFF_S3; break;
+        case OX_CFF_S3: sha256(material, 32 + n, out); state = OX_CFF_S4; break;
+        case OX_CFF_S4: memset(material, 0, sizeof(material)); state = OX_CFF_END; break;
+        default: memset(material, 0, sizeof(material)); state = OX_CFF_END; break;
+        }
+    }
+}
+#else
 static void signing_key(unsigned char out[32])
 {
     const char *label = ox_mark(OX_M_LICENSE);
@@ -593,6 +681,7 @@ static void signing_key(unsigned char out[32])
     sha256(material, 32 + n, out);
     memset(material, 0, sizeof(material));
 }
+#endif
 
 static int constant_time_equal(const unsigned char *a, const unsigned char *b, size_t n)
 {

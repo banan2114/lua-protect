@@ -113,11 +113,13 @@ luajit tools/luaprotect.lua game/script.lua -o dist/script.lua --preset max \
 | `--native-runtime` | держать в модуле сам интерпретатор: артефакт несёт только payload и зовёт `ox_runtime()` (см. раздел выше) |
 | `--native-inc PATH` | куда писать заголовок с интерпретатором (по умолчанию `native/ox_rt.inc`, рядом с `ox.c`) |
 | `--activate-url URL` | онлайн-активация: сборщик пишет `native/ox_build.inc` (затвор `OX_REQUIRE_ACTIVATION`, грейс, тег, отпечаток сборки) и пересобирает модуль, так что без принятого лиза `ox_open()` не выдаёт ключ. Контракт — `docs/activation.md` |
-| `--native-cc COMMAND` | пересобрать модуль после записи заголовка, например `--native-cc "make native"`; обязателен вместе с `--native-embed` и с `--native-names` |
+| `--native-cc COMMAND` | пересобрать модуль после записи заголовка, например `--native-cc "make native"`; обязателен вместе с `--native-embed` и со всеми флагами, которые пишут заголовок и пересобирают модуль (`--native-names`, `--native-marks`, `--native-junk`, `--native-cff`) |
 | `--native-names` | имена экспортов на сборку: пишется `native/ox_names.h` (27 `#define`, `ox_open` → `lp<12 hex>`), модуль пересобирается через `--native-cc`, артефакт зовёт псевдонимы. `ox_abi` остаётся собой, поэтому модуль без этой карты даёт `native module mismatch`, а не `nil`. Нужен `--native-lib` и VM-режим, не совмещается с `--native-embed`; путь — `--native-names-header PATH` |
 | `--native-names-header PATH` | куда писать карту имён (по умолчанию `native/ox_names.h`, рядом с `ox.c`) |
 | `--native-marks` | метки модуля (`LP1-license`, `OXTK`, `OXSTEP`, `TracerPid:`, список `frida`/`ida64`/…) хранятся XOR-нутыми с байтом из `native/ox_marks.h` и разворачиваются в приватный буфер; `strings` по `.so` больше ничего не находит. Нужен `--native-cc`, формат не меняется |
 | `--native-marks-header PATH` | куда писать байт маски (по умолчанию `native/ox_marks.h`) |
+| `--native-cff` | ключевые функции (`ox_kdf`, `signing_key`) разложены в машину состояний: шаги те же, но порядок несёт диспетчер, а номера состояний (5, различных) сборка тянет сама в `native/ox_hard.h`, поэтому код и его подпись у каждой сборки свои. Нужен `--native-cc`, `volatile` у состояния обязателен (иначе `-O2` сворачивает машину обратно) |
+| `--native-cff-header PATH` | куда писать номера состояний (по умолчанию `native/ox_hard.h`) |
 | `--native-junk` | мусор на сборку: `native/ox_junk.h` (длина, зерно, случайные байты), который ничего не решает, но делает каждую сборку другим файлом — и по данным, и по `.text`. Нужен `--native-cc` |
 | `--native-junk-header PATH` | куда писать мусор (по умолчанию `native/ox_junk.h`) |
 

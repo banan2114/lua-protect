@@ -118,6 +118,122 @@ static void ox_secret_wipe(void)
     g_secret_state = -1;
 }
 
+/* ------------------------------------------------------------ constants ---
+ *
+ * A strip of a stock module gives away the algorithm before it gives away
+ * anything else: "expand 32-byte k" is ChaCha20, the 64-word table with
+ * 0x428a2f98 first is SHA-256, and its IV run is the third hit. That is a
+ * signature for every module built by this tool, readable without a
+ * disassembler and without knowing the secret.
+ *
+ * --native-constants has native/ox_secret.h carry those three tables masked
+ * with a keystream derived from the secret in the same header, and the module
+ * unmask them once into a private buffer on first use. The .so on disk then
+ * contains no constant of ChaCha20 or SHA-256 at all: what it contains is three
+ * runs of numbers that mean nothing until the secret has been reconstructed.
+ *
+ * The tables live in the secret header on purpose. They are useless without that
+ * secret, and a header from another secret is a module that opens nothing
+ * anyway, so there is no state where they disagree and a build looks fine.
+ * The salt is drawn per build, so the masked words differ every time and a
+ * signature over the .rodata bytes does not survive a rebuild.
+ *
+ * Honest boundary (docs/audit.md, round 13): a run still checksums like a
+ * ChaCha20 + SHA-256 pair, and the tables are plaintext in memory once a block
+ * has run -- this removes the ten-second identification of the file, not the
+ * analysis of the code.
+ */
+#ifdef OX_CONSTS_MASKED
+
+static uint32_t g_sigma[4], g_sha_k[64], g_sha_iv[8];
+static int g_consts_state = 0;      /* 0 = not built yet, 1 = live */
+
+static uint32_t ox_mix32(uint32_t x)
+{
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
+}
+
+/* FNV-1a over the live secret: the tables cannot be unmasked from the file. */
+static uint32_t ox_const_seed(const unsigned char *s, size_t n)
+{
+    uint32_t a = 2166136261u;
+    size_t i;
+    for (i = 0; i < n; ++i) {
+        a ^= s[i];
+        a *= 16777619u;
+    }
+    return ox_mix32(a ^ (uint32_t)n);
+}
+
+static void ox_const_step(uint32_t *state)
+{
+    uint32_t x = *state | 1u;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    *state = x;
+}
+
+/* The masked word is XORed with the state as it stands and only then advanced:
+ * tools/native.lua masks the same way, and one step of disagreement here is
+ * enough to make every table wrong. */
+static void ox_const_unmask(const uint32_t *masked, int n, uint32_t *out, uint32_t *state)
+{
+    int i;
+    for (i = 0; i < n; ++i) {
+        out[i] = masked[i] ^ *state;
+        ox_const_step(state);
+    }
+}
+
+static void ox_consts_init(void)
+{
+    uint32_t state;
+    if (g_consts_state != 0) return;
+    g_consts_state = 1;                  /* re-entry guard: ox_secret() may come back */
+    state = ox_mix32(ox_const_seed(ox_secret(), 32) ^ OX_CONSTS_SALT);
+    ox_const_unmask(OX_SIGMA_MASKED, 4, g_sigma, &state);
+    ox_const_unmask(OX_SHA_K_MASKED, 64, g_sha_k, &state);
+    ox_const_unmask(OX_SHA_IV_MASKED, 8, g_sha_iv, &state);
+    /* The unmasked sigma is the one value known in advance: if the derivation is
+     * off by a step, every later key is wrong in a way nobody would notice until
+     * nothing opens. Fail here instead, with the key gone for good. */
+    if (g_sigma[0] != 0x61707865u || g_sigma[1] != 0x3320646eu ||
+        g_sigma[2] != 0x79622d32u || g_sigma[3] != 0x6b206574u)
+        ox_secret_wipe();
+}
+
+#define OX_CONSTS_READY() do { if (g_consts_state != 1) ox_consts_init(); } while (0)
+
+#else   /* stock tables: the algorithm is in the file, as it always was */
+
+static const uint32_t g_sigma[4] = { 0x61707865u, 0x3320646eu, 0x79622d32u, 0x6b206574u };
+static const uint32_t g_sha_iv[8] = { 0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u,
+                                      0xa54ff53au, 0x510e527fu, 0x9b05688cu,
+                                      0x1f83d9abu, 0x5be0cd19u };
+static const uint32_t g_sha_k[64] = {
+    0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u,
+    0x923f82a4u, 0xab1c5ed5u, 0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u,
+    0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u, 0xe49b69c1u, 0xefbe4786u,
+    0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+    0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u,
+    0x06ca6351u, 0x14292967u, 0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u,
+    0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u, 0xa2bfe8a1u, 0xa81a664bu,
+    0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+    0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au,
+    0x5b9cca4fu, 0x682e6ff3u, 0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u,
+    0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u,
+};
+
+#define OX_CONSTS_READY() ((void)0)
+
+#endif  /* OX_CONSTS_MASKED */
+
 /* --native-runtime: the interpreter itself, baked into this binary instead of
  * travelling in the artifact. The builder writes ox_rt.inc (blob, frames,
  * digests, alphabet, salt) next to this file; the include is optional so a
@@ -277,13 +393,12 @@ static void quarter(uint32_t *s, int a, int b, int c, int d)
 static void chacha_block(const unsigned char key[32], const unsigned char nonce[12],
                          uint32_t counter, unsigned char out[64])
 {
-    static const uint32_t constants[4] = { 0x61707865u, 0x3320646eu,
-                                           0x79622d32u, 0x6b206574u };
     uint32_t initial[16], state[16];
     int i, j;
 
-    initial[0] = constants[0]; initial[1] = constants[1];
-    initial[2] = constants[2]; initial[3] = constants[3];
+    OX_CONSTS_READY();
+    initial[0] = g_sigma[0]; initial[1] = g_sigma[1];
+    initial[2] = g_sigma[2]; initial[3] = g_sigma[3];
     for (i = 0; i < 8; ++i) initial[4 + i] = load32_le(key + 4 * i);
     initial[12] = counter;
     for (i = 0; i < 3; ++i) initial[13 + i] = load32_le(nonce + 4 * i);
@@ -377,20 +492,6 @@ typedef struct {
     size_t used;
 } sha256_ctx;
 
-static const uint32_t SHA_K[64] = {
-    0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u,
-    0x923f82a4u, 0xab1c5ed5u, 0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u,
-    0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u, 0xe49b69c1u, 0xefbe4786u,
-    0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
-    0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u,
-    0x06ca6351u, 0x14292967u, 0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u,
-    0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u, 0xa2bfe8a1u, 0xa81a664bu,
-    0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
-    0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au,
-    0x5b9cca4fu, 0x682e6ff3u, 0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u,
-    0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u,
-};
-
 #define ROR32(x, n) (((x) >> (n)) | ((x) << (32 - (n))))
 
 static void sha256_block(sha256_ctx *ctx, const unsigned char *block)
@@ -413,7 +514,7 @@ static void sha256_block(sha256_ctx *ctx, const unsigned char *block)
     for (i = 0; i < 64; ++i) {
         uint32_t S1 = ROR32(e, 6) ^ ROR32(e, 11) ^ ROR32(e, 25);
         uint32_t ch = (e & f) ^ (~e & g);
-        uint32_t t1 = h + S1 + ch + SHA_K[i] + w[i];
+        uint32_t t1 = h + S1 + ch + g_sha_k[i] + w[i];
         uint32_t S0 = ROR32(a, 2) ^ ROR32(a, 13) ^ ROR32(a, 22);
         uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
         uint32_t t2 = S0 + maj;
@@ -427,10 +528,8 @@ static void sha256_block(sha256_ctx *ctx, const unsigned char *block)
 
 static void sha256_init(sha256_ctx *ctx)
 {
-    static const uint32_t iv[8] = { 0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u,
-                                    0xa54ff53au, 0x510e527fu, 0x9b05688cu,
-                                    0x1f83d9abu, 0x5be0cd19u };
-    memcpy(ctx->h, iv, sizeof(iv));
+    OX_CONSTS_READY();
+    memcpy(ctx->h, g_sha_iv, sizeof(g_sha_iv));
     ctx->length = 0;
     ctx->used = 0;
 }
@@ -876,6 +975,186 @@ static int g_text_known = 0;
 static unsigned g_guard_calls = 0;
 static int g_dumpable_dropped = 0;
 static unsigned char g_text_baseline[OX_GUARD_SLOTS * OX_TEXT_WINDOW];
+
+/* --------------------------------------------- text integrity (HMAC) -----
+ *
+ * The guard compared the first 64 bytes of six exports with a baseline taken at
+ * load, so the six prologues were covered and the other ~12 KB of code were not.
+ * A hook that patches a byte in the middle of machine_id() or ox_kdf() -- the
+ * interesting ones: the key derivation, not the entry point -- went unnoticed.
+ *
+ * Now every 256-byte slice of the module's own executable segment is covered by
+ * HMAC-SHA256 under the secret: the index goes in front of the bytes, so a
+ * slice's digest cannot be swapped for another slice's, and the digests are kept
+ * masked with a keystream from the same secret, so a blind patch of that table
+ * does not survive. The guard walks one slice per OX_TEXT_CADENCE calls (one
+ * HMAC over 256 bytes costs 3.9 us, measured -- the whole sweep would double the
+ * cost of ox_open), so a patch is caught within OX_TEXT_CADENCE * slices calls.
+ *
+ * Honest boundary: the baseline is taken at the first guard call, so a patch
+ * that is already in place when the module is loaded is part of the baseline.
+ * Catching that needs the digest at build time, which is round 14 (see
+ * docs/audit.md); what this closes is the window between load and the last
+ * prototype.
+ */
+#define OX_TEXT_SLICE 256
+#define OX_TEXT_SLICES 128          /* covers 32 KB of code; spread if larger */
+#define OX_TEXT_CADENCE 16          /* guard calls between two slices */
+
+static unsigned char g_text_mac[OX_TEXT_SLICES * 32];
+static uint32_t g_text_seed;        /* masks the table above */
+static const unsigned char *g_text_base;
+static size_t g_text_len;
+static unsigned int g_text_count;   /* slices covered */
+static unsigned int g_text_stride;  /* slice step, 1 when they all fit */
+static unsigned int g_text_next;    /* slice checked next */
+static int g_text_ready;            /* 0 = not yet, 1 = live, -1 = off */
+
+static uint32_t ox_text_mix(uint32_t x)
+{
+    x ^= x >> 15;
+    x *= 0x2545f491u;
+    x ^= x >> 13;
+    return x;
+}
+
+static unsigned char ox_text_mask(unsigned int i)
+{
+    return (unsigned char)(ox_text_mix(g_text_seed + i * 0x9e3779b9u) >> 24);
+}
+
+#if defined(_WIN32)
+static int ox_text_bounds(const unsigned char **base, size_t *len)
+{
+    HMODULE module = NULL;
+    const unsigned char *self = (const unsigned char *)&ox_text_bounds;
+    const IMAGE_DOS_HEADER *dos;
+    const IMAGE_NT_HEADERS *nt;
+    const IMAGE_SECTION_HEADER *sec;
+    unsigned int i;
+    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            (LPCSTR)self, &module) || !module)
+        return -1;
+    dos = (const IMAGE_DOS_HEADER *)module;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return -1;
+    nt = (const IMAGE_NT_HEADERS *)((const unsigned char *)module + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return -1;
+    sec = IMAGE_FIRST_SECTION(nt);
+    for (i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++sec) {
+        if ((sec->Characteristics & IMAGE_SCN_MEM_EXECUTE) &&
+            sec->SizeOfRawData >= OX_TEXT_SLICE) {
+            *base = (const unsigned char *)module + sec->VirtualAddress;
+            *len = sec->SizeOfRawData;
+            return 0;
+        }
+    }
+    return -1;
+}
+#else
+/* The executable mapping that contains this function: /proc/self/maps already
+ * feeds injected_libraries(), so the parse is the same one. Kernels without it
+ * (macOS) leave the feature off instead of guessing bounds. */
+static int ox_text_bounds(const unsigned char **base, size_t *len)
+{
+    FILE *maps = fopen("/proc/self/maps", "rb");
+    char line[512];
+    unsigned long start, end;
+    char perms[8];
+    int found = -1;
+    if (!maps) return -1;
+    while (fgets(line, sizeof(line), maps)) {
+        if (sscanf(line, "%lx-%lx %7s", &start, &end, perms) != 3) continue;
+        if (perms[2] != 'x') continue;
+        if ((size_t)(uintptr_t)&ox_text_bounds >= (size_t)start &&
+            (size_t)(uintptr_t)&ox_text_bounds < (size_t)end) {
+            *base = (const unsigned char *)start;
+            *len = (size_t)(end - start);
+            found = 0;
+            break;
+        }
+    }
+    fclose(maps);
+    return found;
+}
+#endif
+
+#if defined(_MSC_VER)
+#  define OX_NOINLINE __declspec(noinline)
+#elif defined(__GNUC__)
+#  define OX_NOINLINE __attribute__((noinline))
+#else
+#  define OX_NOINLINE
+#endif
+
+/* One slice, one HMAC. noinline on purpose: inlined into both callers it copies
+ * the ~1 KB of SHA-256 into the module twice, and this runs once per guard call. */
+static OX_NOINLINE void ox_text_hmac(unsigned int k, const unsigned char *slice,
+                                     unsigned char mac[32])
+{
+    unsigned char key[32];
+    unsigned char buf[4 + OX_TEXT_SLICE];
+    memcpy(key, ox_secret(), 32);
+    store32_le(buf, k);
+    memcpy(buf + 4, slice, OX_TEXT_SLICE);
+    hmac_sha256(key, 32, buf, sizeof(buf), mac);
+    memset(key, 0, sizeof(key));
+}
+
+static void ox_text_capture(void)
+{
+    unsigned char mac[32];
+    unsigned int i, k, slices;
+    int j;
+
+    if (ox_text_bounds(&g_text_base, &g_text_len) != 0 ||
+        g_text_len < OX_TEXT_SLICE) {
+        g_text_ready = -1;
+        return;
+    }
+    slices = (unsigned int)(g_text_len / OX_TEXT_SLICE);
+    g_text_stride = slices <= OX_TEXT_SLICES ? 1 : (slices + OX_TEXT_SLICES - 1) / OX_TEXT_SLICES;
+    g_text_seed = 2166136261u;
+    for (j = 0; j < 32; ++j) {
+        g_text_seed ^= ox_secret()[j];
+        g_text_seed *= 16777619u;
+    }
+    g_text_seed = ox_text_mix(g_text_seed);
+    for (i = 0, k = 0; k < OX_TEXT_SLICES; ++k, i += g_text_stride) {
+        if (i >= slices) break;
+        ox_text_hmac(k, g_text_base + (size_t)i * OX_TEXT_SLICE, mac);
+        for (j = 0; j < 32; ++j)
+            g_text_mac[k * 32 + j] = (unsigned char)(mac[j] ^ ox_text_mask(k * 32 + (unsigned int)j));
+        g_text_count = k + 1;
+    }
+    /* Start the round-robin at a slice drawn from the secret, so a sweep is not
+     * always "the beginning first": a patch in the tail is found as early as one
+     * in the head, and the order is not the same in two builds. */
+    g_text_next = g_text_count ? ox_text_mix(g_text_seed) % g_text_count : 0;
+    g_text_ready = 1;
+}
+
+/* One slice: 0 when it still matches, 1 when it does not. */
+static int ox_text_verify_one(void)
+{
+    unsigned char mac[32];
+    unsigned int k = g_text_next;
+    unsigned int i = k * g_text_stride;
+    int bad = 0, j;
+
+    if (g_text_count == 0) return 0;
+    if (i + OX_TEXT_SLICE > g_text_len) { g_text_next = 0; return 0; }
+    ox_text_hmac(k, g_text_base + (size_t)i * OX_TEXT_SLICE, mac);
+    for (j = 0; j < 32; ++j) {
+        if ((unsigned char)(mac[j] ^ ox_text_mask(k * 32 + (unsigned int)j)) !=
+            g_text_mac[k * 32 + j]) {
+            bad = 1;
+            break;
+        }
+    }
+    g_text_next = (k + 1) % g_text_count;
+    return bad;
+}
 
 static int prologue_hooked(const unsigned char *code)
 {
@@ -1815,6 +2094,13 @@ OX_API int ox_guard(void)
                 return -2;
             }
         }
+    }
+    /* The six prologues above are the cheap check, run every call; this is the
+     * whole executable segment, one 256-byte slice every OX_TEXT_CADENCE calls. */
+    if (g_text_ready == 0) {
+        ox_text_capture();
+    } else if (g_text_ready == 1 && (g_guard_calls % OX_TEXT_CADENCE) == 0) {
+        if (ox_text_verify_one()) { g_guard = -1; return -5; }
     }
     if (debugger_present()) { g_guard = -1; return -3; }
 

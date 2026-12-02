@@ -54,13 +54,22 @@ make native                   # native/libox.so (Linux/macOS)
 # native/ox_names.h, по умолчанию в этот каталог, в git не попадает), а
 # `make native` первым делом удаляет этот заголовок — иначе следующий обычный
 # модуль соберётся с чужими именами.
+#
+# Кроме -s, в сборке стоит гигиена: -fno-ident (без строки "GCC: (Debian ...)"),
+# -fno-asynchronous-unwind-tables -fno-unwind-tables (без .eh_frame, из которого
+# читаются границы функций), -Wl,--build-id=none и objcopy -R .comment (эту
+# секцию -s не убирает: она остаётся секцией, а не отладкой). Вместе это −272 Б
+# и −2 268 Б таблиц раскрутки; что именно осталось в файле — в docs/audit.md,
+# раунд 13.
 
 # Windows, MSVC (x64 Native Tools Command Prompt):
 cd native
 luajit ..\tools\native.lua header secret.key ox_secret.h
-cl /LD /O2 ox.c /Fe:ox.dll
+cl /LD /O2 /Brepro ox.c /Fe:ox.dll
 # или MinGW:
-gcc -shared -O2 -static-libgcc ox.c -o ox.dll
+gcc -shared -O2 -static-libgcc -fno-ident -fno-asynchronous-unwind-tables \
+    -fno-unwind-tables -Wl,--build-id=none ox.c -o ox.dll
+strip --remove-section=.comment ox.dll
 #   -static-libgcc: артефакт пишет модуль в %TEMP% и грузит его оттуда, а
 #   Windows ищет зависимости рядом с DLL, а не рядом с gcc
 ```
@@ -113,7 +122,7 @@ luajit tools/luaprotect.lua game/script.lua -o dist/script.lua --preset max \
 | `--native-runtime` | держать в модуле сам интерпретатор: артефакт несёт только payload и зовёт `ox_runtime()` (см. раздел выше) |
 | `--native-inc PATH` | куда писать заголовок с интерпретатором (по умолчанию `native/ox_rt.inc`, рядом с `ox.c`) |
 | `--activate-url URL` | онлайн-активация: сборщик пишет `native/ox_build.inc` (затвор `OX_REQUIRE_ACTIVATION`, грейс, тег, отпечаток сборки) и пересобирает модуль, так что без принятого лиза `ox_open()` не выдаёт ключ. Контракт — `docs/activation.md` |
-| `--native-cc COMMAND` | пересобрать модуль после записи заголовка, например `--native-cc "make native"`; обязателен вместе с `--native-embed` и со всеми флагами, которые пишут заголовок и пересобирают модуль (`--native-names`, `--native-marks`, `--native-junk`, `--native-cff`) |
+| `--native-cc COMMAND` | пересобрать модуль после записи заголовка, например `--native-cc "make native"`; обязателен вместе с `--native-embed` и со всеми флагами, которые пишут заголовок и пересобирают модуль (`--native-names`, `--native-marks`, `--native-junk`, `--native-cff`, `--native-constants`) |
 | `--native-names` | имена экспортов на сборку: пишется `native/ox_names.h` (27 `#define`, `ox_open` → `lp<12 hex>`), модуль пересобирается через `--native-cc`, артефакт зовёт псевдонимы. `ox_abi` остаётся собой, поэтому модуль без этой карты даёт `native module mismatch`, а не `nil`. Нужен `--native-lib` и VM-режим, не совмещается с `--native-embed`; путь — `--native-names-header PATH` |
 | `--native-names-header PATH` | куда писать карту имён (по умолчанию `native/ox_names.h`, рядом с `ox.c`) |
 | `--native-marks` | метки модуля (`LP1-license`, `OXTK`, `OXSTEP`, `TracerPid:`, список `frida`/`ida64`/…) хранятся XOR-нутыми с байтом из `native/ox_marks.h` и разворачиваются в приватный буфер; `strings` по `.so` больше ничего не находит. Нужен `--native-cc`, формат не меняется |
@@ -122,6 +131,7 @@ luajit tools/luaprotect.lua game/script.lua -o dist/script.lua --preset max \
 | `--native-cff-header PATH` | куда писать номера состояний (по умолчанию `native/ox_hard.h`) |
 | `--native-junk` | мусор на сборку: `native/ox_junk.h` (длина, зерно, случайные байты), который ничего не решает, но делает каждую сборку другим файлом — и по данным, и по `.text`. Нужен `--native-cc` |
 | `--native-junk-header PATH` | куда писать мусор (по умолчанию `native/ox_junk.h`) |
+| `--native-constants` | убрать из файла таблицы, которые называют алгоритм: сигма ChaCha, `K` и IV SHA-256 хранятся замаскированными keystream'ом из секрета и соли на сборку (`native/ox_secret.h`) и разворачиваются один раз при первом обращении. Стоковый модуль отвечает «ChaCha20 + SHA-256» скриптом на 20 строк — после флага в файле нет ни одного из трёх попаданий. Нужен `--native-cc`; сборка проверяет сам файл модуля и падает, если он не пересобрался |
 
 ## Как это работает в артефакте
 

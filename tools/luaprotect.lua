@@ -100,7 +100,7 @@ for _, key in ipairs({
     "native_runtime", "native_payload", "native_inc", "native_payload_inc",
     "native_secret_header", "native_names", "native_names_header",
     "native_marks", "native_marks_header", "native_junk", "native_junk_header",
-    "native_cff", "native_cff_header",
+    "native_cff", "native_cff_header", "native_constants",
     "native_cc", "entropy_keys",
     "license",
     "license_tag", "activate_url", "activate_grace", "activate_cache", "activate_offline",
@@ -259,9 +259,9 @@ local function resolve_options(options)
         if type(resolved.native_secret_header) ~= "string" or resolved.native_secret_header == "" then
             error("native_secret_header must be a path", 2)
         end
-        if resolved.native_secret ~= "auto" then
-            error("native_secret_header only applies with native_secret \"auto\": " ..
-                "there is no generated header otherwise", 2)
+        if resolved.native_secret ~= "auto" and not resolved.native_constants then
+            error("native_secret_header only applies with native_secret \"auto\" or " ..
+                "native_constants: there is no generated header otherwise", 2)
         end
     end
     if resolved.native_names ~= nil and type(resolved.native_names) ~= "boolean" then
@@ -329,6 +329,17 @@ local function resolve_options(options)
             error("native_marks_header only applies with native_marks: the mask is " ..
                 "generated there", 2)
         end
+    end
+    if resolved.native_constants ~= nil and type(resolved.native_constants) ~= "boolean" then
+        error("native_constants must be a boolean", 2)
+    end
+    if resolved.native_constants and resolved.native_lib == nil then
+        error("native_constants needs native_lib: the tables it hides live in the module", 2)
+    end
+    if resolved.native_constants and not resolved.native_cc then
+        error("native_constants needs native_cc: the masked tables are written into the " ..
+            "secret header and the module has to be rebuilt from it, or the stock tables " ..
+            "stay in the file and nothing was hidden", 2)
     end
     if resolved.native_names and not resolved.native_cc then
         error("native_names needs native_cc: the module is rebuilt with the generated " ..
@@ -1109,7 +1120,7 @@ local function resolve_secret(resolved, warnings)
             error("native_secret auto: cannot write " .. path .. ": " .. tostring(err) ..
                 "\n(the header goes next to native/ox.c, so that directory must exist)", 2)
         end
-        file:write(native_mod.header(secret))
+        file:write(native_mod.header(secret, { consts = resolved.native_constants }))
         file:close()
         local ok = os.execute(resolved.native_cc)
         if not (ok == 0 or ok == true) then
@@ -1130,6 +1141,21 @@ local function resolve_secret(resolved, warnings)
         error("native module: " .. tostring(err) ..
             "\ncreate it with `luajit tools/native.lua gen " .. path ..
             "` and rebuild the module (see native/README.md)", 2)
+    end
+    if resolved.native_constants then
+        -- The masked tables are keyed by this secret, so the header that carries
+        -- them is rewritten from it on the spot -- before any rebuild, and only
+        -- its salt changes from build to build. The secret itself does not move:
+        -- an artifact built earlier still opens with the module this produces.
+        local header = resolved.native_secret_header or "native/ox_secret.h"
+        local file, header_err = io.open(header, "wb")
+        if not file then
+            error("native_constants: cannot write " .. header .. ": " ..
+                tostring(header_err) .. "\n(the header goes next to native/ox.c, so that " ..
+                "directory must exist)", 2)
+        end
+        file:write(native_mod.header(secret, { consts = true }))
+        file:close()
     end
     return secret
 end
@@ -1223,6 +1249,11 @@ local function protect_impl(source, options)
             -- run time, so the loader cannot decode a prototype without
             -- ox_step(); deleting that call leaves ciphertext behind.
             step_base = native_mod.step_base(secret, salt),
+            -- --native-constants: the module this build ships hides the tables
+            -- that name its algorithm. Checked against the file at the end of the
+            -- build, because the flag is only worth anything if the rebuild
+            -- actually happened.
+            constants = resolved.native_constants,
         }
         if resolved.native_cff then
             -- The state numbers of the flattened key functions: per build, so the
@@ -1763,6 +1794,27 @@ function M.protect(source, options)
                 "module would not refuse to open")
         end
     end
+    if info and info.native and info.native.constants then
+        -- The flag only buys what the file on disk shows: a module that was not
+        -- rebuilt (or a `native_cc` that compiles another ox.c) keeps the stock
+        -- tables and the artifact would be shipped with the old signature, while
+        -- the summary claims otherwise. Ask the bytes, not the flag.
+        local lib = type(options) == "table" and options.native_lib or nil
+        local file = lib and io.open(lib, "rb")
+        local bytes = file and file:read("*a")
+        if file then file:close() end
+        local found = require("tools.native").consts_found(bytes)
+        if not bytes then
+            info.warnings = info.warnings or {}
+            info.warnings[#info.warnings + 1] = "native_constants: cannot read " ..
+                tostring(lib) .. " to check that the constants are gone"
+        elseif #found > 0 then
+            error("native_constants: " .. tostring(lib) .. " still contains " ..
+                table.concat(found, ", ") .. " -- `" .. tostring(options.native_cc) ..
+                "` did not compile the masked header (a different ox.c? a module left " ..
+                "behind?), so nothing was hidden", 2)
+        end
+    end
     return output, info
 end
 
@@ -1870,6 +1922,12 @@ Usage: luajit tools/luaprotect.lua <input.lua> [-o output.lua] [options]
                              in a dispatcher, not in the layout of the function
   --native-cff-header PATH    where --native-cff writes them
                              (default: native/ox_hard.h, next to ox.c)
+  --native-constants          hide the tables that identify the algorithm: ChaCha's
+                             sigma, SHA-256's K and IV are stored masked with a
+                             keystream derived from the secret (in ox_secret.h)
+                             and rebuilt once at startup (needs --native-cc). A
+                             stock module answers "ChaCha20 + SHA-256" to a byte
+                             scan; this one has the constants nowhere in the file
   --native-junk               write random bytes into the module (native/ox_junk.h,
                              needs --native-cc): no two builds are the same file,
                              so a hash or a byte-pattern rule stops matching
@@ -1891,7 +1949,8 @@ Usage: luajit tools/luaprotect.lua <input.lua> [-o output.lua] [options]
                              `auto` draws a fresh key per build and rebuilds the
                              module with it (needs --native-cc): a leaked module
                              then opens one artifact instead of all of them
-  --native-secret-header PATH where --native-secret auto writes that header
+  --native-secret-header PATH the secret header: written by --native-secret auto,
+                             and where --native-constants puts the masked tables
                              (default: native/ox_secret.h, next to ox.c)
   --native-embed              ship the module inside the .lua and unpack at start
   --native-loader             decode the interpreter blob in C: the artifact keeps
@@ -2090,6 +2149,7 @@ if ... ~= "tools.luaprotect" then
             opts.native_secret = need_value(i, a); i = i + 1
         elseif a == "--native-secret-header" then
             opts.native_secret_header = need_value(i, a); i = i + 1
+        elseif a == "--native-constants" then opts.native_constants = true
         elseif a == "--native-cff" then opts.native_cff = true
         elseif a == "--native-cff-header" then
             opts.native_cff_header = need_value(i, a); i = i + 1

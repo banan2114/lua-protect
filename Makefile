@@ -10,6 +10,18 @@ EXPIRES ?= 0
 NATIVE_DIR ?= native
 NATIVE_LIB ?= $(NATIVE_DIR)/libox.so
 
+# Что остаётся в модуле, кроме кода: GCC дописывает в .comment свою версию (это
+# переживает -s: полоса остаётся секцией, а не отладочной информацией), ld --
+# заметку .note.gnu.build-id, а таблицы раскрутки стека -- адреса и границы
+# функций, из которых восстанавливается структура. Всё три убираются здесь,
+# чтобы дизассемблер начинался с кода, а не с имени компилятора.
+UNAME_S := $(shell uname -s 2>/dev/null)
+ifeq ($(UNAME_S),Darwin)
+NATIVE_HARDEN ?= -fno-ident
+else
+NATIVE_HARDEN ?= -fno-ident -fno-asynchronous-unwind-tables -fno-unwind-tables -Wl,--build-id=none
+endif
+
 .PHONY: test lint check fuzz native native-force native-secret native-test
 
 test: ## Прогнать smoke-, VM-, обфускатор-, release-builder-, decoy-, сигнатурные, embed- и нативные тесты
@@ -64,6 +76,7 @@ $(NATIVE_DIR)/ox_secret.h: $(NATIVE_DIR)/secret.key
 # gets, and every old artifact would die with "native module mismatch".
 $(NATIVE_LIB): $(NATIVE_DIR)/ox.c $(NATIVE_DIR)/ox_secret.h $(wildcard $(NATIVE_DIR)/ox_rt.inc) $(wildcard $(NATIVE_DIR)/ox_build.inc) $(wildcard $(NATIVE_DIR)/ox_payload.inc)
 	rm -f $(NATIVE_DIR)/ox_names.h
-	$(CC) -O2 -fPIC -shared -fvisibility=hidden -s -DOX_BUILD_EXPIRES=$(EXPIRES) -o $@ $(NATIVE_DIR)/ox.c
+	$(CC) -O2 -fPIC -shared -fvisibility=hidden -s $(NATIVE_HARDEN) -DOX_BUILD_EXPIRES=$(EXPIRES) -o $@ $(NATIVE_DIR)/ox.c
+	@command -v objcopy >/dev/null 2>&1 && objcopy --remove-section=.comment $@ 2>/dev/null || true
 
 native-secret: $(NATIVE_DIR)/secret.key ## Только сгенерировать секрет

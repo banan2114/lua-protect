@@ -392,6 +392,24 @@
   no measurable run-time. Open: interleaving the decoy ids with the real ones
   (needs re-encoding every prototype), lazy handler delivery, random per-build
   code paths (rejected for now: unverifiable branching in the crypto).
+  Identification followed (`docs/audit.md`, round 13), and it started with a
+  measurement rather than a guess: a 20-line byte scan of a stock module named
+  the algorithm in ten seconds ("expand 32-byte k", SHA-256's `K`, its IV -- one
+  hit each), and `-s` left `.comment` behind with the GCC version in it.
+  `--native-constants` masks those three tables with a keystream from the secret
+  and a per-build salt and rebuilds them once at startup: 4 hits -> **0**,
+  `.text` 12 209 -> 14 641 B, 0.25 us once per process. The linker hygiene went
+  in next (`-fno-ident`, no unwind tables, no build-id, `objcopy -R .comment`):
+  26 824 -> 26 552 B, no `.comment`, no build-id, 2 268 B of unwind tables gone.
+  The guard now covers the whole executable segment instead of six prologues
+  (HMAC-SHA256 per 256-byte slice, one slice per 16 calls): a byte patched in
+  `machine_id()+128` is caught on call 831, for +1 872 B of `.text` and
+  +0.2..0.4 us per guard call. Dead ends, measured and written down instead of
+  shipped: a `ret`-based dispatch trick (`lea/ push/ ret`, an eternal self-jump,
+  and CET breaks it anyway), junk bytes in `.text` (recursive disassembly starts
+  at the exports), and "make it unreversible" as such (the module must answer).
+  Open: the digest baked at build time (a second link pass), so a patch that is
+  in the file before the first guard call stops being part of the baseline.
 - [x] Reader detection (`--anti-reader`): the artifact wraps `string.dump`,
   `debug.getupvalue/setupvalue/getlocal/setlocal/getinfo`, `debug.sethook` and
   `jit.util.funcbc/funcinfo`; pointing any of them at the runtime raises the

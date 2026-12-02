@@ -57,21 +57,28 @@ jobs:
           done
           exit $failed
 
-      # The native suite runs under gdb: a signal kills the process before it can
-      # print which test it was in, and the backtrace is the only thing that says
-      # where. LP_TEST_TRACE names the test that was running.
+      # A signal kills the suite before it can print which test it was in. Run it
+      # normally first, then again under gdb and put only the backtrace into the
+      # annotations: they are capped, so every line spent on suite output is a
+      # line the backtrace does not get.
       - name: native
         run: |
-          command -v gdb >/dev/null || sudo apt-get install -y gdb
           out=/tmp/native.log
-          if LP_TEST_TRACE=1 stdbuf -oL -eL gdb -batch -ex run -ex "info registers rip" -ex "bt 12" \
-               --args luajit tests/native.lua >"$out" 2>&1; then
+          if LP_TEST_TRACE=1 stdbuf -oL -eL luajit tests/native.lua >"$out" 2>&1; then
             echo "ok: native"
-          else
-            echo "::error::suite native failed"
-            grep -E "^run  -|^FAIL|Program received|^#" "$out" | tail -12 | sed 's/^/::error::/'
-            exit 1
+            exit 0
           fi
+          echo "::error::suite native failed"
+          grep -m1 "^FAIL" "$out" | sed 's/^/::error::/' || true
+          grep "^run  -" "$out" | tail -1 | sed 's/^/::error::last started: /' || true
+
+          command -v gdb >/dev/null || sudo apt-get install -y gdb
+          LP_TEST_TRACE=1 stdbuf -oL -eL gdb -batch -ex run -ex "bt 8" \
+            --args luajit tests/native.lua >/tmp/gdb.log 2>&1 || true
+          grep -E "Program received signal" /tmp/gdb.log | head -1 | sed 's/^/::error::/' || true
+          grep "^run  -" /tmp/gdb.log | tail -1 | sed 's/^/::error::gdb, last started: /' || true
+          grep -E "^#[0-9]+ " /tmp/gdb.log | head -8 | sed 's/^/::error::/' || true
+          exit 1
 
       - name: fuzz
         run: make fuzz

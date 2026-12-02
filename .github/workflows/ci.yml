@@ -32,17 +32,22 @@ jobs:
 
       - name: tests
         run: |
-          set -o pipefail
-          make test 2>&1 | tee /tmp/tests.log
-
-      - name: what failed
-        if: failure()
-        run: |
-          # Annotations are readable through the API, the raw log is not
-          # (it lives on another host). The failing lines are the point.
-          tail -n 40 /tmp/tests.log | while IFS= read -r line; do
-            echo "::error::${line}"
-          done || true
+          # One suite at a time: `make test` stops at the first failure and its
+          # last lines are what the annotation shows, which is useless if the
+          # failing suite is not the one that printed them.
+          failed=0
+          for suite in smoke luavm luaobfuscator luaprotect ai signatures libs shape embed native activation reader; do
+            out="$(mktemp)"
+            if luajit "tests/${suite}.lua" >"$out" 2>&1; then
+              echo "ok: ${suite}"
+            else
+              status=$?
+              echo "::error::suite ${suite} failed (exit ${status})"
+              tail -n 20 "$out" | sed 's/^/::error::/'
+              failed=1
+            fi
+          done
+          exit $failed
 
       - name: fuzz
         run: make fuzz
@@ -87,8 +92,6 @@ jobs:
         uses: leafo/gh-actions-lua@v13
         with:
           luaVersion: "luajit-2.1"
-
-      - uses: leafo/gh-actions-luarocks@v6.1.1
 
       - name: versions
         run: |

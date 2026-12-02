@@ -153,7 +153,7 @@ jobs:
           # Resolved here, not carried over from another step: an empty LUAJIT
           # fails as "command not found" on stderr, and the log stays empty.
           luajit_bin="$(command -v luajit || command -v lua)" || true
-          echo "::error::using [$luajit_bin]"
+          echo "using [$luajit_bin]"
           for suite in smoke libs; do
             out="$(mktemp)"; trace="$(mktemp)"
             # Unbuffered: a segfault takes the buffered stdout with it, which is

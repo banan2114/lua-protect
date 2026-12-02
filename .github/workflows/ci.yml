@@ -160,9 +160,11 @@ jobs:
             # how "suite smoke failed" arrived with nothing to read.
             if ! { set -x; LP_TEST_TRACE=1 "$luajit_bin" -e 'io.stdout:setvbuf("no")' "tests/$suite.lua"; } >"$out" 2>"$trace"; then
               # Windows output carries \r, and an annotation line with it is
-              # dropped instead of read.
-              { echo "suite $suite failed"; tail -n 6 "$out"; tail -n 4 "$trace"; } |
-                tr -d '\r' | while IFS= read -r line; do echo "::error::$line"; done
+              # dropped instead of read. One line says where it stopped: a
+              # crash inside a C call leaves nothing else behind.
+              where="$(tr -d '\r' <"$out" | grep -E '^(run  - |  antidebug: )' | tail -n 1)"
+              echo "suite $suite failed while running: ${where:-nothing printed}"
+              tr -d '\r' <"$out" | tail -n 3 | while IFS= read -r line; do echo "::error::$line"; done
               exit 1
             fi
           done

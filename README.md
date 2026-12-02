@@ -167,7 +167,7 @@ KUSER_SHARED_DATA, аппаратные точки останова в теку�
 ## Тесты
 
 ```sh
-make test    # 383 проверки в 12 наборах, около 110 секунд
+make test    # 386 проверок в 12 наборах, около 110 секунд
 make fuzz    # 36 сборок по матрице флагов, около 16 секунд
 make bench   # plain LuaJIT против fast/balanced/max, по времени исполнения
 make lint    # luacheck
@@ -213,6 +213,8 @@ README.
 - [`docs/cover.md`](docs/cover.md) — накрытие артефакта обычным кодом.
 - [`docs/activation.md`](docs/activation.md) — протокол активации.
 - [`docs/host-binding.md`](docs/host-binding.md) — привязка к хосту.
+- [`docs/attribution.md`](docs/attribution.md) — подписанная метка сборки: чей
+  это файл, если он утёк.
 - [`docs/anti-reader.md`](docs/anti-reader.md), [`docs/anti-ai.md`](docs/anti-ai.md),
   [`docs/shape.md`](docs/shape.md), [`docs/signatures.md`](docs/signatures.md) —
   детект читателя, слой против автоматического разбора, форма файла, статические

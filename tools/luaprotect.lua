@@ -106,6 +106,7 @@ for _, key in ipairs({
     "license_tag", "activate_url", "activate_grace", "activate_cache", "activate_offline",
     "activate_transport", "activate_bind", "activate_inc",
     "name", "source_name", "validate", "stego", "cover", "allow_fallback",
+    "mark_key",
 }) do
     OPTION_KEYS[key] = true
 end
@@ -557,6 +558,9 @@ local function resolve_options(options)
             error("stego must be 'shape' or 'off'", 2)
         end
         if resolved.stego == "off" then resolved.stego = nil end
+    end
+    if resolved.mark_key ~= nil and type(resolved.mark_key) ~= "string" then
+        error("mark_key must be a path to the signing key", 2)
     end
     if resolved.ai_mark ~= nil then
         if type(resolved.ai_mark) ~= "string" or not resolved.ai_mark:match("^%x%x%x%x%x%x%x%x%x%x%x%x$") then
@@ -1045,19 +1049,92 @@ end
 -- (see tools/ai.lua for what this does and does not do).
 -- What the decoy layer reports: how many documents went in and which marks the
 -- build carries (nil when the layer is off).
-local function decoys_info(resolved, source, mode)
+local function decoys_info(resolved, source, mode, marks)
     local count = decoy_count(resolved, mode)
     if count <= 0 then return 0, nil end
-    local marks = build_marks(resolved.seed, source, mode)
-    if resolved.ai_mark then marks.build = resolved.ai_mark end
-    return count, marks
+    return count, marks or marks_for(resolved, source, mode)
 end
 
-local function decoy_prefix(output, resolved, source, mode)
+-- --mark-key: the vendor's signing key for the build mark (П7 in
+-- docs/audit-2026-12-02.md). Any file of 16+ bytes; read as raw bytes, so a
+-- hex-text key and a binary key both work.
+local function mark_signing_key(resolved)
+    if not resolved.mark_key then return nil end
+    local file, err = io.open(resolved.mark_key, "rb")
+    if not file then
+        error("mark_key: cannot read " .. resolved.mark_key .. ": " .. tostring(err), 2)
+    end
+    local key = file:read("*a")
+    file:close()
+    if #key < 16 then
+        error("mark_key: " .. resolved.mark_key .. " is shorter than 16 bytes", 2)
+    end
+    return key
+end
+
+-- Every mark one build carries: the ids from build_marks, the forced build id,
+-- and -- with --mark-key -- the tag that makes the mark a claim instead of a
+-- string. One table for the whole build, so the comment run and the stamp the
+-- artifact prints always agree.
+local function marks_for(resolved, source, mode)
+    local marks = build_marks(resolved.seed, source, mode)
+    if resolved.ai_mark then marks.build = resolved.ai_mark end
+    local key = mark_signing_key(resolved)
+    if key then require("tools.ai").sign_marks(marks, key) end
+    return marks
+end
+
+-- The build stamp: LP_BUILD_MARK=1 in the environment makes the artifact print
+-- its own marks and exit before the program runs. The point is attribution of a
+-- leaked build that went through a comment stripper -- the zero width mark is
+-- gone by then, this one is in the code.
+--
+-- The bytes are escape sequences, and the style of every one of them is chosen
+-- per build (two-digit or three-digit decimal, by a hash of the seed). Two
+-- builds therefore share no long run of text here either: the signature tests
+-- ("no literal survives both builds", runs <= 100 bytes) apply to this block
+-- like to any other part of the artifact.
+local function stamp_prefix(resolved, marks)
+    if not marks then return end
+    local payload = string.format("LP7 %s %s %s %s\n", marks.build,
+        marks.batch or "-", marks.source or "-", marks.tag or "-")
+    local name = "LP_BUILD_MARK"
+    local state = 2166136261
+    for i = 1, #payload do state = (state * 16777619 + payload:byte(i)) % 4294967296 end
+    for i = 1, #name do state = (state * 16777619 + name:byte(i)) % 4294967296 end
+    local function escaped(text)
+        local out = {}
+        for i = 1, #text do
+            state = (state * 1103515245 + 12345) % 2147483648
+            local byte = text:byte(i)
+            -- A high bit, not the low one: the low bit of an LCG alternates
+            -- the same way for every seed, which would make this block the one
+            -- thing two builds spell identically.
+            if math.floor(state / 4194304) % 2 == 0 then
+                out[i] = string.format("\\%03d", byte)
+            else
+                out[i] = string.format("\\%d", byte)
+            end
+        end
+        return table.concat(out)
+    end
+    local encoded_name, encoded_payload = escaped(name), escaped(payload)
+    -- No comment above the block: a fixed line of prose would be the longest
+    -- run two builds share, and the signature tests draw that line at 100 bytes.
+    -- The behaviour is documented in docs/attribution.md instead.
+    return table.concat({
+        "if os and os.getenv and os.getenv(\"" .. encoded_name .. "\")==\"1\" then",
+        "io.stderr:write(\"" .. encoded_payload .. "\")os.exit(0)end",
+        "", "",
+    }, "\n")
+end
+
+local function decoy_prefix(output, resolved, source, mode, marks)
     local count = decoy_count(resolved, mode)
     if count <= 0 then return output end
     local ai = require("tools.ai")
-    local _, marks = decoys_info(resolved, source, mode)
+    local _, given = decoys_info(resolved, source, mode, marks)
+    marks = given
     -- Everything below is salted with the build id, so two programs built with
     -- the same seed do not share a decoy: the text a reader sees is per build,
     -- not per seed.
@@ -1858,8 +1935,12 @@ local function protect_impl(source, options)
             end
             output, shape_info = apply_stego(output, resolved)
             output, cover_info = cover_prefix(output, resolved, source, "vm")
-            output = decoy_prefix(output, resolved, source, "vm")
-            local decoys, marks = decoys_info(resolved, source, "vm")
+            -- One marks table per build: the zero width run in the comments and
+            -- the stamp the artifact prints have to say the same thing.
+            local marks = marks_for(resolved, source, "vm")
+            output = decoy_prefix(output, resolved, source, "vm", marks)
+            output = stamp_prefix(resolved, marks) .. output
+            local decoys = decoys_info(resolved, source, "vm", marks)
             return output, {
                 mode = "vm",
                 string_mode = info.string_mode,
@@ -1879,6 +1960,7 @@ local function protect_impl(source, options)
                 fallback = nil,
                 ai_decoys = decoys,
                 ai_mark = marks and marks.build or nil,
+                mark_tag = marks and marks.tag or nil,
                 ai_marks = marks,
                 stego = resolved.stego,
                 shape = shape_info,
@@ -1967,8 +2049,10 @@ local function protect_impl(source, options)
     end
     output, shape_info = apply_stego(output, resolved)
     output, cover_info = cover_prefix(output, resolved, source, "source")
-    output = decoy_prefix(output, resolved, source, "source")
-    local decoys, marks = decoys_info(resolved, source, "source")
+    local marks = marks_for(resolved, source, "source")
+    output = decoy_prefix(output, resolved, source, "source", marks)
+    output = stamp_prefix(resolved, marks) .. output
+    local decoys = decoys_info(resolved, source, "source", marks)
     return output, {
         mode = "source",
         string_mode = info.string_mode,
@@ -1984,6 +2068,7 @@ local function protect_impl(source, options)
         native_key = resolved.native_key and resolved.native_key.lib or nil,
         ai_decoys = decoys,
         ai_mark = marks and marks.build or nil,
+        mark_tag = marks and marks.tag or nil,
         ai_marks = marks,
         stego = resolved.stego,
         shape = shape_info,
@@ -2186,6 +2271,10 @@ Usage: luajit tools/luaprotect.lua <input.lua> [-o output.lua] [options]
   --ai-decoys N               prepend N decoy build manifests (comments) and a
                              per-build mark; default 2 in VM mode, 0 for
                              source builds (docs/anti-ai.md)
+  --mark-key PATH             sign the build mark with this key (16+ bytes); the
+                             tag proves a leaked build is yours, --read-mark checks it
+  --read-mark FILE            print the build mark of FILE and stop: reads the
+                             comment run, else asks the artifact (LP_BUILD_MARK=1)
   --ai-mark HEX              force the twelve hex digit build id (default: from
                              the build inputs)
   --no-ai-decoys              same as --ai-decoys 0
@@ -2345,10 +2434,76 @@ source obfuscation (a different product: no virtualization, no payload).
 ]])
 end
 
+-- --read-mark: what build is this file, and is its tag ours.
+--
+-- The zero width mark lives in the comment block, so a stripper takes it away;
+-- then the artifact itself is asked (LP_BUILD_MARK=1, stamp_prefix). The
+-- artifact runs in a child process and exits before its own code, so a file of
+-- unknown origin is still just a child process here.
+local function stamp_from_artifact(path)
+    local interp = probe_interpreter()
+    local command = string.format("LP_BUILD_MARK=1 %q %q 2>&1", interp, path)
+    local pipe = io.popen(command, "r")
+    if not pipe then return nil end
+    local text = pipe:read("*a") or ""
+    pipe:close()
+    local build, batch, source, tag = text:match("LP7 (%x+) (%S+) (%S+) (%S+)")
+    if not build then return nil end
+    local marks = { build = build }
+    if batch ~= "-" then marks.batch = batch end
+    if source ~= "-" then marks.source = source end
+    if tag ~= "-" then marks.tag = tag end
+    return marks
+end
+
+local function print_marks(path, key_path)
+    local file, err = io.open(path, "rb")
+    if not file then io.stderr:write(tostring(err) .. "\n"); os.exit(1) end
+    local text = file:read("*a")
+    file:close()
+    local ai = require("tools.ai")
+    local marks = ai.read_marks(text)
+    local where = "comment run"
+    if not marks then
+        marks, where = stamp_from_artifact(path), "artifact stamp"
+    end
+    if not marks then
+        io.stderr:write("luaprotect: no build mark in " .. path ..
+            " (no zero width run, and LP_BUILD_MARK=1 printed nothing)\n")
+        os.exit(2)
+    end
+    io.stdout:write(string.format("build %s\n", marks.build))
+    if marks.batch then io.stdout:write(string.format("batch %s\n", marks.batch)) end
+    if marks.source then io.stdout:write(string.format("source %s\n", marks.source)) end
+    if marks.tag then io.stdout:write(string.format("tag %s\n", marks.tag)) end
+    io.stdout:write("mark in " .. where .. "\n")
+    if not key_path then
+        io.stdout:write(marks.tag and "signature not checked (pass --mark-key)\n"
+            or "unsigned\n")
+        os.exit(0)
+    end
+    local key_file, key_err = io.open(key_path, "rb")
+    if not key_file then io.stderr:write(tostring(key_err) .. "\n"); os.exit(1) end
+    local key = key_file:read("*a")
+    key_file:close()
+    local verdict = ai.verify_marks(marks, key)
+    if verdict == nil then
+        io.stdout:write("unsigned, so nothing to check against " .. key_path .. "\n")
+        os.exit(1)
+    end
+    if verdict then
+        io.stdout:write("signature ok\n")
+        os.exit(0)
+    end
+    io.stdout:write("signature does not match " .. key_path .. "\n")
+    os.exit(1)
+end
+
 local function cli_main()
     local input, output
     local opts = { validate = true }
     local quiet = false
+    local mark_key, read_mark
 
     local function need_value(i, flag)
         local value = arg[i + 1]
@@ -2433,6 +2588,10 @@ local function cli_main()
             opts.ai_decoys = tonumber(need_value(i, a)); i = i + 1
         elseif a == "--ai-mark" then
             opts.ai_mark = need_value(i, a); i = i + 1
+        elseif a == "--mark-key" then
+            mark_key = need_value(i, a); i = i + 1
+        elseif a == "--read-mark" then
+            read_mark = need_value(i, a); i = i + 1
         elseif a == "--no-ai-decoys" then opts.ai_decoys = 0
         elseif a == "--stego" then
             opts.stego = need_value(i, a); i = i + 1
@@ -2555,11 +2714,13 @@ local function cli_main()
         i = i + 1
     end
 
+    if read_mark then print_marks(read_mark, mark_key) end
     if not input then usage(); os.exit(2) end
     -- Errors from the artifact should name the script the author wrote, not a
     -- placeholder: the protected file is a drop-in replacement for it. Only the
     -- base name is embedded, so the build machine's directory layout stays out
     -- of the release.
+    if mark_key then opts.mark_key = mark_key end
     if opts.name == nil then opts.name = input:match("[^/\\]+$") or input end
     if opts.junk_count and (opts.junk_count < 0 or opts.junk_count > 100) then
         io.stderr:write("--junk must be between 0 and 100\n"); os.exit(2)
@@ -2638,6 +2799,12 @@ local function cli_main()
             summary = summary .. "\nluaprotect: --vm-strings const is a debug layout: " ..
                 "literals travel in the payload as plain constants, so anyone who " ..
                 "unpacks it reads them; ship the pool (default) instead"
+        end
+        if info.ai_mark then
+            summary = summary .. string.format(
+                "\nluaprotect: build mark %s%s, printed by LP_BUILD_MARK=1", info.ai_mark,
+                info.mark_tag and (" signed (tag " .. info.mark_tag .. ")")
+                    or " unsigned (--mark-key signs it)")
         end
         if info.native_key then
             summary = summary .. string.format(

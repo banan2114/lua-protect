@@ -21,6 +21,11 @@ jobs:
         uses: leafo/gh-actions-lua@v13
         with:
           luaVersion: "luajit-2.1"
+          # The action's cache key has no CPU in it, and a LuaJIT binary built on
+          # one runner generation dies with SIGILL on another (the native suite
+          # was the first thing to notice, three runs in a row). Building it per
+          # run costs two minutes and removes that variable.
+          buildCache: "false"
 
       - uses: leafo/gh-actions-luarocks@v6.1.1
 
@@ -96,6 +101,11 @@ jobs:
         uses: leafo/gh-actions-lua@v13
         with:
           luaVersion: "luajit-2.1"
+          # The action's cache key has no CPU in it, and a LuaJIT binary built on
+          # one runner generation dies with SIGILL on another (the native suite
+          # was the first thing to notice, three runs in a row). Building it per
+          # run costs two minutes and removes that variable.
+          buildCache: "false"
 
       - name: versions
         shell: bash

@@ -1990,13 +1990,16 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
                 seen[value] = true
             end
             -- The numbers are not just notes in a header: each one is a compare
-            -- constant of the dispatcher, so it has to be in the code.
+            -- constant of the dispatcher, so it has to be inside the code -- the
+            -- executable segment, not "somewhere in the file", where .rodata
+            -- would satisfy the check just as well.
             local module = assert(read_file(a .. "/libox.so"))
+            local segment = assert(native.exec_segment(module), "no executable segment")
             for _, value in ipairs(one) do
                 local hits = 0
                 local at = 1
                 while true do
-                    local found = module:find(le32(value), at, true)
+                    local found = segment.bytes:find(le32(value), at, true)
                     if not found then break end
                     hits = hits + 1
                     at = found + 1
@@ -2005,14 +2008,21 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
                     "state 0x%x is in the header but not in the dispatcher (%d hits)", value, hits))
             end
             -- And the machine is what differs between two builds: same source,
-            -- same secret, different code.
+            -- same secret, different code. The floor is the mechanism, not a guess:
+            -- five states, at least two compare sites each, four bytes per site.
+            -- How far above it a pair lands depends on whether GCC also lays the
+            -- function out differently (measured: 262 .. 7520 differing bytes on
+            -- the same source), so the check is "the code moved", not a number.
             local other = assert(read_file(b .. "/libox.so"))
+            local other_segment = assert(native.exec_segment(other), "no executable segment")
             local differences = 0
-            for i = 1, math.min(#module, #other) do
-                if module:byte(i) ~= other:byte(i) then differences = differences + 1 end
+            for i = 1, math.min(#segment.bytes, #other_segment.bytes) do
+                if segment.bytes:byte(i) ~= other_segment.bytes:byte(i) then
+                    differences = differences + 1
+                end
             end
-            assert(differences > 512,
-                "only " .. differences .. " bytes differ: the states change nothing in the code")
+            assert(differences >= 40,
+                "only " .. differences .. " bytes of code differ: the states change nothing")
         end)
 
         test("native_cff refuses what cannot work", function()
@@ -2305,6 +2315,93 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
             local code, output = run(ship .. "/app.lua")
             assert(code == 0, "embedded payload artifact failed: " .. output)
             assert(output:find("acc%s+1640"), "wrong output: " .. output)
+        end)
+
+        -- --native-sealed: the digest of the module's code is taken at build time,
+        -- so the guard can reject a file that was patched before it was loaded --
+        -- the one hole the runtime baseline cannot see.
+        local function sealed_build(name, extra)
+            local where = DIR .. "/sealed/" .. name
+            sh("mkdir -p '" .. where .. "'")
+            write_file(where .. "/ox.c", assert(read_file("native/ox.c")))
+            write_file(where .. "/ox_secret.h", native.header(assert(read_file(SECRET))))
+            local options = {
+                preset = "max", seed = 93, anti_debug = false,
+                native_lib = where .. "/libox.so", native_secret = SECRET,
+                native_sealed = true, native_sealed_header = where .. "/ox_text.h",
+                native_cc = COMPILER .. " -O2 -fPIC -shared -s -fno-ident" ..
+                    " -fno-asynchronous-unwind-tables -fno-unwind-tables" ..
+                    " -Wl,--build-id=none -o '" .. where .. "/libox.so' '" ..
+                    where .. "/ox.c'",
+            }
+            for key, value in pairs(extra or {}) do options[key] = value end
+            local artifact = where .. "/app.lua"
+            write_file(artifact, protect.protect("print(\"sealed\", 6 * 7)", options))
+            return artifact, where
+        end
+
+        test("a module patched on disk before it loads is refused", function()
+            local artifact, where = sealed_build("hidden")
+            local header = assert(read_file(where .. "/ox_text.h"), "no seal header")
+            assert(header:find("#define OX_TEXT_SEAL 1", 1, true), "the seal is not switched on")
+            local code, output = run(artifact)
+            assert(code == 0, "the sealed build did not run: " .. output)
+            assert(output:find("sealed%s+42"), "wrong output: " .. output)
+            -- Same file, one byte flipped inside machine_id() -- a function this
+            -- test never calls, so the patched module loads and runs up to the
+            -- guard. The offset is real, not guessed: the probe asks the loader
+            -- where the code landed and translates that back into the file.
+            local probe = where .. "/probe.lua"
+            write_file(probe, table.concat({
+                "local ffi = require('ffi')",
+                "ffi.cdef('int ox_guard(void); int ox_hwid(unsigned char *out);')",
+                "local m = ffi.load('" .. where .. "/libox.so')",
+                "local target = ffi.cast('uintptr_t', m.ox_hwid) + 128",
+                "local map = io.open('/proc/self/maps')",
+                "local off",
+                "for line in map:lines() do",
+                "  local s, e, f = line:match('^(%x+)%-(%x+) %S+ (%x+)')",
+                "  if s then",
+                "    s, e, f = tonumber(s, 16), tonumber(e, 16), tonumber(f, 16)",
+                "    if target >= s and target < e then off = f + (target - s) break end",
+                "  end",
+                "end",
+                "map:close()",
+                "print('OFFSET ' .. tostring(off))",
+            }, "\n") .. "\n")
+            local probe_code, probe_out = run(probe)
+            assert(probe_code == 0, "the offset probe failed: " .. probe_out)
+            local offset = tonumber(probe_out:match("OFFSET%s+(%d+)"))
+            assert(offset, "the probe found no offset: " .. probe_out)
+            local bytes = assert(read_file(where .. "/libox.so"))
+            local patched = bytes:sub(1, offset) ..
+                string.char((bytes:byte(offset + 1) + 1) % 256) .. bytes:sub(offset + 2)
+            local copy = where .. "/lib_patched.so"
+            write_file(copy, patched)
+            write_file(probe, "local ffi = require('ffi')\n" ..
+                "ffi.cdef('int ox_guard(void);')\n" ..
+                "local m = ffi.load('" .. copy .. "')\n" ..
+                "print(m.ox_guard())\n")
+            local patch_code, answer = run(probe)
+            assert(patch_code == 0, "the probe crashed: " .. answer)
+            local rc = tonumber(answer:match("-?%d+"))
+            assert(rc and rc ~= 0, "a module patched before load passed its guard: " .. answer)
+            -- And the guard says which check it was: -5 is the code check, not the
+            -- debugger or the maps scan.
+            assert(rc == -5, "the guard answered " .. tostring(rc) .. " instead of -5")
+        end)
+
+        test("native_sealed refuses what cannot work", function()
+            local function fails(options, pattern)
+                local ok, err = pcall(protect.protect, "return 1", options)
+                assert(not ok, "build was accepted: " .. pattern)
+                assert(tostring(err):find(pattern, 1, true), "wrong error: " .. tostring(err))
+            end
+            fails({ native_sealed = true }, "needs native_lib")
+            fails({ native_sealed = true, native_lib = "ox.so" }, "needs native_cc")
+            fails({ native_sealed = "yes", native_lib = "ox.so", native_cc = "cc" },
+                "must be a boolean")
+            fails({ native_sealed_header = "x.h" }, "only applies with native_sealed")
         end)
 
         -- Round 13: the guard covers the whole executable segment, not the six

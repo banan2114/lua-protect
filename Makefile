@@ -76,6 +76,9 @@ $(NATIVE_DIR)/ox_secret.h: $(NATIVE_DIR)/secret.key
 # gets, and every old artifact would die with "native module mismatch".
 $(NATIVE_LIB): $(NATIVE_DIR)/ox.c $(NATIVE_DIR)/ox_secret.h $(wildcard $(NATIVE_DIR)/ox_rt.inc) $(wildcard $(NATIVE_DIR)/ox_build.inc) $(wildcard $(NATIVE_DIR)/ox_payload.inc)
 	rm -f $(NATIVE_DIR)/ox_names.h
+	@# a seal describes exactly one linked file: left behind, it would make the next
+	@# plain build fail its own guard ("bad payload" with no visible reason)
+	rm -f $(NATIVE_DIR)/ox_text.h
 	$(CC) -O2 -fPIC -shared -fvisibility=hidden -s $(NATIVE_HARDEN) -DOX_BUILD_EXPIRES=$(EXPIRES) -o $@ $(NATIVE_DIR)/ox.c
 	@command -v objcopy >/dev/null 2>&1 && objcopy --remove-section=.comment $@ 2>/dev/null || true
 

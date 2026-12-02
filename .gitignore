@@ -32,6 +32,7 @@ native/ox_marks.h
 # --native-junk: мусор одной сборки (байты + зерно)
 native/ox_junk.h
 native/ox_hard.h
+ox_text.h
 native/*.so
 native/*.dll
 native/*.dylib

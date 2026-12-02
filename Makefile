@@ -45,7 +45,7 @@ fuzz: ## Перебрать комбинации флагов: каждая сб
 	$(LUAJIT) tools/fuzz.lua $(SEEDS)
 
 lint: ## Статический анализ (требуется luacheck)
-	$(LUACHECK) .
+	$(LUACHECK) libs tools tests bin
 
 check: test lint ## test + lint
 

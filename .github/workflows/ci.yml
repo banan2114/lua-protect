@@ -150,17 +150,15 @@ jobs:
         run: |
           # Resolved here, not carried over from another step: an empty LUAJIT
           # fails as "command not found" on stderr, and the log stays empty.
-          luajit_bin="$(command -v luajit || command -v lua)"
-          echo "using $luajit_bin"
+          luajit_bin="$(command -v luajit || command -v lua)" || true
+          echo "::error::using [$luajit_bin]"
           for suite in smoke libs; do
-            out="$(mktemp)"
-            if ! "$luajit_bin" "tests/$suite.lua" >"$out" 2>&1; then
-              echo "::error::suite $suite failed"
+            out="$(mktemp)"; trace="$(mktemp)"
+            if ! { set -x; "$luajit_bin" "tests/$suite.lua"; } >"$out" 2>"$trace"; then
               # Windows output carries \r, and an annotation line with it is
               # dropped instead of read.
-              tr -d '\r' <"$out" | tail -n 8 | while IFS= read -r line; do
-                echo "::error::$line"
-              done
+              { echo "suite $suite failed"; tail -n 6 "$out"; tail -n 4 "$trace"; } |
+                tr -d '\r' | while IFS= read -r line; do echo "::error::$line"; done
               exit 1
             fi
           done

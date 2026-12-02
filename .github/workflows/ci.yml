@@ -153,9 +153,14 @@ jobs:
           luajit_bin="$(command -v luajit || command -v lua)"
           echo "using $luajit_bin"
           for suite in smoke libs; do
-            if ! "$luajit_bin" "tests/$suite.lua" > "/tmp/$suite.log" 2>&1; then
+            out="$(mktemp)"
+            if ! "$luajit_bin" "tests/$suite.lua" >"$out" 2>&1; then
               echo "::error::suite $suite failed"
-              tail -n 8 "/tmp/$suite.log" | sed 's/^/::error::/'
+              # Windows output carries \r, and an annotation line with it is
+              # dropped instead of read.
+              tr -d '\r' <"$out" | tail -n 8 | while IFS= read -r line; do
+                echo "::error::$line"
+              done
               exit 1
             fi
           done

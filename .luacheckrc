@@ -23,3 +23,13 @@ ignore = {
     "421", -- shadowing a local variable
     "422", -- shadowing an argument (stylish in this codebase, e.g. `local ok`)
 }
+
+-- Not our Lua: the CI action installs LuaJIT into .lua/, the example ships built
+-- artifacts under examples/protected-app/dist, and out/ holds whatever
+-- build-win.bat produced. luacheck was reading all of it (236 files, 799
+-- warnings on a tree whose own sources are ~90).
+exclude_files = {
+    ".lua/**",
+    "out/**",
+    "examples/protected-app/dist/**",
+}

@@ -17,6 +17,8 @@ local ntdll    = IS_WINDOWS and try_load("ntdll") or nil
 
 local LIBS_OK = kernel32 ~= nil and user32 ~= nil and ntdll ~= nil
 
+local TRACE = os.getenv("LP_TEST_TRACE") ~= nil
+
 local function unsupported()
     return false, string.format("unsupported platform: %s/%s (requires Windows x64)", ffi.os, ffi.arch)
 end
@@ -1135,21 +1137,25 @@ function antidebug.check()
     end
 
     local fns = {
-        antidebug.is_debugger_present,
-        antidebug.check_nt_info,
-        antidebug.check_kernel_debugger,    -- ядерный отладчик (35)
-        antidebug.check_hardware_breakpoints,  -- включает DR7-проверку (текущий поток)
-        antidebug.check_thread_contexts,    -- DR во всех собственных потоках (suspend)
-        antidebug.check_peb_global_flags,
-        antidebug.check_peb_beingdebugged,
-        antidebug.check_kuser_shared_data,  -- тот же 0x70, но через shared page
-        antidebug.scan_windows,
-        antidebug.process_check,
-        antidebug.check_modules,
+        { "is_debugger_present", antidebug.is_debugger_present },
+        { "check_nt_info", antidebug.check_nt_info },
+        { "check_kernel_debugger", antidebug.check_kernel_debugger },    -- ядерный отладчик (35)
+        { "check_hardware_breakpoints", antidebug.check_hardware_breakpoints },  -- DR7 текущего потока
+        { "check_thread_contexts", antidebug.check_thread_contexts },    -- DR во всех своих потоках
+        { "check_peb_global_flags", antidebug.check_peb_global_flags },
+        { "check_peb_beingdebugged", antidebug.check_peb_beingdebugged },
+        { "check_kuser_shared_data", antidebug.check_kuser_shared_data },  -- тот же 0x70, но shared page
+        { "scan_windows", antidebug.scan_windows },
+        { "process_check", antidebug.process_check },
+        { "check_modules", antidebug.check_modules },
     }
 
-    for _, fn in ipairs(fns) do
-        local detected, reason = fn()
+    for _, step in ipairs(fns) do
+        -- Печатается до вызова: если проверка убивает процесс (не ошибка Lua,
+        -- а именно смерть), последняя напечатанная строка — единственный след.
+        if TRACE then io.stdout:write("  antidebug: " .. step[1] .. "\n"); io.stdout:flush() end
+
+        local detected, reason = step[2]()
 
         if detected then
             return true, reason

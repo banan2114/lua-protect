@@ -98,7 +98,9 @@ jobs:
           luarocks install luacheck
           if ! make lint >/tmp/lint.log 2>&1; then
             echo "::error::luacheck failed"
-            tail -n 8 /tmp/lint.log | sed 's/^/::error::/'
+            sed 's/\x1b\[[0-9;]*m//g' /tmp/lint.log |
+              grep -oE '\((W|E)[0-9]+\)' | sort | uniq -c | sort -rn |
+              while IFS= read -r line; do echo "::error::$line"; done
             exit 1
           fi
 

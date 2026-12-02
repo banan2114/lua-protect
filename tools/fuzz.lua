@@ -362,7 +362,7 @@ else
     sh("mkdir -p '" .. dir .. "'")
     write_file(dir .. "/ox.c", read_file("native/ox.c"))
     write_file(dir .. "/ox_secret.h", require("tools.native").header(assert(read_file(secret_path))))
-    local built, output, info = pcall(protect.protect, SOURCE, {
+    local built, output = pcall(protect.protect, SOURCE, {
         preset = "max", seed = 937, native_lib = dir .. "/libox.so",
         native_secret = secret_path, native_names = true,
         native_names_header = dir .. "/ox_names.h",
@@ -409,7 +409,7 @@ else
     sh("mkdir -p '" .. dir .. "'")
     write_file(dir .. "/ox.c", read_file("native/ox.c"))
     write_file(dir .. "/ox_secret.h", require("tools.native").header(assert(read_file(secret_path))))
-    local built, output, info = pcall(protect.protect, SOURCE, {
+    local built, output = pcall(protect.protect, SOURCE, {
         preset = "max", seed = 941, native_lib = dir .. "/libox.so",
         native_secret = secret_path, native_marks = true,
         native_marks_header = dir .. "/ox_marks.h",
@@ -453,7 +453,7 @@ else
     sh("mkdir -p '" .. dir .. "'")
     write_file(dir .. "/ox.c", read_file("native/ox.c"))
     write_file(dir .. "/ox_secret.h", require("tools.native").header(assert(read_file(secret_path))))
-    local built, output, info = pcall(protect.protect, SOURCE, {
+    local built, output = pcall(protect.protect, SOURCE, {
         preset = "max", seed = 947, native_lib = dir .. "/libox.so",
         native_secret = secret_path, native_junk = true,
         native_junk_header = dir .. "/ox_junk.h",
@@ -498,7 +498,7 @@ else
     sh("mkdir -p '" .. dir .. "'")
     write_file(dir .. "/ox.c", read_file("native/ox.c"))
     write_file(dir .. "/ox_secret.h", require("tools.native").header(assert(read_file(secret_path))))
-    local built, output, info = pcall(protect.protect, SOURCE, {
+    local built, output = pcall(protect.protect, SOURCE, {
         preset = "max", seed = 953, native_lib = dir .. "/libox.so",
         native_secret = secret_path, native_cff = true,
         native_cff_header = dir .. "/ox_hard.h",
@@ -552,7 +552,7 @@ do
     print("== live decoys row")
     local dir = DIR .. "/livedecoys"
     sh("mkdir -p '" .. dir .. "'")
-    local built, output, info = pcall(protect.protect, SOURCE, {
+    local built, output = pcall(protect.protect, SOURCE, {
         preset = "max", seed = 971, live_decoys = true, junk_protos = 8,
     })
     if not built then

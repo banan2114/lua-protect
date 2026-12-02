@@ -75,11 +75,11 @@ test("match_bytes: a jump is deferred, a register jump is not", function()
     local det, why, kind = lua.match_bytes(bytes(0xE9, 0, 0, 0, 0))
     assert(det == nil and kind == "rel32", "a rel32 jump must be deferred to the target check: " .. tostring(why))
     det, why, kind = lua.match_bytes(bytes(0xEB, 0x10))
-    assert(det == nil and kind == "rel8", "a rel8 jump must be deferred")
+    assert(det == nil and kind == "rel8", "a rel8 jump must be deferred: " .. tostring(why))
     det, why, kind = lua.match_bytes(bytes(0xFF, 0x25, 0, 0, 0, 0))
-    assert(det == nil and kind == "ind32", "an indirect jump must be deferred")
+    assert(det == nil and kind == "ind32", "an indirect jump must be deferred: " .. tostring(why))
     det, why, kind = lua.match_bytes(bytes(0xFF, 0xE0))
-    assert(det == nil and kind == "reg", "jmp rax must be reported as a register jump")
+    assert(det == nil and kind == "reg", "jmp rax must be a register jump, not a deferral: " .. tostring(why))
 end)
 
 test("match_bytes: truncated input never crashes", function()
@@ -105,7 +105,6 @@ if ffi.os == "Linux" or ffi.os == "OSX" or ffi.os == "BSD" then
         void *mmap(void*, size_t, int, int, int, long);
     ]])
 
-    local MAP_PRIVATE_ANON_RWX = 7 * 1 + 0 * 0 -- placeholder to keep the intent readable
     local function cave()
         local ptr = ffi.C.mmap(nil, 4096, 7, 0x22, -1, 0)
         if ptr == nil or ffi.cast("intptr_t", ptr) == -1 then return nil end

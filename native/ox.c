@@ -274,6 +274,50 @@ static int ox_drop_dumpable(void)
 }
 #endif  /* !_WIN32 */
 
+#if defined(_WIN32)
+/* ---------------------------------------------------------- три общих хелпера --
+ * Ниже (и выше) весь файл пользуется ox_len/ox_now_seconds/ox_cpu_seconds, а
+ * определены они были только в ветке !_WIN32 вместе с сырыми syscall'ами.
+ * На Linux это незаметно, на MSVC/MinGW сборка падала на линковке: три
+ * неразрешённых символа, то есть модуль на Windows не собирался вообще.
+ * Здесь те же три функции через kernel32: контракт тот же (секунды Unix,
+ * cpu-секунды всегда >= 1, ox_len без libc).
+ */
+static size_t ox_len(const char *s)
+{
+    const char *p = s;
+    if (!s) return 0;
+    while (*p) ++p;
+    return (size_t)(p - s);
+}
+
+static uint32_t ox_now_seconds(void)
+{
+    FILETIME ft;
+    ULARGE_INTEGER v;
+    GetSystemTimeAsFileTime(&ft);
+    v.LowPart = ft.dwLowDateTime;
+    v.HighPart = ft.dwHighDateTime;
+    /* 100-нс тики от 1601-01-01; эпоха Unix — 116444736000000000 из них. */
+    return (uint32_t)((v.QuadPart - 116444736000000000ULL) / 10000000ULL);
+}
+
+static uint32_t ox_cpu_seconds(void)
+{
+    FILETIME created, exited, kernel, user;
+    ULARGE_INTEGER k, u;
+
+    if (!GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user))
+        return 0;
+    k.LowPart = kernel.dwLowDateTime;
+    k.HighPart = kernel.dwHighDateTime;
+    u.LowPart = user.dwLowDateTime;
+    u.HighPart = user.dwHighDateTime;
+    /* +1, как в Unix-ветке: ноль означал бы "нет времени", а не "быстро". */
+    return (uint32_t)((k.QuadPart + u.QuadPart) / 10000000ULL) + 1u;
+}
+#endif  /* _WIN32 */
+
 static void secret_zero(void *p, size_t n)
 {
     volatile unsigned char *q = (volatile unsigned char *)p;

@@ -7,8 +7,14 @@ local ffi = require("ffi")
 local failures = 0
 local total = 0
 
+-- The name is printed before the body runs: a suite that dies inside a C call
+-- takes its buffered stdout with it, and the last line written is the only clue
+-- left about where it died. LP_TEST_TRACE=1 turns it on.
+local TRACE = os.getenv("LP_TEST_TRACE") ~= nil
+
 local function test(name, fn)
     total = total + 1
+    if TRACE then io.stdout:write("run  - " .. name .. "\n"); io.stdout:flush() end
     local ok, err = pcall(fn)
     if ok then
         print("ok   - " .. name)
@@ -61,6 +67,18 @@ test("antidebug.check reports unsupported platform off-Windows", function()
         local det = antidebug.check()
         assert_true(type(det) == "boolean")
     end
+end)
+
+test("the KUSER_SHARED_DATA address keeps every bit", function()
+    -- 0xFFFFF78000000000 without the ULL suffix is a double, and casting a
+    -- double to a pointer overflows: the address comes out 0x8000000000000000,
+    -- which faults on the first read. Windows-only code, but the mistake is in
+    -- the literal, so it can be caught off-Windows.
+    local antidebug = require("libs.antidebug")
+    local address = antidebug.kuser_shared_address()
+    local wanted = (ffi.arch == "x64") and 0xFFFFF78000000000ULL or 0x7FFE0000ULL
+    assert_true(tonumber(ffi.cast("uint64_t", address)) == tonumber(wanted),
+        string.format("the shared page address lost its bits: 0x%016X", tonumber(ffi.cast("uint64_t", address))))
 end)
 
 test("antidebug.process_name_by_pid never crashes and returns proper type", function()

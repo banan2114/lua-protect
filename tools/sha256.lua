@@ -3,8 +3,8 @@
 -- and tests cross-check both against published vectors and each other.
 local bit = require("bit")
 
-local band, bor, bxor, bnot = bit.band, bit.bor, bit.bxor, bit.bnot
-local rshift, lshift, ror = bit.rshift, bit.lshift, bit.ror
+local band, bxor, bnot = bit.band, bit.bxor, bit.bnot
+local rshift, ror = bit.rshift, bit.ror
 
 local M = {}
 

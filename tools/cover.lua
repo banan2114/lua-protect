@@ -175,7 +175,7 @@ local BUILDERS = {
         body = function(r, f, a, b)
             local fallback = string.format("%.2f", r.int(10, 90) / 100)
             local variant = r.int(1, 3)
-            local pat, trim = r.name({}), r.name({})
+            local pat = r.name({})
             if variant == 1 then
                 return {
                     "function " .. f .. "(" .. a .. ")",

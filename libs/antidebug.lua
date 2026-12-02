@@ -17,6 +17,8 @@ local ntdll    = IS_WINDOWS and try_load("ntdll") or nil
 
 local LIBS_OK = kernel32 ~= nil and user32 ~= nil and ntdll ~= nil
 
+local TRACE = os.getenv("LP_TEST_TRACE") ~= nil
+
 local function unsupported()
     return false, string.format("unsupported platform: %s/%s (requires Windows x64)", ffi.os, ffi.arch)
 end
@@ -226,7 +228,12 @@ ffi.cdef [[
         void*                 ContextRecord;
     } EXCEPTION_POINTERS_MIN;
 
-    size_t VirtualQuery(void* lpAddress, MEMORY_BASIC_INFORMATION* lpBuffer, size_t dwLength);
+    /* void*, а не MEMORY_BASIC_INFORMATION*: у LuaJIT на одно имя функции
+       одна сигнатура на весь процесс. libs/lua.lua объявляет VirtualQuery со
+       своей структурой; кто загрузился последним, тот и определяет сигнатуру,
+       и вызов из другого модуля падает на конвертации аргумента. Так падал
+       windows-CI: проверки libs.antidebug получали ошибку вместо ответа. */
+    size_t VirtualQuery(void* lpAddress, void* lpBuffer, size_t dwLength);
     DWORD  GetCurrentThreadId(void);
     HANDLE OpenThread(DWORD dwDesiredAccess, BOOL bInheritHandle, DWORD dwThreadId);
     DWORD  SuspendThread(HANDLE hThread);
@@ -500,16 +507,21 @@ function antidebug.scan_windows()
     end
 
     local api = user32
+    local function trace(what)
+        if TRACE then io.stdout:write("    scan_windows: " .. what .. "\n"); io.stdout:flush() end
+    end
 
     -- Уникальные классы: сами по себе достаточны, кросс-проверка не нужна.
     -- В LuaJIT NULL cdata == nil, поэтому сравнение корректно.
     for _, class_name in ipairs(config.window_class_blacklist) do
+        trace("class " .. class_name)
         if api.FindWindowA(class_name, nil) ~= nil then
             return true, "Blacklisted window class detected: " .. class_name
         end
     end
 
     for _, window_name in ipairs(config.window_name_blacklist) do
+        trace("title " .. window_name)
         if api.FindWindowA(nil, window_name) ~= nil then
             return true, "Blacklisted window title detected: " .. window_name
         end
@@ -521,6 +533,7 @@ function antidebug.scan_windows()
     -- (process_name_by_pid): это заметно надёжнее снапшота модулей ЧУЖОГО
     -- процесса, который часто падает (штраф по доступу/WOW64).
     for _, class_name in ipairs(config.window_class_generic) do
+        trace("generic " .. class_name)
         local hwnd = api.FindWindowA(class_name, nil)
 
         if hwnd ~= nil then
@@ -556,6 +569,8 @@ function antidebug.process_check()
     if not LIBS_OK then
         return unsupported()
     end
+
+    if TRACE then io.stdout:write("    process_check\n"); io.stdout:flush() end
 
     local snapshot = ffi.C.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
     if snapshot == INVALID_HANDLE_VALUE then
@@ -595,6 +610,8 @@ function antidebug.check_modules(target_pid)
     end
 
     target_pid = target_pid or ffi.C.GetCurrentProcessId()
+
+    if TRACE then io.stdout:write("    check_modules pid " .. tostring(target_pid) .. "\n"); io.stdout:flush() end
 
     local flags = bit.bor(TH32CS_SNAPMODULE, TH32CS_SNAPMODULE32)
     local snapshot = ffi.C.CreateToolhelp32Snapshot(flags, target_pid)
@@ -811,17 +828,46 @@ end
 --- KUSER_SHARED_DATA (маппинг 0x00007FFE0000 на x86, 0xFFFFF78000000000 на x64).
 --- NtGlobalFlag: те же биты 0x70, что и в PEB, но читается из общей страницы —
 --- у неё иная поверхность подделки, чем у PEB.
+-- Адрес страницы KUSER_SHARED_DATA: 0xFFFFF78000000000 на x64, 0x7FFE0000 на x86.
+--
+-- Литерал ОБЯЗАН быть ULL. Без суффикса LuaJIT читает его как double
+-- (1.8446744e19), а приведение double к указателю переполняет int64: адрес
+-- выходит 0x8000000000000000, и первое же чтение — access violation. Именно так
+-- падала проверка на windows-раннере, пока литерал был без суффикса: под Linux
+-- эта ветка не выполняется, и падение видел только CI.
+local KUSER_SHARED_DATA = (ffi.arch == "x64")
+    and ffi.cast("const uint8_t*", 0xFFFFF78000000000ULL)
+    or ffi.cast("const uint8_t*", 0x7FFE0000)
+
+-- Отдаётся наружу без разыменования: тест проверяет адрес на любой платформе,
+-- потому что ошибка — в преобразовании литерала, а не в чтении страницы.
+function antidebug.kuser_shared_address()
+    return KUSER_SHARED_DATA
+end
+
 function antidebug.check_kuser_shared_data()
     if not LIBS_OK then
         return unsupported()
     end
 
-    -- Литералы точны как double: у x64-адреса младшие 40 бит нулевые.
-    local base = (ffi.arch == "x64")
-        and ffi.cast("const uint8_t*", 0xFFFFF78000000000)
-        or ffi.cast("const uint8_t*", 0x7FFE0000)
+    if TRACE then
+        io.stdout:write(string.format("    kuser at 0x%016X\n",
+            tonumber(ffi.cast("uint64_t", KUSER_SHARED_DATA))))
+        io.stdout:flush()
+    end
+
+    -- Чтение по фиксированному адресу — единственное место модуля, которое
+    -- падает не ошибкой, а исключением доступа, если страницы нет. Спрашиваем
+    -- у системы, отображена ли она, и только потом читаем.
+    local info = ffi.new("MEMORY_BASIC_INFORMATION")
+    local queried = kernel32.VirtualQuery(ffi.cast("void*", KUSER_SHARED_DATA), info, ffi.sizeof(info))
+
+    if queried == 0 or info.State ~= MEM_COMMIT then
+        return false, "inconclusive: KUSER_SHARED_DATA page is not mapped here"
+    end
+
     local offset = (ffi.arch == "x64") and 0xBC or 0x68
-    local nt_global_flag = ffi.cast("const uint32_t*", base + offset)[0]
+    local nt_global_flag = ffi.cast("const uint32_t*", KUSER_SHARED_DATA + offset)[0]
 
     if bit.band(nt_global_flag, 0x70) ~= 0 then
         return true, string.format("Debugger detected via KUSER_SHARED_DATA->NtGlobalFlag (0x%X)", nt_global_flag)
@@ -1135,21 +1181,25 @@ function antidebug.check()
     end
 
     local fns = {
-        antidebug.is_debugger_present,
-        antidebug.check_nt_info,
-        antidebug.check_kernel_debugger,    -- ядерный отладчик (35)
-        antidebug.check_hardware_breakpoints,  -- включает DR7-проверку (текущий поток)
-        antidebug.check_thread_contexts,    -- DR во всех собственных потоках (suspend)
-        antidebug.check_peb_global_flags,
-        antidebug.check_peb_beingdebugged,
-        antidebug.check_kuser_shared_data,  -- тот же 0x70, но через shared page
-        antidebug.scan_windows,
-        antidebug.process_check,
-        antidebug.check_modules,
+        { "is_debugger_present", antidebug.is_debugger_present },
+        { "check_nt_info", antidebug.check_nt_info },
+        { "check_kernel_debugger", antidebug.check_kernel_debugger },    -- ядерный отладчик (35)
+        { "check_hardware_breakpoints", antidebug.check_hardware_breakpoints },  -- DR7 текущего потока
+        { "check_thread_contexts", antidebug.check_thread_contexts },    -- DR во всех своих потоках
+        { "check_peb_global_flags", antidebug.check_peb_global_flags },
+        { "check_peb_beingdebugged", antidebug.check_peb_beingdebugged },
+        { "check_kuser_shared_data", antidebug.check_kuser_shared_data },  -- тот же 0x70, но shared page
+        { "scan_windows", antidebug.scan_windows },
+        { "process_check", antidebug.process_check },
+        { "check_modules", antidebug.check_modules },
     }
 
-    for _, fn in ipairs(fns) do
-        local detected, reason = fn()
+    for _, step in ipairs(fns) do
+        -- Печатается до вызова: если проверка убивает процесс (не ошибка Lua,
+        -- а именно смерть), последняя напечатанная строка — единственный след.
+        if TRACE then io.stdout:write("  antidebug: " .. step[1] .. "\n"); io.stdout:flush() end
+
+        local detected, reason = step[2]()
 
         if detected then
             return true, reason

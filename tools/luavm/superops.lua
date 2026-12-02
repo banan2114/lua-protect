@@ -405,8 +405,6 @@ function M.opnames(r)
     local names = {}
     local seen = {}
     local function add(n) if n and not seen[n] then seen[n] = true; names[#names + 1] = n end end
-    local sample = {}
-    for i = 1, #r.pattern do sample[i] = { r.pattern[i], 0 } end
     -- Build with a string key and with a numeric key to collect both variants.
     local cases = { { strings = true, key = "k" }, { strings = false, key = 1 } }
     for _, case in ipairs(cases) do

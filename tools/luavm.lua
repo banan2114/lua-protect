@@ -954,7 +954,7 @@ local function emit(program, source_name, options)
         if const_index[key] then return const_index[key] end
         local i=#constants+1; constants[i]=v; const_index[key]=i; return i
     end
-    local function put_u(out,value)
+    local function put_varint(out,value)
         value=math.floor(value)
         if value~=value or value<0 or value>2^53 then error('varint value out of range: '..tostring(value),3) end
         repeat
@@ -965,10 +965,10 @@ local function emit(program, source_name, options)
     end
     local function encode_operand(out,value)
         if type(value)=="number" then
-            out[#out+1]=string.char(tag_num); put_u(out,value)
+            out[#out+1]=string.char(tag_num); put_varint(out,value)
         elseif type(value)=="table" then
-            out[#out+1]=string.char(tag_tab); put_u(out,#value)
-            for _,v in ipairs(value) do put_u(out,v) end
+            out[#out+1]=string.char(tag_tab); put_varint(out,#value)
+            for _,v in ipairs(value) do put_varint(out,v) end
         else error("unexpected VM operand "..type(value)) end
     end
     local function shuffled_proto(proto, fused, proto_id)
@@ -2119,17 +2119,17 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
     local runtime_key = native_runtime and native.rt_key or rand(2147483646)
     local runtime_digest_key = rand(2147483646)
     local runtime_blobs, runtime_sizes, runtime_digests = {}, {}, {}
-    local chain_key = runtime_key
+    local layer_key = runtime_key
     for index = 1, layers do
         local from = (index - 1) * part_len + 1
         local part = runtime_packed:sub(from, from + part_len - 1)
         if #part > 0 then
             local digest = payload_digest(part, runtime_digest_key)
-            runtime_blobs[#runtime_blobs + 1] = b32_encode(xor_bytes(part, chain_key), runtime_alphabet, rand, runtime_sep, runtime_gap)
+            runtime_blobs[#runtime_blobs + 1] = b32_encode(xor_bytes(part, layer_key), runtime_alphabet, rand, runtime_sep, runtime_gap)
             runtime_sizes[#runtime_sizes + 1] = #part
             runtime_digests[#runtime_digests + 1] = digest
-            chain_key = (chain_key * 131 + digest) % 2147483647
-            if chain_key == 0 then chain_key = 1 end
+            layer_key = (layer_key * 131 + digest) % 2147483647
+            if layer_key == 0 then layer_key = 1 end
         end
     end
     local runtime_sum = payload_digest(table.concat(runtime_blobs), runtime_digest_key)

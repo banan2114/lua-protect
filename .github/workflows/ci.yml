@@ -1,0 +1,216 @@
+name: ci
+
+# The tests are cross-platform Lua scripts, so Linux covers almost everything.
+# Windows is the platform the host layer (libs/*) actually ships to, and the
+# MSVC path in native/build-windows.bat is the one that cannot be exercised from
+# a Linux checkout -- that is why it has its own job.
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  linux:
+    name: linux / LuaJIT 2.1
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: LuaJIT and luarocks
+        uses: leafo/gh-actions-lua@v13
+        with:
+          luaVersion: "luajit-2.1"
+          # The action's cache key has no CPU in it, and a LuaJIT binary built on
+          # one runner generation dies with SIGILL on another (the native suite
+          # was the first thing to notice, three runs in a row). Building it per
+          # run costs two minutes and removes that variable.
+          buildCache: "false"
+
+      - uses: leafo/gh-actions-luarocks@v6.1.1
+
+      - name: versions
+        run: |
+          luajit -v
+          luarocks --version
+          luajit tools/luaprotect.lua --version
+
+      - name: tests
+        run: |
+          # One suite at a time: `make test` stops at the first failure and its
+          # last lines are what the annotation shows, which is useless if the
+          # failing suite is not the one that printed them.
+          failed=0
+          for suite in smoke luavm luaobfuscator luaprotect ai signatures libs shape embed activation reader; do
+            out="$(mktemp)"
+            # stdbuf: a redirected stdout is block-buffered, so a crash loses the
+            # last lines -- exactly the ones that name the failing test.
+            if stdbuf -oL -eL luajit "tests/${suite}.lua" >"$out" 2>&1; then
+              echo "ok: ${suite}"
+            else
+              status=$?
+              # Annotations are capped per check run, so the tail of every failing
+              # suite would push the interesting one out. One line each.
+              echo "::error::suite ${suite} failed (exit ${status})"
+              failed=1
+            fi
+          done
+          exit $failed
+
+      # A signal kills the suite before it can print which test it was in. Run it
+      # normally first, then again under gdb and put only the backtrace into the
+      # annotations: they are capped, so every line spent on suite output is a
+      # line the backtrace does not get.
+      - name: native
+        run: |
+          out=/tmp/native.log
+          if LP_TEST_TRACE=1 stdbuf -oL -eL luajit tests/native.lua >"$out" 2>&1; then
+            echo "ok: native"
+            exit 0
+          fi
+          echo "::error::suite native failed"
+          grep -m1 "^FAIL" "$out" | sed 's/^/::error::/' || true
+          grep "^run  -" "$out" | tail -1 | sed 's/^/::error::last started: /' || true
+
+          command -v gdb >/dev/null || sudo apt-get install -y gdb
+          LP_TEST_TRACE=1 stdbuf -oL -eL gdb -batch -ex run -ex "bt 8" \
+            --args luajit tests/native.lua >/tmp/gdb.log 2>&1 || true
+          grep -E "Program received signal" /tmp/gdb.log | head -1 | sed 's/^/::error::/' || true
+          grep "^run  -" /tmp/gdb.log | tail -1 | sed 's/^/::error::gdb, last started: /' || true
+          grep -E "^#[0-9]+ " /tmp/gdb.log | head -8 | sed 's/^/::error::/' || true
+          exit 1
+
+      - name: fuzz
+        run: make fuzz
+
+      - name: native module
+        run: |
+          make native
+          luajit -e '
+            local ffi = require("ffi")
+            ffi.cdef("unsigned int ox_abi(void); int ox_guard(void);")
+            local module = ffi.load("native/libox.so")
+            print(string.format("abi 0x%08x", module.ox_abi()))
+            assert(module.ox_guard() == 0, "a clean module failed its own guard")'
+
+      - name: lint
+        run: |
+          luarocks install luacheck
+          if ! make lint >/tmp/lint.log 2>&1; then
+            echo "::error::luacheck failed"
+            sed 's/\x1b\[[0-9;]*m//g' /tmp/lint.log |
+              grep -oE '\((W|E)[0-9]+\)' | sort | uniq -c | sort -rn |
+              while IFS= read -r line; do echo "::error::$line"; done
+            exit 1
+          fi
+
+      # A rock that cannot be built or run is a broken release, and that is the
+      # case nobody notices until a user tries it.
+      - name: rock
+        run: |
+          luarocks make lua-protect-0.2.0-1.rockspec
+          luaprotect --version
+          printf 'local x = 6\nprint("rock", x * 7)\n' > /tmp/rock-in.lua
+          luaprotect /tmp/rock-in.lua -o /tmp/rock-out.lua --preset balanced --seed 3 --quiet
+          luajit /tmp/rock-out.lua
+
+  windows:
+    name: windows / LuaJIT 2.1 / MSVC
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # The LuaJIT action builds with MSVC here, and so does the module below.
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: LuaJIT and luarocks
+        uses: leafo/gh-actions-lua@v13
+        with:
+          luaVersion: "luajit-2.1"
+          # The action's cache key has no CPU in it, and a LuaJIT binary built on
+          # one runner generation dies with SIGILL on another (the native suite
+          # was the first thing to notice, three runs in a row). Building it per
+          # run costs two minutes and removes that variable.
+          buildCache: "false"
+
+      - name: versions
+        shell: bash
+        run: |
+          # The action's bin may be `luajit`, `lua` or neither: find it once and
+          # hand the path to every later step instead of guessing.
+          luajit_bin="$(command -v luajit || command -v lua || true)"
+          if [ -z "$luajit_bin" ]; then echo "::error::no LuaJIT on PATH"; exit 1; fi
+          echo "LUAJIT=$luajit_bin" >> "$GITHUB_ENV"
+          "$luajit_bin" -v
+          "$luajit_bin" tools/luaprotect.lua --version 2>&1 | tee /tmp/v.log || { tail -10 /tmp/v.log | sed 's/^/::error::/'; exit 1; }
+
+      # The host layer: every Windows-only branch in libs/* runs here for real.
+      - name: host layer tests
+        shell: bash
+        run: |
+          # Resolved here, not carried over from another step: an empty LUAJIT
+          # fails as "command not found" on stderr, and the log stays empty.
+          luajit_bin="$(command -v luajit || command -v lua)" || true
+          echo "using [$luajit_bin]"
+          for suite in smoke libs; do
+            out="$(mktemp)"; trace="$(mktemp)"
+            # Unbuffered: a segfault takes the buffered stdout with it, which is
+            # how "suite smoke failed" arrived with nothing to read.
+            if ! { set -x; LP_TEST_TRACE=1 "$luajit_bin" -e 'io.stdout:setvbuf("no")' "tests/$suite.lua"; } >"$out" 2>"$trace"; then
+              # Windows output carries \r, and an annotation line with it is
+              # dropped instead of read. One line says where it stopped: a
+              # crash inside a C call leaves nothing else behind.
+              if tr -d '\r' <"$out" | grep -q '^FAIL'; then
+                tr -d '\r' <"$out" | grep -E '^(FAIL|[0-9]+/[0-9]+ )' | head -n 8 | while IFS= read -r line; do echo "::error::$line"; done
+              else
+                where="$(tr -d '\r' <"$out" | grep -E '^(run  - |  antidebug: |    )' | tail -n 1)"
+                echo "::error::suite $suite died while running: ${where:-nothing printed}"
+              fi
+              exit 1
+            fi
+          done
+
+      - name: builder tests
+        shell: bash
+        run: |
+          luajit_bin="$(command -v luajit || command -v lua)"
+          for suite in luaprotect signatures; do
+            out="$(mktemp)"
+            if ! "$luajit_bin" -e 'io.stdout:setvbuf("no")' "tests/$suite.lua" >"$out" 2>&1; then
+              { echo "suite $suite failed"; tail -n 6 "$out"; } |
+                tr -d '\r' | while IFS= read -r line; do echo "::error::$line"; done
+              exit 1
+            fi
+          done
+
+      - name: native module
+        shell: bash
+        run: |
+          # The build script decides which compiler to use, so its own output is
+          # the only useful diagnostic when it says no.
+          if cmd //c "native\\build-windows.bat" > native-build.log 2>&1; then
+            tail -n 3 native-build.log
+          else
+            # cmd.exe started from this step cannot reach the workspace drive on
+            # this runner (docs/audit.md has the attempts), so the batch cannot
+            # find luajit even though bash can. Build the way the batch does and
+            # say out loud that the script itself was not exercised.
+            echo "::warning::build-windows.bat could not run here; building directly"
+            tr -d '\r' < native-build.log | tail -n 3 | while IFS= read -r line; do echo "::warning::$line"; done
+            rm -f native/ox.dll
+            # Dash options, not slashes: MSYS rewrites /nologo and friends into
+            # C:/Program Files/Git/nologo before cl ever sees them.
+            if ! (
+              cd native
+              [ -f secret.key ] || luajit ../tools/native.lua gen secret.key
+              luajit ../tools/native.lua header secret.key ox_secret.h
+              cl -nologo -LD -O2 -W3 -Brepro -DOX_BUILD_EXPIRES=0 ox.c -Fe:ox.dll
+            ) > direct-build.log 2>&1; then
+              tr -d '\r' < direct-build.log | tail -n 8 | while IFS= read -r line; do echo "::error::$line"; done
+              exit 1
+            fi
+          fi
+          test -f native/ox.dll || { echo "::error::no native/ox.dll after the build"; exit 1; }
+          luajit -e "local ffi=require('ffi') ffi.cdef('unsigned int ox_abi(void);') local m=ffi.load('native/ox.dll') print(string.format('abi 0x%08x', m.ox_abi()))"

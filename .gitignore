@@ -37,3 +37,7 @@ native/*.so
 native/*.dll
 native/*.dylib
 native/*.obj
+
+# demo builds and the Windows bundle are products of build-win.bat, not sources
+out/
+native-build.log

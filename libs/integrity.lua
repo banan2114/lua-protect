@@ -169,6 +169,18 @@ function integrity.watch(label, tbl)
 
     for key, value in pairs(tbl) do
         if type(value) == "function" then
+            -- Наблюдаемая функция уходит в интерпретатор. Иначе JIT рано или
+            -- поздно патчит её циклы (BC_FORL -> BC_ILOOP) и ставит PROTO_ILOOP
+            -- в байт флагов прототипа: длина дампа та же, один байт другой, и
+            -- verify честно, но ложно кричит "code tampered". Так было на
+            -- windows-раннере, где эти проверки единственные и работают по
+            -- настоящему: под Linux они выходят на "unsupported platform" и
+            -- прототип остаётся нетронутым. bcwrite откатывает ILOOP в FORL в
+            -- самом байткоде, но флаг не трогает.
+            if jit and jit.off then
+                pcall(jit.off, value)
+            end
+
             local dumped = normalized_dump(value)
 
             if dumped then
@@ -202,6 +214,25 @@ function integrity.count()
     return #watched
 end
 
+--- Где два нормализованных дампа расходятся: смещение первого различия.
+--- Нужно только для отчёта — по нему видно, разошлись ли флаги прототипа или
+--- сам байткод (и насколько выросли/сжались данные).
+local function first_diff(a, b)
+    local limit = math.min(#a, #b)
+
+    for i = 1, limit do
+        if a:byte(i) ~= b:byte(i) then
+            return i
+        end
+    end
+
+    if #a ~= #b then
+        return limit + 1
+    end
+
+    return 0
+end
+
 --- Переснять все снимки и сравнить с эталоном.
 ---@return boolean detected  true, если найдено расхождение
 ---@return string reason
@@ -224,7 +255,21 @@ function integrity.verify()
         end
 
         if not clean then
-            mismatches[#mismatches + 1] = entry.label .. "." .. entry.key
+            local detail = " (" .. type(current) .. ")"
+
+            if type(current) == "function" then
+                local now = normalized_dump(current)
+
+                if now then
+                    local at = first_diff(entry.dump, now)
+                    detail = string.format(" (%d vs %d bytes, differs at %d: 0x%02X vs 0x%02X)",
+                        #entry.dump, #now, at, entry.dump:byte(at) or 0, now:byte(at) or 0)
+                else
+                    detail = " (no longer dumpable)"
+                end
+            end
+
+            mismatches[#mismatches + 1] = entry.label .. "." .. entry.key .. detail
         end
     end
 

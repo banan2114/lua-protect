@@ -1749,3 +1749,28 @@ key[j+1] = (key[j]·131 + digest(part[j])) mod 2^31-1
 
 `tests/reader.lua` — 9 проверок, включая контроль без флага: та же программа с
 `string.dump` виртуальной функции без `--anti-reader` доигрывает до конца.
+
+## Тупик: cmd.exe из `io.popen` на windows-раннере (2026-12)
+
+Две проверки `tests/luaprotect.lua` запускают CLI отдельным процессом
+(`--version` и предупреждение `--vm-strings const`). На windows-раннере они
+падали с `The filename, directory name, or volume label syntax is incorrect`, а
+затем и с `is not recognized as an internal or external command`. Причина не в
+сборке: `io.popen` идёт через `cmd.exe`, и тот не запускает программу **ни
+одним** из написаний, какие удалось построить:
+
+| попытка | ответ cmd.exe |
+| --- | --- |
+| `"D:\a\...\luajit.exe" tools/luaprotect.lua --version` | `The filename, directory name, or volume label syntax is incorrect` (cmd /c снимает внешние кавычки) |
+| `D:\a\...\luajit.exe tools/...` | `is not recognized as an internal or external command` |
+| `set PATH=D:\a\...\.lua\bin;%PATH%&& luajit tools/...` | то же: каталог в PATH не помогает |
+| `""D:\a\...\luajit.exe" tools/..."` | то же |
+| `bash -c '...'` | `bash: line 1: D:alua-protectlua-protect.luabinluajit: command not found` (обратные слэши не доезжают) |
+| аргумент `-e` перед скриптом | `arg[-1]` — не интерпретатор, а строка кода (это исправлено: берётся самый отрицательный индекс) |
+
+То есть запуск второго процесса на этом раннере недоступен ни через cmd, ни
+через bash, и дальше подбирать кавычки — тратить прогоны впустую. Проверки
+пропускаются на Windows явной строкой `skip - ...` (не молча), а сами
+`--version` и предупреждение `--vm-strings const` проверяются в linux-джобе и
+шагом `rock` (`luaprotect --version` на собранном роке). Остальные 44 проверки
+`tests/luaprotect.lua` на Windows идут полностью.

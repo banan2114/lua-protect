@@ -7,8 +7,17 @@ local native = require("tools.native")
 
 local total, failed, skipped = 0, 0, 0
 
+-- LP_TEST_TRACE prints the name before the body runs: when a suite dies instead
+-- of failing, the last name on stdout is the test that killed the process (an
+-- "ok" line only appears afterwards).
+local TRACE = os.getenv("LP_TEST_TRACE") ~= nil and os.getenv("LP_TEST_TRACE") ~= ""
+
 local function test(name, fn)
     total = total + 1
+    if TRACE then
+        io.write("run  - " .. name .. "\n")
+        io.stdout:flush()
+    end
     local ok, err = pcall(fn)
     if ok then print("ok   - " .. name)
     else failed = failed + 1; print("FAIL - " .. name .. ": " .. tostring(err)) end
@@ -1981,7 +1990,7 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
             local _, a = cff_build("pair_a")
             local _, b = cff_build("pair_b")
             local one, first = states(a)
-            local two, second = states(b)
+            local _, second = states(b)
             assert(first ~= second, "two builds drew the same state header")
             local seen = {}
             for _, value in ipairs(one) do
@@ -2419,9 +2428,13 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
                 ffi.cdef("int mprotect(void *addr, size_t len, int prot);")
                 local module = ffi.load(where .. "/libox.so")
                 assert(module.ox_guard() == 0, "the clean copy did not pass its guard")
-                -- Somewhere inside machine_id(), well past the prologue and in a
-                -- function this test never calls.
-                local addr = tonumber(ffi.cast("uintptr_t", module.ox_hwid)) + 128
+                -- Inside ox_step(): the guard calls the step, never the other way
+                -- round, and this test does not call it at all. machine_id() was
+                -- the target before, and on a GCC that inlined the guard's own
+                -- access through it the patched byte got executed -- SIGILL in CI
+                -- with 79/79 local runs. The patch has to sit in code the sweep
+                -- reads and nothing runs.
+                local addr = tonumber(ffi.cast("uintptr_t", module.ox_step)) + 32
                 local page = 4096
                 local start = addr - addr % page
                 assert(ffi.C.mprotect(ffi.cast("void *", start), page, 7) == 0,

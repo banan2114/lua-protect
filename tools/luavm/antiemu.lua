@@ -109,9 +109,8 @@ function M.select(selector)
     else
         error("anti_emulator must be true, false, 'all' or a list of check ids", 2)
     end
-    local selected, known = {}, {}
+    local selected = {}
     for _, check in ipairs(M.checks) do
-        known[check.id] = true
         if wanted[check.id] then
             selected[#selected + 1] = check
             wanted[check.id] = nil

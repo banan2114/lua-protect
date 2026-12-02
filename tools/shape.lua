@@ -95,7 +95,6 @@ end
 -- what ordinary code looks like. Indentation follows the block keywords, and a
 -- line is closed when it would pass `width`.
 -- ---------------------------------------------------------------------------
-local OPENS = { ["do"] = true, ["then"] = true, ["repeat"] = true, ["function"] = true }
 local CLOSES = { ["end"] = true, ["until"] = true, ["elseif"] = true, ["else"] = true }
 local MAX_INDENT = 6
 
@@ -129,14 +128,6 @@ function M.literal_items(pieces)
     end
     rec(1, #pieces)
     return items
-end
-
-local function pieces_of(token, chunk)
-    local text = token.replacement or token.raw
-    if token.kind ~= "string" or #text <= chunk then return nil end
-    local split = M.split_literal(text, chunk)
-    if #split < 2 then return nil end
-    return split
 end
 
 --- Print a token stream: `..`-joined literal pieces, block indentation, and

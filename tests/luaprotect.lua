@@ -6,14 +6,22 @@ local protect = require("tools.luaprotect")
 -- path once here instead of teaching every call site.
 local IS_WINDOWS = package.config:sub(1, 1) == "\\"
 
+-- Интерпретатор — самый отрицательный индекс arg: при запуске с -e перед
+-- скриптом arg[-1] это аргумент -e, а путь к luajit лежит глубже. Именно так
+-- windows-раннер запускает suite, и arg[-1] там оказывался строкой кода.
 local function interpreter()
-    local path = (arg and arg[-1]) or "luajit"
+    local i, path = -1, nil
 
-    if IS_WINDOWS then
+    while arg and arg[i] ~= nil do
+        path = arg[i]
+        i = i - 1
+    end
+
+    if path and IS_WINDOWS then
         path = path:gsub("^/(%a)/", "%1:/"):gsub("/", "\\")
     end
 
-    return path
+    return path or "luajit"
 end
 
 -- Запустить CLI отдельным процессом. На Windows интерпретатор, которым нас
@@ -25,7 +33,7 @@ local function cli(args)
     local tried = {}
     local first = ""
 
-    for _, prefix in ipairs({ "luajit", '"' .. interpreter() .. '"' }) do
+    for _, prefix in ipairs({ '"' .. interpreter() .. '"', "luajit" }) do
         local pipe = io.popen(prefix .. " tools/luaprotect.lua " .. args .. " 2>&1")
 
         if pipe then

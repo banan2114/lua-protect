@@ -107,6 +107,37 @@ test("the mark survives a copy-paste with text around it", function()
     assert(ai.read_mark(APP) == nil, "plain code produced a mark")
 end)
 
+test("sign_marks tags the fields and survives the round trip", function()
+    -- П7: метка — не надпись, а подпись. Тег считается по полям, которые билд не
+    -- выдумывает (build/batch/source), и переживает encode -> read.
+    local key = string.rep("k", 32)
+    local marks = { build = ID, batch = "1a2b3c", source = "deadbeef" }
+    local tag = ai.sign_marks(marks, key)
+    assert(tag == marks.tag, "sign_marks did not store its tag")
+    assert(#tag == 8 and tag:match("^%x+$"), "the tag is not eight hex digits")
+    local back = assert(ai.read_marks(ai.encode_marks(marks)), "a signed mark does not decode")
+    assert(back.tag == tag, "the tag did not survive encode/read")
+    assert(back.build == ID and back.batch == "1a2b3c" and back.source == "deadbeef",
+        "the fields changed on the way through")
+    assert(ai.verify_marks(back, key) == true, "a mark does not verify with its own key")
+    -- Подпись зависит от полей: тот же ключ, другой build id — другой тег.
+    local other = { build = "0123456789ab", batch = "1a2b3c", source = "deadbeef" }
+    assert(ai.sign_marks(other, key) ~= tag, "two builds share a tag")
+end)
+
+test("verify_marks answers nil when it has nothing to check", function()
+    local key = string.rep("k", 32)
+    local unsigned = { build = ID }
+    assert(ai.verify_marks(unsigned, key) == nil, "an unsigned mark verified")
+    local signed = { build = ID }
+    ai.sign_marks(signed, key)
+    assert(ai.verify_marks(signed, nil) == nil, "a missing key still verified")
+    assert(ai.verify_marks(signed, string.rep("x", 32)) == false, "a foreign key verified")
+    -- Один бит в поле — уже не та сборка.
+    signed.source = "00000000"
+    assert(ai.verify_marks(signed, key) == false, "an edited field still verified")
+end)
+
 test("encode_mark and read_mark agree and stay invisible", function()
     local mark = ai.encode_mark(ID)
     assert(non_ascii_count(mark) == #mark, "the mark is not zero width bytes only")

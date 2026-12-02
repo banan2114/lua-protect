@@ -163,6 +163,11 @@ local MARK_FIELDS = {
     { key = "build",  digits = 12 },
     { key = "batch",  digits = 6 },
     { key = "source", digits = 8 },
+    -- Eight hex digits of HMAC over the three fields above: the mark stops
+    -- being a claim and becomes something a leaked build either carries or
+    -- does not (see M.sign_marks). Written last, so a reader that only knows
+    -- the older fields still decodes them.
+    { key = "tag",    digits = 8 },
 }
 M.MARK_FIELDS = MARK_FIELDS
 
@@ -274,6 +279,41 @@ function M.read_marks(text)
         marks.source = table.concat(hex)
     end
     return marks
+end
+
+-- The part of the mark the tag signs: the fields a build cannot invent.
+function M.mark_payload(marks)
+    return "LPMK" .. tostring(marks.build) .. tostring(marks.batch or "") ..
+        tostring(marks.source or "")
+end
+
+-- Sign the mark with the vendor's key: four bytes of HMAC-SHA256 over
+-- M.mark_payload. Returns the tag as eight hex digits and stores it in `marks`.
+--
+-- The point is attribution, not secrecy. A leaked build that went through a
+-- comment stripper loses the zero width run, so the artifact also prints the
+-- same fields on demand (LP_BUILD_MARK=1 at start, see tools/luaprotect.lua);
+-- either way the fields have to match a tag that only this key produces. An
+-- attacker can delete the channel, but then the build no longer says anything
+-- -- and a build that claims our id with a made-up tag is refuted by one
+-- command.
+function M.sign_marks(marks, key)
+    assert(type(key) == "string" and #key >= 16, "mark key must be at least 16 bytes")
+    local tag = require("tools.sha256").hmac_sha256(key, M.mark_payload(marks))
+    local hex = {}
+    for i = 1, 4 do hex[i] = string.format("%02x", tag:byte(i)) end
+    marks.tag = table.concat(hex)
+    return marks.tag
+end
+
+-- true / false / nil (no tag, or no key to check it with).
+function M.verify_marks(marks, key)
+    if not (marks and marks.tag and key) then return nil end
+    local copy = { build = marks.build, batch = marks.batch, source = marks.source }
+    local tag = require("tools.sha256").hmac_sha256(key, M.mark_payload(copy))
+    local hex = {}
+    for i = 1, 4 do hex[i] = string.format("%02x", tag:byte(i)) end
+    return table.concat(hex) == marks.tag
 end
 
 -- The build id from a pasted fragment, or nil.

@@ -151,6 +151,11 @@ local VM_SOURCE = [[
     return table.concat(out, "|"), "marker-string"
 ]]
 
+-- Программа, которую VM собирает: раньше здесь был `goto`, и он же был
+-- единственным поводом для fallback. Метки теперь поддерживаются (П4), так что
+-- механизм отказа проверяется подставным отказом компилятора: проверяется то,
+-- что делает билдер, когда VM отказала, а не то, какой синтаксис отказан
+-- сегодня.
 local UNSUPPORTED_SOURCE = [[
     local total = 0
     for i = 1, 5 do
@@ -160,6 +165,15 @@ local UNSUPPORTED_SOURCE = [[
     end
     return total
 ]]
+
+local function with_vm_refusal(fn)
+    local luavm = require("tools.luavm")
+    local original = luavm.compile
+    luavm.compile = function() error("luavm: injected refusal", 0) end
+    local ok, err = pcall(fn)
+    luavm.compile = original
+    if not ok then error(err, 0) end
+end
 
 test("default builds hide the VM interpreter, compat builds do not", function()
     local hidden = protect.protect(VM_SOURCE, { preset = "balanced", seed = 88 })
@@ -193,26 +207,36 @@ test("VM output no longer carries generator signatures", function()
     end
 end)
 
-test("unsupported syntax fails the build unless the fallback is asked for", function()
-    -- `goto`, an ordinary `continue`, is not supported by the VM compiler. That
-    -- used to end as a source artifact with one line in the summary: 8 KB
-    -- instead of 60 KB and no virtualization, which is a different product, not
-    -- a slower build of the same one.
-    local ok, err = pcall(protect.protect, UNSUPPORTED_SOURCE, { seed = 103 })
+test("a VM refusal fails the build unless the fallback is asked for", function()
+    -- A build that cannot be virtualized used to end as a source artifact with
+    -- one line in the summary: 8 KB instead of 60 KB and no virtualization,
+    -- which is a different product, not a slower build of the same one.
+    local ok, err = true, nil
+    with_vm_refusal(function() ok, err = pcall(protect.protect, UNSUPPORTED_SOURCE, { seed = 103 }) end)
     assert(not ok, "a silent fallback build was produced")
     err = tostring(err)
     assert(err:find("VM mode failed", 1, true), "wrong message: " .. err)
     assert(err:find("--allow-fallback", 1, true), "the message does not offer the way out: " .. err)
 
-    local output, info = protect.protect(UNSUPPORTED_SOURCE, { seed = 103, allow_fallback = true })
+    local output, info
+    with_vm_refusal(function()
+        output, info = protect.protect(UNSUPPORTED_SOURCE, { seed = 103, allow_fallback = true })
+    end)
     assert(info.mode == "source", "expected source mode, got " .. tostring(info.mode))
     assert(type(info.fallback) == "string", "fallback reason was not reported")
     assert(evaluate(output) == evaluate(UNSUPPORTED_SOURCE), "fallback output changed behavior")
+
+    -- Контроль: без подставного отказа та же программа собирается в VM. Метки и
+    -- `goto` -- обычный `continue` -- поддерживаются (П4).
+    local compiled, built = protect.protect(UNSUPPORTED_SOURCE, { seed = 103 })
+    assert(built.mode == "vm", "goto no longer compiles in the VM: " .. tostring(built.mode))
+    assert(evaluate(compiled) == evaluate(UNSUPPORTED_SOURCE), "goto changed behavior")
 end)
 
-test("strict VM policy reports unsupported syntax", function()
-    local ok, err = pcall(protect.protect, UNSUPPORTED_SOURCE, { seed = 104, vm = "on" })
-    assert(not ok, "vm=on should reject unsupported syntax")
+test("strict VM policy reports a VM refusal", function()
+    local ok, err = true, nil
+    with_vm_refusal(function() ok, err = pcall(protect.protect, UNSUPPORTED_SOURCE, { seed = 104, vm = "on" }) end)
+    assert(not ok, "vm=on should reject a refused input")
     assert(tostring(err):find("VM mode failed", 1, true), "unexpected error: " .. tostring(err))
 end)
 
@@ -263,6 +287,62 @@ test("--vm-strings const declares itself a debug layout", function()
         "no warning in the CLI output: " .. table.concat(tried, " | "))
     assert(text:find("plain constants", 1, true),
         "the warning does not say what leaks: " .. table.concat(tried, " | "))
+end)
+
+test("--mark-key signs the build and --read-mark proves it", function()
+    -- П7: метка перестаёт быть надписью и становится подписью. Подпись живёт в
+    -- комментарии (нулевая ширина) и в штампе, который печатает сам артефакт,
+    -- поэтому срезанный комментарий метку не прячет.
+    local ai = require("tools.ai")
+    local key_path = os.tmpname() .. ".mark.key"
+    local key = string.rep("mark-key-", 4)
+    local key_file = assert(io.open(key_path, "wb")); key_file:write(key); key_file:close()
+
+    local input = os.tmpname() .. ".lua"
+    local output = os.tmpname() .. ".out.lua"
+    local file = assert(io.open(input, "wb"))
+    file:write("return 2 + 2\n")
+    file:close()
+
+    local built = cli('"' .. input .. '" --preset fast --ai-decoys 2 --ai-mark 3f1c9a2e7b41 ' ..
+        '--mark-key "' .. key_path .. '" -o "' .. output .. '"')
+    if built == cli_unavailable then
+        print("skip - signing needs a second process (see cli)")
+        return
+    end
+
+    local text = assert(io.open(output, "rb")):read("*a")
+    local marks = assert(ai.read_marks(text), "the signed build lost its zero width mark")
+    assert(marks.build == "3f1c9a2e7b41", "wrong build id: " .. tostring(marks.build))
+    assert(marks.tag, "the mark carries no tag")
+    assert(ai.verify_marks(marks, key) == true, "the tag does not verify with its own key")
+
+    local said = cli('--read-mark "' .. output .. '" --mark-key "' .. key_path .. '"')
+    assert(said:find("signature ok", 1, true), "the CLI did not confirm the mark: " .. tostring(said))
+
+    -- Чужой ключ — не подтверждение: подпись проверяема, а не декоративна.
+    local wrong = os.tmpname() .. ".other.key"
+    local wrong_file = assert(io.open(wrong, "wb")); wrong_file:write(string.rep("x", 32)); wrong_file:close()
+    local denied = cli('--read-mark "' .. output .. '" --mark-key "' .. wrong .. '"')
+    assert(denied:find("signature does not match", 1, true),
+        "a wrong key was accepted: " .. tostring(denied))
+
+    -- Комментарии срезаны: остаётся штамп, который артефакт печатает сам.
+    local stripped_path = os.tmpname() .. ".stripped.lua"
+    local stripped = text:gsub(ai.ZERO, ""):gsub(ai.NON_JOINER, "")
+    local stripped_file = assert(io.open(stripped_path, "wb")); stripped_file:write(stripped); stripped_file:close()
+    assert(ai.read_marks(stripped) == nil, "the test did not actually strip the mark")
+    local stamped = cli('--read-mark "' .. stripped_path .. '" --mark-key "' .. key_path .. '"')
+    assert(stamped:find("mark in artifact stamp", 1, true),
+        "the stripped build did not answer its own stamp: " .. tostring(stamped))
+    assert(stamped:find("signature ok", 1, true), "the stamp does not verify: " .. tostring(stamped))
+
+    -- И сам артефакт не должен вести себя иначе: штамп — это ветка по env,
+    -- а не изменение поведения. Срезанный вариант тоже работает.
+    assert(assert(loadstring(stripped))() == 4, "the stripped artifact stopped working")
+    assert(assert(loadstring(text))() == 4, "the artifact stopped working")
+
+    for _, path in ipairs({ input, output, key_path, wrong, stripped_path }) do os.remove(path) end
 end)
 
 test("VM string pool options are validated and honoured", function()

@@ -398,10 +398,10 @@ lead never jumps into the middle of a run».
 
 ## Совместимость и оставшиеся ограничения
 
-- Не поддерживаются `goto`/labels и LuaJIT **precompiled bytecode**. Если
-  конструкция VM неизвестна, `vm = "auto"` уходит в source-режим и пишет об
-  этом в summary (`--quiet` его скрывает): сборка не падает, но защита слабее,
-  чем у VM.
+- Не поддерживается LuaJIT **precompiled bytecode**. `goto` и метки `::name::`
+  поддержаны, включая отказ «прыжок в область local» и «нет такой метки». Если
+  конструкция VM неизвестна, сборка падает с `VM mode failed`, а откат в
+  source-режим включается только явно (`--allow-fallback`).
 - `getfenv`/`setfenv` для VM-функций и активных VM-frames поддерживаются; числовые
   stack levels считают только VM-frames, не скрытые host/C frames. `getfenv(0)`
   возвращает исходное глобальное окружение.

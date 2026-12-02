@@ -105,7 +105,7 @@ for _, key in ipairs({
     "license",
     "license_tag", "activate_url", "activate_grace", "activate_cache", "activate_offline",
     "activate_transport", "activate_bind", "activate_inc",
-    "name", "source_name", "validate", "stego", "allow_fallback",
+    "name", "source_name", "validate", "stego", "cover", "allow_fallback",
 }) do
     OPTION_KEYS[key] = true
 end
@@ -540,6 +540,13 @@ local function resolve_options(options)
             error("ai_decoys must be an integer between 0 and 32", 2)
         end
     end
+    if resolved.cover ~= nil then
+        if resolved.cover == true then resolved.cover = "light" end
+        if resolved.cover == false then resolved.cover = "off" end
+        if resolved.cover ~= "off" and resolved.cover ~= "light" and resolved.cover ~= "full" then
+            error("cover must be 'off', 'light' or 'full'", 2)
+        end
+    end
     if resolved.stego ~= nil then
         if resolved.stego == true then resolved.stego = "shape" end
         if resolved.stego == false then resolved.stego = "off" end
@@ -932,6 +939,42 @@ local function decoy_prefix(output, resolved, source, mode)
     return blocks .. "\n" .. dead .. "\n" .. output
 end
 
+-- --cover: ordinary module code above the artifact (tools/cover.lua). Comments
+-- and locals only, drawn per build, so the artifact underneath is the same one
+-- and two releases share no cover text. On in VM builds by default: the release
+-- form is the one that gets skimmed, and source form is the debugging one.
+local function cover_size(resolved, mode)
+    if resolved.cover ~= nil then return resolved.cover end
+    return mode == "vm" and "light" or "off"
+end
+
+local function cover_prefix(output, resolved, source, mode)
+    local size = cover_size(resolved, mode)
+    if size == "off" then return output, nil end
+    local cover = require("tools.cover")
+    local marks = build_marks(resolved.seed, source, mode)
+    -- Salted with the build id, so the same seed on two programs still draws two
+    -- different blocks: the cover is per build, not per seed.
+    local salt = tonumber(marks.build:sub(1, 8), 16) % 1048576
+    local text = cover.block({
+        seed = (resolved.seed or 0) + salt + 7919,
+        size = size,
+    })
+    -- The seam is the only new failure mode: a name the cover draws could clash
+    -- with one the loader declares, or a body could come out one `end` short.
+    -- Compiling the two together costs a millisecond at build time and catches
+    -- it here instead of on the target.
+    if not loadstring(text .. output) then
+        error("cover: the block does not compile on top of the artifact; " ..
+            "rebuild with --cover off and report this", 2)
+    end
+    return text .. output, {
+        size = size,
+        bytes = #text,
+        lines = select(2, text:gsub("\n", "")),
+    }
+end
+
 -- --stego shape: print the artifact the way ordinary Lua is printed
 -- (tools/shape.lua). Layout only -- the artifact underneath is the same one, so
 -- a build either runs both ways or it is a bug, and that is checked here rather
@@ -1184,6 +1227,7 @@ end
 local pending_seal = nil
 
 local function protect_impl(source, options)
+    local shape_info, cover_info
     assert(type(source) == "string", "source must be a string")
     local resolved = resolve_options(options)
     -- Things the build can tell the human but not refuse (see below).
@@ -1629,6 +1673,7 @@ local function protect_impl(source, options)
                 end
             end
             output, shape_info = apply_stego(output, resolved)
+            output, cover_info = cover_prefix(output, resolved, source, "vm")
             output = decoy_prefix(output, resolved, source, "vm")
             local decoys, marks = decoys_info(resolved, source, "vm")
             return output, {
@@ -1653,6 +1698,7 @@ local function protect_impl(source, options)
                 ai_marks = marks,
                 stego = resolved.stego,
                 shape = shape_info,
+                cover = cover_info,
                 warnings = warnings,
             }
         end
@@ -1736,6 +1782,7 @@ local function protect_impl(source, options)
         error("obfuscation failed: " .. tostring(info), 2)
     end
     output, shape_info = apply_stego(output, resolved)
+    output, cover_info = cover_prefix(output, resolved, source, "source")
     output = decoy_prefix(output, resolved, source, "source")
     local decoys, marks = decoys_info(resolved, source, "source")
     return output, {
@@ -1756,6 +1803,7 @@ local function protect_impl(source, options)
         ai_marks = marks,
         stego = resolved.stego,
         shape = shape_info,
+        cover = cover_info,
         warnings = warnings,
     }
 end
@@ -1956,6 +2004,13 @@ Usage: luajit tools/luaprotect.lua <input.lua> [-o output.lua] [options]
   --ai-mark HEX              force the twelve hex digit build id (default: from
                              the build inputs)
   --no-ai-decoys              same as --ai-decoys 0
+  --cover off|light|full       ordinary-looking module code (a settings table and
+                             a few helpers) above the artifact, with the packed
+                             blobs introduced as assets. Locals only, drawn per
+                             build, no runtime cost. Default: light in VM builds,
+                             off in source builds. It does not hide anything that
+                             was not hidden before -- it only stops the first
+                             glance from saying "packed blob"
   --stego shape|off           print the artifact as ordinary-looking Lua: block
                              indentation, no 40 KB line, long literals split
                              into `..`-joined rows, body framed as a module with
@@ -2186,6 +2241,9 @@ if ... ~= "tools.luaprotect" then
         elseif a == "--stego" then
             opts.stego = need_value(i, a); i = i + 1
         elseif a == "--no-stego" then opts.stego = "off"
+        elseif a == "--cover" then
+            opts.cover = need_value(i, a); i = i + 1
+        elseif a == "--no-cover" then opts.cover = "off"
         elseif a == "--ai-plain" then opts.ai_plain = true
         elseif a == "--no-encrypt-strings" then opts.encrypt_strings = false
         elseif a == "--no-rename-locals" then opts.rename_locals = false

@@ -87,6 +87,11 @@ luajit tools/luaprotect.lua game/script.lua -o dist/script.lua --preset max \
   `make native`.
 - `--license @token.hex`, `--activate-url URL` — подписанный токен со сроком и
   HWID, либо лиз с вашего сервера.
+- `--cover off|light|full` — перед загрузчиком печатается обычный клиентский
+  модуль (настройки и несколько функций), а литералы подаются как упакованные
+  ассеты. Локальные имена, нарисовано на сборку, ничего не скрывает — только
+  убирает первое впечатление «это блоб». +1 КБ (`light`) или +1.6 КБ (`full`),
+  +8 µs на разбор; в VM-сборках включено по умолчанию.
 - `--stego shape` — артефакт напечатан как обычный Lua, а не блобом одной
   строкой.
 - `--seed N` — воспроизводимая сборка. Секретом не является.
@@ -168,6 +173,7 @@ Windows для тестов не нужен: платформенные ветк
 
 - [`docs/audit.md`](docs/audit.md) — аудит: замеры, найденные дефекты, тупики.
 - [`docs/native-module.md`](docs/native-module.md) — что даёт нативный модуль.
+- [`docs/cover.md`](docs/cover.md) — накрытие артефакта обычным кодом.
 - [`docs/activation.md`](docs/activation.md) — протокол активации.
 - [`docs/host-binding.md`](docs/host-binding.md) — привязка к хосту.
 - [`docs/anti-reader.md`](docs/anti-reader.md), [`docs/anti-ai.md`](docs/anti-ai.md),

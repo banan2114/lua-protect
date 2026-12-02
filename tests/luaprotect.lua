@@ -661,5 +661,64 @@ return s
         "a build without decoys accepted the flag: " .. tostring(err3))
 end)
 
+test("cover: on by default in VM builds, off in source builds", function()
+    local vm = protect.protect(VM_SOURCE, { preset = "balanced", seed = 31 })
+    local _, vinfo = protect.protect(VM_SOURCE, { preset = "balanced", seed = 31 })
+    assert(vinfo.cover, "a VM build has no cover")
+    assert(vinfo.cover.size == "light", "the default is not light: " .. tostring(vinfo.cover.size))
+    assert(vinfo.cover.bytes > 500, "the cover is suspiciously small: " .. vinfo.cover.bytes)
+    assert(vm:find("do\n  local ", 1, true), "the cover is not in the artifact")
+
+    local _, sinfo = protect.protect(VM_SOURCE, { preset = "fast", seed = 31 })
+    assert(sinfo.mode == "source", "fast did not build in source mode")
+    assert(sinfo.cover == nil, "a source build got a cover by default")
+end)
+
+test("cover: the artifact behaves the same with it and without it", function()
+    local with = protect.protect(VM_SOURCE, { preset = "balanced", seed = 32 })
+    local without = protect.protect(VM_SOURCE, { preset = "balanced", seed = 32, cover = "off" })
+    same_results(pack(evaluate(with)), pack(evaluate(without)))
+    assert(#with > #without + 400, "the cover did not make it into the file")
+    -- It sits at the top, not in the middle: a reader meets it before the loader.
+    local head = with:sub(1, 4096)
+    assert(head:find("do\n  local ", 1, true), "the cover is not near the top")
+end)
+
+test("cover: drawn per build, not copied", function()
+    local cover = require("tools.cover")
+    local measure = require("tools.signatures").measure
+    local one, two = cover.block({ seed = 11 }), cover.block({ seed = 12 })
+    assert(one ~= two, "two seeds drew the same cover")
+    assert(loadstring(one) and loadstring(two), "a block does not compile")
+    -- tests/signatures.lua holds the whole artifact to 100 bytes and 1% of
+    -- windows; a block that alone breaks the first of those cannot be shipped.
+    local run = measure.longest_common(one, two)
+    assert(run < 100, "the cover is a " .. run .. " byte signature of itself")
+    local size = #one
+    assert(size > 500 and size < 3000, "unexpected cover size " .. size)
+end)
+
+test("cover: no draw collides with a keyword or a global it needs", function()
+    local cover = require("tools.cover")
+    for seed = 1, 60 do
+        local block = cover.block({ seed = seed, size = seed % 2 == 0 and "full" or "light" })
+        assert(loadstring(block), "block " .. seed .. " does not compile")
+        -- `local io = {}` would shadow the standard library for the rest of the
+        -- chunk; the names drawn must never be one of those.
+        assert(not block:find("local io =", 1, true), "block " .. seed .. " shadows io")
+        assert(not block:find("local os =", 1, true), "block " .. seed .. " shadows os")
+    end
+end)
+
+test("cover option is validated", function()
+    local ok, err = pcall(protect.protect, "return 1", { cover = "heavy" })
+    assert(not ok, "an unknown cover size was accepted")
+    assert(tostring(err):find("cover must be", 1, true), "wrong error: " .. tostring(err))
+    local _, info = protect.protect("return 1", { preset = "balanced", seed = 9, cover = false })
+    assert(info.cover == nil, "cover = false still produced a cover")
+    local _, full = protect.protect("return 1", { preset = "balanced", seed = 9, cover = "full" })
+    assert(full.cover and full.cover.size == "full")
+end)
+
 print(string.format("\n%d/%d luaprotect tests passed", total - failed, total))
 if failed > 0 then os.exit(1) end

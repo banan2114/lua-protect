@@ -121,6 +121,17 @@
   encryption is deliberately not sold as a crypto boundary: the keys ship
   inside the file, and a hostile host can always run our decoder for us.
 
+Round 15 added `--cover` (docs/cover.md): a drawn client-settings module above the
+loader, so the first impression of an artifact is a normal game file rather than a
+packed blob. It was also the round where the "wrap everything in a byte array and
+loadstring" idea was measured and dropped: x4.0 the size, faster to parse than the
+text it replaces, zero extra steps for a reader who already has the file, and the
+classic dropper shape for AV. The interesting part was making the cover not a
+signature of itself: fixed text under ~50 bytes per line, a drawn name in every
+line, long literals hoisted into drawn locals -- first version shared 105 bytes
+with every other build and the signature test said so.
+
+
 ## Backlog (not done yet, highest value first)
 
 ### Priority 2 — makes unpacking less useful

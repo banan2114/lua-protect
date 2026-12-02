@@ -249,8 +249,9 @@ function integrity.verify()
                 local now = normalized_dump(current)
 
                 if now then
-                    detail = string.format(" (%d vs %d bytes, differs at %d)",
-                        #entry.dump, #now, first_diff(entry.dump, now))
+                    local at = first_diff(entry.dump, now)
+                    detail = string.format(" (%d vs %d bytes, differs at %d: 0x%02X vs 0x%02X)",
+                        #entry.dump, #now, at, entry.dump:byte(at) or 0, now:byte(at) or 0)
                 else
                     detail = " (no longer dumpable)"
                 end

@@ -100,7 +100,7 @@ for _, key in ipairs({
     "native_runtime", "native_payload", "native_inc", "native_payload_inc",
     "native_secret_header", "native_names", "native_names_header",
     "native_marks", "native_marks_header", "native_junk", "native_junk_header",
-    "native_cff", "native_cff_header", "native_constants",
+    "native_cff", "native_cff_header", "native_constants", "native_sealed", "native_sealed_header",
     "native_cc", "entropy_keys",
     "license",
     "license_tag", "activate_url", "activate_grace", "activate_cache", "activate_offline",
@@ -340,6 +340,25 @@ local function resolve_options(options)
         error("native_constants needs native_cc: the masked tables are written into the " ..
             "secret header and the module has to be rebuilt from it, or the stock tables " ..
             "stay in the file and nothing was hidden", 2)
+    end
+    if resolved.native_sealed ~= nil and type(resolved.native_sealed) ~= "boolean" then
+        error("native_sealed must be a boolean", 2)
+    end
+    if resolved.native_sealed and resolved.native_lib == nil then
+        error("native_sealed needs native_lib: the digest is of the module's own code", 2)
+    end
+    if resolved.native_sealed and not resolved.native_cc then
+        error("native_sealed needs native_cc: the digest is of a linked file, so the " ..
+            "module has to be compiled here (twice: once to measure, once to seal)", 2)
+    end
+    if resolved.native_sealed_header ~= nil then
+        if type(resolved.native_sealed_header) ~= "string" or resolved.native_sealed_header == "" then
+            error("native_sealed_header must be a path", 2)
+        end
+        if not resolved.native_sealed then
+            error("native_sealed_header only applies with native_sealed: the digest is " ..
+                "written there", 2)
+        end
     end
     if resolved.native_names and not resolved.native_cc then
         error("native_names needs native_cc: the module is rebuilt with the generated " ..
@@ -1160,6 +1179,10 @@ local function resolve_secret(resolved, warnings)
     return secret
 end
 
+-- --native-sealed needs the secret and the module path after every header has
+-- been written, which is the end of M.protect (see the seal block there).
+local pending_seal = nil
+
 local function protect_impl(source, options)
     assert(type(source) == "string", "source must be a string")
     local resolved = resolve_options(options)
@@ -1255,6 +1278,14 @@ local function protect_impl(source, options)
             -- actually happened.
             constants = resolved.native_constants,
         }
+        if resolved.native_sealed then
+            pending_seal = {
+                lib = resolved.native_lib,
+                cc = resolved.native_cc,
+                path = resolved.native_sealed_header or "native/ox_text.h",
+                secret = secret,
+            }
+        end
         if resolved.native_cff then
             -- The state numbers of the flattened key functions: per build, so the
             -- dispatcher's compare constants and the code around them differ every
@@ -1794,6 +1825,56 @@ function M.protect(source, options)
                 "module would not refuse to open")
         end
     end
+    if pending_seal then
+        local seal = pending_seal
+        pending_seal = nil
+        local native_mod = require("tools.native")
+        local function slurp()
+            local file = io.open(seal.lib, "rb")
+            local bytes = file and file:read("*a")
+            if file then file:close() end
+            return bytes
+        end
+        local function link(what)
+            local ok = os.execute(seal.cc)
+            if not (ok == 0 or ok == true) then
+                error("native_sealed: `" .. tostring(seal.cc) .. "` failed (" .. what .. ")", 2)
+            end
+        end
+        local function put(bytes)
+            local file, err = io.open(seal.path, "wb")
+            if not file then
+                error("native_sealed: cannot write " .. seal.path .. ": " .. tostring(err) ..
+                    "\n(the header goes next to native/ox.c, so that directory must exist)", 2)
+            end
+            file:write(bytes)
+            file:close()
+        end
+        -- Pass 1: the seal is there but empty, so the code is already the code the
+        -- digest will describe -- only 32 bytes of .rodata change between the
+        -- passes, and .text has to come out byte-identical, which is checked below.
+        put(native_mod.text_header(slurp(), seal.secret, string.rep("\0", 32)) or "")
+        link("first pass, with an empty seal")
+        local before = slurp()
+        if not before then
+            error("native_sealed: " .. tostring(seal.lib) .. " was not produced", 2)
+        end
+        local digest = native_mod.text_digest(before, seal.secret)
+        if not digest then
+            error("native_sealed: " .. tostring(seal.lib) .. " has no executable segment " ..
+                "this builder can read (ELF64 only): nothing to seal", 2)
+        end
+        put(native_mod.text_header(before, seal.secret, digest))
+        link("second pass, with the digest in the header")
+        local after = slurp()
+        if not after or native_mod.text_digest(after, seal.secret) ~= digest then
+            error("native_sealed: the second link changed the code the digest describes, " ..
+                "so the seal would reject its own module (non-deterministic build?) -- " ..
+                "rebuild without --native-sealed or fix the compiler flags", 2)
+        end
+        info.native = info.native or {}
+        info.native.sealed = true
+    end
     if info and info.native and info.native.constants then
         -- The flag only buys what the file on disk shows: a module that was not
         -- rebuilt (or a `native_cc` that compiles another ox.c) keeps the stock
@@ -1916,6 +1997,15 @@ Usage: luajit tools/luaprotect.lua <input.lua> [-o output.lua] [options]
   --native-lib PATH            native key holder (ox.so/ox.dll); the payload key
                              lives there, not in the artifact. With --vm off it
                              holds the string decoder's key instead
+  --native-sealed             seal the module's own code: the build links it twice
+                             and writes the HMAC of its executable segment into
+                             native/ox_text.h, so ox_guard() catches a byte patched
+                             on disk before the process started, not just one
+                             patched after load (needs --native-cc; that command
+                             must call the compiler, not `make native`, because
+                             the builder links twice itself)
+  --native-sealed-header PATH where --native-sealed writes the digest
+                             (default: native/ox_text.h, next to ox.c)
   --native-cff                flatten the two key functions into state machines
                              whose state numbers are drawn per build
                              (native/ox_hard.h, needs --native-cc): the order lives
@@ -2150,6 +2240,9 @@ if ... ~= "tools.luaprotect" then
         elseif a == "--native-secret-header" then
             opts.native_secret_header = need_value(i, a); i = i + 1
         elseif a == "--native-constants" then opts.native_constants = true
+        elseif a == "--native-sealed" then opts.native_sealed = true
+        elseif a == "--native-sealed-header" then
+            opts.native_sealed_header = need_value(i, a); i = i + 1
         elseif a == "--native-cff" then opts.native_cff = true
         elseif a == "--native-cff-header" then
             opts.native_cff_header = need_value(i, a); i = i + 1

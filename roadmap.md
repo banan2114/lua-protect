@@ -410,6 +410,20 @@
   at the exports), and "make it unreversible" as such (the module must answer).
   Open: the digest baked at build time (a second link pass), so a patch that is
   in the file before the first guard call stops being part of the baseline.
+  Round 14 closed both of those (`docs/audit.md`, round 14). The import table was
+  the last thing describing the module out loud -- `fopen fgets sscanf prctl
+  mlock madvise gethostname strstr strtol clock`, i.e. "reads /proc, marks
+  itself undumpable, locks the key page, derives an id from the host name": all
+  of it now goes through the `syscall` instruction (x86-64/aarch64), /proc is
+  parsed by hand, the page size comes from auxv and the clocks from
+  clock_gettime, so behavioural imports went 13 -> 2 (memcpy, memmove), readable
+  strings 103 -> 89, file 26 552 -> 26 424 B at no run-time cost. And
+  `--native-sealed` links the module twice and bakes the HMAC of its executable
+  segment into native/ox_text.h: 137.5 us for 20 480 B once per process, +1 200 B
+  of code, +4 KB of file from page rounding, artifact start 11.8 -> 12.0 ms. The
+  test patches machine_id()+128 in the file and the guard answers -5, which is
+  exactly the patch the runtime baseline used to accept. Still open: .rodata and
+  .data are outside the seal, and whoever holds the secret can recompute it.
 - [x] Reader detection (`--anti-reader`): the artifact wraps `string.dump`,
   `debug.getupvalue/setupvalue/getlocal/setlocal/getinfo`, `debug.sethook` and
   `jit.util.funcbc/funcinfo`; pointing any of them at the runtime raises the

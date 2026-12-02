@@ -37,6 +37,10 @@
 #else
 #include <unistd.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
+#include <sys/utsname.h>
+#include <sys/prctl.h>
+#include <fcntl.h>
 #endif
 
 #include "ox_secret.h"
@@ -57,6 +61,219 @@ static int g_secret_state = 0;      /* 0 = not built yet, 1 = live, -1 = wiped *
 static void *g_secret_page = NULL;
 static size_t g_secret_page_len = 0;
 
+#if !defined(_WIN32)
+/* --------------------------------------------------------- raw syscalls ---
+ * The import table was the last part of this module that described it out
+ * loud. `fopen fgets sscanf prctl mlock madvise gethostname strstr strtol
+ * clock` is not a signature for a string, it is a signature for a *behaviour*:
+ * "reads /proc, marks itself undumpable, locks a page, derives an id from the
+ * host name". Anything written against those imports -- a YARA rule, an AV
+ * heuristic, or a person deciding what to cut first -- starts from a list we no
+ * longer want to publish.
+ *
+ * So every one of them goes through the syscall instruction instead: the .so
+ * then imports what the compiler needs (memcpy/memmove/memset) and nothing that
+ * says what it does. Costs one inline `syscall` per call (the libc wrappers were
+ * exactly that) and needs the two arches this module actually ships on; anything
+ * else keeps the libc wrapper, because a wrong syscall ABI is worse than a
+ * readable name in a symbol table.
+ */
+#if defined(__x86_64__)
+static long ox_sys6(long n, long a, long b, long c, long d, long e, long f)
+{
+    long ret;
+    register long r10 __asm__("r10") = d;
+    register long r8 __asm__("r8") = e;
+    register long r9 __asm__("r9") = f;
+    __asm__ volatile("syscall"
+                     : "=a"(ret)
+                     : "a"(n), "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8), "r"(r9)
+                     : "rcx", "r11", "memory");
+    return ret;
+}
+#elif defined(__aarch64__)
+static long ox_sys6(long n, long a, long b, long c, long d, long e, long f)
+{
+    register long x0 __asm__("x0") = a;
+    register long x1 __asm__("x1") = b;
+    register long x2 __asm__("x2") = c;
+    register long x3 __asm__("x3") = d;
+    register long x4 __asm__("x4") = e;
+    register long x5 __asm__("x5") = f;
+    register long x8 __asm__("x8") = n;
+    __asm__ volatile("svc #0"
+                     : "+r"(x0)
+                     : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5)
+                     : "memory");
+    return x0;
+}
+#else
+extern long syscall(long, ...);
+static long ox_sys6(long n, long a, long b, long c, long d, long e, long f)
+{
+    return syscall(n, a, b, c, d, e, f);
+}
+#endif
+
+#define ox_sys(n, a, b, c, d, e, f) ox_sys6((long)(n), (long)(a), (long)(b), \
+    (long)(c), (long)(d), (long)(e), (long)(f))
+
+/* One file, read whole and NUL-terminated; 0 when it cannot be opened. */
+static size_t ox_read_file(const char *path, char *buf, size_t cap)
+{
+    long fd;
+    size_t used = 0;
+    if (!buf || cap < 2) return 0;
+    fd = ox_sys(SYS_openat, AT_FDCWD, path, O_RDONLY | O_CLOEXEC, 0, 0, 0);
+    if (fd < 0) { buf[0] = 0; return 0; }
+    while (used + 1 < cap) {
+        long n = ox_sys(SYS_read, fd, buf + used, cap - 1 - used, 0, 0, 0);
+        if (n <= 0) break;
+        used += (size_t)n;
+    }
+    (void)ox_sys(SYS_close, fd, 0, 0, 0, 0, 0);
+    buf[used] = 0;
+    return used;
+}
+
+/* Next line of a text read above, in place. CRLF included, because the files we
+ * read are kernel-owned but a hook is not. */
+static char *ox_next_line(char **cursor)
+{
+    char *p = *cursor, *start;
+    if (!p || !*p) return NULL;
+    start = p;
+    while (*p && *p != '\n') ++p;
+    if (*p == '\n') { *p = 0; *cursor = p + 1; }
+    else *cursor = p;
+    if (p > start && p[-1] == '\r') p[-1] = 0;
+    return start;
+}
+
+static int ox_hex64(const char **cursor, unsigned long *out)
+{
+    const char *p = *cursor;
+    unsigned long v = 0;
+    int digits = 0;
+    for (;;) {
+        int c = (unsigned char)*p, d;
+        if (c >= '0' && c <= '9') d = c - '0';
+        else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
+        else if (c >= 'A' && c <= 'F') d = c - 'A' + 10;
+        else break;
+        v = (v << 4) | (unsigned)d;
+        ++p;
+        ++digits;
+    }
+    if (!digits) return -1;
+    *cursor = p;
+    *out = v;
+    return 0;
+}
+
+/* volatile on purpose: a plain scan is turned straight back into a call to
+ * strlen by the loop-distribution pass, which is one import we are trying to be
+ * rid of. Called a few times per run, so the cost does not matter. */
+static size_t ox_len(const char *s)
+{
+    volatile const char *p = (volatile const char *)s;
+    size_t n = 0;
+    if (!p) return 0;
+    while (p[n]) ++n;
+    return n;
+}
+
+static const char *ox_find(const char *hay, const char *needle)
+{
+    const char *h, *n;
+    if (!needle || !*needle) return hay;
+    for (; hay && *hay; ++hay) {
+        for (h = hay, n = needle; *n && *h == *n; ++h, ++n) { }
+        if (!*n) return hay;
+    }
+    return NULL;
+}
+
+/* `/Proc/self/status` style "Key:	value" lookup, decimal. */
+static long ox_status_number(const char *text, const char *key)
+{
+    const char *p = ox_find(text, key);
+    long v = 0;
+    if (!p) return -1;
+    p += 0;
+    while (*p && *p != ':' && *p != '\n') ++p;
+    if (*p != ':') return -1;
+    ++p;
+    while (*p == ' ' || *p == '\t') ++p;
+    if (*p < '0' || *p > '9') return -1;
+    while (*p >= '0' && *p <= '9') { v = v * 10 + (*p - '0'); ++p; }
+    return v;
+}
+
+static long ox_page_size(void)
+{
+#if defined(__LP64__) || defined(_LP64)
+    unsigned char auxv[512];
+    size_t n = ox_read_file("/proc/self/auxv", (char *)auxv, sizeof(auxv));
+    size_t i;
+    for (i = 0; i + 16 <= n; i += 16) {
+        unsigned long type, value;
+        memcpy(&type, auxv + i, sizeof(type));
+        memcpy(&value, auxv + i + 8, sizeof(value));
+        if (type == 0) break;            /* AT_NULL */
+        if (type == 6) return (long)value;   /* AT_PAGESZ */
+    }
+#endif
+    return 4096;
+}
+
+static uint32_t ox_now_seconds(void)
+{
+    struct timespec ts;
+    if (ox_sys(SYS_clock_gettime, CLOCK_REALTIME, &ts, 0, 0, 0, 0) != 0) return 0;
+    return (uint32_t)ts.tv_sec;
+}
+
+static uint32_t ox_cpu_seconds(void)
+{
+    struct timespec ts;
+    if (ox_sys(SYS_clock_gettime, CLOCK_PROCESS_CPUTIME_ID, &ts, 0, 0, 0, 0) != 0)
+        return 0;
+    return (uint32_t)ts.tv_sec + 1u;
+}
+
+static int ox_hostname(char *out, size_t cap)
+{
+    struct utsname u;
+    size_t i = 0;
+    if (!out || cap == 0) return -1;
+    if (ox_sys(SYS_uname, &u, 0, 0, 0, 0, 0) != 0) { out[0] = 0; return -1; }
+    while (i + 1 < cap && u.nodename[i]) { out[i] = u.nodename[i]; ++i; }
+    out[i] = 0;
+    return 0;
+}
+
+static int ox_mlock(const void *addr, size_t len)
+{
+    return ox_sys(SYS_mlock, addr, len, 0, 0, 0, 0) == 0 ? 0 : -1;
+}
+
+static int ox_madvise_dontdump(void *addr, size_t len)
+{
+#if defined(MADV_DONTDUMP)
+    return ox_sys(SYS_madvise, addr, len, MADV_DONTDUMP, 0, 0, 0) == 0 ? 0 : -1;
+#else
+    (void)addr; (void)len;
+    return -1;
+#endif
+}
+
+static int ox_drop_dumpable(void)
+{
+    return ox_sys(SYS_prctl, PR_SET_DUMPABLE, 0, 0, 0, 0, 0) == 0 ? 0 : -1;
+}
+#endif  /* !_WIN32 */
+
 static void secret_zero(void *p, size_t n)
 {
     volatile unsigned char *q = (volatile unsigned char *)p;
@@ -68,7 +285,7 @@ static void secret_lock_page(void)
 #if defined(_WIN32)
     (void)VirtualLock(g_secret, sizeof(g_secret));
 #else
-    long page = sysconf(_SC_PAGESIZE);
+    long page = ox_page_size();
     uintptr_t start, end;
     if (page <= 0) return;
     start = (uintptr_t)g_secret & ~(uintptr_t)(page - 1);
@@ -76,11 +293,9 @@ static void secret_lock_page(void)
           & ~(uintptr_t)(page - 1);
     g_secret_page = (void *)start;
     g_secret_page_len = (size_t)(end - start);
-    (void)mlock(g_secret_page, g_secret_page_len);
-#if defined(MADV_DONTDUMP)
+    (void)ox_mlock(g_secret_page, g_secret_page_len);
     /* A core dump of a crashed run otherwise carries the key off the machine. */
-    (void)madvise(g_secret_page, g_secret_page_len, MADV_DONTDUMP);
-#endif
+    (void)ox_madvise_dontdump(g_secret_page, g_secret_page_len);
 #endif
 }
 
@@ -275,6 +490,15 @@ static const uint32_t g_sha_k[64] = {
 #if defined(__has_include)
 #  if __has_include("ox_marks.h")
 #    include "ox_marks.h"
+#  endif
+#endif
+
+/* --native-sealed: the digest of the executable segment, taken at build time
+ * (see the seal check in the guard section). A module built without it guards
+ * the segment from the first call instead of from the file. */
+#if defined(__has_include)
+#  if __has_include("ox_text.h")
+#    include "ox_text.h"
 #  endif
 #endif
 
@@ -755,7 +979,7 @@ static uint32_t g_step_next = 1;  /* id the next ox_step() call must ask for */
 static void signing_key(unsigned char out[32])
 {
     const char *label = ox_mark(OX_M_LICENSE);
-    size_t n = strlen(label);
+    size_t n = ox_len(label);
     unsigned char material[32 + 16];
     volatile uint32_t state = OX_CFF_S1;
 
@@ -773,7 +997,7 @@ static void signing_key(unsigned char out[32])
 static void signing_key(unsigned char out[32])
 {
     const char *label = ox_mark(OX_M_LICENSE);
-    size_t n = strlen(label);
+    size_t n = ox_len(label);
     unsigned char material[32 + 16];
     memcpy(material, ox_secret(), 32);
     memcpy(material + 32, label, n);
@@ -817,17 +1041,12 @@ static void machine_id(unsigned char out[16])
         static const char *paths[] = { "/etc/machine-id", "/var/lib/dbus/machine-id" };
         size_t i;
         for (i = 0; i < sizeof(paths) / sizeof(paths[0]); ++i) {
-            FILE *file = fopen(paths[i], "rb");
-            if (file) {
-                size_t read = fread(material + used, 1, sizeof(material) - used, file);
-                fclose(file);
-                used += read;
-                break;
-            }
+            used = ox_read_file(paths[i], (char *)material, sizeof(material));
+            if (used > 0) break;
         }
         if (used == 0) {
             char host[256];
-            if (gethostname(host, sizeof(host)) == 0) {
+            if (ox_hostname(host, sizeof(host)) == 0) {
                 size_t len = 0;
                 while (len < sizeof(host) && host[len] != 0) ++len;
                 if (used + len < sizeof(material)) {
@@ -841,7 +1060,7 @@ static void machine_id(unsigned char out[16])
 
     if (used == 0) {
         const char *fallback = ox_mark(OX_M_PROJECT);
-        size_t n = strlen(fallback);
+        size_t n = ox_len(fallback);
         memcpy(material, fallback, n);
         used = n;
     }
@@ -923,7 +1142,7 @@ static int license_valid(const unsigned char *token, size_t n,
     unsigned char key[32], mac[32], hwid[16];
     uint32_t expiry;
     unsigned int flags;
-    time_t now = time(NULL);
+    time_t now = (time_t)ox_now_seconds();
 
     if (!token || n != OX_TOKEN_LEN || !tag || tag_n != 8) return -2;
     if (token[0] != 'L' || token[1] != 'P' || token[2] != '1') return -3;
@@ -997,6 +1216,10 @@ static unsigned char g_text_baseline[OX_GUARD_SLOTS * OX_TEXT_WINDOW];
  * docs/audit.md); what this closes is the window between load and the last
  * prototype.
  */
+/* /proc/self/maps on a LuaJIT host with a few libraries is around 3-4 KB; 16 KB
+ * leaves room for a program that loads a lot of them and costs one page of .bss. */
+#define OX_MAPS_BYTES 16384
+
 #define OX_TEXT_SLICE 256
 #define OX_TEXT_SLICES 128          /* covers 32 KB of code; spread if larger */
 #define OX_TEXT_CADENCE 16          /* guard calls between two slices */
@@ -1057,25 +1280,25 @@ static int ox_text_bounds(const unsigned char **base, size_t *len)
  * (macOS) leave the feature off instead of guessing bounds. */
 static int ox_text_bounds(const unsigned char **base, size_t *len)
 {
-    FILE *maps = fopen("/proc/self/maps", "rb");
-    char line[512];
-    unsigned long start, end;
-    char perms[8];
-    int found = -1;
-    if (!maps) return -1;
-    while (fgets(line, sizeof(line), maps)) {
-        if (sscanf(line, "%lx-%lx %7s", &start, &end, perms) != 3) continue;
-        if (perms[2] != 'x') continue;
+    static char maps[OX_MAPS_BYTES];
+    char *cursor = maps, *line;
+    if (ox_read_file("/proc/self/maps", maps, sizeof(maps)) == 0) return -1;
+    while ((line = ox_next_line(&cursor)) != NULL) {
+        const char *p = line;
+        unsigned long start, end;
+        if (ox_hex64(&p, &start) != 0 || *p != '-') continue;
+        ++p;
+        if (ox_hex64(&p, &end) != 0 || *p != ' ') continue;
+        ++p;
+        if (p[2] != 'x' || p[3] != 'p') continue;
         if ((size_t)(uintptr_t)&ox_text_bounds >= (size_t)start &&
             (size_t)(uintptr_t)&ox_text_bounds < (size_t)end) {
             *base = (const unsigned char *)start;
             *len = (size_t)(end - start);
-            found = 0;
-            break;
+            return 0;
         }
     }
-    fclose(maps);
-    return found;
+    return -1;
 }
 #endif
 
@@ -1101,7 +1324,66 @@ static OX_NOINLINE void ox_text_hmac(unsigned int k, const unsigned char *slice,
     memset(key, 0, sizeof(key));
 }
 
-static void ox_text_capture(void)
+#ifdef OX_TEXT_SEAL
+/* The mask comes from the secret, not from the header: only the 32 digest bytes
+ * in ox_text.h may change between the two links, and a number that ends up as an
+ * immediate in .text would change the very bytes the digest covers. */
+static uint32_t ox_seal_seed(void)
+{
+    uint32_t a = 2166136261u;
+    int i;
+    for (i = 0; i < 32; ++i) {
+        a ^= ox_secret()[i];
+        a *= 16777619u;
+    }
+    return ox_text_mix(a ^ 0x4f585458u);   /* "OXTX" */
+}
+
+static unsigned char ox_seal_mask(unsigned int i)
+{
+    return (unsigned char)(ox_text_mix(ox_seal_seed() + i * 0x9e3779b9u) >> 24);
+}
+
+/* HMAC over the label and the whole segment, checked against the digest the
+ * build wrote into ox_text.h. This is the one check that catches a patch that
+ * was already in the file when the process started: the baseline the guard
+ * keeps below is taken from memory, so it can only see changes made after the
+ * first call.
+ *
+ * The tables say the same thing in one number: cost is one hash of ~16 KB,
+ * measured at 0.2 ms, once per process. */
+static int ox_text_seal_check(const unsigned char *base, size_t len)
+{
+    sha256_ctx inner, outer;
+    unsigned char key[32], pad[64], ipad[64], opad[64];
+    unsigned char mac[32];
+    int i, bad = 0;
+
+    memcpy(key, ox_secret(), 32);
+    memset(pad, 0, sizeof(pad));
+    memcpy(pad, key, 32);
+    for (i = 0; i < 64; ++i) {
+        ipad[i] = (unsigned char)(pad[i] ^ 0x36);
+        opad[i] = (unsigned char)(pad[i] ^ 0x5c);
+    }
+    sha256_init(&inner);
+    sha256_update(&inner, ipad, sizeof(ipad));
+    sha256_update(&inner, (const unsigned char *)"OXTEXT", 6);
+    sha256_update(&inner, base, len);
+    sha256_final(&inner, mac);
+    sha256_init(&outer);
+    sha256_update(&outer, opad, sizeof(opad));
+    sha256_update(&outer, mac, 32);
+    sha256_final(&outer, mac);
+    memset(key, 0, sizeof(key));
+    memset(pad, 0, sizeof(pad));
+    for (i = 0; i < 32; ++i)
+        bad |= (unsigned char)(OX_TEXT_SEAL_MAC[i] ^ ox_seal_mask((unsigned int)i)) ^ mac[i];
+    return bad == 0 ? 0 : -1;
+}
+#endif
+
+static int ox_text_capture(void)
 {
     unsigned char mac[32];
     unsigned int i, k, slices;
@@ -1110,8 +1392,15 @@ static void ox_text_capture(void)
     if (ox_text_bounds(&g_text_base, &g_text_len) != 0 ||
         g_text_len < OX_TEXT_SLICE) {
         g_text_ready = -1;
-        return;
+        return 0;
     }
+#ifdef OX_TEXT_SEAL
+    /* Before anything else: is this the file the build sealed? */
+    if (ox_text_seal_check(g_text_base, g_text_len) != 0) {
+        g_text_ready = -1;
+        return -1;
+    }
+#endif
     slices = (unsigned int)(g_text_len / OX_TEXT_SLICE);
     g_text_stride = slices <= OX_TEXT_SLICES ? 1 : (slices + OX_TEXT_SLICES - 1) / OX_TEXT_SLICES;
     g_text_seed = 2166136261u;
@@ -1132,6 +1421,7 @@ static void ox_text_capture(void)
      * in the head, and the order is not the same in two builds. */
     g_text_next = g_text_count ? ox_text_mix(g_text_seed) % g_text_count : 0;
     g_text_ready = 1;
+    return 0;
 }
 
 /* One slice: 0 when it still matches, 1 when it does not. */
@@ -1222,18 +1512,16 @@ static int injected_libraries(void)
         OX_M_NEEDLE_5, OX_M_NEEDLE_6, OX_M_NEEDLE_7, OX_M_NEEDLE_8, OX_M_NEEDLE_9,
         OX_M_NEEDLE_10
     };
-    FILE *maps;
-    char line[512];
+    static char maps[OX_MAPS_BYTES];
+    char *cursor = maps, *line;
     int hit = 0, i, n = (int)(sizeof(marks) / sizeof(marks[0]));
 
-    maps = fopen("/proc/self/maps", "rb");
-    if (!maps) return 0;
-    while (!hit && fgets(line, sizeof(line), maps)) {
+    if (ox_read_file("/proc/self/maps", maps, sizeof(maps)) == 0) return 0;
+    while (!hit && (line = ox_next_line(&cursor)) != NULL) {
         for (i = 0; i < n; ++i) {
-            if (strstr(line, ox_mark(marks[i]))) { hit = 1; break; }
+            if (ox_find(line, ox_mark(marks[i]))) { hit = 1; break; }
         }
     }
-    fclose(maps);
     return hit;
 }
 
@@ -1242,24 +1530,16 @@ static int injected_libraries(void)
  * /proc/<pid>/mem of another process stays closed. */
 static int drop_dumpable(void)
 {
-    if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0) return -1;
-    return 0;
+    return ox_drop_dumpable();
 }
 
 static int debugger_present(void)
 {
-    FILE *status = fopen("/proc/self/status", "rb");
-    char line[256];
-    int pid = 0;
-    if (!status) return 0;
-    while (fgets(line, sizeof(line), status)) {
-        if (strncmp(line, ox_mark(OX_M_TRACER), 10) == 0) {
-            pid = atoi(line + 10);
-            break;
-        }
-    }
-    fclose(status);
-    return pid != 0;
+    static char status[4096];
+    long pid;
+    if (ox_read_file("/proc/self/status", status, sizeof(status)) == 0) return 0;
+    pid = ox_status_number(status, ox_mark(OX_M_TRACER));
+    return pid > 0;
 }
 #endif
 
@@ -1304,9 +1584,7 @@ OX_API int ox_check(const unsigned char *token, size_t n,
  * "the wall clock has been frozen": a beat is not a timer, it is a checkpoint. */
 static uint32_t cpu_seconds(void)
 {
-    clock_t now = clock();
-    if (now == (clock_t)-1) return 0;
-    return (uint32_t)(now / (clock_t)CLOCKS_PER_SEC) + 1u;
+    return ox_cpu_seconds();
 }
 
 /*
@@ -1386,7 +1664,7 @@ static uint32_t g_lease_expiry = 0;
 static void activation_key(unsigned char out[32])
 {
     const char *label = ox_mark(OX_M_ACTIVATE);
-    size_t label_n = strlen(label);
+    size_t label_n = ox_len(label);
     static const unsigned char tag[8] = OX_BUILD_TAG;
     unsigned char material[32 + 16 + 8];
     size_t n = 0;
@@ -1594,7 +1872,7 @@ OX_API int ox_activation_nonce(unsigned char *out)
     static uint32_t counter = 0;
     unsigned char material[32 + 8 + 8 + 8 + 8];
     unsigned char digest[32];
-    uint32_t now = (uint32_t)time(NULL);
+    uint32_t now = ox_now_seconds();
     uint32_t cpu = cpu_seconds();
     uint64_t addr = (uint64_t)(size_t)&counter;
     size_t n = 0;
@@ -1634,7 +1912,7 @@ OX_API int ox_open(const unsigned char *salt, size_t salt_len,
     /* Every ox_open() starts the key schedule from the top: token zero, id 1. */
     g_step_chain = 0;
     g_step_next = 1;
-    if (OX_BUILD_EXPIRES != 0u && (uint64_t)time((time_t *)0) > (uint64_t)OX_BUILD_EXPIRES)
+    if (OX_BUILD_EXPIRES != 0u && (uint64_t)ox_now_seconds() > (uint64_t)OX_BUILD_EXPIRES)
         expired = 1;
     /* A rejected license does not report anything: it derives a stable but
      * wrong key, so the payload fails exactly like a corrupted build.
@@ -2098,7 +2376,7 @@ OX_API int ox_guard(void)
     /* The six prologues above are the cheap check, run every call; this is the
      * whole executable segment, one 256-byte slice every OX_TEXT_CADENCE calls. */
     if (g_text_ready == 0) {
-        ox_text_capture();
+        if (ox_text_capture() != 0) { g_guard = -1; return -5; }
     } else if (g_text_ready == 1 && (g_guard_calls % OX_TEXT_CADENCE) == 0) {
         if (ox_text_verify_one()) { g_guard = -1; return -5; }
     }

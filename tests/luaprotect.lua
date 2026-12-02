@@ -19,6 +19,12 @@ local function interpreter()
 
     if path and IS_WINDOWS then
         path = path:gsub("^/(%a)/", "%1:/"):gsub("/", "\\")
+
+        -- cmd.exe не дописывает .exe к процитированному пути с каталогом:
+        -- '"D:\...\luajit"' он ищет файл без расширения и не находит.
+        if path:find("\\") and not path:match("%.[A-Za-z0-9]+$") then
+            path = path .. ".exe"
+        end
     end
 
     return path or "luajit"

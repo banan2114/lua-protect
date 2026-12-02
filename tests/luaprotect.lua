@@ -16,6 +16,32 @@ local function interpreter()
     return path
 end
 
+-- Запустить CLI отдельным процессом. На Windows интерпретатор, которым нас
+-- запустили, может быть путём в форме, которую cmd.exe не принимает
+-- ("The filename, directory name, or volume label syntax is incorrect"), поэтому
+-- сначала пробуем голое имя из PATH, потом полный путь. В сообщении об ошибке
+-- остаются все попытки: молчаливый откат спрятал бы сломанный --version.
+local function cli(args)
+    local tried = {}
+    local first = ""
+
+    for _, prefix in ipairs({ "luajit", '"' .. interpreter() .. '"' }) do
+        local pipe = io.popen(prefix .. " tools/luaprotect.lua " .. args .. " 2>&1")
+
+        if pipe then
+            local text = pipe:read("*a") or ""
+            pipe:close()
+            text = text:gsub("%s+$", "")
+            tried[#tried + 1] = prefix .. ": " .. text
+            if first == "" and text ~= "" then
+                first = text
+            end
+        end
+    end
+
+    return first, tried
+end
+
 local total, failed = 0, 0
 
 -- The mode checks below run after the builder has read the module secret, so
@@ -148,20 +174,18 @@ test("--vm-strings const declares itself a debug layout", function()
     assert(pooled.vm_strings == "vm", "default layout is not the pool")
 
     -- The warning has to reach the person running the CLI, not just the docs.
-    local interp = interpreter()
     local input = os.tmpname() .. ".lua"
     local output = os.tmpname() .. "-const.lua"
     local file = assert(io.open(input, "wb"))
     file:write("print('const layout')\n")
     file:close()
-    local pipe = assert(io.popen("\"" .. interp .. "\" tools/luaprotect.lua \"" .. input ..
-        "\" --preset max --vm on --vm-strings const -o \"" .. output .. "\" 2>&1"))
-    local text = pipe:read("*a")
-    pipe:close()
+    local text, tried = cli('"' .. input .. '" --preset max --vm on --vm-strings const -o "' .. output .. '"')
     os.remove(input)
     os.remove(output)
-    assert(text:find("debug layout", 1, true), "no warning in the CLI output: " .. text)
-    assert(text:find("plain constants", 1, true), "the warning does not say what leaks: " .. text)
+    assert(text:find("debug layout", 1, true),
+        "no warning in the CLI output: " .. table.concat(tried, " | "))
+    assert(text:find("plain constants", 1, true),
+        "the warning does not say what leaks: " .. table.concat(tried, " | "))
 end)
 
 test("VM string pool options are validated and honoured", function()
@@ -753,10 +777,9 @@ test("--version prints the version the rockspec names", function()
     -- And the CLI has to answer without a checkout: same number, own process.
     -- Double quotes, not single: io.popen goes through cmd.exe on Windows, where
     -- single quotes are ordinary characters and the command is simply not found.
-    local pipe = assert(io.popen('"' .. interpreter() .. '" tools/luaprotect.lua --version 2>&1'))
-    local answer = pipe:read("*a")
-    pipe:close()
-    assert(answer:find(protect._VERSION, 1, true), "the CLI answered " .. answer)
+    local answer, tried = cli("--version")
+    assert(answer:find(protect._VERSION, 1, true),
+        "the CLI did not name the version: " .. table.concat(tried, " | "))
 end)
 
 print(string.format("\n%d/%d luaprotect tests passed", total - failed, total))

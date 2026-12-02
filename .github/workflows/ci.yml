@@ -41,32 +41,37 @@ jobs:
           # last lines are what the annotation shows, which is useless if the
           # failing suite is not the one that printed them.
           failed=0
-          for suite in smoke luavm luaobfuscator luaprotect ai signatures libs shape embed native activation reader; do
+          for suite in smoke luavm luaobfuscator luaprotect ai signatures libs shape embed activation reader; do
             out="$(mktemp)"
             # stdbuf: a redirected stdout is block-buffered, so a crash loses the
             # last lines -- exactly the ones that name the failing test.
-            trace=""
-            if [ "$suite" = "native" ]; then trace="LP_TEST_TRACE=1"; fi
-            if env $trace stdbuf -oL -eL luajit "tests/${suite}.lua" >"$out" 2>&1; then
+            if stdbuf -oL -eL luajit "tests/${suite}.lua" >"$out" 2>&1; then
               echo "ok: ${suite}"
             else
               status=$?
+              # Annotations are capped per check run, so the tail of every failing
+              # suite would push the interesting one out. One line each.
               echo "::error::suite ${suite} failed (exit ${status})"
-              tail -n 20 "$out" | sed 's/^/::error::/'
               failed=1
             fi
           done
           exit $failed
 
-      # A SIGILL in the native suite names no test: the process is gone before it
-      # can print. This reruns it under gdb and puts the backtrace into the
-      # annotations, which are the only part of the log reachable from here.
-      - name: native suite backtrace
-        if: failure()
+      # The native suite runs under gdb: a signal kills the process before it can
+      # print which test it was in, and the backtrace is the only thing that says
+      # where. LP_TEST_TRACE names the test that was running.
+      - name: native
         run: |
           command -v gdb >/dev/null || sudo apt-get install -y gdb
-          LP_TEST_TRACE=1 stdbuf -oL -eL gdb -batch -ex run -ex "info registers rip" -ex "bt 15" \
-            --args luajit tests/native.lua 2>&1 | tail -45 | sed 's/^/::error::/' || true
+          out=/tmp/native.log
+          if LP_TEST_TRACE=1 stdbuf -oL -eL gdb -batch -ex run -ex "info registers rip" -ex "bt 12" \
+               --args luajit tests/native.lua >"$out" 2>&1; then
+            echo "ok: native"
+          else
+            echo "::error::suite native failed"
+            grep -E "^run  -|^FAIL|Program received|^#" "$out" | tail -12 | sed 's/^/::error::/'
+            exit 1
+          fi
 
       - name: fuzz
         run: make fuzz

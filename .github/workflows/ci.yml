@@ -58,6 +58,16 @@ jobs:
           done
           exit $failed
 
+      # A SIGILL in the native suite names no test: the process is gone before it
+      # can print. This reruns it under gdb and puts the backtrace into the
+      # annotations, which are the only part of the log reachable from here.
+      - name: native suite backtrace
+        if: failure()
+        run: |
+          command -v gdb >/dev/null || sudo apt-get install -y gdb
+          LP_TEST_TRACE=1 stdbuf -oL -eL gdb -batch -ex run -ex "info registers rip" -ex "bt 15" \
+            --args luajit tests/native.lua 2>&1 | tail -45 | sed 's/^/::error::/' || true
+
       - name: fuzz
         run: make fuzz
 

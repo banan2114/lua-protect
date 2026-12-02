@@ -169,6 +169,18 @@ function integrity.watch(label, tbl)
 
     for key, value in pairs(tbl) do
         if type(value) == "function" then
+            -- Наблюдаемая функция уходит в интерпретатор. Иначе JIT рано или
+            -- поздно патчит её циклы (BC_FORL -> BC_ILOOP) и ставит PROTO_ILOOP
+            -- в байт флагов прототипа: длина дампа та же, один байт другой, и
+            -- verify честно, но ложно кричит "code tampered". Так было на
+            -- windows-раннере, где эти проверки единственные и работают по
+            -- настоящему: под Linux они выходят на "unsupported platform" и
+            -- прототип остаётся нетронутым. bcwrite откатывает ILOOP в FORL в
+            -- самом байткоде, но флаг не трогает.
+            if jit and jit.off then
+                pcall(jit.off, value)
+            end
+
             local dumped = normalized_dump(value)
 
             if dumped then

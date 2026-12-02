@@ -90,6 +90,84 @@ test("decoy prototypes and junk tails change the bytes, not the behaviour", func
     assert(loadstring(noisy)() == 55, "build with decoys is wrong")
 end)
 
+test("live decoys run through the decoder and stay out of the program", function()
+    -- The decoys used to be dead in both traces: never decoded, never run, so one
+    -- trace separated the program from the noise. With the flag the loader walks
+    -- them after the chunk returns, through the same decode path a call takes; the
+    -- environment is a sandbox, so a copy of a real function cannot print, call a
+    -- host function or write the program's globals.
+    local source = [[
+local function add(x) return x + 1 end
+local function touch() __live_probe = (__live_probe or 0) + 1 end
+touch()
+local s = 0
+for i = 1, 3 do s = s + add(i) end
+return s
+]]
+    local function build(live)
+        -- __host_pcall is captured from _G when the runtime loads, so a counter
+        -- there sees the decoy pass without touching the generated code.
+        local calls = 0
+        local real_pcall = _G.pcall
+        _G.pcall = function(...) calls = calls + 1; return real_pcall(...) end
+        local ok, result = pcall(function()
+            local chunk = assert(loadstring(vm.emit(vm.compile(source), "live.lua",
+                { seed = 5150, junk_protos = 6, live_decoys = live })))
+            return chunk()
+        end)
+        _G.pcall = real_pcall
+        return calls, ok, result
+    end
+    _G.__live_probe = nil
+    local quiet, quiet_ok, quiet_result = build(false)
+    local quiet_probe = _G.__live_probe
+    _G.__live_probe = nil
+    local noisy, noisy_ok, noisy_result = build(true)
+    local noisy_probe = _G.__live_probe
+    _G.__live_probe = nil
+    assert(quiet_ok and noisy_ok, "a build failed")
+    assert(quiet_result == 9 and noisy_result == 9, "live decoys changed the result")
+    assert(noisy - quiet >= 6,
+        "only " .. (noisy - quiet) .. " run(s) came out of the decoy pass")
+    assert(quiet_probe == 1 and noisy_probe == 1,
+        "a decoy reached the program's globals (" .. tostring(quiet_probe) .. "/" ..
+        tostring(noisy_probe) .. ")")
+end)
+
+test("the decoy pass and its instruction cap exist only when asked", function()
+    local source = "local s = 0 for i = 1, 4 do s = s + i end return s"
+    local function visible(live)
+        return vm.emit(vm.compile(source), "cap.lua", {
+            seed = 606, junk_protos = 6, live_decoys = live,
+            hide_runtime = false, rename_runtime = false,
+        })
+    end
+    local on = visible(true)
+    assert(on:find("__decoy_pass", 1, true), "the runtime has no decoy pass")
+    -- Without the cap a decoy that copied `while true do end` would never return:
+    -- the pass runs after the program, but the program would still hang.
+    assert(on:find("__budget.cap", 1, true), "the decoy budget has no instruction cap")
+    assert(assert(loadstring(on))() == 10, "the build with live decoys is wrong")
+    local off = visible(false)
+    assert(not off:find("__decoy_pass", 1, true),
+        "a build without the flag still carries the decoy pass")
+    assert(assert(loadstring(off))() == 10, "the plain build is wrong")
+end)
+
+test("a decoy that copies a loop is cut off, not left running", function()
+    -- A decoy is a copy of a real prototype, so a copied `while true do end` would
+    -- never return. The pass runs after the program has finished, so a hang here
+    -- would still hang the artifact: the instruction cap is what stops it.
+    -- max_steps is a second bound here, so a regression in the cap fails as a
+    -- wrong answer instead of a hung suite.
+    local source = "local function a() while true do end end\n" ..
+        "local function b() while true do end end\nreturn 1"
+    local chunk = assert(loadstring(vm.emit(vm.compile(source), "loop.lua", {
+        seed = 99, junk_protos = 4, live_decoys = true, max_steps = 20000,
+    })))
+    assert(chunk() == 1, "the build with looping decoys changed the answer")
+end)
+
 test("the arity byte is shifted per build", function()
     local source = "local t = {1, 2, 3}\nreturn t[2] + #t"
     local a = vm.emit(vm.compile(source), "test.lua", { seed = 5 })

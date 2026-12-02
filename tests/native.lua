@@ -1879,6 +1879,17 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
                 "only " .. differences .. " bytes differ: the build is nearly the same file")
         end)
 
+        test("live decoys run in a build whose keys come from the module", function()
+            -- With --native-lib every prototype is decrypted through ox_step(id),
+            -- which answers only for the id it expects, once, in order. The decoy
+            -- pass walks the decoy ids after the chunk returned: if it asked out
+            -- of order, or twice, the artifact would not open.
+            local artifact = junk_build("live", { live_decoys = true, junk_protos = 8 })
+            local code, output = run(artifact)
+            assert(code == 0, "a live-decoy build failed: " .. output)
+            assert(output:find("sum%s+55"), "wrong output: " .. output)
+        end)
+
         test("native_junk refuses what cannot work", function()
             local function fails(options, pattern)
                 local ok, err = pcall(protect.protect, "return 1", options)

@@ -1341,6 +1341,13 @@ local function emit(program, source_name, options)
             end
             records[victim] = records[victim] .. table.concat(extra)
         end
+        -- The plaintext records are kept before the chain seals them: a decoy is
+        -- a copy of them, and copying the *sealed* bytes meant sealing them a
+        -- second time under the decoy's own chain step. Decoys then decrypted to
+        -- garbage -- invisible while nothing ever decoded a decoy (measured in
+        -- round 12: in chain builds the decoys were not code at all).
+        raw_code_of[pi] = {}
+        for token = 1, count do raw_code_of[pi][token] = records[token] end
         if proto_chain then chain_seal(records, count) end
         local up={}; for i,d in ipairs(proto.upvalues) do up[i]={d.kind=="local" and 1 or 2,d.index,debug_symbols and d.name or "(stripped)"} end
         local local_names=proto.local_names or {}
@@ -1350,7 +1357,6 @@ local function emit(program, source_name, options)
         end
         local encoded = {}
         for token = 1, count do encoded[token] = encode_record(records[token], pi, token) end
-        raw_code_of[pi] = records
         prototypes[pi]={code=encoded,id=pi,lines=stored_lines,next=next_token,delta=delta,up=up,params=proto.params,local_names=local_names,linedefined=proto.linedefined or 0,lastlinedefined=proto.lastlinedefined or 0,vararg=proto.vararg and true or false,varslot=proto.vararg_slot or 0,slots=proto.slots or 0,name=source_name}
     end
 
@@ -1377,7 +1383,21 @@ local function emit(program, source_name, options)
         local raw = raw_code_of[from.id]
         local code = {}
         if raw then
-            for token = 1, #raw do code[token] = raw[token] end
+            -- The stored opcode is rotated by a term that includes the prototype
+            -- id ((pc*pk)%nops, pk = delta*7 + id*13), so a plain copy decodes to
+            -- a different instruction set under the decoy's own id: measured in
+            -- round 12, a decoy of `while true do end` came out as a `for` loop.
+            -- The first byte is un-rotated with the source's id and re-rotated
+            -- with the decoy's, which is what "a copy of the real code" means.
+            local fdelta = from.delta or 0
+            local fpk = (fdelta * 7 + from.id * 13) % nops
+            local npk = (fdelta * 7 + id * 13) % nops
+            for token = 1, #raw do
+                local rec = raw[token]
+                local opid = (rec:byte(1) - 1 + fdelta + (token * fpk) % nops) % nops + 1
+                local stored = (opid - fdelta - ((token * npk) % nops) - 1) % nops + 1
+                code[token] = string.char(stored, rec:byte(2)) .. rec:sub(3)
+            end
             -- Decoys sit between real ids, and the runtime walks ids in order,
             -- so a decoy has to decrypt like a real prototype.
             if proto_chain then chain_seal(code, #code) end
@@ -1402,6 +1422,24 @@ local function emit(program, source_name, options)
             name = source_name,
         }
     end
+
+    -- --live-decoys: the decoys above are copies of real prototypes, but a run
+    -- never decodes or executes them, so one trace separates the living code from
+    -- the dead: the earlier measurement was 3 executed ids out of 11 prototypes.
+    -- With this option the loader walks the decoy ids once, after the chunk has
+    -- returned, through the same decode path a real call takes, run in a sandbox
+    -- environment (reads see nil, writes go nowhere) and under an instruction cap
+    -- so a copied loop cannot hang the program. The trace then contains decoy
+    -- frames exactly like real ones and the reader has to correlate with inputs
+    -- instead of filtering by "never ran".
+    local live_decoys = options.live_decoys and junk_protos > 0 and real_protos > 0
+    local decoy_ids = {}
+    if live_decoys then
+        for id = real_protos + 1, #prototypes do decoy_ids[#decoy_ids + 1] = id end
+    end
+    -- Drawn per build: the cap only has to beat "a copied loop never ends", it is
+    -- not a step budget anyone can lean on.
+    local decoy_cap = 600 + rand(1000)
 
     -- A fixed "__LUAVM_ERROR__" marker (and a generator banner naming the tool)
     -- would be an obvious fingerprint in every release. Randomize the error
@@ -1899,6 +1937,7 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
         "  local pc=__pc; local ins=__cache[pc]; if not ins then local __o,__a=__decode(__proto,pc,__code); if not __o then return nil end; __o=(__o-1+__delta+(pc*((__delta*7+(__proto.__F_id or 1)*13)%__nops))%__nops)%__nops+1; local __sp=__map[__o]; if not __sp then __bad(__o) end; ins={__sp,__a}; local __cn=__cache[true] or 0; if __cn>=__INS_LIMIT then __cache={}; __ins_cache[__proto]=__cache; __cn=0 end; __cache[pc]=ins; __cache[true]=__cn+1 end; local __sp=ins[1]; local args=ins[2]; local a,b,c,d,e,f=args[1],args[2],args[3],args[4],args[5],args[6]; __frame.pc=pc; __frame.line=__proto.__F_lines[pc] or 0; __pc=__next[pc]\n",
         (emitted_line_tracking or "  __frame.pc=pc"),
         "  __budget.steps=__budget.steps+1; if __max_steps>0 and __budget.steps>__max_steps then error('instruction limit exceeded') end; if __anti and __budget.steps%8192==0 then __guard() if __budget.steps%65536==0 then __guard_core() end end",
+        (live_decoys and "; if __budget.cap and __budget.steps>__budget.cap then return nil end" or ""),
         (options.native and options.native.beat and "; if __BEAT and __budget.steps%131072==0 then __BEAT() end" or ""),
         (self_hash_steps > 0 and "; if __budget.steps%__self_every==0 then __self_check(__loop) end" or ""),
         (options.native and options.native.reader and
@@ -1917,6 +1956,14 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
         " if not __result[1] then local err=__result[2]; if type(err)~='string' then __host_error(err,0) end; if __self_name~='' and err:sub(1,#__self_name+1)==__self_name..':' then err=err:sub(#__self_name+2):gsub('^%d+: ','',1); local ln=__proto.__F_lines[__frame.pc or 1] or 1; err=(__proto.__F_name or 'source')..':'..ln..': '..err end; if not __debug_symbols then err=err:gsub([[attempt to index local '[^']*' %((.-)%)]],[[attempt to index %1]]):gsub([[attempt to call local '[^']*' %((.-)%)]],[[attempt to call %1]]):gsub([[attempt to perform arithmetic on local '[^']*' %((.-)%)]],[[attempt to perform arithmetic on %1]]) end; __host_error(err,0) end\n",
         " return __unpack(__result,2,__result.n)\nend\n",
         "__make_closure=function(id,env,up,budget) local state={env=env,up=up,proto=id}; local fn; fn=function(...) return __run(id,state.env,up,__pack(...),budget,fn,state) end; __vm_functions[fn]=state; __ours[fn]=true; return fn end\n",
+        live_decoys and ("local __decoy_ids={" .. table.concat(decoy_ids, ",") .. "}\n"
+            .. "local function __decoy_pass() local ids=__decoy_ids; "
+            .. "for __i=1,#ids do "
+            .. "local __sandbox={} "
+            .. "local __env=setmetatable({},{__index=function() return nil end,"
+            .. "__newindex=function(__t,__k,__v) __sandbox[__k]=__v end}) "
+            .. "__host_pcall(__make_closure(ids[__i],__env,{},{steps=0,cap=" .. tostring(decoy_cap) .. "})) "
+            .. "end end\n") or "",
         dynamic_compiler and ("local __dynamic_compiler; if __host_loadstring then local chunk=__host_loadstring(__compiler_source," .. quote(embedded_name) .. "); if chunk then __dynamic_compiler=chunk() end end\n") or "",
         dynamic_compiler and "local function __writeu(out,v) v=math.floor(v); repeat local b=v%128; v=math.floor(v/128); if v>0 then b=b+128 end; out[#out+1]=string.char(b) until v==0 end\n" or "",
         dynamic_compiler and ("local __append_program; if __host_loadstring then local __af=__host_loadstring(__append_source," .. quote(append_chunk_name) .. "); if __af then local __mk=__af(); if __mk then __append_program=__mk(__protos,__constants,__opcodes,__seed,__debug_symbols,__writeu) end end end\n") or "",
@@ -1935,7 +1982,7 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
             " __ours[__vm_load]=true __ours[__vm_loadfile]=true __ours[__decode_core]=true end\n" ..
             "__verify()\n" or "",
         "local __argv={n=select('#',...)}\nfor __i=1,__argv.n do __argv[__i]=select(__i,...) end\n",
-        "if __anti and __host_debug and __host_debug.gethook then local __hok,__hook=__host_pcall(__host_debug.gethook); if __hok and __hook~=nil then error(__prefix..'instrumentation detected',0) end end; if __anti and __host_debug and __host_debug.getinfo then local __gi=__host_debug.getinfo; if __host_loadstring then local __ok,__d=__host_pcall(__gi,__host_loadstring,'S'); if __ok and __d and __d.what~='C' then error(__prefix..'instrumentation detected',0) end end; if __host_load and __host_load~=__host_loadstring then local __ok,__d=__host_pcall(__gi,__host_load,'S'); if __ok and __d and __d.what~='C' then error(__prefix..'instrumentation detected',0) end end; local __pok,__pd=__host_pcall(__gi,pcall,'S'); if __pok and __pd and __pd.what~='C' then error(__prefix..'instrumentation detected',0) end end; local __env=__ENV or __global_env; local __chunk_fn=__CHUNK; local __budget={steps=0}; local __result=__pack(__host_pcall(__run,1,__env,{}, __argv,__budget,__chunk_fn)); if not __result[1] then __host_error(__result[2],0) end; return __unpack(__result,2,__result.n)\n",
+        "if __anti and __host_debug and __host_debug.gethook then local __hok,__hook=__host_pcall(__host_debug.gethook); if __hok and __hook~=nil then error(__prefix..'instrumentation detected',0) end end; if __anti and __host_debug and __host_debug.getinfo then local __gi=__host_debug.getinfo; if __host_loadstring then local __ok,__d=__host_pcall(__gi,__host_loadstring,'S'); if __ok and __d and __d.what~='C' then error(__prefix..'instrumentation detected',0) end end; if __host_load and __host_load~=__host_loadstring then local __ok,__d=__host_pcall(__gi,__host_load,'S'); if __ok and __d and __d.what~='C' then error(__prefix..'instrumentation detected',0) end end; local __pok,__pd=__host_pcall(__gi,pcall,'S'); if __pok and __pd and __pd.what~='C' then error(__prefix..'instrumentation detected',0) end end; local __env=__ENV or __global_env; local __chunk_fn=__CHUNK; local __budget={steps=0}; local __result=__pack(__host_pcall(__run,1,__env,{}, __argv,__budget,__chunk_fn)); if not __result[1] then __host_error(__result[2],0) end; " .. (live_decoys and "__decoy_pass(); " or "") .. "return __unpack(__result,2,__result.n)\n",
         "end\nend\n",
     })
 

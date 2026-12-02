@@ -622,5 +622,44 @@ test("proto_chain option is validated", function()
         "a non-boolean chain flag was accepted: " .. tostring(err))
 end)
 
+test("live decoys are off unless asked, and only exist with decoys", function()
+    local source = [[
+local function add(x) return x + 1 end
+local s = 0
+for i = 1, 4 do s = s + add(i) end
+return s
+]]
+    local expected = assert(loadstring(source))()
+    local base = { preset = "max", vm = "on", seed = 21 }
+    local with = {}
+    for key, value in pairs(base) do with[key] = value end
+    with.live_decoys = true
+    local live = assert(protect.protect(source, with))
+    assert(assert(loadstring(live))() == expected, "the live-decoy build changed the result")
+
+    -- max carries the flag, so a quiet build has to say so explicitly.
+    local quiet = {}
+    for key, value in pairs(base) do quiet[key] = value end
+    quiet.live_decoys = false
+    local plain = assert(protect.protect(source, quiet))
+    assert(plain ~= live, "live_decoys changed nothing in the artifact")
+    -- max must not carry it: the preset also has to work with vm = "off", and a
+    -- decoy pass only exists in a payload.
+    assert(protect.preset("max").live_decoys == nil, "max carries a VM-only flag")
+
+    local ok, err = pcall(protect.protect, "return 1", {
+        preset = "max", live_decoys = "yes" })
+    assert(not ok and tostring(err):find("live_decoys", 1, true),
+        "a non-boolean flag was accepted: " .. tostring(err))
+    local ok2, err2 = pcall(protect.protect, "return 1", {
+        preset = "max", vm = "off", live_decoys = true })
+    assert(not ok2 and tostring(err2):find("needs VM mode", 1, true),
+        "a source build accepted live decoys: " .. tostring(err2))
+    local ok3, err3 = pcall(protect.protect, "return 1", {
+        preset = "max", junk_protos = 0, live_decoys = true })
+    assert(not ok3 and tostring(err3):find("junk_protos", 1, true),
+        "a build without decoys accepted the flag: " .. tostring(err3))
+end)
+
 print(string.format("\n%d/%d luaprotect tests passed", total - failed, total))
 if failed > 0 then os.exit(1) end

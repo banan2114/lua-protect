@@ -96,7 +96,11 @@ jobs:
       - name: lint
         run: |
           luarocks install luacheck
-          make lint
+          if ! luacheck . >/tmp/lint.log 2>&1; then
+            echo "::error::luacheck failed"
+            tail -n 8 /tmp/lint.log | sed 's/^/::error::/'
+            exit 1
+          fi
 
       # A rock that cannot be built or run is a broken release, and that is the
       # case nobody notices until a user tries it.
@@ -144,10 +148,14 @@ jobs:
       - name: host layer tests
         shell: bash
         run: |
+          # Resolved here, not carried over from another step: an empty LUAJIT
+          # fails as "command not found" on stderr, and the log stays empty.
+          luajit_bin="$(command -v luajit || command -v lua)"
+          echo "using $luajit_bin"
           for suite in smoke libs; do
-            if ! "$LUAJIT" "tests/$suite.lua" > "/tmp/$suite.log" 2>&1; then
+            if ! "$luajit_bin" "tests/$suite.lua" > "/tmp/$suite.log" 2>&1; then
               echo "::error::suite $suite failed"
-              tail -n 20 "/tmp/$suite.log" | sed 's/^/::error::/'
+              tail -n 8 "/tmp/$suite.log" | sed 's/^/::error::/'
               exit 1
             fi
           done
@@ -155,10 +163,11 @@ jobs:
       - name: builder tests
         shell: bash
         run: |
+          luajit_bin="$(command -v luajit || command -v lua)"
           for suite in luaprotect signatures; do
-            if ! "$LUAJIT" "tests/$suite.lua" > "/tmp/$suite.log" 2>&1; then
+            if ! "$luajit_bin" "tests/$suite.lua" > "/tmp/$suite.log" 2>&1; then
               echo "::error::suite $suite failed"
-              tail -n 20 "/tmp/$suite.log" | sed 's/^/::error::/'
+              tail -n 8 "/tmp/$suite.log" | sed 's/^/::error::/'
               exit 1
             fi
           done

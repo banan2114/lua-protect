@@ -1,4 +1,8 @@
 # Global
+- План на 0.3 и аудит текущего состояния —
+  [`docs/audit-2026-12-02.md`](docs/audit-2026-12-02.md): не собирать программу
+  целиком, диспетчер в C, гигиена модуля, `goto` в VM, память, эксплуатация
+  лицензий.
 - ~~Add safe libraries load (LoadLibraryA)~~ — сделано: `libs/lua.lua` резолвит
   символы через `ffi.load` + `safe_get` с канарейской проверкой static-сборок
 - ~~CI: smoke-тесты на Linux + Windows (VM)~~ — был `.github/workflows/ci.yml`

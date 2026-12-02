@@ -222,6 +222,8 @@ README.
   четыре сборки и `check.lua`.
 - [`CHANGELOG.md`](CHANGELOG.md) — что менялось между версиями.
 - [`roadmap.md`](roadmap.md) — что дальше.
+- [`docs/audit-2026-12-02.md`](docs/audit-2026-12-02.md) — аудит 0.2.0: что
+  держится, что нет, и план на 0.3.
 - [`SECURITY.md`](SECURITY.md) — что считается уязвимостью и как сообщить о ней.
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — как гонять тесты и что приветствуется.
 - [`LICENSE`](LICENSE) — MIT.

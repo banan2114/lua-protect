@@ -845,6 +845,22 @@ function antidebug.check_kuser_shared_data()
         return unsupported()
     end
 
+    if TRACE then
+        io.stdout:write(string.format("    kuser at 0x%016X\n",
+            tonumber(ffi.cast("uint64_t", KUSER_SHARED_DATA))))
+        io.stdout:flush()
+    end
+
+    -- Чтение по фиксированному адресу — единственное место модуля, которое
+    -- падает не ошибкой, а исключением доступа, если страницы нет. Спрашиваем
+    -- у системы, отображена ли она, и только потом читаем.
+    local info = ffi.new("MEMORY_BASIC_INFORMATION")
+    local queried = kernel32.VirtualQuery(ffi.cast("void*", KUSER_SHARED_DATA), info, ffi.sizeof(info))
+
+    if queried == 0 or info.State ~= MEM_COMMIT then
+        return false, "inconclusive: KUSER_SHARED_DATA page is not mapped here"
+    end
+
     local offset = (ffi.arch == "x64") and 0xBC or 0x68
     local nt_global_flag = ffi.cast("const uint32_t*", KUSER_SHARED_DATA + offset)[0]
 

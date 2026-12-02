@@ -151,6 +151,11 @@ local VM_SOURCE = [[
     return table.concat(out, "|"), "marker-string"
 ]]
 
+-- Программа, которую VM собирает: раньше здесь был `goto`, и он же был
+-- единственным поводом для fallback. Метки теперь поддерживаются (П4), так что
+-- механизм отказа проверяется подставным отказом компилятора: проверяется то,
+-- что делает билдер, когда VM отказала, а не то, какой синтаксис отказан
+-- сегодня.
 local UNSUPPORTED_SOURCE = [[
     local total = 0
     for i = 1, 5 do
@@ -160,6 +165,15 @@ local UNSUPPORTED_SOURCE = [[
     end
     return total
 ]]
+
+local function with_vm_refusal(fn)
+    local luavm = require("tools.luavm")
+    local original = luavm.compile
+    luavm.compile = function() error("luavm: injected refusal", 0) end
+    local ok, err = pcall(fn)
+    luavm.compile = original
+    if not ok then error(err, 0) end
+end
 
 test("default builds hide the VM interpreter, compat builds do not", function()
     local hidden = protect.protect(VM_SOURCE, { preset = "balanced", seed = 88 })
@@ -193,26 +207,36 @@ test("VM output no longer carries generator signatures", function()
     end
 end)
 
-test("unsupported syntax fails the build unless the fallback is asked for", function()
-    -- `goto`, an ordinary `continue`, is not supported by the VM compiler. That
-    -- used to end as a source artifact with one line in the summary: 8 KB
-    -- instead of 60 KB and no virtualization, which is a different product, not
-    -- a slower build of the same one.
-    local ok, err = pcall(protect.protect, UNSUPPORTED_SOURCE, { seed = 103 })
+test("a VM refusal fails the build unless the fallback is asked for", function()
+    -- A build that cannot be virtualized used to end as a source artifact with
+    -- one line in the summary: 8 KB instead of 60 KB and no virtualization,
+    -- which is a different product, not a slower build of the same one.
+    local ok, err = true, nil
+    with_vm_refusal(function() ok, err = pcall(protect.protect, UNSUPPORTED_SOURCE, { seed = 103 }) end)
     assert(not ok, "a silent fallback build was produced")
     err = tostring(err)
     assert(err:find("VM mode failed", 1, true), "wrong message: " .. err)
     assert(err:find("--allow-fallback", 1, true), "the message does not offer the way out: " .. err)
 
-    local output, info = protect.protect(UNSUPPORTED_SOURCE, { seed = 103, allow_fallback = true })
+    local output, info
+    with_vm_refusal(function()
+        output, info = protect.protect(UNSUPPORTED_SOURCE, { seed = 103, allow_fallback = true })
+    end)
     assert(info.mode == "source", "expected source mode, got " .. tostring(info.mode))
     assert(type(info.fallback) == "string", "fallback reason was not reported")
     assert(evaluate(output) == evaluate(UNSUPPORTED_SOURCE), "fallback output changed behavior")
+
+    -- Контроль: без подставного отказа та же программа собирается в VM. Метки и
+    -- `goto` -- обычный `continue` -- поддерживаются (П4).
+    local compiled, built = protect.protect(UNSUPPORTED_SOURCE, { seed = 103 })
+    assert(built.mode == "vm", "goto no longer compiles in the VM: " .. tostring(built.mode))
+    assert(evaluate(compiled) == evaluate(UNSUPPORTED_SOURCE), "goto changed behavior")
 end)
 
-test("strict VM policy reports unsupported syntax", function()
-    local ok, err = pcall(protect.protect, UNSUPPORTED_SOURCE, { seed = 104, vm = "on" })
-    assert(not ok, "vm=on should reject unsupported syntax")
+test("strict VM policy reports a VM refusal", function()
+    local ok, err = true, nil
+    with_vm_refusal(function() ok, err = pcall(protect.protect, UNSUPPORTED_SOURCE, { seed = 104, vm = "on" }) end)
+    assert(not ok, "vm=on should reject a refused input")
     assert(tostring(err):find("VM mode failed", 1, true), "unexpected error: " .. tostring(err))
 end)
 

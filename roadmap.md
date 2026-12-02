@@ -578,11 +578,12 @@ with every other build and the signature test said so.
   longer carries the DOS header, the section table, the import directory or the
   PDB path. The on-disk file is untouched, and our own module is left alone
   because symbols resolve lazily. Built but not run in CI: no Windows runner.
-- [ ] `goto`/labels in the VM compiler. Today the parser rejects `::label::`
-  and `goto`, so `vm = "auto"` falls back to source-level obfuscation for any
-  script that uses the idiom — a silent downgrade of the strongest mode (the
-  summary mentions it, `--quiet` hides it). Needs label scoping ("no jump into
-  the scope of a local") on top of the existing `JMP` fixups.
+- [x] `goto`/labels in the VM compiler: labels are scoped per block (visible in
+  the block and inward, never sideways), a forward jump that would enter the
+  scope of a local is refused with a message, and an unanswered `goto` is an
+  error. `goto` stays an ordinary name everywhere else (`goto = 5`,
+  `t:goto(x)`), so scripts written before 5.2 keep building. A stray `;`
+  (`Empty`) no longer trips the compiler either.
 - [ ] Probe the host for foreign readers of the runtime (hook on `string.dump`
   and `debug.getupvalue` installed by the artifact itself, restored right away).
 - [x] Paperwork decoys for automated readers (`--ai-decoys`, `tools/ai.lua`,

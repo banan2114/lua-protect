@@ -117,6 +117,7 @@ local function lex(source)
             local l, cc = line, col
             local three, two = source:sub(i,i+2), source:sub(i,i+1)
             if three == "..." then advance(3); add("punct", three, l, cc)
+            elseif two == "::" then advance(2); add("punct", two, l, cc)
             elseif two == "==" or two == "~=" or two == "<=" or two == ">=" or two == ".." then advance(2); add("op", two, l, cc)
             elseif c:match("[%(%)%{%}%[%],;.=+%-%*/%%%^#<>:]") then
                 advance(1)
@@ -286,6 +287,17 @@ local function parse(source)
             local names={n.value}; while accept(",") do local x=take(); if x.kind~="name" then syntax(x,"expected loop variable") end; names[#names+1]=x.value end
             expect("in"); local values=exprlist(); expect("do"); local body=block({["end"]=true}); expect("end")
             return {tag="ForIn",names=names,values=values,body=body,line=t.line}
+        elseif accept("::") then
+            local n=take(); if n.kind~="name" then syntax(n,"expected label name") end
+            expect("::"); accept(";")
+            return {tag="Label",name=n.value,line=t.line}
+        elseif t.kind=="name" and t.value=="goto" and ts[p+1] and ts[p+1].kind=="name" then
+            -- `goto` stays an ordinary name everywhere else: `goto = 5` and
+            -- `goto(x)` are assignments and calls on a variable called goto,
+            -- and scripts written before 5.2 use it that way. Only the
+            -- statement form -- the word followed by a label name -- is a jump.
+            take(); local n=take(); accept(";")
+            return {tag="Goto",name=n.value,line=t.line}
         elseif accept("break") then return {tag="Break",line=t.line}
         elseif accept("return") then
             local values={}
@@ -453,7 +465,7 @@ local function compile_ast(chunk_body)
         local p=new_proto()
         p.linedefined=fn.line or 0; p.lastlinedefined=max_line(fn.body,{})
         p.params={}; p.vararg=fn.vararg
-        local ctx={proto=p,parent=parent,scopes={},next_slot=0,line=fn.line,loops={}}
+        local ctx={proto=p,parent=parent,scopes={},next_slot=0,line=fn.line,loops={},jumps={}}
         scope_push(ctx)
         for _,name in ipairs(fn.params) do p.params[#p.params+1]=define(ctx,name) end
         p.vararg_slot=nil
@@ -517,12 +529,40 @@ local function compile_ast(chunk_body)
         end
     end
 
+    -- How many locals are live here: a forward `goto` may not jump over a
+    -- declaration, so the label records this number and the goto compares.
+    -- Backward jumps only ever leave scopes, which is always legal.
+    local function active_locals(ctx)
+        local n = 0
+        for i = 1, #ctx.scopes do
+            for _ in pairs(ctx.scopes[i]) do n = n + 1 end
+        end
+        return n
+    end
+
+    local function resolve_goto(ctx, pending, label)
+        if label.pc > pending.pc and label.locals > pending.locals then
+            error("luavm:" .. pending.line .. ": goto '" .. pending.name ..
+                "' jumps into the scope of a local", 0)
+        end
+        ctx.proto.code[pending.pc][2] = label.pc
+    end
+
     emit_block=function(ctx,body,new_scope)
         if new_scope then scope_push(ctx) end
+        -- Labels are visible in their own block and in blocks nested inside it,
+        -- never in a block that ended: one frame per block, and a goto nobody
+        -- answered here travels outward (Lua 5.2 rule).
+        ctx.jumps[#ctx.jumps+1] = { labels = {}, gotos = {} }
+        -- A stray `;` is a statement that produces nothing: drop it here instead
+        -- of carrying an empty branch through the dispatch below.
+        local statements = {}
         for _,s in ipairs(body) do
+            if s.tag ~= "Empty" then statements[#statements+1] = s end
+        end
+        for _,s in ipairs(statements) do
             ctx.line=s.line or ctx.line
             local tag=s.tag
-            -- "Empty" needs no branch: it produces nothing.
             if tag=="Local" then
                 if #s.values>0 then emit_values(ctx,s.values,true) end
                 local slots={}
@@ -611,15 +651,56 @@ local function compile_ast(chunk_body)
                 emit_block(ctx,s.body,true); emit(ctx,"JMP",start)
                 local finish=#ctx.proto.code+1; ctx.proto.code[iter][6]=finish; ctx.loops[#ctx.loops]=nil
                 for _,j in ipairs(loop.breaks) do ctx.proto.code[j][2]=finish end; scope_pop(ctx)
+            elseif tag=="Label" then
+                local frame = ctx.jumps[#ctx.jumps]
+                if frame.labels[s.name] then
+                    error("luavm:"..s.line..": label '"..s.name.."' is already defined in this block",0)
+                end
+                local label = { pc = #ctx.proto.code + 1, locals = active_locals(ctx), line = s.line }
+                frame.labels[s.name] = label
+                -- A goto that names this label and sits in the same block was
+                -- waiting for it; the ones from nested blocks have already
+                -- travelled here.
+                for i = #frame.gotos, 1, -1 do
+                    local pending = frame.gotos[i]
+                    if pending.name == s.name then
+                        resolve_goto(ctx, pending, label)
+                        table.remove(frame.gotos, i)
+                    end
+                end
+            elseif tag=="Goto" then
+                local label
+                for i = #ctx.jumps, 1, -1 do
+                    label = ctx.jumps[i].labels[s.name]
+                    if label then break end
+                end
+                local pc = emit(ctx,"JMP",0)
+                if label then
+                    -- Backward jump to a label already compiled: always legal,
+                    -- it only leaves scopes.
+                    ctx.proto.code[pc][2] = label.pc
+                else
+                    local frame = ctx.jumps[#ctx.jumps]
+                    frame.gotos[#frame.gotos+1] = { name=s.name, pc=pc,
+                        locals=active_locals(ctx), line=s.line }
+                end
             elseif tag=="Break" then
                 if #ctx.loops==0 then error("luavm:"..s.line..": break outside loop",0) end
                 ctx.loops[#ctx.loops].breaks[#ctx.loops[#ctx.loops].breaks+1]=emit(ctx,"JMP",0)
             else error("internal compiler error: statement "..tostring(tag),0) end
         end
+        local frame = table.remove(ctx.jumps)
+        for _,pending in ipairs(frame.gotos) do
+            local parent = ctx.jumps[#ctx.jumps]
+            if not parent then
+                error("luavm:"..pending.line..": no visible label '"..pending.name.."' for goto",0)
+            end
+            parent.gotos[#parent.gotos+1] = pending
+        end
         if new_scope then scope_pop(ctx) end
     end
 
-    local rootctx={proto=root,parent=nil,scopes={},next_slot=0,line=1,loops={}}
+    local rootctx={proto=root,parent=nil,scopes={},next_slot=0,line=1,loops={},jumps={}}
     scope_push(rootctx)
     -- The main chunk is a vararg function in Lua: `...` holds the arguments a
     -- loader was called with (script arguments, or whatever dofile passed).

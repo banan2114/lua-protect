@@ -498,12 +498,15 @@ else
     end)
 
     test("a build that loses the VM cannot silently lose the gate", function()
-        -- `goto` is a program the VM builder refuses while the input itself
-        -- compiles. With `vm` left on auto, that used to end as a source-level
-        -- artifact of a couple of kilobytes: no loader, no exchange, and a
-        -- module that only guards its string key -- the gate was gone and the
-        -- build said nothing about it.
+        -- A build the VM refuses is source-level obfuscation: no loader, no
+        -- exchange, and a module that only guards its string key -- the gate
+        -- would be gone and the build would say nothing about it. The refusal is
+        -- injected here (`goto` used to be the natural cause, and the VM
+        -- supports it now): what is under test is the policy, not the syntax.
         local source = "do goto done end ::done:: print('ran')\n"
+        local luavm = require("tools.luavm")
+        local original = luavm.compile
+        luavm.compile = function() error("luavm: injected refusal", 0) end
         local function attempt(extra)
             local opts = {
                 preset = "balanced", seed = 7,
@@ -535,7 +538,14 @@ else
         -- is the documented behaviour of a plain build.
         local plain_ok = pcall(luaprotect.protect, source, {
             preset = "balanced", seed = 7, allow_fallback = true })
+        luavm.compile = original
         assert(plain_ok, "a gateless fallback was refused")
+
+        -- И контроль: без подставного отказа та же программа (с `goto`) в VM
+        -- собирается, а не уходит в fallback.
+        local built, info = luaprotect.protect(source, { preset = "balanced", seed = 7 })
+        assert(info.mode == "vm", "goto no longer compiles in the VM: " .. tostring(info.mode))
+        assert(built and #built > 0, "no artifact")
     end)
 
     test("a gated module in a build that never asks for a lease is called out", function()

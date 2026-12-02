@@ -32,6 +32,89 @@ test("arithmetic, locals, while, if/else, break", function()
     assert(result == 16, "expected 16, got " .. tostring(result))
 end)
 
+test("goto and labels: a corpus that has to agree with LuaJIT", function()
+    -- П4: метки и goto в VM. Каждый случай считается дважды -- обычным LuaJIT
+    -- и собранным артефактом, -- и ответы обязаны совпасть.
+    local corpus = {
+        { name = "forward over a block", source = [[
+            local n = 0
+            do n = n + 1 goto skip n = n + 100 end
+            ::skip::
+            return n
+        ]] },
+        { name = "backward loop", source = [[
+            local n = 0
+            ::top::
+            n = n + 1
+            if n < 7 then goto top end
+            return n
+        ]] },
+        { name = "continue inside for", source = [[
+            local s = 0
+            for i = 1, 10 do
+                if i % 3 == 0 then goto next end
+                s = s + i
+                ::next::
+            end
+            return s
+        ]] },
+        { name = "out of two blocks", source = [[
+            local n = 0
+            do
+                do n = 1 goto out end
+                n = 99
+            end
+            ::out::
+            return n
+        ]] },
+        { name = "label at the end of the function", source = [[
+            local n = 0
+            while true do n = n + 1 if n > 3 then goto done end end
+            ::done::
+            return n
+        ]] },
+        { name = "jump out of a scope with a captured local", source = [[
+            local fns = {}
+            local n = 0
+            do
+                local captured = 41
+                fns[1] = function() return captured end
+                goto after
+            end
+            ::after::
+            n = fns[1]()
+            return n
+        ]] },
+        { name = "goto is still a name when it is not a statement", source = [[
+            local goto = 5
+            local t = { goto = function(self, x) return x + goto end }
+            return t:goto(37)
+        ]] },
+    }
+    for _, case in ipairs(corpus) do
+        local expected_chunk = assert(loadstring(case.source, "@" .. case.name))
+        local expected = expected_chunk()
+        local got = run(case.source, { seed = 4 })
+        assert(got == expected, case.name .. ": VM says " .. tostring(got) ..
+            ", LuaJIT says " .. tostring(expected))
+    end
+
+    -- Запрещённые случаи: не «соберётся и соврёт», а отказ с текстом.
+    local refused = {
+        { name = "no such label", source = "goto nowhere", want = "no visible label" },
+        { name = "into the scope of a local", source = "goto l local x = 1 ::l:: return x",
+          want = "jumps into the scope of a local" },
+        { name = "label defined twice", source = "::l:: ::l:: return 1",
+          want = "already defined" },
+    }
+    for _, case in ipairs(refused) do
+        local ok, err = pcall(vm.compile, case.source)
+        assert(not ok, case.name .. ": the compiler accepted it")
+        assert(tostring(err):find(case.want, 1, true),
+            case.name .. ": wrong error: " .. tostring(err))
+    end
+end)
+
 test("chained layers decode in order and cost almost nothing", function()
     local source = "local t = {} for i = 1, 30 do t[i] = i * 3 end return t[30]"
     local sizes = {}

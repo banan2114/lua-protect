@@ -1043,18 +1043,6 @@ local function decoy_count(resolved, mode)
     return tonumber(asked) or 0
 end
 
--- Decoy manifest for automated readers: comments only, so nothing in the
--- artifact's behaviour changes. `--ai-decoys N` prints N plausible build
--- manifests next to each other; the contradictions between them are the point
--- (see tools/ai.lua for what this does and does not do).
--- What the decoy layer reports: how many documents went in and which marks the
--- build carries (nil when the layer is off).
-local function decoys_info(resolved, source, mode, marks)
-    local count = decoy_count(resolved, mode)
-    if count <= 0 then return 0, nil end
-    return count, marks or marks_for(resolved, source, mode)
-end
-
 -- --mark-key: the vendor's signing key for the build mark (П7 in
 -- docs/audit-2026-12-02.md). Any file of 16+ bytes; read as raw bytes, so a
 -- hex-text key and a binary key both work.
@@ -1082,6 +1070,18 @@ local function marks_for(resolved, source, mode)
     local key = mark_signing_key(resolved)
     if key then require("tools.ai").sign_marks(marks, key) end
     return marks
+end
+
+-- Decoy manifest for automated readers: comments only, so nothing in the
+-- artifact's behaviour changes. `--ai-decoys N` prints N plausible build
+-- manifests next to each other; the contradictions between them are the point
+-- (see tools/ai.lua for what this does and does not do).
+-- What the decoy layer reports: how many documents went in and which marks the
+-- build carries (nil when the layer is off).
+local function decoys_info(resolved, source, mode, marks)
+    local count = decoy_count(resolved, mode)
+    if count <= 0 then return 0, nil end
+    return count, marks or marks_for(resolved, source, mode)
 end
 
 -- The build stamp: LP_BUILD_MARK=1 in the environment makes the artifact print
@@ -1982,8 +1982,8 @@ local function protect_impl(source, options)
                 "\nThe build would fall back to source-level obfuscation, which is a " ..
                 "different product (no virtualization, no payload). Pass " ..
                 "--allow-fallback (option allow_fallback = true) to accept it, or fix " ..
-                "the input: ::label::/goto is the usual cause and the VM compiler does " ..
-                "not support it yet.", 2)
+                "the input (the error above says which construct the VM compiler " ..
+                "refused).", 2)
         end
         if resolved.activate_url or resolved.license then
             -- A fallback is only a stronger obfuscation of the same program
@@ -2447,9 +2447,9 @@ local function stamp_from_artifact(path)
     if not pipe then return nil end
     local text = pipe:read("*a") or ""
     pipe:close()
-    local build, batch, source, tag = text:match("LP7 (%x+) (%S+) (%S+) (%S+)")
-    if not build then return nil end
-    local marks = { build = build }
+    local id, batch, source, tag = text:match("LP7 (%x+) (%S+) (%S+) (%S+)")
+    if not id then return nil end
+    local marks = { build = id }
     if batch ~= "-" then marks.batch = batch end
     if source ~= "-" then marks.source = source end
     if tag ~= "-" then marks.tag = tag end

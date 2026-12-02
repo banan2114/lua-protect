@@ -130,9 +130,13 @@ local rows = {
     { name = "vm/max+plain-loader", options = { preset = "max", obfuscate_loader = false }, mode = "vm" },
     { name = "vm/max+no-hide-runtime", options = { preset = "max", hide_runtime = false }, mode = "vm" },
     { name = "vm/xtea", options = { preset = "balanced", string_cipher = "xtea" }, mode = "vm" },
-    { name = "fallback/goto+allow", options = {
-        preset = "balanced", allow_fallback = true,
-        source = "do goto out end ::out:: print('fell back')\n" }, mode = "source" },
+    -- `goto` and labels. This row used to be the fallback row: the VM refused
+    -- the syntax, and `allow_fallback` turned the build into source obfuscation.
+    -- The VM compiles it now (П4), so the row checks that the jump runs.
+    { name = "vm/goto", options = {
+        preset = "balanced",
+        source = "local s = 0 for i = 1, 5 do if i % 2 == 0 then goto skip end s = s + i ::skip:: end print(s)\n" },
+      mode = "vm" },
 }
 
 local function options_for(row, seed)
@@ -159,8 +163,9 @@ local function check_row(row, seed)
             tostring(info.mode), tostring(info.fallback)))
         return
     end
-    -- The fallback row is the only one allowed to report a reason.
-    local expect_fallback = row.options.allow_fallback == true and row.mode == "source"
+    -- No row asks for a fallback any more (the VM compiles the constructs that
+    -- used to force one), so a reported reason is always a surprise.
+    local expect_fallback = false
     if expect_fallback ~= (info.fallback ~= nil) then
         bad(label, "fallback reason disagrees with the mode: " .. tostring(info.fallback))
         return

@@ -160,7 +160,10 @@ with every other build and the signature test said so.
   `--payload-frame-bytes N` (default 16384) sets the budget and
   `--payload-frames N` (default 1) the minimum. Since П1 the frames are also
   decoded one at a time: the runtime never holds the program as plaintext, only
-  the window of at most two frames the parser is walking.
+  the window of at most two frames the parser is walking. With
+  `--native-payload` the module also hands over one frame at a time
+  (`ox_frames()` + `ox_frame(i)`), so neither the plaintext nor the whole
+  ciphertext is ever a single string in Lua.
 - ~~Mask numeric constants~~ — numbers are written as masked decimal text with
   the same per-index mask as strings instead of a plain varint.
 - ~~Handler polymorphism~~ — every instruction has several equivalent bodies

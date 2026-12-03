@@ -287,9 +287,11 @@ HTTPServer(("0.0.0.0", 8080), Activate).serve_forever()
 | артефакт без активации + модуль с активацией | «bad payload»: ключ не выдаётся. Это нормально, если модуль пересобран под активируемую сборку; сборщик пересобирает его сам |
 | `native/ox_build.inc` в дереве | генерируется; в git не попадает. `make native` пересобирает модуль, если файл изменился |
 
-ABI: `0x00020013` — поднят вместе с base64-форматом блоба (было base32), чтобы
-старый модуль отвечал `native module mismatch`, а не `damaged payload`. До него:
-`0x00020012` (`ox_secret_state`), `0x00020010` добавил `ox_activate`,
+ABI: `0x00020014` — поднят вместе с выдачей payload по кадру
+(`ox_frames()`/`ox_frame()` вместо `ox_payload()`): модуль, собранный под старый
+ABI, не умеет отдавать кадр, и артефакт должен сказать это прямо. До него
+`0x00020013` — base64-формат блоба (было base32); `0x00020012`
+(`ox_secret_state`), `0x00020010` добавил `ox_activate`,
 `ox_activate_cached`, `ox_activate_cached2`, `ox_cache_seal`, `ox_offline_limit`,
 `ox_activation_grace`, `ox_activation_nonce`, `ox_lease_until`,
 `ox_require_activation`.

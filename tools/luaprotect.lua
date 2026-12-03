@@ -1006,15 +1006,15 @@ local function module_probe(path, names)
         'local function sym(n) return names[n] or n end',
         'pcall(ffi.cdef, string.format("uint32_t %s(void);", sym("ox_key_tag")))',
         'pcall(ffi.cdef, string.format(' ..
-            '"int %s(unsigned char*, size_t, size_t*, uint32_t*);", sym("ox_payload")))',
+            '"int %s(uint32_t*, uint32_t*);", sym("ox_frames")))',
         'local ok, lib = pcall(ffi.load, ', q(path), ')',
         'if not ok then io.write("0 0 0 0") return end',
         'local tag = 0',
         'pcall(function() tag = tonumber(lib[sym("ox_key_tag")]()) or 0 end)',
-        'local len, dig = ffi.new("size_t[1]"), ffi.new("uint32_t[1]")',
+        'local cnt, dig = ffi.new("uint32_t[1]"), ffi.new("uint32_t[1]")',
         'local rc = 0',
-        'pcall(function() rc = tonumber(lib[sym("ox_payload")](nil, 0, len, dig)) or 0 end)',
-        'io.write(string.format("%d %d %d %d", tag, rc, tonumber(len[0]) or 0,' ..
+        'pcall(function() rc = tonumber(lib[sym("ox_frames")](cnt, dig)) or 0 end)',
+        'io.write(string.format("%d %d %d %d", tag, rc, tonumber(cnt[0]) or 0,' ..
             ' tonumber(dig[0]) or 0))',
     }, "\n")
     local file = os.tmpname()
@@ -1086,8 +1086,10 @@ end
 -- (docs/audit-2026-12-02.md, 3.4).
 local function module_payload_digest(path, names)
     local probe = module_probe(path, names)
-    -- 2 = OX_NEED_BUF: the size query answered, so there is a payload to ask about.
-    if not probe or probe.rc ~= 2 then return nil end
+    -- 0 = ox_frames() answered: there is a payload to ask about. It also gives
+    -- the frame count, which no caller needs yet; the digest is what pairs a
+    -- module with the artifact built around it.
+    if not probe or probe.rc ~= 0 then return nil end
     return probe.digest, probe.len
 end
 

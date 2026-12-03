@@ -306,9 +306,26 @@ end
 
 lua.module_of = module_of
 
+--- Лежит ли адрес внутри образа модуля (а не в приватной/неизвестной памяти).
+--- "anon" означает приватную страницу: читать её вслепую нельзя — детур,
+--- указывающий в анонимную память, это уже детект, а не повод упасть.
+---@param address ffi.cdata*
+---@return boolean
+local function in_image(address)
+    if module_of == nil then return false end
+    local where = module_of(address)
+    return where ~= nil and where ~= "anon"
+end
+
 --- Разрешить цель перехода по байтам пролога.
+---
+--- `readable` — предикат для косвенного перехода: дисплейсмент берётся из
+--- проверяемых байтов, и переход по нему читает адрес, который никто не
+--- проверял. Пролог, указывающий в незамапленную страницу, ронял процесс
+--- (на macOS — сразу, на Linux — когда как), а `is_hooked` обещает не падать.
+---@param readable fun(address: ffi.cdata*): boolean|nil
 ---@return ffi.cdata*|nil target
-local function jump_target(ptr, kind, bytes)
+local function jump_target(ptr, kind, bytes, readable)
     if kind == "reg" then return nil end
     local base = ffi.cast("uint8_t*", ptr)
     local target
@@ -321,6 +338,9 @@ local function jump_target(ptr, kind, bytes)
     elseif kind == "ind32" then
         local disp = ffi.cast("int32_t*", base + 2)[0]
         local slot = ffi.cast("void**", base + 6 + disp)
+        -- Только внутри образа модуля: слот из случайных байтов почти всегда
+        -- указывает в никуда, и чтение по нему — это SIGSEGV, а не детект.
+        if readable ~= nil and not readable(slot) then return nil end
         target = slot[0]
     end
     return target
@@ -369,9 +389,15 @@ lua.is_hooked = function(ptr)
         return true, reason .. " (register target)"
     end
 
-    local target = lua.jump_target(ptr, kind, bytes)
+    local target = lua.jump_target(ptr, kind, bytes, in_image)
 
     if target == nil then
+        if kind == "ind32" then
+            -- Не «подозрительно», а «не смогли посмотреть»: слот вне образа
+            -- модуля (или карты модулей нет). Детект здесь убивал бы процесс
+            -- на честном PLT-стабе, поэтому пропускаем.
+            return false, reason .. " (indirect slot outside known images, not followed)"
+        end
         return true, reason .. " (unresolvable target)"
     end
 

@@ -309,6 +309,25 @@ test("lua.is_hooked never crashes on random bytes", function()
     end
 end)
 
+test("lua.is_hooked does not follow an indirect jump into nowhere", function()
+    local lua = require("libs.lua")
+    ffi.cdef [[ void *malloc(size_t n); ]]
+    local buf = ffi.C.malloc(16)
+    assert_true(buf ~= nil, "libc malloc not available")
+
+    -- FF 25 <disp32> -- the shape a PLT stub has. The displacement points the
+    -- slot far outside every module, and following it was a dereference of an
+    -- address taken from the bytes under test: a SIGSEGV in the host process,
+    -- which is the one thing this check promises never to do.
+    local code = ffi.cast("uint8_t*", buf)
+    code[0], code[1] = 0xFF, 0x25
+    ffi.cast("int32_t*", code + 2)[0] = 0x7FFF0000
+    local det, why = lua.is_hooked(ffi.cast("void*", buf))
+    assert_true(type(det) == "boolean", "no verdict for an indirect prologue")
+    assert_true(tostring(why):find("not followed", 1, true) ~= nil,
+        "an unchecked indirect target was followed: " .. tostring(why))
+end)
+
 test("boundary_match implies plain substring match (necessary condition)", function()
     local antidebug = require("libs.antidebug")
     local bm = antidebug.boundary_match

@@ -88,11 +88,10 @@ local function run_file(path, key)
     return run_source(source, path, key)
 end
 
--- Longest base32 run in the artifact: that is the encrypted payload. The case
--- of a base32 character carries no information (the builder lowers a letter
--- into every run so an upper-case signature cannot match), so the search is
--- case-insensitive, and the separator the encoder drops between symbols is part
--- of the run.
+-- Longest base64 run in the artifact: that is the encrypted payload. The
+-- alphabet is 64 symbols (letters, digits, `+` and `/`), and the separator the
+-- encoder drops between runs comes from `-_.~=!`, so the run is searched over
+-- both sets. Nothing else in a release is that long.
 local function find_payload(source)
     local best_at, best_len = nil, 0
     local start = 1
@@ -100,7 +99,7 @@ local function find_payload(source)
         local s = source:find("%a", start)
         if not s then break end
         local e = s
-        while e + 1 <= #source and source:sub(e + 1, e + 1):match("[A-Za-z2-9%-_.~%+/]") do e = e + 1 end
+        while e + 1 <= #source and source:sub(e + 1, e + 1):match("[%w%+%/%-_%.~=!]") do e = e + 1 end
         if e - s + 1 > best_len then best_at, best_len = s, e - s + 1 end
         start = e + 1
     end

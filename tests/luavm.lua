@@ -539,7 +539,9 @@ test("program tables travel as one opaque payload literal", function()
     assert(literal and #literal > 64, "packed payload literal is missing")
     local body = literal
     assert(not body:find("\\", 1, true), "payload literal needs quoting escapes")
-    assert(body:find("^[%w%-_%.~%+/]+$"), "payload literal is not a single opaque token")
+    -- 64 symbols plus the punctuation the builder draws as its separator
+    -- (B64_SEPS), and nothing else: no escapes, no whitespace, one token.
+    assert(body:find("^[%w%+%/%-_%.~!=]+$"), "payload literal is not a single opaque token")
     assert(not body:find("%w%w%w%w%w%w%w%w%w%w%w%w%w%w%w%w"),
         "payload literal still carries a sixteen character alphanumeric run")
     assert(assert(loadstring(output))() == "s1123", "packed payload changed execution")
@@ -547,7 +549,7 @@ end)
 
 test("the VM interpreter is not in the release text", function()
     local output = vm.emit(vm.compile([=[local t={} for i=1,3 do t[i]=i end return t[3]]=]), "hidden.lua", { seed = 78 })
-    -- The payload is base32 text: a short opcode name can appear there by chance.
+    -- The payload is base64 text: a short opcode name can appear there by chance.
     -- Only the loader skeleton is hand-written code, so scan that.
     local skeleton = output:gsub('%b""', '""')
     for _, word in ipairs({ "coroutine", "pcall", "setmetatable", "string.byte", "__run", "JMPF", "CONST", "local_names" }) do
@@ -587,7 +589,7 @@ local function literal_spans(source)
 end
 
 -- The payload is the literal assigned to __r in the flattened loader. Its
--- position among the other literals (chunk name, base32 alphabet, key, runtime
+-- position among the other literals (chunk name, base64 alphabet, key, runtime
 -- source) depends on the build seed, so tests must find it by role.
 local function payload_span(output)
     -- The runtime ships as a list of chained parts (`__r={...}`); the first

@@ -73,7 +73,7 @@
   prefix), randomized VM error prefix, embedded compiler chunk name; generator
   banner removed.
 - ~~Opaque payload~~ — constants, prototypes, opcode map and the embedded
-  compiler are packed into one literal (varint + stream scramble + base32 with a
+  compiler are packed into one literal (varint + stream scramble + base64 with a
   per-seed alphabet + digest). Release text has no proto tables and no compiler
   source; a modified literal fails with `damaged payload`.
 - ~~Runtime polymorphism~~ — VM runtime and embedded compiler are renamed by the
@@ -97,7 +97,7 @@
 - ~~Build-specific instruction format~~ — operand tags, stream-key multipliers
   and opcode numbering come from the build RNG, so a decoder written for one
   release does not read another.
-- ~~Compression~~ — both payloads run through LZSS before scrambling and base32;
+- ~~Compression~~ — both payloads run through LZSS before scrambling and base64;
   text (the runtime) shrinks to ~30%, so artifacts got roughly twice smaller.
 - ~~Cross-bound integrity~~ — the program key is derived from the runtime blob
   digest and both digests are keyed, so patching one blob and disabling the
@@ -239,13 +239,13 @@ with every other build and the signature test said so.
   measurements. What it does not do: there is no computed jump (Lua has no
   indirect branch outside `goto`, which plain 5.1 lacks), so this is cost
   against pattern matching, not against a determined reader.
-- [x] Native loader (`--native-loader`): base32 decode, xor descrambling, the
+- [x] Native loader (`--native-loader`): base64 decode, xor descrambling, the
   frame digest chain and LZSS move into `ox_unpack()`. The artifact keeps no
   algorithm to read — a static analyst gets numbers, an alphabet and calls into
   a binary — and the C decoder is both smaller (~1 KB less text) and faster
   (~1 ms less on a 90 KB artifact). `ox_unpack` refuses to decode until
   `ox_guard()` passed, so deleting the anti-debug call leaves no interpreter
-  text at all. Embedded modules keep the base32 helper they need to unpack
+  text at all. Embedded modules keep the base64 helper they need to unpack
   themselves; nothing else does.
 - [x] Interpreter in the module (`--native-runtime`): the VM text itself moves
   out of the artifact. The builder writes `native/ox_rt.inc` (packed blob, frame
@@ -254,7 +254,7 @@ with every other build and the signature test said so.
   `ox_runtime` returns the poison code until `ox_guard()` passed, so a patched
   guard leaves even the size hidden. The artifact keeps the program payload and
   the calls only: demo 57 114 -> 27 957 B (-51%), start 10.95 -> 8.48 ms, and no
-  base32/LZSS decoder for the runtime remains in the text. Honest limit: this is
+  base64/LZSS decoder for the runtime remains in the text. Honest limit: this is
   the interpreter *text* in a binary, not a C VM — dumping the module gives it
   back (that is what M5 would change).
 - [x] Virtualised strings: literals leave the constant table for a masked pool

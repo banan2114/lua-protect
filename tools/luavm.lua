@@ -27,53 +27,33 @@ local function name_expression(name)
     return "string.char(" .. table.concat(numbers, ",") .. ")"
 end
 
--- Base32 text is upper case by definition, which is exactly what a signature
--- for it keys on: `[A-Z2-9]{16}` matched every release. The case of a base32
--- character carries no information -- decode only needs the symbol index -- so
--- the encoder drops a lowercase letter into every run: once `limit` (4..11)
--- characters have gone by without one, the next letter is lowered. Digits
--- cannot be lowered, so a window of sixteen non-lowercase characters would need
--- sixteen digits in a row (p = 0.25^16), i.e. it does not happen.
---
--- Both decoders (the Lua one in B32_SOURCE and ox_unpack() in C) look symbols
--- up case-insensitively, so nothing else in the format changes.
-local function mix_case_text(text, rand)
-    -- Digits cannot be lowered, so the run can overshoot the limit by a few
-    -- characters; 4..8 keeps the worst case under the 16 a signature asks for.
-    local limit = 4 + rand(5)
-    local out, gap = {}, limit
-    for i = 1, #text do
-        local char = text:sub(i, i)
-        if char >= "A" and char <= "Z" then
-            if gap >= limit then char = string.lower(char); gap = 0 else gap = gap + 1 end
-        elseif char >= "a" and char <= "z" then
-            gap = 0
-        else
-            gap = gap + 1
-        end
-        out[i] = char
-    end
-    return table.concat(out)
-end
 -- Programs are shipped as a single opaque payload instead of readable Lua
 -- tables: constants, prototypes, the embedded compiler and the opcode map are
--- packed into a byte string, then scrambled, base32-encoded with a per-build
+-- packed into a byte string, then scrambled, base64-encoded with a per-build
 -- alphabet and fingerprinted. The runtime reassembles everything on load, so a
 -- release shows nothing but one long literal (the shape Luraph releases use).
-local B32_POOL = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+--
+-- Base64 rather than base32: 6 bits per symbol is 4 symbols per 3 bytes
+-- (+33.3%) instead of 8 per 5 (+60%), and the artifact is one third of the
+-- program. Case carries information in base64, so the case-mixing pass that the
+-- old base32 encoder needed is gone; what still has to be broken is the run, and
+-- that is the separator's job (see below).
+local B64_POOL = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 
--- Base32 text is alphanumeric by definition, so a rule such as "sixteen or more
--- alphanumeric characters, any case" matches it however the case is mixed. The
--- encoder therefore drops a punctuation character into the stream every `gap`
--- symbols (8..12, drawn per build), and both decoders -- __b32 in B32_SOURCE and
--- ox_unpack() in C -- skip it. The separator travels as the 33rd character of
--- the alphabet literal, so the symbol set and the punctuation stay together and
--- the decoders need no extra argument.
-local B32_SEPS = { "-", "_", ".", "~", "+", "/" }
+-- Base64 text is a run of characters a rule like "sixteen or more symbols of
+-- [A-Za-z0-9+/] in a row" matches, so the encoder drops a punctuation character
+-- into the stream every `gap` symbols (8..12, drawn per build) and both decoders
+-- -- __b64 in B64_SOURCE and ox_unpack() in C -- skip it. No run is longer than
+-- the gap, so a sixteen-symbol rule cannot fire whatever the alphabet is. The
+-- separator travels as the 65th character of the alphabet literal, so the symbol
+-- set and the punctuation stay together and the decoders need no extra argument.
+-- The separator must not be one of the symbols: `+` and `/` are in the pool, so
+-- the punctuation drawn here stays outside it.
+local B64_SEPS = { "-", "_", ".", "~", "=", "!" }
 
 -- ABI version exported by native/ox.c (ox_abi()). Bump both together when the
 -- exports or the KDF change: a stale module must be rejected, not misread.
-local NATIVE_ABI = 0x00020012
+local NATIVE_ABI = 0x00020013
 -- The builder reads it too: a module from an older tree only fails at run time
 -- ("native module mismatch"), on a machine that cannot rebuild anything, so
 -- tools/luaprotect.lua asks the module before it packages it.
@@ -219,20 +199,19 @@ local function pack_payload(constants, prototypes, compiler_source, append_sourc
     return table.concat(out)
 end
 
-local function b32_encode(s, alpha, rand, sep, gap)
+local function b64_encode(s, alpha, sep, gap)
     local out = {}
-    for i = 1, #s, 5 do
-        local v = 0
-        for k = 0, 4 do v = v * 256 + (s:byte(i + k) or 0) end
+    for i = 1, #s, 3 do
+        local v = (s:byte(i) or 0) * 65536 + (s:byte(i + 1) or 0) * 256 + (s:byte(i + 2) or 0)
         local chunk = {}
-        for k = 8, 1, -1 do
-            local idx = v % 32
+        for k = 4, 1, -1 do
+            local idx = v % 64
             chunk[k] = alpha:sub(idx + 1, idx + 1)
-            v = math.floor(v / 32)
+            v = math.floor(v / 64)
         end
         out[#out+1] = table.concat(chunk)
     end
-    local text = rand and mix_case_text(table.concat(out), rand) or table.concat(out)
+    local text = table.concat(out)
     if not (sep and gap) then return text end
     local spaced = {}
     for i = 1, #text do
@@ -242,9 +221,9 @@ local function b32_encode(s, alpha, rand, sep, gap)
     return table.concat(spaced)
 end
 
--- The alphabet literal is 32 base32 characters in a row, which is exactly the
--- run the separator is there to break. Emit it as chunks joined at load time.
-local function b32_literal(text)
+-- The alphabet literal is 64 symbols in a row, which is exactly the run the
+-- separator is there to break. Emit it as chunks joined at load time.
+local function b64_literal(text)
     local parts = {}
     for i = 1, #text, 8 do parts[#parts + 1] = quote(text:sub(i, i + 7)) end
     return table.concat(parts, "..")
@@ -255,7 +234,7 @@ local LZ_BITS = { 128, 64, 32, 16, 8, 4, 2, 1 }
 
 -- Byte-oriented LZSS: flag bytes (8 tokens each), literals and 12-bit
 -- back-references with 3..18 byte lengths. Text such as the generated runtime
--- shrinks to ~30%, so the base32 step no longer dominates the artifact.
+-- shrinks to ~30%, so the encoding step no longer dominates the artifact.
 local function lzss_compress(s)
     local n = #s
     local out, head, prev = {}, {}, {}
@@ -345,41 +324,45 @@ end
 ]==]
 local xor_stream = assert(loadstring(STEP_XOR_SOURCE .. "\nreturn __xor_stream"))()
 
-local B32_SOURCE = [==[
+local B64_SOURCE = [==[
 -- Bytes, not substrings: one string.byte per symbol instead of a substring plus a
--- table lookup, and one string.char per five decoded bytes instead of five. Same
--- alphabet rules as before (an alphabet whose symbols differ only in case is
--- still refused, the 33rd character is still the separator).
-local function __b32(s,alpha)
+-- table lookup, and one string.char per three decoded bytes instead of three. The
+-- alphabet is 64 symbols, case-sensitive (A and a are different symbols, that is
+-- where the sixth bit goes), and the 65th character, when present, is the
+-- separator the encoder drops between runs; it is skipped. A duplicate symbol is
+-- refused rather than decoded into garbage.
+local function __b64(s,alpha)
   local map={}
-  local sep=#alpha>32 and alpha:byte(33) or nil
-  for i=1,32 do
+  local sep=#alpha>64 and alpha:byte(65) or nil
+  for i=1,64 do
     local c=alpha:byte(i)
-    if c>=97 and c<=122 then c=c-32 end
     if map[c] then error('bad payload') end
     map[c]=i-1
-    if c>=65 and c<=90 then
-      if map[c+32] then error('bad payload') end
-      map[c+32]=i-1
-    end
   end
+  -- Eight symbols at a time: 48 bits fit a double exactly, so one group emits
+  -- six bytes through a single string.char instead of two groups of three. The
+  -- tail may hold a half group; the missing symbols count as zero and the caller
+  -- truncates by the real length, exactly as it does for the short last group.
   local out,n,p,len={},0,1,#s
   while p<=len do
     local v,got=0,0
     while got<8 do
       local c=s:byte(p)
-      if not c then error('bad payload') end
+      if not c then break end
       p=p+1
       if c~=sep then
         local d=map[c]
         if not d then error('bad payload') end
-        v=v*32+d
+        v=v*64+d
         got=got+1
       end
     end
+    -- A short tail keeps its symbols in the low bits: shift them where a full
+    -- group would have put them, so the byte extraction below stays aligned.
+    while got<8 do v=v*64 got=got+1 end
     n=n+1
-    out[n]=string.char(math.floor(v/4294967296)%256,math.floor(v/16777216)%256,
-      math.floor(v/65536)%256,math.floor(v/256)%256,v%256)
+    out[n]=string.char(math.floor(v/1099511627776)%256,math.floor(v/4294967296)%256,
+      math.floor(v/16777216)%256,math.floor(v/65536)%256,math.floor(v/256)%256,v%256)
   end
   return table.concat(out)
 end
@@ -421,7 +404,7 @@ local EMBED_CDEF = {
 
 local function embedded_load_source(name, abi, size)
     return ([[
-__nb=__unblob(__b32(%s,__a):sub(1,%d))
+__nb=__unblob(__b64(%s,__a):sub(1,%d))
 __nx=(function(__bd)
  local __C=__ff.C
  local __win=(__ff.os=='Windows')
@@ -534,7 +517,7 @@ end
 local function __unblob(s) if s:byte(1)==1 then return __lz(s:sub(2)) end return s:sub(2) end
 ]==]
 
-local DECODE_SOURCE = B32_SOURCE .. DESC_SOURCE .. LZ_SOURCE
+local DECODE_SOURCE = B64_SOURCE .. DESC_SOURCE .. LZ_SOURCE
 
 local APPEND_SOURCE = [[
 return function(__protos,__constants,__opcodes,__seed,__debug_symbols,__writeu,__mk_i64)
@@ -781,7 +764,7 @@ local function render_runtime_inc(native, blob, alphabet, sizes, digests, digest
         "static const uint32_t g_rt_digest_key = " .. tostring(digest_key) .. "u;",
         "static const uint32_t g_rt_sizes[" .. tostring(#sizes) .. "] = {" .. table.concat(sizes, ",") .. "};",
         "static const uint32_t g_rt_digests[" .. tostring(#sizes) .. "] = {" .. table.concat(digests, ",") .. "};",
-        "static const char g_rt_alpha[34] = " .. c_string(alphabet) .. ";",
+        "static const char g_rt_alpha[66] = " .. c_string(alphabet) .. ";",
         "static const char g_rt_blob[] =",
     }
     for i = 1, #blob, 120 do
@@ -1656,14 +1639,14 @@ local function emit(program, source_name, options)
         for id = #names + 1, nops do opcode_pairs[#opcode_pairs+1] = { alias_name(), id } end
     end
     local alphabet_chars={}
-    for i=1,#B32_POOL do alphabet_chars[i]=B32_POOL:sub(i,i) end
+    for i=1,#B64_POOL do alphabet_chars[i]=B64_POOL:sub(i,i) end
     for i=#alphabet_chars,2,-1 do local j=rand(i); alphabet_chars[i],alphabet_chars[j]=alphabet_chars[j],alphabet_chars[i] end
-    -- The alphabet literal is 32 base32 characters in a row: the same rule that
-    -- keys on payload text matches it too, so it gets the same case treatment,
-    -- and the separator rides along as its 33rd character.
-    local b32_sep = B32_SEPS[rand(#B32_SEPS)]
-    local b32_gap = 8 + rand(5)
-    local b32_alphabet = mix_case_text(table.concat(alphabet_chars), rand) .. b32_sep
+    -- The alphabet literal is 64 symbols in a row: the same rule that keys on
+    -- payload text matches it too, so it travels as joined chunks, and the
+    -- separator rides along as the 65th character.
+    local b64_sep = B64_SEPS[rand(#B64_SEPS)]
+    local b64_gap = 8 + rand(5)
+    local b64_alphabet = table.concat(alphabet_chars) .. b64_sep
     -- In native builds the module already folds its secret into __rd, so the
     -- constant baked into the runtime must be zero: the file adds nothing.
     -- Per-prototype key schedule (native builds only). Declared here because the
@@ -1828,7 +1811,7 @@ local function emit(program, source_name, options)
 
     local runtime=table.concat({
         "return function(__PB,__RD,__PS,__PD,__ENV,__CHUNK,__BEAT,__STEP,__nx,__ffi,__TAINT)\nlocal __blob,__blob_alpha=__PB,",
-        b32_literal(b32_alphabet),
+        b64_literal(b64_alphabet),
         "\nlocal __blob_key=(", tostring(runtime_key_base), "+__RD)%2147483647\nif __blob_key==0 then __blob_key=1 end\nlocal __blob_size,__blob_digest=__PS,__PD\nlocal __dig_key=", tostring(payload_digest_key), "\n",
         "local __need_step=", tostring(step_base and true or false), "\nlocal __max_steps=", tostring(math.floor(max_steps)), "\nlocal __seed=", tostring(seed), "\nlocal __debug_symbols=", tostring(debug_symbols), "\nlocal __anti=", tostring(options.anti_debug and true or false), "\n",
         "local function __mkconst(v,i) local key=(__seed+i*37)%251+1; local o={} for j=1,#v do o[j]=string.char((v:byte(j)+key+(j*11)%256)%256) end; return table.concat(o) end\n",
@@ -1890,7 +1873,7 @@ local function __copy_i64(c)
   return ffi.new(ffi.typeof(c), c)
 end
 local function __unpack_payload()
-  local s=__unframe(__desc(__b32(__blob,__blob_alpha),__blob_key):sub(1,__blob_size),__blob_key)
+  local s=__unframe(__desc(__b64(__blob,__blob_alpha),__blob_key):sub(1,__blob_size),__blob_key)
   local p=1
   local cn; cn,p=__u(s,p)
   local constants={}
@@ -2201,7 +2184,7 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
         -- plain source (the packed payload still hides the program itself).
         local payload_packed = frame_payload(pack_payload(constants, prototypes, compiler_payload, append_payload, opcode_pairs, seed, vpool, vdesc, line_mode == "exact"), payload_key_base, payload_digest_key, payload_frames)
         local payload_size = #payload_packed
-        local payload_blob = b32_encode(xor_bytes(payload_packed, payload_key_base), b32_alphabet, rand, b32_sep, b32_gap)
+        local payload_blob = b64_encode(xor_bytes(payload_packed, payload_key_base), b64_alphabet, b64_sep, b64_gap)
         local payload_sum = payload_digest(payload_blob, payload_digest_key)
         local body = runtime:gsub("^return ", "", 1)
         return table.concat({
@@ -2212,18 +2195,18 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
         })
     end
 
-    -- The VM itself is shipped the same way as the program: base32 with its own
+    -- The VM itself is shipped the same way as the program: base64 with its own
     -- alphabet, scrambled with its own key and fingerprinted. What is left in
     -- the artifact is a loader (decoder + loadstring) and two opaque literals.
     local runtime_alphabet_chars = {}
-    for i = 1, #B32_POOL do runtime_alphabet_chars[i] = B32_POOL:sub(i, i) end
+    for i = 1, #B64_POOL do runtime_alphabet_chars[i] = B64_POOL:sub(i, i) end
     for i = #runtime_alphabet_chars, 2, -1 do
         local j = rand(i)
         runtime_alphabet_chars[i], runtime_alphabet_chars[j] = runtime_alphabet_chars[j], runtime_alphabet_chars[i]
     end
-    local runtime_sep = B32_SEPS[rand(#B32_SEPS)]
+    local runtime_sep = B64_SEPS[rand(#B64_SEPS)]
     local runtime_gap = 8 + rand(5)
-    local runtime_alphabet = mix_case_text(table.concat(runtime_alphabet_chars), rand) .. runtime_sep
+    local runtime_alphabet = table.concat(runtime_alphabet_chars) .. runtime_sep
 
     -- Chained layers. The packed runtime is split into `layers` parts, and the
     -- key of part j+1 is derived from the plaintext digest of part j, so the
@@ -2266,7 +2249,7 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
         local part = runtime_packed:sub(from, from + part_len - 1)
         if #part > 0 then
             local digest = payload_digest(part, runtime_digest_key)
-            runtime_blobs[#runtime_blobs + 1] = b32_encode(xor_bytes(part, layer_key), runtime_alphabet, rand, runtime_sep, runtime_gap)
+            runtime_blobs[#runtime_blobs + 1] = b64_encode(xor_bytes(part, layer_key), runtime_alphabet, runtime_sep, runtime_gap)
             runtime_sizes[#runtime_sizes + 1] = #part
             runtime_digests[#runtime_digests + 1] = digest
             layer_key = (layer_key * 131 + digest) % 2147483647
@@ -2287,14 +2270,14 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
     if payload_key == 0 then payload_key = 1 end
     local payload_packed = frame_payload(pack_payload(constants, prototypes, compiler_payload, append_payload, opcode_pairs, seed, vpool, vdesc, line_mode == "exact"), payload_key, payload_digest_key, payload_frames)
     local payload_size = #payload_packed
-    local payload_blob = b32_encode(xor_bytes(payload_packed, payload_key), b32_alphabet, rand, b32_sep, b32_gap)
+    local payload_blob = b64_encode(xor_bytes(payload_packed, payload_key), b64_alphabet, b64_sep, b64_gap)
     local payload_sum = payload_digest(payload_blob, payload_digest_key)
 
     -- The loader is the only hand-written-looking code left in the artifact, so
     -- it goes through the same treatment as the rest: statements are flattened
     -- into a randomised state machine (with unreachable states mixed in), local
     -- names are renamed and every integer literal is rewritten into arithmetic.
-    -- Native loader: base32/xor/LZSS/digest move into ox.dll/libox.so, so the
+    -- Native loader: base64/xor/LZSS/digest move into ox.dll/libox.so, so the
     -- artifact keeps no decoder to read. The module is loaded before the digest
     -- is taken, because that digest comes back from the C call itself.
     -- --native-runtime wins over it: there is no blob here to decode at all.
@@ -2306,9 +2289,9 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
     if native_runtime then
         -- No layers, no keys, no sizes: all of that lives in the module now.
         -- The alphabet stays only when the module itself is shipped inside the
-        -- artifact and its bytes still travel as base32.
+        -- artifact and its bytes still travel as base64.
         if native.embedded then
-            loader_stmts[#loader_stmts + 1] = "__a=" .. b32_literal(runtime_alphabet)
+            loader_stmts[#loader_stmts + 1] = "__a=" .. b64_literal(runtime_alphabet)
         end
         loader_stmts[#loader_stmts + 1] = "__d=" .. tostring(runtime_sum)
     else
@@ -2316,7 +2299,7 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
             local quoted = {}
             for i = 1, #runtime_blobs do quoted[i] = quote(runtime_blobs[i]) end
             return quoted
-        end)(), ",") .. "} __a=" .. b32_literal(runtime_alphabet)
+        end)(), ",") .. "} __a=" .. b64_literal(runtime_alphabet)
         loader_stmts[2] = "__k=" .. tostring(runtime_key) ..
             " __n={" .. table.concat(runtime_sizes, ",") .. "}" ..
             " __g={" .. table.concat(runtime_digests, ",") .. "}" ..
@@ -2330,7 +2313,7 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
         "__pc=_G[" .. name_expression("pcall") .. "] __er=_G[" .. name_expression("error") ..
         "] if type(__pc)~='function' or type(__er)~='function' then error('protected chunk needs its host') end")
     -- With the interpreter in the module there is nothing left to decode in
-    -- Lua; only an embedded module still needs the base32 reader for its bytes.
+    -- Lua; only an embedded module still needs the base64 reader for its bytes.
     local need_decoders = true
     if native_runtime then
         need_decoders = native.embedded and true or false
@@ -2339,12 +2322,12 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
     end
     if need_decoders then
         loader_stmts[#loader_stmts + 1] = (native_loader or native_runtime) and
-            ("__b32=(function()\n" .. B32_SOURCE .. "\nreturn __b32 end)()") or
-            ("__b32,__desc,__dig,__unblob=(function()\n" .. DECODE_SOURCE ..
-                "\nreturn __b32,__desc,__dig,__unblob end)()")
+            ("__b64=(function()\n" .. B64_SOURCE .. "\nreturn __b64 end)()") or
+            ("__b64,__desc,__dig,__unblob=(function()\n" .. DECODE_SOURCE ..
+                "\nreturn __b64,__desc,__dig,__unblob end)()")
     end
-    -- An embedded module travels compressed (LZSS + base32 is 40% smaller than
-    -- base32 alone: 25 880 -> ~15 KB for the demo's libox.so), and the native
+    -- An embedded module travels compressed (LZSS + base64 is smaller than
+    -- base64 alone: 25 880 -> ~15 KB for the demo's libox.so), and the native
     -- loader path emits no decoders of its own, so the LZSS pair goes in here.
     if native and native.embedded and (native_loader or native_runtime) then
         loader_stmts[#loader_stmts + 1] =
@@ -2454,15 +2437,15 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
             })
         end
         if native.embedded then
-            -- LZSS first (a shared object compresses to ~55%), then base32.
-            local blob = b32_encode(pack_blob(native.embedded),
-                runtime_alphabet, rand, runtime_sep, runtime_gap)
+            -- LZSS first (a shared object compresses to ~55%), then base64.
+            local blob = b64_encode(pack_blob(native.embedded),
+                runtime_alphabet, runtime_sep, runtime_gap)
             -- Parens matter: `gsub` returns two values, and an unparenthesised
             -- call in argument position would pass the replacement count as
             -- `gsub`'s third argument and silently substitute nothing.
-            -- The base32 reader pads the last group to five bytes, and the LZSS
-            -- stream has no trailer to absorb that: the exact length travels in
-            -- the loader, the same way each payload frame carries its size.
+            -- The base64 reader pads the last group to three bytes, and the
+            -- LZSS stream has no trailer to absorb that: the exact length travels
+            -- in the loader, the same way each payload frame carries its size.
             local packed = pack_blob(native.embedded)
             local blob_literal = (quote(blob):gsub("%%", "%%%%"))
             local source = embedded_load_source(native.temp_name or "ox.tmp", NATIVE_ABI, #packed)
@@ -2779,7 +2762,7 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
             "__mk=assert(__ld(__rt," .. quote(runtime_chunk_name) .. "))() __rt=nil"
     else
         loader_stmts[#loader_stmts + 1] =
-            "__p={} for __j=1,#__r do local __c=__desc(__b32(__r[__j],__a),__k):sub(1,__n[__j])" ..
+            "__p={} for __j=1,#__r do local __c=__desc(__b64(__r[__j],__a),__k):sub(1,__n[__j])" ..
             " if __dig(__c,__dk)~=__g[__j] then error('damaged payload') end" ..
             " __p[__j]=__c __k=(__k*131+__g[__j])%2147483647 if __k==0 then __k=1 end end" ..
             " __r=nil __mk=assert(__ld(__unblob(table.concat(__p))," ..

@@ -118,8 +118,9 @@ local function lex(source)
             local three, two = source:sub(i,i+2), source:sub(i,i+1)
             if three == "..." then advance(3); add("punct", three, l, cc)
             elseif two == "::" then advance(2); add("punct", two, l, cc)
-            elseif two == "==" or two == "~=" or two == "<=" or two == ">=" or two == ".." then advance(2); add("op", two, l, cc)
-            elseif c:match("[%(%)%{%}%[%],;.=+%-%*/%%%^#<>:]") then
+            elseif two == "==" or two == "~=" or two == "<=" or two == ">=" or two == ".."
+                or two == "<<" or two == ">>" then advance(2); add("op", two, l, cc)
+            elseif c:match("[%(%)%{%}%[%],;.=+%-%*/%%%^#<>:&|~]") then
                 advance(1)
                 local kind = c:match("[%(%)%{%}%[%],;.:]") and "punct" or "op"
                 add(kind, c, l, cc)
@@ -130,7 +131,12 @@ local function lex(source)
     return out
 end
 
-local prec = { ["or"]=1, ["and"]=2, ["=="]=3, ["~="]=3, ["<"]=3, [">"]=3, ["<="]=3, [">="]=3, [".."] = 4, ["+"]=5, ["-"]=5, ["*"]=6, ["/"]=6, ["%"] = 6, ["^"]=8 }
+-- Lua 5.3 levels: bitwise and/or/xor/shift sit between comparison and
+-- concatenation, and unary ops (11) just under `^` (12). The gaps matter: the
+-- parser places unary operators by level.
+local prec = { ["or"]=1, ["and"]=2, ["=="]=3, ["~="]=3, ["<"]=3, [">"]=3, ["<="]=3, [">="]=3,
+    ["|"]=4, ["~"]=5, ["&"]=6, ["<<"]=7, [">>"]=7, [".."] = 8,
+    ["+"]=9, ["-"]=9, ["*"]=10, ["/"]=10, ["%"] = 10, ["^"]=12 }
 
 local function parse(source)
     local ts, p = lex(source), 1
@@ -203,7 +209,7 @@ local function parse(source)
         elseif t.value=="(" then local inner=expr(1); expect(")"); node={tag="Paren",x=inner,line=t.line}
         elseif t.value=="{" then node=table_constructor(t)
         elseif t.value=="function" then node=function_body(t,false)
-        elseif t.value=="-" or t.value=="not" or t.value=="#" then node={tag="Unary",op=t.value,x=expr(7),line=t.line}
+        elseif t.value=="-" or t.value=="not" or t.value=="#" or t.value=="~" then node={tag="Unary",op=t.value,x=expr(11),line=t.line}
         else syntax(t,"expected expression") end
 
         while true do
@@ -394,6 +400,9 @@ end
 
 local function compile_ast(chunk_body)
     local protos={}
+    -- Set by any prototype that touches a bitwise operator: the runtime carries
+    -- the helpers for them only when the program needs them.
+    local used_bits=false
     local emit_expr, emit_block, compile_function, emit_tail
     local function new_proto()
         local p={code={},lines={},upvalues={},upvalue_map={},params={},local_names={},vararg=false,vararg_slot=nil}
@@ -483,15 +492,21 @@ local function compile_ast(chunk_body)
             if node.is_nil then emit(ctx,"NIL") else emit(ctx,"CONST",node.value) end
         elseif tag=="Var" then emit_get(ctx,node.name,node.line)
         elseif tag=="Vararg" then if not ctx.proto.vararg then error("luavm:"..node.line..": '...' outside a vararg function",0) end; emit(ctx,multi and "VARARGM" or "VARARG1")
-        elseif tag=="Unary" then emit_expr(ctx,node.x,false); emit(ctx,node.op=="-" and "NEG" or node.op=="not" and "NOT" or "LEN")
+        elseif tag=="Unary" then emit_expr(ctx,node.x,false); if node.op=="~" then used_bits=true end; emit(ctx,node.op=="-" and "NEG" or node.op=="not" and "NOT" or node.op=="~" and "BNOT" or "LEN")
         elseif tag=="Binary" then
             emit_expr(ctx,node.left,false)
             if node.op=="and" then local j=emit(ctx,"JMPF_KEEP",0); emit_expr(ctx,node.right,false); ctx.proto.code[j][2]=#ctx.proto.code+1
             elseif node.op=="or" then local j=emit(ctx,"JMPTRUE_KEEP",0); emit_expr(ctx,node.right,false); ctx.proto.code[j][2]=#ctx.proto.code+1
             else
                 emit_expr(ctx,node.right,false)
-                local map={ ["+"]="ADD",["-"]="SUB",["*"]="MUL",["/"]="DIV",["%"]="MOD",["^"]="POW",[".."]="CONCAT",["=="]="EQ",["~="]="NE",["<"]="LT",[">"]="GT",["<="]="LE",[">="]="GE" }
-                emit(ctx,map[node.op])
+                local map={ ["+"]="ADD",["-"]="SUB",["*"]="MUL",["/"]="DIV",["%"]="MOD",["^"]="POW",[".."]="CONCAT",["=="]="EQ",["~="]="NE",["<"]="LT",[">"]="GT",["<="]="LE",[">="]="GE",
+                    ["&"]="BAND",["|"]="BOR",["~"]="BXOR",["<<"]="SHL",[">>"]="SHR" }
+                local opcode=map[node.op]
+                -- A build that never touches a bitwise operator must not carry
+                -- the helpers for them: that block is the same bytes in every
+                -- artifact, and identical bytes are what a signature compares.
+                if opcode=="BAND" or opcode=="BOR" or opcode=="BXOR" or opcode=="SHL" or opcode=="SHR" then used_bits=true end
+                emit(ctx,opcode)
             end
         elseif tag=="Paren" then emit_expr(ctx,node.x,false)
         elseif tag=="Index" then emit_expr(ctx,node.base,false); emit_expr(ctx,node.key,false); emit(ctx,"GETTABLE")
@@ -708,7 +723,7 @@ local function compile_ast(chunk_body)
     root.vararg = true
     root.vararg_slot = define(rootctx, "...")
     emit_block(rootctx,chunk_body,false); emit(rootctx,"RETURN",0); root.slots=rootctx.next_slot
-    return {protos=protos,entry=1}
+    return {protos=protos,entry=1,uses_bits=used_bits or nil}
 end
 
 function M.compile(source)

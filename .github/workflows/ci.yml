@@ -41,7 +41,7 @@ jobs:
           # last lines are what the annotation shows, which is useless if the
           # failing suite is not the one that printed them.
           failed=0
-          for suite in smoke luavm luaobfuscator luaprotect ai signatures libs shape embed activation reader; do
+          for suite in smoke luavm differential luaobfuscator luaprotect ai signatures libs shape embed activation reader; do
             out="$(mktemp)"
             # stdbuf: a redirected stdout is block-buffered, so a crash loses the
             # last lines -- exactly the ones that name the failing test.

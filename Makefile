@@ -43,6 +43,7 @@ test: ## Прогнать smoke-, VM-, обфускатор-, release-builder-, 
 	$(LUAJIT) tests/shape.lua
 	$(LUAJIT) tests/embed.lua
 	$(LUAJIT) tests/native.lua
+	$(LUAJIT) tests/numeric.lua
 	$(LUAJIT) tests/activation.lua
 	$(LUAJIT) tests/reader.lua
 
@@ -95,7 +96,7 @@ $(NATIVE_DIR)/ox_secret.h: $(NATIVE_DIR)/secret.key
 # `make native` is the plain one every artifact without --native-names expects.
 # A leftover header here would rename every export of the module the next build
 # gets, and every old artifact would die with "native module mismatch".
-$(NATIVE_LIB): $(NATIVE_DIR)/ox.c $(NATIVE_DIR)/ox_secret.h $(wildcard $(NATIVE_DIR)/ox_rt.inc) $(wildcard $(NATIVE_DIR)/ox_build.inc) $(wildcard $(NATIVE_DIR)/ox_payload.inc)
+$(NATIVE_LIB): $(NATIVE_DIR)/ox.c $(NATIVE_DIR)/ox_secret.h $(wildcard $(NATIVE_DIR)/ox_rt.inc) $(wildcard $(NATIVE_DIR)/ox_build.inc) $(wildcard $(NATIVE_DIR)/ox_payload.inc) $(wildcard $(NATIVE_DIR)/ox_num.inc)
 	rm -f $(NATIVE_DIR)/ox_names.h
 	@# a seal describes exactly one linked file: left behind, it would make the next
 	@# plain build fail its own guard ("bad payload" with no visible reason)

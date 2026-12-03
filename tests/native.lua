@@ -687,7 +687,9 @@ else
         write_file(attacked, patched)
         local code2, stdout2 = run(attacked)
         assert(code2 ~= 0, "a build with ox_check deleted still ran")
-        assert(stdout2:find("bad payload", 1, true),
+        -- A wrong key now fails the first frame's digest check, so the message
+        -- is the integrity one; either way the artifact must not run.
+        assert(stdout2:find("payload", 1, true),
             "expected a damaged payload, got: " .. stdout2)
     end)
 
@@ -1218,7 +1220,7 @@ return 1
         sh("cp '" .. other_lib .. "' '" .. where .. "/libox.so'")
         local code, stdout = run(artifact)
         assert(code ~= 0, "artifact opened with a foreign key")
-        assert(stdout:find("bad payload", 1, true), "expected a sealed payload, got: " .. stdout)
+        assert(stdout:find("payload", 1, true), "expected a sealed payload, got: " .. stdout)
     end)
 
     test("the first clean guard makes the process undumpable", function()

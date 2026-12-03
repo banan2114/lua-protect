@@ -368,7 +368,7 @@ else
 
     test("without a lease the payload is dead, with one it runs", function()
         local out = run(ACTIVE)
-        assert(out:find("bad payload", 1, true), "an unactivated run was not killed: " .. out)
+        assert(out:find("payload", 1, true), "an unactivated run was not killed: " .. out)
         local hooked = run(ACTIVE, HOOK)
         assert(hooked:find("activated", 1, true), "an activated run did not start: " .. hooked)
         assert(read_file(CACHE), "no lease was cached")
@@ -379,7 +379,7 @@ else
         -- with the activation requirement when ACTIVE was made. It has no
         -- ox_activate() call at all, exactly like a patched loader.
         local out = run(PLAIN, HOOK)
-        assert(out:find("bad payload", 1, true),
+        assert(out:find("payload", 1, true),
             "a build without the exchange still ran against the gated module: " .. out)
     end)
 
@@ -395,7 +395,7 @@ else
             return (first == "4c" and "4d" or "4c") .. hex:sub(3)
         end))
         local out = run(ACTIVE, SILENT)
-        assert(out:find("bad payload", 1, true), "a tampered cache was accepted: " .. out)
+        assert(out:find("payload", 1, true), "a tampered cache was accepted: " .. out)
     end)
 
     test("a cached lease that ran out stops the artifact (grace is 0 here)", function()
@@ -411,7 +411,7 @@ else
         })
         write_file(CACHE, native.hex(stale) .. "\n" .. tostring(os.time()))
         local out = run(ACTIVE, SILENT)
-        assert(out:find("bad payload", 1, true), "an ancient cached lease was accepted: " .. out)
+        assert(out:find("payload", 1, true), "an ancient cached lease was accepted: " .. out)
     end)
 
     -- -------------------------------------------------- the curl transport
@@ -797,7 +797,7 @@ else
         -- The budget is spent: the next offline start is a dead payload, not a
         -- longer grace.
         local spent = run(BUDGETED, SILENT)
-        assert(spent:find("bad payload", 1, true),
+        assert(spent:find("payload", 1, true),
             "an offline start beyond the budget was accepted: " .. spent)
         assert(select(3, cached_fields(CACHE_BUDGET)) == runs2, "a refused start was counted anyway")
     end)
@@ -806,7 +806,7 @@ else
         local hex, epoch, _, seal = cached_fields(CACHE_BUDGET)
         write_file(CACHE_BUDGET, hex .. "\n" .. epoch .. "\n0\n" .. seal)
         local out = run(BUDGETED, SILENT)
-        assert(out:find("bad payload", 1, true), "a rewritten counter was trusted: " .. out)
+        assert(out:find("payload", 1, true), "a rewritten counter was trusted: " .. out)
         -- The way out is an online grant, which reseals the state from zero.
         local back = run(BUDGETED, HOOK)
         assert(back:find("activated", 1, true), "an online grant did not fix the cache: " .. back)

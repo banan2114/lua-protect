@@ -157,7 +157,10 @@ with every other build and the signature test said so.
 - ~~Shard the program payload~~ — the payload is cut into chained frames:
   `key[i] = H(plaintext[i-1])`, each frame LZSS-packed and stream-scrambled on
   its own, so unpacking is sequential and a partial extraction is useless.
-  `--payload-frames N` (default 4) tunes the split.
+  `--payload-frame-bytes N` (default 16384) sets the budget and
+  `--payload-frames N` (default 1) the minimum. Since П1 the frames are also
+  decoded one at a time: the runtime never holds the program as plaintext, only
+  the window of at most two frames the parser is walking.
 - ~~Mask numeric constants~~ — numbers are written as masked decimal text with
   the same per-index mask as strings instead of a plain varint.
 - ~~Handler polymorphism~~ — every instruction has several equivalent bodies

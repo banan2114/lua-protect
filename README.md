@@ -91,7 +91,7 @@ luajit tools/luaprotect.lua game/script.lua -o dist/script.lua --preset max \
 luajit tools/luaprotect.lua - --preset balanced < game/script.lua > dist/script.lua
 luajit tools/luaprotect.lua --help          # группа, нужная первой сборке, и индекс
 luajit tools/luaprotect.lua --help native   # одна группа
-luajit tools/luaprotect.lua --help all      # все 87 флагов
+luajit tools/luaprotect.lua --help all      # все 88 флагов
 ```
 
 Коды выхода: 0 — собрано, 1 — сборка не состоялась, 2 — неверная командная

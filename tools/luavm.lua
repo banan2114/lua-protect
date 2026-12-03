@@ -1607,29 +1607,52 @@ local function emit(program, source_name, options)
     -- The program payload is split into chained frames: frame i is scrambled
     -- with a key derived from the plaintext digest of frame i-1, so the payload
     -- cannot be unpacked out of order or halfway, and a partial dump is useless.
-    local payload_frames = tonumber(options.payload_frames) or 4
-    local function frame_payload(serialized, frame_key, digest_key, frames)
-        if frames < 1 then frames = 1 end
-        if #serialized < 64 then frames = 1 end
+    -- A minimum, not a count: the cap below decides how many frames a build
+    -- really gets, so a small program is one frame and a large one is many.
+    local payload_frames = tonumber(options.payload_frames) or 1
+    -- Frames exist so the runtime never holds the whole program as plaintext:
+    -- it decodes one frame, parses it, drops it, and asks for the next. Four
+    -- frames of a 600 KB payload would still be 150 KB apiece, so the count is
+    -- also raised until every frame fits this budget. The cost is real and
+    -- measured: each frame carries its own LZSS stream (a window that small
+    -- finds fewer matches) and its own base64 tail, and the base64 alphabet is
+    -- paid once, not per frame.
+    local payload_frame_bytes = tonumber(options.payload_frame_bytes) or 16384
+    local function frame_payload(serialized, frame_key, digest_key, frames, alpha_chars, symbol_sep, symbol_gap)
         local n = #serialized
+        if frames < 1 then frames = 1 end
+        if n < 64 then frames = 1 end
         local size = math.ceil(n / frames)
-        local lens, bodies = {}, {}
+        if payload_frame_bytes > 0 and size > payload_frame_bytes then
+            size = payload_frame_bytes
+        end
+        -- Frame i is keyed by the plaintext digest of frame i-1, so the frames
+        -- still only decode in order (the digest of the previous frame is what
+        -- the key is built from), but nothing has to be carried between them.
+        local texts, digests, lens = {}, {}, {}
         local prev = 0
-        for i = 1, frames do
-            local first = (i - 1) * size + 1
-            if first > n then break end
-            local slice = serialized:sub(first, math.min(first + size - 1, n))
+        local first = 1
+        while first <= n do
+            local index = #texts + 1
+            local slice = serialized:sub(first, first + size - 1)
+            first = first + size
             local key = (frame_key + prev) % 2147483647
             if key == 0 then key = 1 end
+            local digest = payload_digest(slice, digest_key + index)
             local body = xor_bytes(pack_blob(slice), key)
-            bodies[#bodies + 1] = body
-            lens[#lens + 1] = #body
-            prev = payload_digest(slice, digest_key + i)
+            texts[index] = b64_encode(body, alpha_chars, symbol_sep, symbol_gap)
+            digests[index] = digest
+            -- base64 pads its last group to three bytes, and the LZSS stream has
+            -- no trailer to absorb that: the length travels with the frame.
+            lens[index] = #body
+            prev = digest
         end
-        local head = {}
-        put_u(head, #bodies)
-        for i = 1, #lens do put_u(head, lens[i]) end
-        return table.concat(head) .. table.concat(bodies)
+        -- Frames are encoded one at a time, so the separator rhythm restarts at
+        -- every boundary; without this, the tail of one frame and the head of
+        -- the next would join into one long run (a dumper's rule for "base64
+        -- text" keys on runs, and so does the signature test).
+        for i = 1, #texts - 1 do texts[i] = texts[i] .. symbol_sep end
+        return texts, digests, lens
     end
     local compiler_payload, append_payload, opcode_pairs = "", "", {}
     if dynamic_compiler then
@@ -1810,31 +1833,83 @@ local function emit(program, source_name, options)
     end
 
     local runtime=table.concat({
-        "return function(__PB,__RD,__PS,__PD,__ENV,__CHUNK,__BEAT,__STEP,__nx,__ffi,__TAINT)\nlocal __blob,__blob_alpha=__PB,",
+        "return function(__NF,__G,__L,__RD,__ENV,__CHUNK,__BEAT,__STEP,__nx,__ffi,__TAINT)\nlocal __alpha=",
         b64_literal(b64_alphabet),
-        "\nlocal __blob_key=(", tostring(runtime_key_base), "+__RD)%2147483647\nif __blob_key==0 then __blob_key=1 end\nlocal __blob_size,__blob_digest=__PS,__PD\nlocal __dig_key=", tostring(payload_digest_key), "\n",
+        "\nlocal __blob_key=(", tostring(runtime_key_base), "+__RD)%2147483647\nif __blob_key==0 then __blob_key=1 end\nlocal __dig_key=", tostring(payload_digest_key), "\n",
         "local __need_step=", tostring(step_base and true or false), "\nlocal __max_steps=", tostring(math.floor(max_steps)), "\nlocal __seed=", tostring(seed), "\nlocal __debug_symbols=", tostring(debug_symbols), "\nlocal __anti=", tostring(options.anti_debug and true or false), "\n",
         "local function __mkconst(v,i) local key=(__seed+i*37)%251+1; local o={} for j=1,#v do o[j]=string.char((v:byte(j)+key+(j*11)%256)%256) end; return table.concat(o) end\n",
         "local function __unmask(v,i) local key=(__seed+i*37)%251+1; local o={} for j=1,#v do o[j]=string.char((v:byte(j)-key-(j*11)%256)%256) end; return table.concat(o) end\n",
         DECODE_SOURCE, ((step_base or proto_chain) and STEP_XOR_SOURCE or ""),
         (native_strings and "local __vbuf,__vlen,__vcap\n" or ""),
-        [[if __dig(__blob,__dig_key)~=__blob_digest then error('damaged payload') end
-local function __u(s,p) local v,m=0,1; while true do local b=s:byte(p); if not b then error('bad payload') end; p=p+1; v=v+(b%128)*m; if b<128 then return v,p end; m=m*128; if m>2147483648 then error('bad payload') end end end
+        [[local function __u(s,p) local v,m=0,1; while true do local b=s:byte(p); if not b then error('bad payload') end; p=p+1; v=v+(b%128)*m; if b<128 then return v,p end; m=m*128; if m>2147483648 then error('bad payload') end end end
 local function __str(s,p) local n; n,p=__u(s,p); return s:sub(p,p+n-1),p+n end
-local function __unframe(s,kin)
-  local K,p=__u(s,1)
-  local lens={}
-  for i=1,K do local l; l,p=__u(s,p); lens[i]=l end
-  local parts={}
-  local prev=0
-  for i=1,K do
-    local key=(kin+prev)%2147483647; if key==0 then key=1 end
-    local body=s:sub(p,p+lens[i]-1); p=p+lens[i]
-    local plain=__unblob(__desc(body,key))
-    parts[i]=plain
-    prev=__dig(plain,__dig_key+i)
+-- Frames, not a stream. The payload arrives one frame at a time (the loader
+-- hands out a frame's text and drops it; with --native-payload the module does
+-- the same from C). Frame i decodes with a key built from the plaintext digest
+-- of frame i-1, so the frames still open only in order: a dump of one frame
+-- says nothing about what the next one is keyed with.
+local function __frames(fetch)
+  local index, prev = 0, 0
+  return function()
+    index = index + 1
+    local text = fetch(index)
+    if not text then return nil end
+    local key = (__blob_key + prev) % 2147483647
+    if key == 0 then key = 1 end
+    local plain = __unblob(__desc(__b64(text, __alpha):sub(1, __L[index]), key))
+    if __dig(plain, __dig_key + index) ~= __G[index] then error('damaged payload') end
+    prev = __G[index]
+    return plain
   end
-  return table.concat(parts)
+end
+-- The parser below reads with an absolute cursor, so it gets a window instead
+-- of a string: the window pulls frames on demand and drops the ones the cursor
+-- has left behind, which keeps at most two frames of plaintext alive. That is
+-- the whole point of the frame split -- the program is never assembled.
+local function __win(fetch)
+  local parts, first, total = {}, 1, 0
+  local function fill(pos)
+    while total < pos do
+      local part = fetch()
+      if not part then return false end
+      if #part > 0 then parts[#parts + 1] = part; total = total + #part end
+    end
+    return true
+  end
+  -- Drop the frames the cursor has passed and find the one it is in. Both in
+  -- one pass: the window is trimmed against the position that was just asked
+  -- for, and the parser only ever asks for a position at or after it.
+  local function at(pos)
+    while #parts > 1 and first + #parts[1] <= pos do
+      first = first + #parts[1]
+      table.remove(parts, 1)
+    end
+    local off, k = pos - first + 1, 1
+    while parts[k] and off > #parts[k] do off = off - #parts[k]; k = k + 1 end
+    return k, off
+  end
+  local w = {}
+  function w:live() return #parts end
+  function w:byte(pos)
+    if not fill(pos) then return nil end
+    local k, off = at(pos)
+    if not k then return nil end
+    return parts[k]:byte(off)
+  end
+  function w:sub(a, b)
+    if b < a then return '' end
+    if not fill(b) then error('bad payload') end
+    local out, want = {}, b - a + 1
+    local k, off = at(a)
+    while want > 0 do
+      if not k then error('bad payload') end
+      local chunk = parts[k]:sub(off, off + want - 1)
+      out[#out + 1] = chunk
+      want, off, k = want - #chunk, 1, k + 1
+    end
+    return table.concat(out)
+  end
+  return w
 end
 -- LuaJIT's `LL`/`ULL` literals hold 64 bits, which a Lua number cannot. The
 -- digits travel in the payload and are folded here into two 32-bit halves: every
@@ -1873,7 +1948,7 @@ local function __copy_i64(c)
   return ffi.new(ffi.typeof(c), c)
 end
 local function __unpack_payload()
-  local s=__unframe(__desc(__b64(__blob,__blob_alpha),__blob_key):sub(1,__blob_size),__blob_key)
+  local s=__win(__frames(__NF))
   local p=1
   local cn; cn,p=__u(s,p)
   local constants={}
@@ -1930,7 +2005,7 @@ local function __unpack_payload()
   return protos,constants,compiler_source,append_source,opcode_map,vpool,vdesc
 end
 local __protos,__constants,__compiler_source,__append_source,__opcodes,__vpool,__vdesc=__unpack_payload()
-__blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
+__alpha,__blob_key,__G,__L=nil,nil,nil,nil
 ]],
         "local __unpack=unpack\nlocal function __pack(...) return {n=select('#',...),...} end\n",
         getconst_src,
@@ -2182,15 +2257,19 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
     if options.hide_runtime == false then
         -- Compatibility escape hatch: hosts without loadstring get the VM as
         -- plain source (the packed payload still hides the program itself).
-        local payload_packed = frame_payload(pack_payload(constants, prototypes, compiler_payload, append_payload, opcode_pairs, seed, vpool, vdesc, line_mode == "exact"), payload_key_base, payload_digest_key, payload_frames)
-        local payload_size = #payload_packed
-        local payload_blob = b64_encode(xor_bytes(payload_packed, payload_key_base), b64_alphabet, b64_sep, b64_gap)
-        local payload_sum = payload_digest(payload_blob, payload_digest_key)
+        local payload_texts, payload_digests, payload_lens = frame_payload(pack_payload(constants, prototypes, compiler_payload, append_payload, opcode_pairs, seed, vpool, vdesc, line_mode == "exact"), payload_key_base, payload_digest_key, payload_frames, b64_alphabet, b64_sep, b64_gap)
+        local literals = {}
+        for i = 1, #payload_texts do literals[i] = quote(payload_texts[i]) end
         local body = runtime:gsub("^return ", "", 1)
         return table.concat({
             "local __env=_G\n",
             "local __cfn; if type(debug)=='table' and type(debug.getinfo)=='function' then local __i=debug.getinfo(1,'f'); if __i then __cfn=__i.func end end\n",
-            "local __vm=(", body, ")(", quote(payload_blob), ",0,", tostring(payload_size), ",", tostring(payload_sum), ",__env,__cfn)\n",
+            -- The same frame contract the loader uses: hand out one text, drop
+            -- it, never assemble the payload.
+            "local __r={", table.concat(literals, ","), "} local __g={", table.concat(payload_digests, ","),
+            "} local __l={", table.concat(payload_lens, ","), "}\n",
+            "local __nf=function(i) local t=__r[i] if not t then return nil end __r[i]=nil return t end\n",
+            "local __vm=(", body, ")(__nf,__g,__l,0,__env,__cfn)\n",
             "return __vm(...)\n",
         })
     end
@@ -2268,9 +2347,11 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
     -- without the other produces garbage instead of a working script.
     local payload_key = (payload_key_base + runtime_sum + bind_offset + emu_offset) % 2147483647
     if payload_key == 0 then payload_key = 1 end
-    local payload_packed = frame_payload(pack_payload(constants, prototypes, compiler_payload, append_payload, opcode_pairs, seed, vpool, vdesc, line_mode == "exact"), payload_key, payload_digest_key, payload_frames)
-    local payload_size = #payload_packed
-    local payload_blob = b64_encode(xor_bytes(payload_packed, payload_key), b64_alphabet, b64_sep, b64_gap)
+    local payload_texts, payload_digests, payload_lens = frame_payload(pack_payload(constants, prototypes, compiler_payload, append_payload, opcode_pairs, seed, vpool, vdesc, line_mode == "exact"), payload_key, payload_digest_key, payload_frames, b64_alphabet, b64_sep, b64_gap)
+    -- One text per frame in the artifact; the concatenation exists only for
+    -- the two consumers that cannot slice by frame: the module header
+    -- (--native-payload) and the pairing digest the artifact keeps.
+    local payload_blob = table.concat(payload_texts)
     local payload_sum = payload_digest(payload_blob, payload_digest_key)
 
     -- The loader is the only hand-written-looking code left in the artifact, so
@@ -2768,12 +2849,36 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
             " __r=nil __mk=assert(__ld(__unblob(table.concat(__p))," ..
             quote(runtime_chunk_name) .. "))() __p=nil"
     end
+    -- Payload frames. `__nf(i)` answers with the text of frame i and forgets
+    -- it: the runtime decodes that frame, parses it, and asks for the next one,
+    -- so the program is never assembled in one string. With --native-payload
+    -- the texts live in the module (`__pl()` hands them over once, in build
+    -- order) and the loader slices them by length; without it they are
+    -- literals here.
+    do
+        -- One literal, sliced by frame: a table of literals would hand the
+        -- string pooler a pile of ~4 KB strings, and it encrypts what it can
+        -- (four escaped bytes per byte) -- the payload text is already
+        -- scrambled, so that pass only cost size. Sliding a window over one
+        -- string keeps the literals as they were and still gives the runtime a
+        -- frame at a time; the string itself is ciphertext.
+        local lens, digests = {}, {}
+        for i = 1, #payload_texts do lens[i] = tostring(#payload_texts[i]) end
+        for i = 1, #payload_digests do digests[i] = tostring(payload_digests[i]) end
+        local packed = {}
+        for i = 1, #payload_lens do packed[i] = tostring(payload_lens[i]) end
+        local source = (native and native.payload) and "__pl()" or quote(payload_blob)
+        loader_stmts[#loader_stmts + 1] = "__ptl={" .. table.concat(lens, ",") ..
+            "} __plen={" .. table.concat(packed, ",") ..
+            "} __pg={" .. table.concat(digests, ",") .. "} __pt=" .. source .. " __po=1" ..
+            " __nf=function(i) local l=__ptl[i] if not l then __pt=nil return nil end" ..
+            " local t=__pt:sub(__po,__po+l-1) __po=__po+l" ..
+            " if __po>#__pt then __pt=nil end return t end"
+    end
     loader_stmts[#loader_stmts + 1] = "__env=_G"
     loader_stmts[#loader_stmts + 1] =
         "if type(debug)=='table' and type(debug.getinfo)=='function' then __t=debug.getinfo(1,'f') if __t then __cfn=__t.func end end"
-    local payload_literal = native and native.payload and "__pl()" or quote(payload_blob)
-    local loader_tail = "return __mk(" .. payload_literal .. ",__rd," .. tostring(payload_size) .. "," ..
-        tostring(payload_sum) .. ",__env,__cfn," .. ((options.native and options.native.beat) and "__beat" or "nil") ..
+    local loader_tail = "return __mk(__nf,__pg,__plen,__rd,__env,__cfn," .. ((options.native and options.native.beat) and "__beat" or "nil") ..
         "," .. (step_base and "__step" or "nil") ..
         "," .. (native_strings and "__nx,__ff" or "nil,nil") ..
         "," .. ((options.native and options.native.reader) and "__taint" or "nil") .. ")(...)\n"
@@ -2856,7 +2961,8 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
     local loader_locals = native_runtime and
         ",__buf,__cap,__len,__dg,__go,__rc,__tr,__rt" or ""
     local loader = "local __r,__a,__k,__n,__g,__p,__dk,__d,__rd,__ld,__mk,__env,__cfn,__t,__s,__pc,__er,__ex," ..
-        "__ff,__nx,__ns,__nk,__np,__nb,__nt,__ne,__tk,__tg,__beat,__st" ..
+        "__ff,__nx,__ns,__nk,__np,__nb,__nt,__ne,__tk,__tg,__beat,__st," ..
+        "__nf,__pg,__plen,__ptl,__pt,__po" ..
         ((options.native and options.native.key_base) and ",__nq" or "") ..
         ((native and native.payload) and ",__pl,__ps" or "") .. loader_locals .. "\n"
     if options.obfuscate_loader == false then

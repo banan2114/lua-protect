@@ -88,7 +88,7 @@ local VERSIONS = { auto = true, on = true, off = true }
 local OPTION_KEYS = {}
 for _, key in ipairs({
     "vm", "vm_fns", "string_mode", "line_numbers", "dispatch", "dirt", "self_hash",
-    "proto_chain", "payload_frames", "layers", "junk_protos", "junk_count", "live_decoys",
+    "proto_chain", "payload_frames", "payload_frame_bytes", "layers", "junk_protos", "junk_count", "live_decoys",
     "vm_strings", "string_cache", "code_cache", "mangle_numbers", "shuffle_blocks",
     "encrypt_strings", "rename_locals", "superops", "hide_runtime", "string_cipher",
     "string_literal", "ai_decoys", "ai_plain", "ai_mark",
@@ -211,6 +211,14 @@ local function resolve_options(options)
         local frames = resolved.payload_frames
         if type(frames) ~= "number" or frames % 1 ~= 0 or frames < 1 or frames > 32 then
             error("payload_frames must be an integer between 1 and 32", 2)
+        end
+    end
+    if resolved.payload_frame_bytes ~= nil then
+        local bytes = resolved.payload_frame_bytes
+        -- The budget is what bounds the plaintext the runtime holds at once:
+        -- 0 turns it off (frames then come from payload_frames alone).
+        if type(bytes) ~= "number" or bytes % 1 ~= 0 or bytes < 0 or bytes > 1048576 then
+            error("payload_frame_bytes must be an integer between 0 and 1048576", 2)
         end
     end
     if resolved.layers ~= nil then
@@ -810,6 +818,7 @@ local function obfuscate_options(resolved, flow, dynamic_compiler, string_mode)
         anti_debug = resolved.anti_debug,
         line_numbers = resolved.line_numbers,
         payload_frames = resolved.payload_frames,
+        payload_frame_bytes = resolved.payload_frame_bytes,
         code_cache = resolved.code_cache,
         string_cache = resolved.string_cache,
         strings = resolved.vm_strings,
@@ -2397,7 +2406,8 @@ local USAGE_GROUPS = {
   --layers N                  chained payload layers, 1..8 (default: 3)
   --name NAME                 source name embedded in runtime errors
   --line-numbers exact|proto|none  error line detail (default: proto)
-  --payload-frames N           chained payload frames (default: 4)
+  --payload-frames N           chained payload frames (default: 1, a minimum)
+  --payload-frame-bytes N     plaintext budget per frame (default: 16384, 0 = no cap)
   --quiet                     no summary line on stderr
   --version                   print the builder version and exit
   -h, --help                  show this help
@@ -2899,6 +2909,13 @@ local function cli_main()
                 io.stderr:write("--payload-frames expects 1..32\n"); os.exit(2)
             end
             opts.payload_frames = value
+            i = i + 1
+        elseif a == "--payload-frame-bytes" then
+            local value = tonumber(arg[i + 1])
+            if not value or value < 0 or value > 1048576 then
+                io.stderr:write("--payload-frame-bytes expects 0..1048576 (0 = no cap)\n"); os.exit(2)
+            end
+            opts.payload_frame_bytes = value
             i = i + 1
         elseif a == "--native-lib" then
             opts.native_lib = need_value(i, a); i = i + 1

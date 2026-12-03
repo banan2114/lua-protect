@@ -1028,14 +1028,62 @@ test("payload ships as chained frames", function()
     local source = "local t={} for i=1,200 do t[i]=i*i end return t[200]"
     local visible = vm.emit(vm.compile(source), "frames.lua",
         { seed = 71, hide_runtime = false, rename_runtime = false })
-    assert(visible:find("__unframe", 1, true), "runtime lost the frame unpacker")
-    assert(visible:find("prev=__dig(plain,__dig_key+i)", 1, true), "frames are not chained")
+    assert(visible:find("local function __frames(fetch)", 1, true), "runtime lost the frame decoder")
+    assert(visible:find("local function __win(fetch)", 1, true), "runtime lost the frame window")
+    -- The key of frame i is built from the plaintext digest of frame i-1: a
+    -- frame on its own does not open, and the next one needs the one before.
+    assert(visible:find("local key = (__blob_key + prev) % 2147483647", 1, true),
+        "frames are not chained")
+    assert(visible:find("if __dig(plain, __dig_key + index) ~= __G[index]", 1, true),
+        "a frame is not authenticated")
     assert(assert(loadstring(visible))() == 40000, "framed payload changed execution")
 
     local single = vm.emit(vm.compile(source), "one.lua", { seed = 72, payload_frames = 1 })
     local many = vm.emit(vm.compile(source), "many.lua", { seed = 72, payload_frames = 8 })
     assert(assert(loadstring(single))() == 40000, "single-frame build failed")
     assert(assert(loadstring(many))() == 40000, "eight-frame build failed")
+    -- A budget, not a count: the same build cut into 4 KB frames must still run.
+    -- The cost is real -- every frame carries its own LZSS stream, and a small
+    -- one finds fewer matches -- so the guard is a ratio, not a constant: the
+    -- first frame keeps the whole payload's window, so the price stays modest.
+    local coarse = vm.emit(vm.compile(source), "coarse.lua", { seed = 73, payload_frame_bytes = 0 })
+    local fine = vm.emit(vm.compile(source), "fine.lua", { seed = 73, payload_frame_bytes = 4096 })
+    assert(assert(loadstring(coarse))() == 40000, "an unsliced payload failed")
+    assert(assert(loadstring(fine))() == 40000, "a payload cut into frames failed")
+    assert(#fine < #coarse * 1.15,
+        "frames cost " .. math.floor((#fine / #coarse - 1) * 100) .. "% of the artifact")
+end)
+
+test("the frame window holds two frames of plaintext, never the program", function()
+    -- The window is the piece that makes the split worth anything: it pulls a
+    -- frame when the cursor reaches it and drops the one left behind. It is
+    -- plain source in a build with the runtime unhidden, so the test drives the
+    -- real function rather than a copy.
+    local output = vm.emit(vm.compile("return 1"), "window.lua",
+        { seed = 12, hide_runtime = false, rename_runtime = false })
+    local from = assert(output:find("local function __win(fetch)", 1, true),
+        "the window is not in the runtime")
+    local tail = "\n  return w\nend"
+    local stop = assert(output:find(tail, from, true), "the window has no end")
+    local chunk = assert(loadstring(output:sub(from, stop + #tail - 1) .. "\nreturn __win"))()
+    local frames, served = {}, 0
+    for i = 1, 12 do frames[i] = string.rep(string.char(64 + i), 1000) end
+    local w = chunk(function()
+        served = served + 1
+        return frames[served]
+    end)
+    local blob = table.concat(frames)
+    local worst = 0
+    for p = 1, #blob, 97 do
+        local last = math.min(p + 96, #blob)
+        assert(w:sub(p, last) == blob:sub(p, last), "the window returned different bytes")
+        assert(w:byte(p) == blob:byte(p), "the window read a byte wrong")
+        worst = math.max(worst, w:live())
+    end
+    assert(served == 12, "the window did not pull every frame: " .. served)
+    assert(worst <= 2, "the window held " .. worst .. " frames of plaintext at once")
+    assert(w:byte(#blob + 1) == nil, "the window invented bytes past the end")
+    assert(w:live() <= 1, "the window kept frames after the end")
 end)
 
 test("the loader refuses to hand the runtime to an instrumented loadstring", function()

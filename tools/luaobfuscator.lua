@@ -668,6 +668,7 @@ function M.obfuscate(source, options)
             anti_debug = options.anti_debug,
             line_numbers = options.line_numbers,
             payload_frames = options.payload_frames,
+            payload_frame_bytes = options.payload_frame_bytes,
             code_cache = options.code_cache,
             string_cache = options.string_cache,
             strings = options.strings,

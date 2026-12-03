@@ -10,9 +10,9 @@
 
 | Что | Как выглядит в файле |
 |---|---|
-| рантайм VM | base32-строка → XOR(runtime_key) → LZSS → `loadstring` |
-| payload программы | base32-строка, кадры по 4, ключ **не хранится** |
-| загрузчик | перемешанный state machine: base32 + LZSS + проверки |
+| рантайм VM | base64-строка → XOR(runtime_key) → LZSS → `loadstring` |
+| payload программы | base64-строка, кадры по 4, ключ **не хранится** |
+| загрузчик | перемешанный state machine: base64 + LZSS + проверки |
 
 Ключ payload вычисляется, а не читается:
 

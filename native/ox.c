@@ -17,7 +17,7 @@
  * headers, no allocator, no I/O. It builds as a plain shared library and is
  * loaded through LuaJIT FFI, so it works with any LuaJIT 2.0/2.1 regardless of
  * how the host was linked. With --native-loader it also decodes the interpreter
- * blob itself (ox_unpack), which keeps the base32/xor/LZSS layer out of the
+ * blob itself (ox_unpack), which keeps the base64/xor/LZSS layer out of the
  * artifact text entirely.
  *
  * Build:
@@ -656,7 +656,7 @@ static const uint32_t g_sha_k[64] = {
 extern "C" {
 #endif
 
-#define OX_ABI 0x00020012u
+#define OX_ABI 0x00020013u
 #define OX_MOD 2147483647u
 
 /* Offline lease: a build can be told to stop working after a moment in time.
@@ -2155,13 +2155,13 @@ OX_API int ox_guard(void);
 
 /* ------------------------------------------------- loader (payload decode) */
 /*
- * The release artifact used to carry a Lua decoder: base32 with a shuffled
+ * The release artifact used to carry a Lua decoder: base64 with a shuffled
  * alphabet, a per-frame xor descrambler, a djb2-style digest and an LZSS
  * unpacker. That was the last readable code in the file and told a static
  * reader the exact payload schema. With --native-loader the same work happens
  * here, so the artifact is data, a handful of calls and nothing else.
  *
- *   blob    — the runtime layers, base32 text of all frames concatenated
+ *   blob    — the runtime layers, base64 text of all frames concatenated
  *   sizes   — decoded size of every frame (frame i carries ceil(size/5)*8
  *             symbols of `blob`, exactly like the Lua encoder; a separator
  *             character between symbols does not count)
@@ -2214,11 +2214,8 @@ static size_t ox_lzss_size(const unsigned char *in, size_t n)
     return out;
 }
 
-static unsigned char ox_lower(unsigned char ch)
-{
-    if (ch >= 'A' && ch <= 'Z') return (unsigned char)(ch - 'A' + 'a');
-    return ch;
-}
+/* Base64 is case-sensitive: 'A' and 'a' are different symbols, that is where the
+ * sixth bit goes. No case folding here, unlike the base32 reader this replaced. */
 
 static int unpack_core(const unsigned char *blob, size_t blob_len,
                        const uint32_t *sizes, size_t frames,
@@ -2235,10 +2232,10 @@ static int unpack_core(const unsigned char *blob, size_t blob_len,
 
     if (!blob || !sizes || !digests || !alphabet || !out_len || !blob_digest)
         return -1;
-    /* 32 symbols, or 33 where the last character is the separator the builder
-       drops between symbols (see B32_SEPS in tools/luavm.lua). */
-    if ((alphabet_len != 32 && alphabet_len != 33) || frames == 0) return -1;
-    if (alphabet_len == 33) sep = (signed char)alphabet[32];
+    /* 64 symbols, or 65 where the last character is the separator the builder
+       drops between runs (see B64_SEPS in tools/luavm.lua). */
+    if ((alphabet_len != 64 && alphabet_len != 65) || frames == 0) return -1;
+    if (alphabet_len == 65) sep = (signed char)alphabet[64];
 
     for (i = 0; i < frames; ++i) total += (size_t)sizes[i];
     if (!out || out_cap < total) { *out_len = total; return OX_NEED_BUF; }
@@ -2249,41 +2246,38 @@ static int unpack_core(const unsigned char *blob, size_t blob_len,
         return 1;
     }
 
-    /* Base32 text carries its case as decoration: the builder drops a lowercase
-       letter into every run to break "[A-Z2-9]{16}" signatures, so the map is
-       keyed and looked up in lower case. */
+    /* Case carries information in base64, so the map is keyed by the byte as
+       written. A duplicated symbol would make the alphabet ambiguous: reject it
+       instead of decoding it into garbage. */
     memset(map, -1, sizeof(map));
-    for (i = 0; i < 32; ++i) {
-        unsigned char sym = ox_lower((unsigned char)alphabet[i]);
-        /* Case carries no information, so two symbols that differ only in case
-           would be the same symbol: reject such an alphabet instead of decoding
-           it into garbage. */
+    for (i = 0; i < 64; ++i) {
+        unsigned char sym = (unsigned char)alphabet[i];
         if (map[sym] != -1) return -1;
         map[sym] = (signed char)i;
     }
 
     for (i = 0; i < frames; ++i) {
         size_t want = (size_t)sizes[i];
-        size_t groups = (want + 4) / 5;
+        size_t groups = (want + 2) / 3;
         size_t g;
         uint32_t x = k % OX_MOD;              /* keystream state for this frame */
         if (x == 0) x = 1;
         for (g = 0; g < groups; ++g) {
-            uint64_t v = 0;
-            unsigned char bytes[5];
+            uint32_t v = 0;
+            unsigned char bytes[3];
             size_t c;
-            for (c = 0; c < 8; ++c) {
+            for (c = 0; c < 4; ++c) {
                 signed char d;
                 while (pos < blob_len && sep >= 0 && blob[pos] == (unsigned char)sep)
                     ++pos;
                 if (pos >= blob_len) return 1;
-                d = map[ox_lower(blob[pos])];
+                d = map[blob[pos]];
                 if (d < 0) return 1;
                 ++pos;
-                v = v * 32u + (uint64_t)d;
+                v = v * 64u + (uint32_t)d;
             }
-            for (c = 5; c > 0; --c) { bytes[c - 1] = (unsigned char)(v & 0xFFu); v >>= 8; }
-            for (c = 0; c < 5 && g * 5 + c < want; ++c) {
+            for (c = 3; c > 0; --c) { bytes[c - 1] = (unsigned char)(v & 0xFFu); v >>= 8; }
+            for (c = 0; c < 3 && g * 3 + c < want; ++c) {
                 /* xorshift32 stream over the whole key, one step per byte; it
                    restarts for every frame, exactly like the builder's
                    xor_bytes() in tools/luavm.lua. A plain "byte - key % 256"
@@ -2495,7 +2489,7 @@ OX_API int ox_has_payload(void)
  *
  * The artifact keeps only the numbers it has to pair with (length and digest);
  * the bytes stay here. They come back exactly as the builder assembled them --
- * base32, xored, framed -- so ox_unpack() still does the decoding and a harness
+ * base64, xored, framed -- so ox_unpack() still does the decoding and a harness
  * that wants the program has to call it, the same way it could copy the literal
  * out of the artifact before. What a leaked .lua contains now is nothing.
  *

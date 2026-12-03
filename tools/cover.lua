@@ -330,7 +330,7 @@ local FOOTER = {
 }
 
 local PACKERS = { "build/pack.lua", "pack.lua", "tools/pack.lua", "build/assets.lua" }
-local SCHEMES = { "lzss + base32", "lzss over base32", "base32 over lzss", "lz + b32" }
+local SCHEMES = { "lzss + base64", "lzss over base64", "base64 over lzss", "lz + b64" }
 
 local SIZES = {
     light = { functions = 3, settings = 6, state = false },

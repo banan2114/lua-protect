@@ -228,7 +228,7 @@ else
     test("C and Lua derive the same key", function()
         build_module(LIB, SECRET)
         local lib = ffi.load(LIB)
-        assert(lib.ox_abi() == 0x00020012, "unexpected ABI: " .. lib.ox_abi())
+        assert(lib.ox_abi() == 0x00020013, "unexpected ABI: " .. lib.ox_abi())
         local secret = assert(native.read_secret(SECRET))
         -- ox_open() only derives a usable key after a passed guard.
         assert(lib.ox_guard() == 0, "clean process failed the guard")
@@ -246,20 +246,22 @@ else
             "a 15-byte salt was accepted")
     end)
 
-    test("an alphabet that is ambiguous in case is rejected", function()
-        -- Mixed case is decoration now, so 'A' and 'a' would name the same
-        -- symbol. The module must refuse such an alphabet, not decode garbage.
+    test("an alphabet with a repeated symbol is rejected", function()
+        -- Base64 carries information in the case, so 'A' and 'a' are different
+        -- symbols; what cannot be told apart is a symbol written twice. The
+        -- module must refuse such an alphabet, not decode garbage.
         local lib = ffi.load(LIB)
         assert(lib.ox_guard() == 0, "guard failed on a clean process")
-        local ambiguous = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcde" .. "f"
-        local blob = string.rep(ambiguous:sub(1, 8), 2) .. "AAAAAAAA"
+        local POOL64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        local ambiguous = POOL64:sub(1, 63) .. "A"   -- 'A' twice, 'A'..'' shifted
+        local blob = string.rep(POOL64:sub(1, 8), 3)
         local size_arr = ffi.new("uint32_t[1]")
         size_arr[0] = 5
         local dig_arr = ffi.new("uint32_t[1]")
         local out = ffi.new("uint8_t[64]")
         local out_len = ffi.new("size_t[1]")
         local blob_dig = ffi.new("uint32_t[1]")
-        local rc = lib.ox_unpack(blob, #blob, size_arr, 1, dig_arr, ambiguous, 32,
+        local rc = lib.ox_unpack(blob, #blob, size_arr, 1, dig_arr, ambiguous, 64,
             1, 1, out, 64, out_len, blob_dig)
         assert(rc == -1, "an ambiguous alphabet was accepted (rc " .. rc .. ")")
     end)
@@ -281,10 +283,8 @@ else
         assert(lib.ox_guard() == 0, "clean process failed the guard")
 
         -- Independent encoders, written the way tools/luavm.lua writes them.
-        -- Single case: the format lets the builder lower any symbol to break
-        -- base32 signatures, so an alphabet that differs only in case would be
-        -- ambiguous (rejected by ox_unpack, see the test below).
-        local POOL = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+        -- Base64, case-sensitive, the same 64 symbols the builder shuffles.
+        local POOL = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
         local function digest(text, key)
             local h = 5381
             for i = 1, #text do h = (h * 31 + text:byte(i) + (key or 0)) % 2147483647 end
@@ -306,16 +306,16 @@ else
             end
             return table.concat(out)
         end
-        local function b32(text, alpha)
+        local function b64(text, alpha)
             local out = {}
-            for i = 1, #text, 5 do
-                local v = 0
-                for k = 0, 4 do v = v * 256 + (text:byte(i + k) or 0) end
+            for i = 1, #text, 3 do
+                local v = (text:byte(i) or 0) * 65536 + (text:byte(i + 1) or 0) * 256 +
+                    (text:byte(i + 2) or 0)
                 local chunk = {}
-                for k = 8, 1, -1 do
-                    local idx = v % 32
+                for k = 4, 1, -1 do
+                    local idx = v % 64
                     chunk[k] = alpha:sub(idx + 1, idx + 1)
-                    v = math.floor(v / 32)
+                    v = math.floor(v / 64)
                 end
                 out[#out + 1] = table.concat(chunk)
             end
@@ -356,8 +356,8 @@ else
         math.randomseed(20261129)
         for round = 1, 12 do
             local alpha = {}
-            for i = 1, 32 do alpha[i] = POOL:sub(i, i) end
-            for i = 32, 2, -1 do local j = math.random(i); alpha[i], alpha[j] = alpha[j], alpha[i] end
+            for i = 1, 64 do alpha[i] = POOL:sub(i, i) end
+            for i = 64, 2, -1 do local j = math.random(i); alpha[i], alpha[j] = alpha[j], alpha[i] end
             local alphabet = table.concat(alpha)
 
             local chars = {}
@@ -377,7 +377,7 @@ else
                     local d = digest(slice, digest_key)
                     sizes[#sizes + 1] = #slice
                     digests[#digests + 1] = d
-                    blobs[#blobs + 1] = b32(xor_bytes(slice, key), alphabet)
+                    blobs[#blobs + 1] = b64(xor_bytes(slice, key), alphabet)
                     key = (key * 131 + d) % 2147483647
                     if key == 0 then key = 1 end
                 end
@@ -397,7 +397,7 @@ else
             -- Probe with a buffer that only fits the frames: the C side reports
             -- the size the expansion needs instead of overrunning it.
             local probe = ffi.new("uint8_t[?]", total)
-            local rc = lib.ox_unpack(blob, #blob, size_arr, count, dig_arr, alphabet, 32,
+            local rc = lib.ox_unpack(blob, #blob, size_arr, count, dig_arr, alphabet, 64,
                 key0, digest_key, probe, total, out_len, blob_dig)
             local buf, cap
             if rc == 2 then
@@ -407,7 +407,7 @@ else
                     "probe reported a size smaller than the frames: " .. tonumber(out_len[0]))
                 cap = tonumber(out_len[0])
                 buf = ffi.new("uint8_t[?]", cap)
-                rc = lib.ox_unpack(blob, #blob, size_arr, count, dig_arr, alphabet, 32,
+                rc = lib.ox_unpack(blob, #blob, size_arr, count, dig_arr, alphabet, 64,
                     key0, digest_key, buf, cap, out_len, blob_dig)
             else
                 buf, cap = probe, total
@@ -420,14 +420,14 @@ else
             -- so a payload could be opened by trying 256 keys with no module,
             -- no licence and no host binding at all.
             local wrong = ffi.new("uint8_t[?]", cap)
-            local rc2 = lib.ox_unpack(blob, #blob, size_arr, count, dig_arr, alphabet, 32,
+            local rc2 = lib.ox_unpack(blob, #blob, size_arr, count, dig_arr, alphabet, 64,
                 key0 + 256, digest_key, wrong, cap, out_len, blob_dig)
             assert(rc2 == 1,
                 "a key that differs by 256 decoded the payload (rc " .. tostring(rc2) .. ")")
             assert(tonumber(blob_dig[0]) == digest(blob, digest_key), "blob digest differs")
 
             -- The builder drops a separator into the text every few symbols, and
-            -- names it as the alphabet's 33rd character. The module has to skip
+            -- names it as the alphabet's 65th character. The module has to skip
             -- it at exactly the same places the Lua decoder does.
             if round == 1 then
                 local sep, spaced, run = "-", {}, 0
@@ -436,27 +436,32 @@ else
                     run = run + 1
                     if run == 9 and i < #blob then spaced[#spaced + 1] = sep; run = 0 end
                 end
-                local spaced_blob, alpha33 = table.concat(spaced), alphabet .. sep
+                local spaced_blob, alpha65 = table.concat(spaced), alphabet .. sep
                 local rc3 = lib.ox_unpack(spaced_blob, #spaced_blob, size_arr, count, dig_arr,
-                    alpha33, 33, key0, digest_key, buf, cap, out_len, blob_dig)
+                    alpha65, 65, key0, digest_key, buf, cap, out_len, blob_dig)
                 assert(rc3 == 0, "a separated blob was rejected: " .. tostring(rc3))
                 assert(ffi.string(buf, tonumber(out_len[0])) == runtime,
                     "the separator changed the decoded text")
                 assert(tonumber(blob_dig[0]) == digest(spaced_blob, digest_key),
                     "the blob digest must cover the separators too")
                 local rc4 = lib.ox_unpack(spaced_blob, #spaced_blob, size_arr, count, dig_arr,
-                    alpha33 .. ".", 34, key0, digest_key, buf, cap, out_len, blob_dig)
-                assert(rc4 ~= 0, "a 34 character alphabet was accepted")
+                    alpha65 .. ".", 66, key0, digest_key, buf, cap, out_len, blob_dig)
+                assert(rc4 ~= 0, "a 66 character alphabet was accepted")
             end
 
             -- One substituted character must be rejected by the frame digest.
-            local at = math.random(#blob)
+            -- The last group of symbols is the only one that can carry a padding
+            -- byte beyond the declared size (four symbols encode three bytes),
+            -- and a change there leaves the frames intact by construction: the
+            -- artifact catches it with the blob digest instead. So the sample
+            -- stays in front of the last group.
+            local at = math.random(math.max(1, #blob - 4))
             local cur = blob:sub(at, at)
-            local next_char = alphabet:sub((alphabet:find(cur, 1, true) or 0) % 32 + 1,
-                (alphabet:find(cur, 1, true) or 0) % 32 + 1)
+            local next_char = alphabet:sub((alphabet:find(cur, 1, true) or 0) % 64 + 1,
+                (alphabet:find(cur, 1, true) or 0) % 64 + 1)
             local broken = blob:sub(1, at - 1) .. next_char .. blob:sub(at + 1)
             if broken ~= blob then
-                local rc2 = lib.ox_unpack(broken, #broken, size_arr, count, dig_arr, alphabet, 32,
+                local rc2 = lib.ox_unpack(broken, #broken, size_arr, count, dig_arr, alphabet, 64,
                     key0, digest_key, buf, cap, out_len, blob_dig)
                 assert(rc2 == 1, "corrupted blob was accepted: " .. tostring(rc2))
             end
@@ -636,7 +641,7 @@ else
             assert(not ok, "a module with another ABI was packaged (embed=" .. tostring(embed) .. ")")
             err = tostring(err)
             assert(err:find("ABI", 1, true), "wrong message: " .. err)
-            assert(err:find("0x0002000d", 1, true) and err:find("0x00020012", 1, true),
+            assert(err:find("0x0002000d", 1, true) and err:find("0x00020013", 1, true),
                 "the message does not name both ABIs: " .. err)
             assert(err:find("rebuild", 1, true), "the message does not say what to do: " .. err)
         end
@@ -1173,7 +1178,7 @@ return 1
                 n, at = n + 1, found + 1
             end
         end
-        -- The Lua decoder (base32 map, xor descrambler, digest, LZSS) is a set
+        -- The Lua decoder (base64 map, xor descrambler, digest, LZSS) is a set
         -- of byte-loop helpers; with --native-loader they must be gone from the
         -- text, so the artifact carries data and calls only.
         local changed = count(loader_out, ":byte(") < count(native_out, ":byte(")
@@ -1467,8 +1472,8 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
             assert(output:find("sum%s+55"), "wrong output: " .. output)
 
             local text = assert(read_file(artifact))
-            assert(not text:find("__desc", 1, true) and not text:find("__b32", 1, true),
-                "the artifact still carries the base32/LZSS decoder")
+            assert(not text:find("__desc", 1, true) and not text:find("__b64", 1, true),
+                "the artifact still carries the base64/LZSS decoder")
             assert(text:find("ox_runtime", 1, true), "the artifact does not call ox_runtime")
             -- Control: the same program with the interpreter in the artifact.
             -- Two things have to change: the file gets much smaller and the

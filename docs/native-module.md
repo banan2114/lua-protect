@@ -80,7 +80,9 @@ Lua-код за минуты. Строки достаются перехвато
 
 ## 2. Архитектура
 
-**Форма поставки:** обычная shared library (`ox.dll` / `libox.so`), грузится из
+**Форма поставки:** обычная shared library (`ox.dll` / `libox.so` /
+`libox.dylib`; на macOS `make native` собирает через `-dynamiclib`, потому что
+`-shared` там даёт файл, который `ffi.load` не открывает), грузится из
 Lua через `ffi.load`. Не LuaJIT C module — не нужны заголовки Lua, проще
 кросс-компиляция и ABI-совместимость с LuaJIT 2.0/2.1 и PUC-Lua 5.1.
 

@@ -1,0 +1,91 @@
+name: release
+
+# A release used to be a tag and a zip made by hand on somebody's machine. The
+# point of this workflow is that the archive a user downloads is built from the
+# tag, by the same code the tests ran against, and that the version in the rock,
+# the tag and the CHANGELOG cannot disagree silently.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: tag -> archive
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: LuaJIT and luarocks
+        uses: leafo/gh-actions-lua@v13
+        with:
+          luaVersion: "luajit-2.1"
+          buildCache: "false"
+
+      - uses: leafo/gh-actions-luarocks@v6.1.1
+
+      - name: the tag, the rock and the builder must agree
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          test -f "lua-protect-${version}-1.rockspec" || {
+            echo "::error::no rockspec for tag ${GITHUB_REF_NAME}"
+            exit 1
+          }
+          grep -q "tag = \"v${version}\"" "lua-protect-${version}-1.rockspec" || {
+            echo "::error::rockspec ${version} does not point at tag ${GITHUB_REF_NAME}"
+            exit 1
+          }
+          got="$(luajit tools/luaprotect.lua --version)"
+          test "$got" = "lua-protect ${version}" || {
+            echo "::error::builder says '${got}', the tag says '${version}'"
+            exit 1
+          }
+          grep -q "^## ${version}" CHANGELOG.md || {
+            echo "::error::CHANGELOG has no section for ${version}"
+            exit 1
+          }
+
+      - name: the archive is buildable
+        run: |
+          # Building the rock and one artifact from it is the difference between
+          # shipping sources and shipping something that installs.
+          luarocks make lua-protect-*.rockspec
+          luaprotect --version
+          luajit examples/protected-app/check.lua
+
+      - name: archive
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          mkdir -p dist
+          # `git archive` writes exactly what the tag points at, with no build
+          # directories, no secret.key and no stale module inside.
+          git archive --format=zip --prefix="lua-protect-${version}/" \
+            -o "dist/lua-protect-${version}.zip" HEAD
+          # The source rock as a file next to it, for people who install from a
+          # release archive instead of from luarocks.org.
+          luarocks pack "lua-protect-${version}-1.rockspec" >/dev/null
+          cp "lua-protect-${version}-1.src.rock" dist/
+          ls -l dist
+
+      - name: notes from the CHANGELOG
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          awk -v head="## ${version}" '
+            index($0, head) == 1 { inside = 1; next }
+            inside && /^## / { exit }
+            inside { print }
+          ' CHANGELOG.md > notes.md
+          test -s notes.md || echo "См. CHANGELOG.md" > notes.md
+
+      - name: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --title "lua-protect ${GITHUB_REF_NAME#v}" \
+            --notes-file notes.md

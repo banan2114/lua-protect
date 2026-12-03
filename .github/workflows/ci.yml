@@ -1,6 +1,8 @@
 name: ci
 
 # The tests are cross-platform Lua scripts, so Linux covers almost everything.
+# macOS is checked because "cross-platform" that nobody runs is a guess: ffi.load,
+# path handling and the C dialect differ there from both other platforms.
 # Windows is the platform the host layer (libs/*) actually ships to, and the
 # MSVC path in native/build-windows.bat is the one that cannot be exercised from
 # a Linux checkout -- that is why it has its own job.
@@ -57,6 +59,18 @@ jobs:
           done
           exit $failed
 
+      # The examples are documentation that runs: an example nobody executes is
+      # a page that lies within a release or two. The committed dist/* are build
+      # products of build.lua, so a rebuild has to reproduce them byte for byte.
+      - name: examples
+        run: |
+          luajit examples/protected-app/check.lua
+          if ! git diff --quiet -- examples/protected-app/dist; then
+            git --no-pager diff --stat -- examples/protected-app/dist
+            echo "::error::examples/protected-app/dist does not match a rebuild (same seeds, different bytes)"
+            exit 1
+          fi
+
       # A signal kills the suite before it can print which test it was in. Run it
       # normally first, then again under gdb and put only the backtrace into the
       # annotations: they are capped, so every line spent on suite output is a
@@ -108,11 +122,86 @@ jobs:
       # case nobody notices until a user tries it.
       - name: rock
         run: |
-          luarocks make lua-protect-0.2.0-1.rockspec
+          luarocks make lua-protect-0.2.1-1.rockspec
           luaprotect --version
           printf 'local x = 6\nprint("rock", x * 7)\n' > /tmp/rock-in.lua
           luaprotect /tmp/rock-in.lua -o /tmp/rock-out.lua --preset balanced --seed 3 --quiet
           luajit /tmp/rock-out.lua
+
+  # "Cross-platform" was a claim checked on two platforms. The tool is plain
+  # LuaJIT, so macOS is cheap to check and the one place where ffi.load, paths
+  # and the C module's dialect differ from both Linux and Windows.
+  macos:
+    name: macos / LuaJIT 2.1
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: LuaJIT
+        uses: leafo/gh-actions-lua@v13
+        with:
+          luaVersion: "luajit-2.1"
+          buildCache: "false"
+
+      - name: versions
+        run: |
+          luajit -v
+          luajit tools/luaprotect.lua --version
+
+      - name: tests
+        run: |
+          # The host layer (libs/*) is Windows-only and answers "unsupported
+          # platform" here: the suites that matter on macOS are the portable
+          # ones plus the builder itself.
+          #
+          # The binary is resolved, not assumed: the setup action's install
+          # location differs per platform, and "luajit: command not found" reads
+          # exactly like a failing suite in the annotation.
+          luajit_bin="$(command -v luajit || command -v lua || true)"
+          if [ -z "$luajit_bin" ]; then
+            echo "::error::no LuaJIT on PATH after the setup action"
+            ls -l ~/.lua/bin 2>/dev/null || true
+            exit 1
+          fi
+          echo "using $luajit_bin"
+          "$luajit_bin" -v
+          echo "LUAJIT=$luajit_bin" >> "$GITHUB_ENV"
+          # smoke is here on purpose: the host layer answers "unsupported
+          # platform" off Windows, and "loads and says so" is a promise that has
+          # to be checked where libs/* is not the product -- it is how the
+          # ffi.copy(length) heap corruption in that suite was found at all.
+          #
+          # activation is not here: it builds native/ox.c, and that file is
+          # Windows + Linux on purpose -- it reaches for prctl/SYS_prctl to keep
+          # the key out of core dumps, and syscall() is not usable on arm64
+          # macOS at all. A macOS port is its own piece of work (roadmap.md).
+          for suite in smoke luavm differential luaobfuscator luaprotect ai signatures shape embed; do
+            log="/tmp/${suite}.log"
+            # LP_TEST_TRACE prints every test name before it runs and flushes:
+            # a suite that dies inside a C call takes its buffered output with
+            # it, and the last name printed is the only clue left.
+            if ! LP_TEST_TRACE=1 "$luajit_bin" "tests/${suite}.lua" >"$log" 2>&1; then
+              # A failing grep under `bash -e` kills the step before the tail,
+              # and all the annotation then says is "suite X failed" -- which is
+              # how the first version of this job hid its own reason.
+              echo "::error::suite ${suite} failed on macOS"
+              # The message first, the traceback last: annotations are capped,
+              # and a traceback without its message names a line but not a fault.
+              grep -E "^(FAIL|[0-9]+/[0-9]+ )" "$log" | head -n 2 | sed 's/^/::error::/' || true
+              head -n 2 "$log" | sed 's/^/::error::/' || true
+              tail -n 4 "$log" | sed 's/^/::error::/' || true
+              exit 1
+            fi
+            echo "ok: ${suite}"
+          done
+
+      - name: examples
+        run: |
+          "$LUAJIT" examples/protected-app/check.lua
+          git diff --quiet -- examples/protected-app/dist || {
+            echo "::error::examples/protected-app/dist differs on macOS"
+            exit 1
+          }
 
   windows:
     name: windows / LuaJIT 2.1 / MSVC

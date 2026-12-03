@@ -945,5 +945,118 @@ test("--version prints the version the rockspec names", function()
         "the CLI did not name the version: " .. table.concat(tried, " | "))
 end)
 
+-- CLI-level checks: exit codes, message text, stdin and the help groups. Run in
+-- this process with os.exit stubbed, because io.popen on Windows goes through
+-- cmd.exe and LuaJIT's `close` does not hand back the child's exit code -- a
+-- test that cannot see an exit code cannot check one.
+local CLI_EXIT = {}
+
+local function cli_inproc(argv, stdin_text)
+    local real_exit, real_stdin = os.exit, io.stdin
+    local real_stdout, real_stderr = io.stdout, io.stderr
+    local out, err, code = {}, {}, nil
+
+    local function sink(target)
+        return {
+            write = function(_, ...)
+                for i = 1, select("#", ...) do target[#target + 1] = tostring((select(i, ...))) end
+                return true
+            end,
+        }
+    end
+
+    io.stdin = { read = function() return stdin_text end }
+    io.stdout, io.stderr = sink(out), sink(err)
+    os.exit = function(value) code = value or 0; error(CLI_EXIT, 0) end
+
+    local ok, raised = pcall(protect.cli, argv)
+
+    os.exit, io.stdin = real_exit, real_stdin
+    io.stdout, io.stderr = real_stdout, real_stderr
+    if not ok and raised ~= CLI_EXIT then error(raised, 0) end
+
+    return code or 0, table.concat(out), table.concat(err)
+end
+
+test("CLI: stdin input and the artifact on stdout", function()
+    local code, out, err = cli_inproc({ "-", "--quiet" }, "return 6 * 7")
+    assert(code == 0, "a stdin build exited " .. tostring(code) .. ": " .. err)
+    assert(evaluate(out) == 42, "the stdin artifact did not run")
+end)
+
+test("CLI: errors name the argument, not a builder line", function()
+    local code, _, err = cli_inproc({ "tests" })
+    assert(code == 1, "a directory input exited " .. tostring(code))
+    -- "luaprotect: tools/luaprotect.lua:1468: source must be a string" is what
+    -- this used to say: the user typed `tests`, so the message has to say so.
+    assert(err:find("luaprotect: tests: ", 1, true), "wrong message: " .. err)
+    assert(not err:find("luaprotect.lua:%d+"), "message points at the builder: " .. err)
+
+    code, _, err = cli_inproc({ "/nope/missing.lua" })
+    assert(code == 1 and err:find("luaprotect: /nope/missing.lua: ", 1, true), err)
+
+    code, _, err = cli_inproc({ "dummy.lua", "-o", "tests" })
+    assert(code == 1 and err:find("luaprotect: tests: ", 1, true), err)
+
+    code, _, err = cli_inproc({})
+    assert(code == 2 and err:find("no input file", 1, true), err)
+
+    -- A syntax error names the user's file and line, never the builder's.
+    local scratch = os.tmpname()
+    local scratch_file = assert(io.open(scratch, "wb"))
+    scratch_file:write("return 1 // 2\n")
+    scratch_file:close()
+    code, _, err = cli_inproc({ scratch, "--quiet" })
+    os.remove(scratch)
+    assert(code == 1, "a syntax error exited " .. tostring(code))
+    assert(err:find("input does not compile", 1, true), err)
+    assert(err:find(":1:", 1, true), "the message lost the line number: " .. err)
+    assert(not err:find("luaprotect%.lua:%d+"), "the builder's path leaked: " .. err)
+
+    code, _, err = cli_inproc({ "dummy.lua", "--nope" })
+    assert(code == 2 and err:find("unexpected argument: --nope", 1, true), err)
+    assert(err:find("--help all", 1, true), "the usage hint lost --help all: " .. err)
+end)
+
+test("CLI: help is grouped and every group is reachable", function()
+    local code, out = cli_inproc({ "--help" })
+    assert(code == 0, "bare --help exited " .. tostring(code))
+    assert(out:find("Groups:", 1, true), "--help lost its group index")
+    for _, group in ipairs({ "build", "vm", "look", "bind", "native", "activation", "debug" }) do
+        assert(out:find("--help " .. group, 1, true), "--help does not index " .. group)
+    end
+
+    local _, vm = cli_inproc({ "--help", "vm" })
+    assert(vm:find("--max-steps", 1, true), "--help vm missed a vm flag")
+    assert(not vm:find("--preset", 1, true), "--help vm leaked the build group")
+
+    local _, everything = cli_inproc({ "--help", "all" })
+    assert(everything:find("--preset", 1, true) and everything:find("--activate-url", 1, true),
+        "--help all lost a flag")
+
+    -- Every flag the help prints has to be one the parser accepts: help that
+    -- documents a flag nobody implemented is worse than no help.
+    local parsed, seen = {}, {}
+    local file = assert(io.open("tools/luaprotect.lua", "rb"))
+    local builder = file:read("*a")
+    file:close()
+    for flag in builder:gmatch('a == "(%-%-[%w%-%.]+)"') do parsed[flag] = true end
+    local documented = {}
+    for flag in everything:gmatch("\n  (%-%-[%w%-%[%]%.]+)") do
+        assert(not seen[flag], "--help prints " .. flag .. " twice")
+        seen[flag] = true
+        documented[#documented + 1] = flag
+    end
+    assert(#documented > 80, "the help shrank to " .. #documented .. " flags")
+    for _, flag in ipairs(documented) do
+        if not parsed[flag] then
+            -- --[no-]native-strings stands for the pair; both halves exist.
+            local left = flag:match("^%-%-%[no%-%](.+)$")
+            local ok = left and parsed["--" .. left] and parsed["--no-" .. left]
+            assert(ok, "help documents " .. flag .. ", the parser does not know it")
+        end
+    end
+end)
+
 print(string.format("\n%d/%d luaprotect tests passed", total - failed, total))
 if failed > 0 then os.exit(1) end

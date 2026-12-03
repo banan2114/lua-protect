@@ -143,6 +143,26 @@ if ffi.os == "Linux" or ffi.os == "OSX" or ffi.os == "BSD" then
         assert(det == true, "int3 in a cave was not detected")
     end)
 
+    test("is_hooked: an indirect slot outside every image is not followed", function()
+        local code = cave()
+        if not code then skip("is_hooked: indirect slot", "mmap refused RWX"); return end
+        code[0], code[1] = 0xFF, 0x25
+        ffi.cast("int32_t*", code + 2)[0] = 0x7FFF0000
+        local det, why = lua.is_hooked(ffi.cast("void*", code))
+        assert(det == false, "an unresolved indirect target was called a hook: " .. tostring(why))
+        assert(tostring(why):find("not followed", 1, true) ~= nil, "wrong reason: " .. tostring(why))
+        -- The same bytes with a `readable` that says yes are followed: the
+        -- guard must not turn into "indirect jumps are never resolved".
+        local slot = ffi.new("void*[1]")
+        slot[0] = ffi.cast("void*", code + 0x200)
+        local base = ffi.cast("uint8_t*", code)
+        local disp = ffi.cast("intptr_t", ffi.cast("uint8_t*", slot)) - ffi.cast("intptr_t", base + 6)
+        ffi.cast("int32_t*", code + 2)[0] = ffi.cast("int32_t", disp)
+        local target = lua.jump_target(code, "ind32", "\255\37\0\0\0\0\0\0\0\0\0\0\0\0\0\0",
+            function() return true end)
+        assert(target ~= nil, "a readable slot was not followed")
+    end)
+
     test("is_hooked: a real clean libc function is not a hook", function()
         -- Регрессия: prologue `48 8D 05` (lea rax,[rip+..]) раньше давал детект.
         local fn = ffi.C.time

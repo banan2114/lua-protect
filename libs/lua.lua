@@ -184,6 +184,18 @@ local function vlog(fmt, ...)
     end
 end
 
+-- LP_TEST_TRACE is the switch every suite already uses to make a crash name its
+-- own stage; verbose is the user-facing one. A suite that dies on a platform we
+-- cannot run locally can only be debugged through the first of them.
+local TRACE = os.getenv("LP_TEST_TRACE") ~= nil
+
+local function trace(fmt, ...)
+    if verbose or TRACE then
+        io.stdout:write(string.format("[LUA] " .. fmt .. "\n", ...))
+        io.stdout:flush()
+    end
+end
+
 --- Чистая часть проверки: что говорят первые байты функции сами по себе.
 --- Отдельно от is_hooked(), чтобы это можно было тестировать на байтах,
 --- не выделяя исполняемую память.
@@ -306,9 +318,26 @@ end
 
 lua.module_of = module_of
 
+--- Лежит ли адрес внутри образа модуля (а не в приватной/неизвестной памяти).
+--- "anon" означает приватную страницу: читать её вслепую нельзя — детур,
+--- указывающий в анонимную память, это уже детект, а не повод упасть.
+---@param address ffi.cdata*
+---@return boolean
+local function in_image(address)
+    if module_of == nil then return false end
+    local where = module_of(address)
+    return where ~= nil and where ~= "anon"
+end
+
 --- Разрешить цель перехода по байтам пролога.
+---
+--- `readable` — предикат для косвенного перехода: дисплейсмент берётся из
+--- проверяемых байтов, и переход по нему читает адрес, который никто не
+--- проверял. Пролог, указывающий в незамапленную страницу, ронял процесс
+--- (на macOS — сразу, на Linux — когда как), а `is_hooked` обещает не падать.
+---@param readable fun(address: ffi.cdata*): boolean|nil
 ---@return ffi.cdata*|nil target
-local function jump_target(ptr, kind, bytes)
+local function jump_target(ptr, kind, bytes, readable)
     if kind == "reg" then return nil end
     local base = ffi.cast("uint8_t*", ptr)
     local target
@@ -321,6 +350,9 @@ local function jump_target(ptr, kind, bytes)
     elseif kind == "ind32" then
         local disp = ffi.cast("int32_t*", base + 2)[0]
         local slot = ffi.cast("void**", base + 6 + disp)
+        -- Только внутри образа модуля: слот из случайных байтов почти всегда
+        -- указывает в никуда, и чтение по нему — это SIGSEGV, а не детект.
+        if readable ~= nil and not readable(slot) then return nil end
         target = slot[0]
     end
     return target
@@ -353,7 +385,11 @@ lua.is_hooked = function(ptr)
     end
 
     local bytes = ffi.string(ffi.cast("uint8_t*", ptr), 16)
+    trace("is_hooked: %s %s", tostring(ptr), (bytes:gsub(".", function(c)
+        return string.format("%02X", c:byte())
+    end)))
     local verdict, reason, kind = lua.match_bytes(bytes)
+    trace("is_hooked: match %s (%s, %s)", tostring(verdict), tostring(reason), tostring(kind))
 
     if verdict == false then
         return false, reason
@@ -369,9 +405,16 @@ lua.is_hooked = function(ptr)
         return true, reason .. " (register target)"
     end
 
-    local target = lua.jump_target(ptr, kind, bytes)
+    local target = lua.jump_target(ptr, kind, bytes, in_image)
+    trace("is_hooked: target %s", tostring(target))
 
     if target == nil then
+        if kind == "ind32" then
+            -- Не «подозрительно», а «не смогли посмотреть»: слот вне образа
+            -- модуля (или карты модулей нет). Детект здесь убивал бы процесс
+            -- на честном PLT-стабе, поэтому пропускаем.
+            return false, reason .. " (indirect slot outside known images, not followed)"
+        end
         return true, reason .. " (unresolvable target)"
     end
 

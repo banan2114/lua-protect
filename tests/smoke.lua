@@ -229,6 +229,39 @@ test("dev/hook.lua dev tool exists and is not required by pipeline modules", fun
     end
 end)
 
+-- 5b. Точка входа: main.lua — не музейный экспонат. Пока проверялся только
+-- синтаксис, и опечатка в порядке "защита, потом нагрузка" прошла бы молча.
+test("main.lua gates the payload on protect.run", function()
+    local saved_protect, saved_dummy = package.loaded["libs.protect"], package.loaded["dummy"]
+    local real_print = print
+
+    local function run_main(protect_stub)
+        local printed, ran = {}, false
+        package.loaded["libs.protect"] = protect_stub
+        package.loaded["dummy"] = { run = function() ran = true end }
+        print = function(...)
+            local parts = {}
+            for i = 1, select("#", ...) do parts[i] = tostring((select(i, ...))) end
+            printed[#printed + 1] = table.concat(parts, " ")
+        end
+        local ok, err = pcall(assert(loadfile("main.lua")))
+        print = real_print
+        return ok, err, table.concat(printed, "\n"), ran
+    end
+
+    local ok, err, text, ran = run_main({ run = function() return false, "stubbed reason" end })
+    assert_true(ok, "main.lua raised: " .. tostring(err))
+    assert_true(not ran, "the payload ran although protection refused")
+    assert_true(text:find("protection failed: stubbed reason", 1, true) ~= nil,
+        "main.lua did not name the reason, said: " .. text)
+
+    local happy_ok, happy_err, _, happy_ran = run_main({ run = function() return true end })
+    assert_true(happy_ok, "main.lua raised on the happy path: " .. tostring(happy_err))
+    assert_true(happy_ran, "the payload did not run after protection passed")
+
+    package.loaded["libs.protect"], package.loaded["dummy"] = saved_protect, saved_dummy
+end)
+
 -- 6. Пайплайн: fail-closed по ошибке шага + on_check_error=ignore.
 -- ВАЖНО: шаги регистрируются на весь процесс — эти тесты должны быть последними.
 test("protection.run: check error is fail-closed by default", function()
@@ -255,9 +288,10 @@ end)
 
 test("lua.is_hooked never crashes on random bytes", function()
     local lua = require("libs.lua")
-    ffi.cdef [[ void *malloc(size_t n); ]]
-    local malloc = ffi.C.malloc
-    assert_true(malloc ~= nil, "libc malloc not available")
+    -- GC-managed, 16-byte aligned and freed by the collector: the earlier
+    -- version malloc'd a fresh block per iteration and never freed it, which is
+    -- how a test about "never crashes" ended up owning 200 live allocations.
+    local buf = ffi.new("uint8_t[16]")
 
     math.randomseed(54321)
     for _ = 1, 200 do
@@ -266,14 +300,62 @@ test("lua.is_hooked never crashes on random bytes", function()
             bytes[i] = string.char(math.random(0, 255))
         end
         local payload = table.concat(bytes)
-        local buf = malloc(#payload)
-        ffi.copy(buf, payload)
+        -- Explicit length, always: `ffi.copy(dst, str)` without one is a known
+        -- LuaJIT 2.1 trap -- with a collectgarbage() step in the loop it
+        -- corrupts the heap and the process dies somewhere else entirely
+        -- (that is how this suite crashed on macOS and, after a change of
+        -- allocation, on Linux too). See docs/troubleshooting.md.
+        ffi.copy(buf, payload, #payload)
+
+        if TRACE then
+            -- The payload is deterministic (fixed seed), so the last line before a
+            -- crash names the exact bytes that crashed a platform we cannot run.
+            for i = #payload + 1, 16 do payload = payload .. "?" end
+            io.stdout:write("  bytes: " .. (payload:gsub(".", function(c)
+                return string.format("%02X", c:byte())
+            end)) .. "\n")
+            io.stdout:flush()
+        end
 
         local ok, det, reason = pcall(lua.is_hooked, ffi.cast("void*", buf))
         assert_true(ok, "is_hooked crashed on random bytes")
         assert_true(type(det) == "boolean")
         assert_true(type(reason) == "string")
     end
+end)
+
+test("an indirect jump is classified and a wild slot is not followed", function()
+    local lua = require("libs.lua")
+
+    -- FF 25 <disp32> is the shape a PLT stub has; match_bytes must name it as
+    -- ind32 and leave the target to is_hooked (tests/libs.lua drives that half
+    -- with mmap'd memory, where the slot it points at is real).
+    local verdict, why, kind = lua.match_bytes("\255\37\0\0\0\0\0\0\0\0\0\0\0\0\0\0")
+    assert_true(verdict == nil, "an indirect jump was decided from bytes alone")
+    assert_true(kind == "ind32", "wrong kind: " .. tostring(kind) .. " (" .. tostring(why) .. ")")
+
+    -- And the guard itself: a readable slot is followed, an unreadable one is not.
+    local slot = ffi.new("uint8_t[16]")
+    local bytes = "\255\37\0\0\0\0" .. string.rep("\0", 10)
+    assert_true(lua.jump_target(slot, "ind32", bytes, function() return false end) == nil,
+        "an unverified slot was followed")
+end)
+
+test("lua.is_hooked does not follow an indirect jump into nowhere", function()
+    local lua = require("libs.lua")
+    local buf = ffi.new("uint8_t[16]")
+    local code = ffi.cast("uint8_t*", buf)
+
+    -- FF 25 <disp32> -- the shape a PLT stub has. The displacement points the
+    -- slot far outside every module, and following it was a dereference of an
+    -- address taken from the bytes under test: a SIGSEGV in the host process,
+    -- which is the one thing this check promises never to do.
+    code[0], code[1] = 0xFF, 0x25
+    ffi.cast("int32_t*", code + 2)[0] = 0x7FFF0000
+    local det, why = lua.is_hooked(ffi.cast("void*", buf))
+    assert_true(type(det) == "boolean", "no verdict for an indirect prologue")
+    assert_true(tostring(why):find("not followed", 1, true) ~= nil,
+        "an unchecked indirect target was followed: " .. tostring(why))
 end)
 
 test("boundary_match implies plain substring match (necessary condition)", function()

@@ -1,18 +1,28 @@
 # Global
 - План на 0.3 и аудит текущего состояния —
   [`docs/audit-2026-12-02.md`](docs/audit-2026-12-02.md): не собирать программу
-  целиком, диспетчер в C, гигиена модуля, `goto` в VM, память, эксплуатация
-  лицензий.
+  целиком, диспетчер в C, гигиена модуля, память, эксплуатация лицензий.
+  `goto` в VM — сделано (П4). Свежие замеры и найденное —
+  [`docs/audit-2026-12-03.md`](docs/audit-2026-12-03.md).
 - ~~Add safe libraries load (LoadLibraryA)~~ — сделано: `libs/lua.lua` резолвит
   символы через `ffi.load` + `safe_get` с канарейской проверкой static-сборок
-- ~~CI: smoke-тесты на Linux + Windows (VM)~~ — был `.github/workflows/ci.yml`
-  (matrix `ubuntu-latest` + `windows-latest`); воркфлоу удалён, наборы гоняются
-  локально через `make test` (Windows-нога так и не проверялась)
+- ~~CI: smoke-тесты на Linux + Windows (VM)~~ — сделано: `.github/workflows/ci.yml`
+  гоняет наборы на `ubuntu-latest`, `macos-latest` и `windows-latest`. Windows-нога
+  проверяет то, ради чего она есть: host layer (`tests/libs.lua` — PEB,
+  `GetThreadContext`, снапшоты потоков на настоящей системе), сборщик и сборку
+  модуля через MSVC. Плюс отдельная джоба собирает и запускает rock и примеры.
 - ~~Сервер лицензий: активация/отзыв~~ — сделано (2026-12): опциональная
   онлайн-активация `--activate-url` (лиз на срок, привязка к машине и к сборке,
   кэш с грейсом, контракт в `docs/activation.md`); отзыв = не выдавать новый
   лиз. Осталось у эксплуатации: база `hwid`, лимиты машин, окно nonce
-- Покрыть Windows-специфичные пути (PEB, GetThreadContext) unit-тестами в VM
+- Порт `native/ox.c` на macOS: файл сейчас Windows + Linux (ключ вне дампа через
+  `prctl`/`SYS_prctl`), а на arm64 macOS `syscall()` не работает — нужен
+  `mach_vm`/`ptrace` путь. Пока macOS-джоба CI гоняет сборщик, VM и примеры,
+  а `--native-*` на macOS не поддерживается (Makefile уже умеет `-dynamiclib`,
+  чтобы порт начался с одного места). Открыто.
+- Покрыть Windows-специфичные пути (PEB, `GetThreadContext`) unit-тестами **в VM**
+  (то есть на Linux, через эмуляцию структур): пока открыто. На реальном Windows
+  они покрыты `tests/libs.lua`, поэтому регрессию поймает CI, а не эта задача
 
 # Antidebug
 - ~~Add VEH check (Create VEH, int3, check if been called)~~ — сделано (2026-11):
@@ -70,10 +80,11 @@
   `load`/`loadstring`/`loadfile`, so most builds stay small and carry no
   readable compiler source.
 - ~~One-shot builder~~ — `tools/luaprotect.lua`: presets `fast/balanced/max`,
-  VM `auto|on|off`, automatic source-level fallback for unsupported syntax,
-  `loadstring` validation of the artifact, reproducible `--seed`.
-- ~~Tests/CI~~ — `tests/luaprotect.lua` added to `make test` (CI-воркфлоу убран,
-  проверки запускаются локально).
+  VM `auto|on|off`, `loadstring` validation of the artifact, reproducible
+  `--seed`. Откат к source-сборке с 2026-11 — только явный `--allow-fallback`:
+  тихий откат отдавал другой продукт под тем же именем.
+- ~~Tests/CI~~ — `tests/luaprotect.lua` в `make test` и в CI; там же
+  дифференциальный стенд `tests/differential.lua` (156 программ против хоста).
 - ~~Schema aliases~~ — prototype field names are randomized per build and the
   dynamic-code append factory lives inside the payload, so the release does not
   describe the prototype schema at all.

@@ -180,8 +180,11 @@ jobs:
               # and all the annotation then says is "suite X failed" -- which is
               # how the first version of this job hid its own reason.
               echo "::error::suite ${suite} failed on macOS"
-              grep -E "^(FAIL|[0-9]+/[0-9]+ )" "$log" | head -n 3 | sed 's/^/::error::/' || true
-              tail -n 8 "$log" | sed 's/^/::error::/' || true
+              # The message first, the traceback last: annotations are capped,
+              # and a traceback without its message names a line but not a fault.
+              grep -E "^(FAIL|[0-9]+/[0-9]+ )" "$log" | head -n 2 | sed 's/^/::error::/' || true
+              head -n 2 "$log" | sed 's/^/::error::/' || true
+              tail -n 4 "$log" | sed 's/^/::error::/' || true
               exit 1
             fi
             echo "ok: ${suite}"

@@ -67,9 +67,21 @@ jobs:
           git archive --format=zip --prefix="lua-protect-${version}/" \
             -o "dist/lua-protect-${version}.zip" HEAD
           # The source rock as a file next to it, for people who install from a
-          # release archive instead of from luarocks.org.
-          luarocks pack "lua-protect-${version}-1.rockspec" >/dev/null
-          cp "lua-protect-${version}-1.src.rock" dist/
+          # release archive instead of from luarocks.org. `pack` re-fetches the
+          # source at the tag, so it can fail for reasons that have nothing to do
+          # with this release -- the zip above is the artifact either way, and a
+          # broken release would be hiding a working archive behind a nicety.
+          packed=""
+          if luarocks pack "lua-protect-${version}-1.rockspec" > /tmp/pack.log 2>&1; then
+            if [ -f "lua-protect-${version}-1.src.rock" ]; then
+              cp "lua-protect-${version}-1.src.rock" dist/
+              packed="yes"
+            fi
+          fi
+          if [ -z "$packed" ]; then
+            echo "::warning::luarocks pack did not produce a source rock; attaching the zip only"
+            tail -n 5 /tmp/pack.log 2>/dev/null | sed 's/^/::warning::/' || true
+          fi
           ls -l dist
 
       - name: notes from the CHANGELOG

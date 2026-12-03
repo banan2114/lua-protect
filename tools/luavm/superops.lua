@@ -431,6 +431,10 @@ function M.fuse(code, lines, opts)
     local n = #code
     local stats = { before = n, after = n, fused = 0, carry = 0, skipped = 0 }
 
+    -- pcs the caller wants left as they are: a numeric region is handed to the
+    -- C dispatcher as a run of primitive instructions, so a fused form of the
+    -- same arithmetic would take it out of the region's reach.
+    local frozen = opts.frozen
     local is_target, hot = {}, {}
     for pc = 1, n do
         local ins = code[pc]
@@ -457,7 +461,9 @@ function M.fuse(code, lines, opts)
             if pc + len - 1 <= n then
                 local ok = true
                 for k = 1, len do
-                    if code[pc + k - 1][1] ~= r.pattern[k] or (k > 1 and is_target[pc + k - 1]) then
+                    local at = pc + k - 1
+                    if code[at][1] ~= r.pattern[k] or (k > 1 and is_target[at])
+                        or (frozen and frozen[at]) then
                         ok = false
                         break
                     end

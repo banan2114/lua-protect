@@ -373,7 +373,11 @@ lua.is_hooked = function(ptr)
     end
 
     local bytes = ffi.string(ffi.cast("uint8_t*", ptr), 16)
+    vlog("is_hooked: %s %s", tostring(ptr), (bytes:gsub(".", function(c)
+        return string.format("%02X", c:byte())
+    end)))
     local verdict, reason, kind = lua.match_bytes(bytes)
+    vlog("is_hooked: match %s (%s, %s)", tostring(verdict), tostring(reason), tostring(kind))
 
     if verdict == false then
         return false, reason
@@ -390,6 +394,7 @@ lua.is_hooked = function(ptr)
     end
 
     local target = lua.jump_target(ptr, kind, bytes, in_image)
+    vlog("is_hooked: target %s", tostring(target))
 
     if target == nil then
         if kind == "ind32" then

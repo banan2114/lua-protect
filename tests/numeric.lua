@@ -190,6 +190,49 @@ do
     end)
 end
 
+do
+    -- Hiding (--native-num hide) takes the fallback away, so the builder has to
+    -- prove the entry reads are numbers before the program runs. These are the
+    -- shapes that proof has to get right in both directions.
+    local function exactness(source)
+        local flags = {}
+        for pi, proto in ipairs(protos(source)) do
+            local found = numeric.find(proto.code)
+            numeric.mark_exact(proto.code, found)
+            for _, region in ipairs(found) do
+                flags[#flags + 1] = { proto = pi, region = region, exact = region.exact or false }
+            end
+        end
+        return flags
+    end
+
+    test("a loop with literal bounds is proven numeric at its entry", function()
+        local all = exactness("local function f() local s = 0 for i = 1, 1000 do s = s + i * 2 end return s end return f")
+        assert(#all == 1, "expected one region")
+        assert(all[1].exact, "the region's entries are constants, so the proof has to hold")
+    end)
+
+    test("a loop bounded by a parameter is not proven: the caller decides the type", function()
+        local all = exactness("return function(n) local s = 0 for i = 1, n do s = s + i * 2 end return s end")
+        assert(#all == 1, "expected one region")
+        assert(not all[1].exact, "a parameter is not a proven number")
+    end)
+
+    test("an accumulator started from a string is not proven", function()
+        local all = exactness('local function f() local s = "x" for i = 1, 10 do s = s + i end return s end return f')
+        assert(#all == 1, "expected one region")
+        assert(not all[1].exact, "a string initialiser must not be hidden: the interpreter is the only thing that can run it")
+    end)
+
+    test("an accumulator started from arithmetic is proven", function()
+        -- `a + 1` is a number whatever `a` was (it errors otherwise), so the
+        -- entry read cannot be anything else at the region's first instruction.
+        local all = exactness("return function(a) local s = a + 1 for i = 1, 10 do s = s + i end return s end")
+        assert(#all == 1, "expected one region")
+        assert(all[1].exact, "ADD always produces a number")
+    end)
+end
+
 -- --- end to end -----------------------------------------------------------
 
 local function have_compiler()
@@ -319,6 +362,80 @@ else
         assert(output:gsub("%s*STAT[^\n]*", ""):gsub("%s+$", "") ==
             expected:gsub("%s+$", ""),
             "output differs on the fallback path: " .. output:gsub("\n", " | "))
+    end)
+
+    -- --native-num hide: the proven regions leave the payload. What is left of
+    -- them is one NUM and a call into the module, so the artifact has exactly
+    -- one way to compute the loop: the module's. That is the property these
+    -- tests check -- not just "the answer is right", which a fallback would also
+    -- give.
+    local HIDE_SOURCE = [[
+local function hot()
+    local s = 0
+    for i = 1, 1000 do s = s + i * 2 end
+    return s
+end
+local function open_loop(n)
+    local s = 0
+    for i = 1, n do s = s + i end
+    return s
+end
+print(hot(), open_loop(500))
+]]
+    local hide_program = DIR .. "/hide.lua"
+    local hide_artifact = DIR .. "/hide.protected.lua"
+    write_file(hide_program, HIDE_SOURCE)
+    local hide_expected_code, hide_expected = run(hide_program)
+    assert(hide_expected_code == 0, "the source program failed: " .. hide_expected)
+
+    local hide_inc = DIR .. "/hide.inc"
+    local hide_text, hide_info = protect.protect(HIDE_SOURCE, {
+        vm = "on",
+        dirt = "off",
+        name = hide_program,
+        native_secret = SECRET,
+        native_lib = LIB,
+        native_num = "hide",
+        native_num_inc = hide_inc,
+        seed = 777,
+        validate = false,
+    })
+    write_file(hide_artifact, hide_text)
+
+    test("a proven region leaves the payload and still computes the same answer", function()
+        assert(hide_info.num_hidden and hide_info.num_hidden >= 1,
+            "the build hid no region: " .. tostring(hide_info.num_hidden))
+        assert(hide_info.num_regions > hide_info.num_hidden,
+            "the parameter-bounded loop should stay in the payload as the fallback")
+        build_module(hide_inc)
+        local code, output, runs = run_with_stats(hide_artifact)
+        assert(code == 0, "the artifact failed: " .. output)
+        assert(runs and runs >= 1, "no region ran: the C path was never taken")
+        assert(output:gsub("%s*STAT[^-\n]*", ""):gsub("%s+$", "") == hide_expected:gsub("%s+$", ""),
+            "output differs: " .. output:gsub("\n", " | "))
+    end)
+
+    test("a hidden region with a foreign module is an error, not a wrong number", function()
+        -- The same artifact against another build's module: the digest refuses
+        -- it, and there is no interpreter copy to fall back to. Silence here
+        -- would mean the loop was skipped -- `hot()` would print 0.
+        build_module(DIR .. "/other.inc")
+        local code, output, runs = run_with_stats(hide_artifact)
+        -- No STAT line at all is the expected shape here: the process died
+        -- before the script could print one.
+        assert(runs == nil or runs == 0, "a region from another build ran")
+        assert(code ~= 0, "the artifact kept running: " .. output:gsub("\n", " | "))
+        assert(output:find("damaged payload", 1, true),
+            "expected 'damaged payload', got: " .. output:gsub("\n", " | "))
+    end)
+
+    test("hiding is refused where a check counts the instructions it hides", function()
+        local ok, err = pcall(protect.protect, HIDE_SOURCE, {
+            vm = "on", name = "x", native_lib = "libox.so", native_secret = SECRET,
+            native_num = "hide", self_hash = 131072, validate = false,
+        })
+        assert(not ok, "a hidden region with --self-hash was accepted")
+        assert(tostring(err):find("self-hash cadence", 1, true), "unexpected message: " .. tostring(err))
     end)
 end
 

@@ -980,6 +980,7 @@ local function emit(program, source_name, options)
     -- step budget is about to run out -- so the handler only has to move `__pc`
     -- past the region when the C side ran it.
     local num_enabled = (options.native and options.native.num) or nil
+    local num_hide = num_enabled and options.native.num_hide or nil
     if num_enabled then
         handlers.NUM = "if __numrun(a) then __pc=b end"
     end
@@ -1437,42 +1438,89 @@ local function emit(program, source_name, options)
     -- instructions stay in the stream, because they are the fallback: a local
     -- that is not a number, or a step budget about to run out, sends the region
     -- back to the interpreter with the semantics it always had.
+    --
+    -- --native-num-hide takes the fallback away for the regions whose entry
+    -- reads are proven numbers (numeric.mark_exact): the instructions leave the
+    -- payload, the NUM runs the region and a region that cannot run means the
+    -- module is not this build's -- an error, not a wrong answer. This is the
+    -- part of П2 that hides semantics instead of only moving arithmetic.
     local num_regions = {}
+    local num_hidden = 0
     if num_enabled then
         local function insert_regions(fused)
             local found = numeric.find(fused.code)
             local n = #fused.code
-            local insert, count = {}, 0
-            for _, region in ipairs(found) do
-                insert[region.first] = region
-                count = count + 1
+            local insert = {}
+            for _, region in ipairs(found) do insert[region.first] = region end
+            -- A hidden run collapses to its NUM, so nothing may jump into the
+            -- middle of it: the jump would land on an instruction that is no
+            -- longer there.
+            local hidden = {}
+            if num_hide then
+                local target = {}
+                for pc = 1, n do
+                    local pos = superops.JUMP_POS[fused.code[pc][1]]
+                    local to = pos and fused.code[pc][pos]
+                    if type(to) == "number" then
+                        target[to] = target[to] or {}
+                        local list = target[to]
+                        list[#list + 1] = pc
+                    end
+                end
+                numeric.mark_exact(fused.code, found)
+                for _, region in ipairs(found) do
+                    if region.exact then
+                        -- Branches inside the run go away with it; a branch
+                        -- from outside into its middle would land on an
+                        -- instruction that is no longer there.
+                        local clean = true
+                        for pc = region.first + 1, region.last do
+                            for _, source in ipairs(target[pc] or {}) do
+                                if source < region.first or source > region.last then
+                                    clean = false break
+                                end
+                            end
+                            if not clean then break end
+                        end
+                        if clean then
+                            region.hidden = true
+                            for pc = region.first, region.last do hidden[pc] = region end
+                        end
+                    end
+                end
             end
-            local newpc, shift = {}, 0
+            local newpc, at = {}, 1
             for pc = 1, n do
-                if insert[pc] then shift = shift + 1 end
-                newpc[pc] = pc + shift
+                if insert[pc] then newpc[pc] = at; at = at + 1 end
+                if not hidden[pc] then
+                    if not insert[pc] then newpc[pc] = at end
+                    at = at + 1
+                end
             end
-            newpc[n + 1] = n + count + 1
+            newpc[n + 1] = at
             local code, lines = {}, {}
             for pc = 1, n do
                 local region = insert[pc]
                 if region then
                     region.id = #num_regions + 1
                     num_regions[region.id] = region
+                    if region.hidden then num_hidden = num_hidden + 1 end
                     code[#code + 1] = { "NUM", region.id, newpc[region.last + 1] }
                     lines[#lines + 1] = fused.lines and fused.lines[pc] or 0
                 end
-                local ins = fused.code[pc]
-                local copy = {}
-                for j = 1, #ins do copy[j] = ins[j] end
-                local jump = superops.JUMP_POS[ins[1]]
-                if jump and type(copy[jump]) == "number" then
-                    local mapped = newpc[copy[jump]]
-                    if not mapped then error("luavm: invalid branch target " .. tostring(copy[jump])) end
-                    copy[jump] = mapped
+                if not hidden[pc] then
+                    local ins = fused.code[pc]
+                    local copy = {}
+                    for j = 1, #ins do copy[j] = ins[j] end
+                    local jump = superops.JUMP_POS[ins[1]]
+                    if jump and type(copy[jump]) == "number" then
+                        local mapped = newpc[copy[jump]]
+                        if not mapped then error("luavm: invalid branch target " .. tostring(copy[jump])) end
+                        copy[jump] = mapped
+                    end
+                    code[#code + 1] = copy
+                    lines[#lines + 1] = fused.lines and fused.lines[pc] or 0
                 end
-                code[#code + 1] = copy
-                lines[#lines + 1] = fused.lines and fused.lines[pc] or 0
             end
             return { code = code, lines = lines }
         end
@@ -1548,6 +1596,10 @@ local function emit(program, source_name, options)
             return {
                 ops = ops, consts = consts, len = #ops, depth = region.depth,
                 slots = region.slots, entry = region.entry, slot_index = region.slot_index,
+                -- Carried through, not recomputed: the literal below is built
+                -- from these tables, and a hidden region that loses the flag is
+                -- a region the artifact silently skips.
+                hidden = region.hidden,
             }
         end
         num_table = {}
@@ -1559,8 +1611,11 @@ local function emit(program, source_name, options)
             local slots, entry = {}, {}
             for i, slot in ipairs(region.slots) do slots[i] = slot end
             for i, slot in ipairs(region.entry) do entry[i] = region.slot_index[slot] + 1 end
+            -- The fourth field says the instructions are not in the payload:
+            -- the artifact may not fall back, so a region that cannot run is an
+            -- error rather than a slower answer.
             parts[id] = "{" .. region.len .. ",{" .. table.concat(slots, ",") .. "},{" ..
-                table.concat(entry, ",") .. "}}"
+                table.concat(entry, ",") .. "}" .. (region.hidden and ",1" or "") .. "}"
         end
         num_literal = "{" .. table.concat(parts, ",") .. "}"
         -- The digest is what the artifact asks the module for at start-up: the
@@ -2490,7 +2545,8 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         " local function pop() local v=__stack[__top]; __stack[__top]=nil; __top=__top-1; return v end\n",
 
         (num_enabled and table.concat({
-            " local __numbuf={} local __numran=__ffi.new('uint32_t[1]')",
+            " local __numfail='damaged payload'\n",
+        " local __numbuf={} local __numran=__ffi.new('uint32_t[1]')",
             -- Same ceiling as OX_NUM_LIMIT_DEFAULT in ox.c: one call may run a
             -- long loop to its end, which is the whole point, but not forever.
             -- The periodic checks are not folded in here: stopping a region at a
@@ -2518,26 +2574,40 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
             -- is the behaviour of every build without the flag.
             " local __numok local function __numcheck() if __numok==nil then local c=__ffi.new('uint32_t[1]') local d=__ffi.new('uint32_t[1]')",
             " __numok=(__nx.ox_num_info(c,d)==0 and tonumber(d[0])==__numdigest) end return __numok end\n",
-            " local function __numrun(id) if not __numcheck() then return false end local r=__numregs[id] if not r then return false end",
+            " local function __numrun(id) local r=__numregs[id] if not r then return false end",
+            -- A hidden region (field 4 in the table) has no instructions behind
+            -- it: every way out of here other than "it ran" is an error, because
+            -- the fallback is not in the payload any more.
+            " local hidden=r[4] local fail=hidden and __numfail",
+            " if not __numcheck() then if hidden then error(fail,0) end return false end",
             " local lim=__numlimit()",
             -- Entering costs the copy of the region's slots in and out, and a
             -- call that stops at the limit is finished by the interpreter (which
             -- never comes back to this instruction, since the region's own back
             -- edge skips it). So a budget too small to pay for the entry is not
             -- worth taking: the artifact behaves exactly as if it had no regions.
-            " if lim<r[1]*4 then return false end",
-            " if lim<r[1] then return false end",
+            " if not hidden then",
+            "  if lim<r[1]*4 then return false end",
+            "  if lim<r[1] then return false end",
+            " end",
             " local slots,entry=r[2],r[3] local buf=__numbuf[id]",
             " if buf==nil then buf=__ffi.new('double[?]',#slots+1) __numbuf[id]=buf end",
             -- Slot ids carry their kind in the low bit (see numeric.lua): even is
             -- a local, odd an upvalue, so the module gets one flat array and the
             -- artifact decides where each cell lives.
             " local function __nslot(id) if id%2==0 then return __locals[id/2+1] end return __up[(id-1)/2+1] end",
-            " for i=1,#entry do local c=__nslot(slots[entry[i]]) if not c or type(c.v)~='number' then return false end end",
+            " for i=1,#entry do local c=__nslot(slots[entry[i]]) if not c or type(c.v)~='number' then",
+            "  if hidden then error(fail,0) end return false end end",
             " for i=1,#slots do local c=__nslot(slots[i]) local v=c and c.v if type(v)=='number' then buf[i-1]=v else buf[i-1]=0 end end",
             " local rc=__nx.ox_num(id-1,buf,#slots,lim,__numran)",
             " local ran=tonumber(__numran[0]) __steps=__steps+ran",
-            " if rc~=0 then return false end",
+            -- A half-run region cannot be resumed (see ox_num in native/ox.c),
+            -- so a hidden region that hit the ceiling stops the program. Builds
+            -- that hide have no step budget, so the ceiling is this build's own.
+            " if rc~=0 then if hidden then",
+            "  if rc==2 then error('instruction limit exceeded',0) end",
+            "  error(fail,0)",
+            " end return false end",
             " for i=1,#slots do __nslot(slots[i]).v=buf[i-1] end",
             " return true end\n",
         }) or ""),
@@ -3483,6 +3553,7 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
             payload_inc = payload_inc,
             payload_digest = payload_inc and payload_sum or nil,
             num_regions = num_table,
+            num_hidden = num_hidden,
             num_digest = num_digest,
             num_masked = num_masked,
             num_inc = num_inc,

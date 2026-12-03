@@ -507,8 +507,9 @@ local function resolve_options(options)
     if resolved.native_inc ~= nil and not resolved.native_runtime then
         error("native_inc only applies with native_runtime: the header is generated there", 2)
     end
-    if resolved.native_num ~= nil and type(resolved.native_num) ~= "boolean" then
-        error("native_num must be a boolean", 2)
+    if resolved.native_num ~= nil and type(resolved.native_num) ~= "boolean"
+        and resolved.native_num ~= "hide" then
+        error("native_num must be a boolean, or \"hide\" to take the proven regions out of the payload", 2)
     end
     if resolved.native_num and resolved.native_lib == nil then
         error("native_num needs native_lib: the regions are compiled into the module", 2)
@@ -519,6 +520,26 @@ local function resolve_options(options)
     end
     if resolved.native_num_inc ~= nil and not resolved.native_num then
         error("native_num_inc only applies with native_num: the header is generated there", 2)
+    end
+    -- Hiding takes the fallback away: a region that cannot run is an error, not
+    -- a slower answer. That only holds when nothing has to interrupt it -- no
+    -- instruction budget, no periodic check that a run in C would starve.
+    if resolved.native_num == "hide" then
+        if resolved.max_steps and resolved.max_steps > 0 then
+            error("native_num = \"hide\" cannot honour max_steps: a hidden region runs to its " ..
+                "end or stops the program, so the instructions it replaced are not there to " ..
+                "finish the loop", 2)
+        end
+        if resolved.native_guard or resolved.anti_reader then
+            error("native_num = \"hide\" cannot keep the guard cadence: the checks run on the " ..
+                "instruction counter and a hidden region leaves none. Use native_num = true " ..
+                "with --native-guard/--anti-reader, or drop them to hide", 2)
+        end
+        if resolved.self_hash and resolved.self_hash > 0 then
+            error("native_num = \"hide\" cannot keep the self-hash cadence: the check runs on the " ..
+                "instruction counter and a hidden region leaves none. Use self_hash = 0 (or " ..
+                "native_num = true) to hide", 2)
+        end
     end
     if resolved.native_cc ~= nil and not (resolved.native_runtime or resolved.native_payload
         or resolved.native_num or resolved.native_embed
@@ -2030,6 +2051,12 @@ local function protect_impl(source, options)
             -- The instructions stay in the payload as the fallback, so this buys
             -- speed, not secrecy -- docs/native-num.md says so in as many words.
             native.num = true
+            -- --native-num-hide (native_num = "hide"): the regions whose entry
+            -- reads the builder can prove numeric leave the payload. That is the
+            -- secrecy half of П2 for the arithmetic, at the cost of the
+            -- fallback -- a wrong module is then an error instead of a slow
+            -- answer, and nothing may interrupt a region once it started.
+            native.num_hide = (resolved.native_num == "hide") or nil
             native.num_salt = native_mod.new_salt()
             native.num_key = native_mod.kdf(secret, native.num_salt)
         end
@@ -2205,6 +2232,7 @@ local function protect_impl(source, options)
                 native_inc = inc_path,
                 native_num_inc = num_path,
                 num_regions = info.num_regions and #info.num_regions or 0,
+                num_hidden = info.num_hidden or 0,
                 fallback = nil,
                 ai_decoys = decoys,
                 ai_mark = marks and marks.build or nil,
@@ -2676,6 +2704,14 @@ local USAGE_GROUPS = {
                              instructions stay in the payload as the fallback)
   --native-num-inc PATH       where --native-num writes that header
                              (default: native/ox_num.inc, next to ox.c)
+  --native-num-hide           as --native-num, and the regions whose entry reads
+                             the builder can prove numeric leave the payload
+                             entirely: the loop body is no longer there to read.
+                             Costs the fallback -- a module that is not this
+                             build's is an error, not a slow answer -- and cannot
+                             be combined with --native-guard, --anti-reader,
+                             --self-hash or --max-steps, which all count the
+                             instructions a hidden region does not execute
   --native-cc COMMAND         rebuild the module before it is used, e.g.
                              --native-cc "make native": after writing the header
                              (--native-runtime) and before embedding the bytes
@@ -3057,6 +3093,10 @@ local function cli_main()
             opts.native_payload_inc = need_value(i, a); i = i + 1
         elseif a == "--native-num" then
             opts.native_num = true
+        elseif a == "--native-num-hide" then
+            -- The proven regions leave the payload; the rest still run in C with
+            -- the interpreter behind them (see --native-num in the help text).
+            opts.native_num = "hide"
         elseif a == "--native-num-inc" then
             opts.native_num_inc = need_value(i, a); i = i + 1
         elseif a == "--native-inc" then

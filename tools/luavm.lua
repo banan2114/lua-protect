@@ -122,7 +122,7 @@ local function mask_number(text, index, seed)
     return table.concat(out)
 end
 
-local function pack_payload(constants, prototypes, compiler_source, append_source, opcode_pairs, seed, vpool, vdesc)
+local function pack_payload(constants, prototypes, compiler_source, append_source, opcode_pairs, seed, vpool, vdesc, exact_lines)
     local out = {}
     put_u(out, #constants)
     for i = 1, #constants do
@@ -149,8 +149,29 @@ local function pack_payload(constants, prototypes, compiler_source, append_sourc
         local code = proto.code or {}
         put_u(out, #code)
         for k = 1, #code do put_str(out, code[k]) end
-        put_u(out, #proto.lines)
-        for k = 1, #proto.lines do put_u(out, proto.lines[k]) end
+        -- Line info is written only where it differs from the prototype's
+        -- own line, which the payload already carries as `linedefined`. The
+        -- runtime falls back to that number, so:
+        --   proto  - no entries at all (every instruction has the proto line),
+        --   exact  - one (gap, line) pair per token that has a real line,
+        --   none   - no entries and linedefined = 0.
+        -- A dense array here was the opposite: "none" spent 3.6 KB on zeros,
+        -- and "exact" paid 11% of the artifact because every zero between two
+        -- real lines became its own run.
+        local line_pairs = {}
+        if exact_lines then
+            local last_line_token = 0
+            for k = 1, #proto.lines do
+                local line = proto.lines[k]
+                if line and line ~= 0 then
+                    line_pairs[#line_pairs + 1] = k - last_line_token
+                    line_pairs[#line_pairs + 1] = line
+                    last_line_token = k
+                end
+            end
+        end
+        put_u(out, #line_pairs)
+        for k = 1, #line_pairs do put_u(out, line_pairs[k]) end
         put_u(out, #proto.up)
         for k = 1, #proto.up do
             local up = proto.up[k]
@@ -696,7 +717,7 @@ local base_handlers={
         " local va={n=0}; if np.__F_vararg then for i=#np.__F_params+1,args.n do va.n=va.n+1; va[va.n]=args[i] end end;" ..
         " if np.__F_varslot>0 then nl[np.__F_varslot].v=va end; __varargs=va;" ..
         " __budget.steps=__steps; __up=st.up; __locals=nl; __stack={}; __top=0; __pc=1; __steps=__budget.steps or __steps;" ..
-        " __frame.proto=st.proto; __frame.env=st.env; __frame.fn=fn; __frame.state=st; __frame.locals=nl; __frame.pc=1; __frame.line=np.__F_lines[1] or 0 end",
+        " __frame.proto=st.proto; __frame.env=st.env; __frame.fn=fn; __frame.state=st; __frame.locals=nl; __frame.pc=1; __frame.line=np.__F_lines[1] or np.__F_linedefined or 0 end",
 }
 
 -- Fingerprint of the compiled program (instructions only, no names): the seed
@@ -1406,7 +1427,11 @@ local function emit(program, source_name, options)
         end
         local encoded = {}
         for token = 1, count do encoded[token] = encode_record(records[token], pi, token) end
-        prototypes[pi]={code=encoded,id=pi,lines=stored_lines,next=next_token,delta=delta,up=up,params=proto.params,local_names=local_names,linedefined=proto.linedefined or 0,lastlinedefined=proto.lastlinedefined or 0,vararg=proto.vararg and true or false,varslot=proto.vararg_slot or 0,slots=proto.slots or 0,name=source_name}
+        -- "proto" reports the enclosing function's line, and the main chunk is
+        -- "defined" at line 0, which would read as "unknown": clamp it to 1 the
+        -- way the old per-instruction array did.
+        local stored_linedefined = line_mode == "none" and 0 or math.max(proto.linedefined or 0, 1)
+        prototypes[pi]={code=encoded,id=pi,lines=stored_lines,next=next_token,delta=delta,up=up,params=proto.params,local_names=local_names,linedefined=stored_linedefined,lastlinedefined=proto.lastlinedefined or 0,vararg=proto.vararg and true or false,varslot=proto.vararg_slot or 0,slots=proto.slots or 0,name=source_name}
     end
 
     -- Decoy prototypes: real-looking functions nobody calls. They carry a
@@ -1535,7 +1560,7 @@ local function emit(program, source_name, options)
     -- same line, so updating it per instruction is wasted work on the hottest
     -- path in the interpreter: set it once when the frame is entered.
     local emitted_line_tracking = line_mode == "exact"
-        and "  __frame.pc=pc; __frame.line=__proto.__F_lines[pc] or 0" or nil
+        and "  __frame.pc=pc; __frame.line=__proto.__F_lines[pc] or __proto.__F_linedefined or 0" or nil
 
     local max_steps=tonumber(options.max_steps) or 0
     if max_steps<0 then error("max_steps must be non-negative") end
@@ -1829,7 +1854,8 @@ local function __unpack_payload()
     n,p=__u(s,p); code={}
     for k=1,n do local rec; rec,p=__str(s,p); code[k]=rec end
     n,p=__u(s,p); lines={}
-    for k=1,n do local l; l,p=__u(s,p); lines[k]=l end
+    local at=0
+    for k=1,math.floor(n/2) do local gap; gap,p=__u(s,p); local l; l,p=__u(s,p); at=at+gap; lines[at]=l end
     n,p=__u(s,p); up={}
     for k=1,n do local kind=s:byte(p); p=p+1; local idx; idx,p=__u(s,p); local un; un,p=__str(s,p); up[k]={kind,idx,un} end
     n,p=__u(s,p); params={}
@@ -1902,7 +1928,7 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
         -- `error()` inside virtualized code must look like Lua: one position tag,
         -- the virtual (not the runtime chunk) name, and non-string objects passed
         -- through untouched so `pcall` users keep their structured errors.
-        "local function __vm_error(message,level) level=tonumber(level) or 1; local mt=type(message); if (mt~='string' and mt~='number') or level<=0 then __host_error(message,0) end; local frames=__getframes(); local f=frames[#frames-level+1] or frames[#frames]; local name,line='source',1; if f then local p=__protos[f.proto]; if p then name=p.__F_name or 'source'; line=p.__F_lines[f.pc or 1] or 1 end end; __host_error(name..':'..line..': '..message,0) end\n",
+        "local function __vm_error(message,level) level=tonumber(level) or 1; local mt=type(message); if (mt~='string' and mt~='number') or level<=0 then __host_error(message,0) end; local frames=__getframes(); local f=frames[#frames-level+1] or frames[#frames]; local name,line='source',1; if f then local p=__protos[f.proto]; if p then name=p.__F_name or 'source'; line=p.__F_lines[f.pc or 1] or p.__F_linedefined or 0 end end; __host_error(name..':'..line..': '..message,0) end\n",
         "local function __getglobal(frame,key) local v=frame.env[key]; if __host_getfenv and v==__host_getfenv then return __vm_getfenv elseif __host_setfenv and v==__host_setfenv then return __vm_setfenv elseif __host_loadstring and v==__host_loadstring then return __vm_loadstring elseif __host_load and v==__host_load then return __vm_load elseif __host_loadfile and v==__host_loadfile then return __vm_loadfile elseif __host_error and v==__host_error then return __vm_error elseif __host_debug and key=='debug' and v==__host_debug then return __debug_proxy end; return v end\n",
         program.uses_bits and BITOPS_SRC or "",
         "local function __vm_debug_getinfo(subject,what,extra) local frame,state; if type(subject)=='thread' then local frames=__frame_map[subject] or {}; local level=what; what=extra; frame=frames[#frames-level+1]; if not frame then return nil end; state=frame.state elseif type(subject)=='number' then local frames=__getframes(); frame=frames[#frames-subject+1]; if not frame then return nil end; state=frame.state elseif type(subject)=='function' then state=__vm_functions[subject] end; if not state and not frame then return __host_debug.getinfo(subject,what,extra) end; local p=__protos[state and state.proto or frame.proto]; local info={source=p.__F_name,short_src=p.__F_name,what=(frame and frame.proto==1) and 'main' or 'Lua',linedefined=p.__F_linedefined or 0,lastlinedefined=p.__F_lastlinedefined or 0,currentline=frame and frame.line or -1,nups=#p.__F_up,nparams=#p.__F_params,isvararg=p.__F_vararg and true or false,func=subject}; if type(what)=='string' and not what:find('S',1,true) then info.source=nil; info.short_src=nil; info.what=nil; info.linedefined=nil; info.lastlinedefined=nil end; if type(what)=='string' and not what:find('l',1,true) then info.currentline=nil end; if type(what)=='string' and not what:find('u',1,true) then info.nups=nil; info.nparams=nil; info.isvararg=nil end; if type(what)=='string' and not what:find('f',1,true) then info.func=nil end; return info end\n",
@@ -1960,7 +1986,7 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
         "__run=function(__proto_id,__env,__up,__args,__budget,__fn,__state)\n",
         " if __anti then __guard_sampled() end\n",
         " if __anti and not __core_checked then __core_checked=true; __guard_core() end\n",
-        " local __frames=__getframes(); local __proto=__protos[__proto_id]; local __stack,__top,__pc__CRDECL={},0,1; local __cache=__ins_cache[__proto] or {}; __ins_cache[__proto]=__cache; local __code=__code_of(__proto); local __next=__proto.__F_next; local __delta=__proto.__F_delta or 0; local __locals={}; local __multi_tag={}; local __frame={env=__env,fn=__fn,state=__state,budget=__budget,proto=__proto_id,locals=__locals,pc=0,line=__proto.__F_lines[1] or 0}; __frames[#__frames+1]=__frame\n  local __steps=__budget.steps or 0\n",
+        " local __frames=__getframes(); local __proto=__protos[__proto_id]; local __stack,__top,__pc__CRDECL={},0,1; local __cache=__ins_cache[__proto] or {}; __ins_cache[__proto]=__cache; local __code=__code_of(__proto); local __next=__proto.__F_next; local __delta=__proto.__F_delta or 0; local __locals={}; local __multi_tag={}; local __frame={env=__env,fn=__fn,state=__state,budget=__budget,proto=__proto_id,locals=__locals,pc=0,line=__proto.__F_lines[1] or __proto.__F_linedefined or 0}; __frames[#__frames+1]=__frame\n  local __steps=__budget.steps or 0\n",
         " for i=1,__proto.__F_slots do __locals[i]={v=nil} end\n",
         " for i=1,#__proto.__F_params do __locals[__proto.__F_params[i]].v=__args[i] end\n",
         " local __varargs={n=0}; if __proto.__F_vararg then for i=#__proto.__F_params+1,__args.n do __varargs.n=__varargs.n+1; __varargs[__varargs.n]=__args[i] end end\n",
@@ -2004,7 +2030,7 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
         " end end\n",
         " local __result=__pack(__host_pcall(__loop))\n __budget.steps=__steps\n",
         " __frames[#__frames]=nil\n",
-        " if not __result[1] then local err=__result[2]; if type(err)~='string' then __host_error(err,0) end; if __self_name~='' and err:sub(1,#__self_name+1)==__self_name..':' then err=err:sub(#__self_name+2):gsub('^%d+: ','',1); local ln=__proto.__F_lines[__frame.pc or 1] or 1; err=(__proto.__F_name or 'source')..':'..ln..': '..err end; err=err:gsub([[attempt to index local '[^']*' %((.-)%)]],[[attempt to index %1]]):gsub([[attempt to call local '[^']*' %((.-)%)]],[[attempt to call %1]]):gsub([[attempt to perform arithmetic on local '[^']*' %((.-)%)]],[[attempt to perform arithmetic on %1]]); __host_error(err,0) end\n",
+        " if not __result[1] then local err=__result[2]; if type(err)~='string' then __host_error(err,0) end; if __self_name~='' and err:sub(1,#__self_name+1)==__self_name..':' then err=err:sub(#__self_name+2):gsub('^%d+: ','',1); local ln=__proto.__F_lines[__frame.pc or 1] or __proto.__F_linedefined or 0; err=(__proto.__F_name or 'source')..':'..ln..': '..err end; err=err:gsub([[(attempt to [%a ]-) ([%a]+) '[^']*' %((a %a+ value)%)]],function(v,k,d) if k=='local' or k=='upvalue' or k=='global' or k=='field' or k=='method' then return v..' '..d end end):gsub([[(attempt to [%a ]-) ([%a]+) '[^']*']],function(v,k) if k=='local' or k=='upvalue' or k=='global' or k=='field' or k=='method' then return v end end); __host_error(err,0) end\n",
         " return __unpack(__result,2,__result.n)\nend\n",
         "__make_closure=function(id,env,up,budget) local state={env=env,up=up,proto=id}; local fn; fn=function(...) return __run(id,state.env,up,__pack(...),budget,fn,state) end; __vm_functions[fn]=state; __ours[fn]=true; return fn end\n",
         live_decoys and ("local __decoy_ids={" .. table.concat(decoy_ids, ",") .. "}\n"
@@ -2109,7 +2135,7 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
     if options.hide_runtime == false then
         -- Compatibility escape hatch: hosts without loadstring get the VM as
         -- plain source (the packed payload still hides the program itself).
-        local payload_packed = frame_payload(pack_payload(constants, prototypes, compiler_payload, append_payload, opcode_pairs, seed, vpool, vdesc), payload_key_base, payload_digest_key, payload_frames)
+        local payload_packed = frame_payload(pack_payload(constants, prototypes, compiler_payload, append_payload, opcode_pairs, seed, vpool, vdesc, line_mode == "exact"), payload_key_base, payload_digest_key, payload_frames)
         local payload_size = #payload_packed
         local payload_blob = b32_encode(xor_bytes(payload_packed, payload_key_base), b32_alphabet, rand, b32_sep, b32_gap)
         local payload_sum = payload_digest(payload_blob, payload_digest_key)
@@ -2195,7 +2221,7 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
     -- without the other produces garbage instead of a working script.
     local payload_key = (payload_key_base + runtime_sum + bind_offset + emu_offset) % 2147483647
     if payload_key == 0 then payload_key = 1 end
-    local payload_packed = frame_payload(pack_payload(constants, prototypes, compiler_payload, append_payload, opcode_pairs, seed, vpool, vdesc), payload_key, payload_digest_key, payload_frames)
+    local payload_packed = frame_payload(pack_payload(constants, prototypes, compiler_payload, append_payload, opcode_pairs, seed, vpool, vdesc, line_mode == "exact"), payload_key, payload_digest_key, payload_frames)
     local payload_size = #payload_packed
     local payload_blob = b32_encode(xor_bytes(payload_packed, payload_key), b32_alphabet, rand, b32_sep, b32_gap)
     local payload_sum = payload_digest(payload_blob, payload_digest_key)
@@ -2816,7 +2842,7 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
                     local lexer = require("tools.lexer")
                     local tokens = lexer.lex(loader)
                     require("tools.luaobfuscator.numbers").mutate(tokens, seed + 991)
-                    return lexer.to_source(tokens)
+                    return lexer.to_source(tokens, { compact = true })
                 end)
                 if ok3 and loadstring(mangled) then loader = mangled end
             end
@@ -2831,7 +2857,7 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
                 local lexer = require("tools.lexer")
                 local tokens = lexer.lex(loader)
                 require("tools.luaobfuscator.numbers").mutate(tokens, seed + 991)
-                return lexer.to_source(tokens)
+                return lexer.to_source(tokens, { compact = true })
             end)
             if ok and loadstring(mangled) then loader = mangled end
         end

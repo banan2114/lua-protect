@@ -1530,5 +1530,67 @@ test("error text never carries the interpreter's own identifiers", function()
         "--debug-symbols lost the original local name")
 end)
 
+test("error text names the kind of nothing, not a drawn identifier", function()
+    -- The host names whatever the raised expression was: the runtime's own
+    -- local (`x`, `y`), or a VM cell (`local 'v'` is a field of the cell table).
+    -- Those names are drawn per build; two of the six shapes were not scrubbed,
+    -- so a user saw "attempt to concatenate local 'wSzWtC'" -- a variable that
+    -- exists nowhere in their program, and "attempt to index field 'v'" for a
+    -- nil upvalue, which points the reader at the wrong thing entirely.
+    local obfuscator = require("tools.luaobfuscator")
+    local cases = {
+        { "local s = nil\nreturn s .. 'x'", "attempt to concatenate a nil value" },
+        { "local up = nil\nreturn up.field", "attempt to index a nil value" },
+        { "local fn = nil\nreturn fn(1)", "attempt to call a nil value" },
+        { "local n\nreturn n + 1", "attempt to perform arithmetic on a nil value" },
+        { "local t = {}\nreturn t.missing.deep", "attempt to index a nil value" },
+    }
+    for _, case in ipairs(cases) do
+        for _, debug_symbols in ipairs({ false, true }) do
+            local output = obfuscator.obfuscate(case[1],
+                { flow = true, seed = 81, debug_symbols = debug_symbols })
+            local ok, err = pcall(assert(loadstring(output)))
+            assert(not ok, "the case must raise: " .. case[1])
+            err = tostring(err)
+            assert(err:find(case[2], 1, true), "wrong message: " .. err)
+            for _, leak in ipairs({ "local '", "upvalue '", "field '", "global '", "method '" }) do
+                assert(not err:find(leak, 1, true), "internal kind/name leaked: " .. err)
+            end
+        end
+    end
+end)
+
+test("runtime errors keep the source line through the whole pipeline", function()
+    -- Only vm.emit was covered, and vm.emit is not what builds an artifact: the
+    -- numeric pass and the dirt pass re-emit the program, and a re-emission that
+    -- drops line breaks makes every instruction line 1.
+    local obfuscator = require("tools.luaobfuscator")
+    local source = table.concat({
+        "local function one()",
+        "  return 1",
+        "end",
+        "local function boom()",
+        "  local t = nil",
+        "  return t.field", -- line 6
+        "end",
+        "return one() + boom()",
+    }, "\n")
+    local exact = obfuscator.obfuscate(source, { flow = true, seed = 91, line_numbers = "exact" })
+    local ok, err = pcall(assert(loadstring(exact)))
+    assert(not ok, "boom() must raise")
+    assert(tostring(err):find(":6:", 1, true), "exact lines lost in the pipeline: " .. tostring(err))
+
+    local proto = obfuscator.obfuscate(source, { flow = true, seed = 91 })
+    local ok2, err2 = pcall(assert(loadstring(proto)))
+    assert(not ok2, "boom() must raise")
+    assert(tostring(err2):find(":4:", 1, true),
+        "proto mode should name the function's line: " .. tostring(err2))
+
+    local none = obfuscator.obfuscate(source, { flow = true, seed = 91, line_numbers = "none" })
+    local ok3, err3 = pcall(assert(loadstring(none)))
+    assert(not ok3, "boom() must raise")
+    assert(tostring(err3):find(":0:", 1, true), "none mode should say line 0: " .. tostring(err3))
+end)
+
 print(string.format("\n%d/%d VM tests passed", total - failed, total))
 if failed > 0 then os.exit(1) end

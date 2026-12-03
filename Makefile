@@ -54,10 +54,13 @@ fuzz: ## Перебрать комбинации флагов: каждая сб
 bench: ## Сравнить plain LuaJIT и сборки по времени исполнения
 	$(LUAJIT) tools/bench.lua $(BENCH_ARGS)
 
+perf: ## Гейт: скорость VM и размер артефакта против бюджета (гоняется в CI)
+	$(LUAJIT) tools/perf.lua
+
 lint: ## Статический анализ (требуется luacheck)
 	$(LUACHECK) --codes --no-color libs tools tests bin
 
-check: test lint ## test + lint
+check: test lint perf ## test + lint + бюджеты
 
 native: $(NATIVE_LIB) ## Собрать нативный модуль (ключ внутри .so/.dll)
 

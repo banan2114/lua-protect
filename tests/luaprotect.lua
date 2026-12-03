@@ -432,6 +432,32 @@ test("invalid input is rejected loudly, with the author's position", function()
     assert(text:find("bad.lua:1:", 1, true), "position does not name the input: " .. text)
 end)
 
+test("runtime errors keep the author's line through the whole builder", function()
+    local source = table.concat({
+        "local function step()",
+        "  local t = nil",
+        "  return t.value", -- line 3
+        "end",
+        "return step()",
+    }, "\n")
+    local output = protect.protect(source, { preset = "balanced", line_numbers = "exact", seed = 117 })
+    local ok, err = pcall(assert(loadstring(output)))
+    assert(not ok, "step() must raise")
+    err = tostring(err)
+    -- The builder re-emits the source twice before compiling it (numeric
+    -- mangling, dirt). Both used to collapse it to one line, so every error
+    -- said :1 no matter what --line-numbers asked for.
+    assert(err:find(":3:", 1, true), "exact line lost in the builder: " .. err)
+    assert(not err:find("'", 1, true), "an internal identifier leaked: " .. err)
+
+    local coarse = protect.protect(source, { preset = "balanced", seed = 117 })
+    local ok2, err2 = pcall(assert(loadstring(coarse)))
+    assert(not ok2, "step() must raise")
+    -- Default builds report the enclosing function's first line, not the
+    -- failing statement: the per-line structure is not in the artifact.
+    assert(tostring(err2):find(":1:", 1, true), "proto line lost: " .. tostring(err2))
+end)
+
 test("option typos are rejected instead of silently ignored", function()
     local cases = {
         { "line_numbers", "weird", "line_numbers must be" },

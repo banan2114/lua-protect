@@ -437,6 +437,47 @@ print(hot(), open_loop(500))
         assert(not ok, "a hidden region with --self-hash was accepted")
         assert(tostring(err):find("self-hash cadence", 1, true), "unexpected message: " .. tostring(err))
     end)
+
+    test("hidden regions compute what the interpreter does, in a handful of shapes", function()
+        -- With the body out of the payload there is one implementation left, so a
+        -- semantic mistake is a wrong answer, not a slow one. These are the shapes
+        -- a numeric loop comes in around here: empty, counting down, conditional,
+        -- fractional, negative bounds, and one that stays visible because it reads
+        -- a table.
+        local cases = {
+            { "an empty loop", "local s = 0 for i = 1, 0 do s = s + i end print(s)" },
+            { "a loop counting down", "local s = 0 for i = 10, 1, -1 do s = s + i * 2 end print(s)" },
+            { "a conditional body", "local s = 0 for i = 1, 100 do if i % 3 == 0 then s = s + i end end print(s)" },
+            { "fractions", "local s = 0 for i = 1, 100 do s = s + 1/3 end print(string.format('%.9f', s))" },
+            { "negative bounds", "local s = 0 for i = -5, 5 do s = s + i * i end print(s)" },
+            { "a table read keeps the loop visible",
+                "local t = {} local s = 0 for i = 1, 50 do t[i] = i * i s = s + t[i] end print(s)" },
+        }
+        for index, case in ipairs(cases) do
+            local plain_path = DIR .. "/case" .. index .. ".lua"
+            write_file(plain_path, case[2])
+            local want_code, want = run(plain_path)
+            assert(want_code == 0, case[1] .. ": the source program failed: " .. want)
+            local text = protect.protect(case[2], {
+                vm = "on",
+                dirt = "off",
+                name = plain_path,
+                native_secret = SECRET,
+                native_lib = LIB,
+                native_num = "hide",
+                native_num_inc = DIR .. "/case.inc",
+                seed = 2000 + index,
+                validate = false,
+            })
+            local artifact_path = DIR .. "/case" .. index .. ".protected.lua"
+            write_file(artifact_path, text)
+            build_module(DIR .. "/case.inc")
+            local got_code, got = run(artifact_path)
+            assert(got_code == 0, case[1] .. ": the artifact failed: " .. got)
+            assert(got:gsub("%s+$", "") == want:gsub("%s+$", ""),
+                case[1] .. ": got [" .. got:gsub("\n", " ") .. "], want [" .. want:gsub("\n", " ") .. "]")
+        end
+    end)
 end
 
 print(string.format("%d/%d numeric region tests passed%s", total - failed, total,

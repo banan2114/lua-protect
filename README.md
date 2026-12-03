@@ -216,6 +216,8 @@ README.
 - [`docs/host-binding.md`](docs/host-binding.md) — привязка к хосту.
 - [`docs/attribution.md`](docs/attribution.md) — подписанная метка сборки: чей
   это файл, если он утёк.
+- [`docs/advice-review-2026-12-02.md`](docs/advice-review-2026-12-02.md) — разбор
+  внешних советов «по v4»: что применимо, что уже сделано, что делать не нужно.
 - [`docs/anti-reader.md`](docs/anti-reader.md), [`docs/anti-ai.md`](docs/anti-ai.md),
   [`docs/shape.md`](docs/shape.md), [`docs/signatures.md`](docs/signatures.md) —
   детект читателя, слой против автоматического разбора, форма файла, статические

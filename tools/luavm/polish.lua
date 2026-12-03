@@ -24,7 +24,10 @@ function M.rename_runtime(source, seed, number_seed)
     local tokens = lexer.lex(source)
     local renamed = rename.rename(tokens, seed)
     if number_seed then require("tools.luaobfuscator.numbers").mutate(tokens, number_seed) end
-    return lexer.to_source(tokens), renamed
+    -- The loader is the only text a reader sees in the clear: keep it on one
+    -- line (shape, see docs/shape.md); the spaces this drops are re-added by
+    -- needs_space where the syntax requires them.
+    return lexer.to_source(tokens, { compact = true }), renamed
 end
 
 return M

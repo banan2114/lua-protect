@@ -152,16 +152,37 @@ local function needs_space(previous, current)
 end
 --- Serialize tokens back to source, keeping token boundaries intact.
 --- Uses token.replacement when present (numeric mangling).
+---
+--- Line breaks are preserved by default: the compiler records one source line
+--- per instruction, and a re-emitted program that is a single line makes every
+--- runtime error say `:1`. Text that ends up in the artifact itself (the
+--- loader) asks for `compact` instead, because its shape is part of the cover.
 ---@param tokens table
+---@param options table|nil `{ compact = true }` to squeeze everything onto one line
 ---@return string
-function M.to_source(tokens)
-    local out, previous = {}, nil
+function M.to_source(tokens, options)
+    local compact = options and options.compact
+    local out, previous, next_line = {}, nil, nil
     for _, token in ipairs(tokens) do
         local text = token.replacement or token.raw
         local current = { raw = text, kind = token.kind }
-        if previous and needs_space(previous, current) then out[#out + 1] = " " end
+        local broke = false
+        if not compact and token.line and next_line and token.line > next_line then
+            out[#out + 1] = string.rep("\n", token.line - next_line)
+            broke = true
+        end
+        if not broke and previous and needs_space(previous, current) then out[#out + 1] = " " end
         out[#out + 1] = text
         previous = current
+        if token.line then
+            -- A token can carry newlines of its own (long strings and long
+            -- comments keep their raw text), so the next expected line is the
+            -- token's line plus what it already emitted.
+            next_line = token.line
+            if text:find("\n", 1, true) then
+                next_line = next_line + select(2, text:gsub("\n", ""))
+            end
+        end
     end
     return table.concat(out)
 end

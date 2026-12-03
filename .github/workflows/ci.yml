@@ -59,6 +59,13 @@ jobs:
           done
           exit $failed
 
+      # A dispatcher that got twice as slow, or an artifact that doubled, passes
+      # every functional suite: none of them compares against a number. The gate
+      # times the VM against an interpreted host loop in the same process (a
+      # ratio, so a slow runner moves both sides) and checks the artifact size.
+      - name: perf budget
+        run: luajit tools/perf.lua
+
       # The examples are documentation that runs: an example nobody executes is
       # a page that lies within a release or two. The committed dist/* are build
       # products of build.lua, so a rebuild has to reproduce them byte for byte.

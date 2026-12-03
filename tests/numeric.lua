@@ -1,0 +1,327 @@
+-- Tests for numeric regions (--native-num): the scanner that finds them, the
+-- table the module is rebuilt from, and the artifact that runs them.
+--
+-- Two halves. The scanner half needs nothing but LuaJIT and runs everywhere. The
+-- end-to-end half needs a C compiler: without one it reports skip, the way
+-- tests/native.lua does, so `make test` stays green on a minimal box.
+local vm = require("tools.luavm")
+local numeric = require("tools.luavm.numeric")
+local protect = require("tools.luaprotect")
+local native = require("tools.native")
+
+local total, failed, skipped = 0, 0, 0
+
+local TRACE = os.getenv("LP_TEST_TRACE") ~= nil and os.getenv("LP_TEST_TRACE") ~= ""
+
+local function test(name, fn)
+    total = total + 1
+    if TRACE then
+        io.write("run  - " .. name .. "\n")
+        io.stdout:flush()
+    end
+    local ok, err = pcall(fn)
+    if ok then print("ok   - " .. name)
+    else failed = failed + 1; print("FAIL - " .. name .. ": " .. tostring(err)) end
+end
+
+local function skip(name, why)
+    skipped = skipped + 1
+    total = total + 1
+    print("skip - " .. name .. " (" .. why .. ")")
+end
+
+local INTERP = (arg and arg[-1]) or "luajit"
+local DIR = (os.tmpname()):gsub("[/\\][^/\\]*$", "") .. "/lua-protect-numeric"
+os.execute("rm -rf '" .. DIR .. "' && mkdir -p '" .. DIR .. "'")
+
+local function sh(command)
+    local ok = os.execute(command)
+    return ok == 0 or ok == true
+end
+
+local function read_file(path)
+    local file = io.open(path, "rb")
+    if not file then return nil end
+    local data = file:read("*a")
+    file:close()
+    return data
+end
+
+local function write_file(path, data)
+    local file, err = io.open(path, "wb")
+    assert(file, err)
+    file:write(data)
+    file:close()
+end
+
+local function run(path)
+    local pipe = io.popen("'" .. INTERP .. "' '" .. path .. "' 2>&1; echo \"__rc=$?\"")
+    local output = pipe:read("*a")
+    pipe:close()
+    local code = tonumber(output:match("__rc=(%d+)%s*$")) or -1
+    return code, (output:gsub("__rc=%d+%s*$", ""))
+end
+
+-- The prototype that holds the loop: a chunk's own proto is the wrapper, the
+-- function inside it is what a region lives in.
+local function protos(source)
+    local ok, program = pcall(vm.compile, source)
+    assert(ok, "compile failed: " .. tostring(program))
+    return program.protos
+end
+
+local function regions_of(source)
+    local all = {}
+    for _, proto in ipairs(protos(source)) do
+        for _, region in ipairs(numeric.find(proto.code)) do all[#all + 1] = region end
+    end
+    return all
+end
+
+local HOT = "local function hot(n) local s = 0 for i = 1, n do s = s + i * 2 end return s end return hot"
+local WHILE = "return function(n) local s, i = 0, 0 while i < n do i = i + 1 s = s + i end return s end"
+
+do
+    local found = regions_of(HOT)
+    test("a numeric for loop becomes one region", function()
+        assert(#found == 1, "expected one region, got " .. #found)
+        local region = found[1]
+        -- `for i = 1, n do s = s + i * 2 end` compiles to CONST/GETL/CONST/FORINIT
+        -- first, so the run starts after the loop's own header instructions.
+        assert(region.first == 3 and region.last == 16,
+            "region is [" .. region.first .. ".." .. region.last .. "]")
+        assert(#region.ops == 14, "region has " .. #region.ops .. " instructions")
+        -- constants, the loop variable and the accumulator nest four deep
+        assert(region.depth == 4, "depth is " .. region.depth)
+    end)
+
+    test("the region's slots are the locals it touches, entries the ones it reads first", function()
+        local region = found[1]
+        assert(table.concat(region.slots, ",") == "0,2,4,6,8",
+            "slots: " .. table.concat(region.slots, ","))
+        -- `s` and `n` are read before the region ever writes them; the loop's
+        -- own locals (init/limit/step) are written by FORINIT and not entries.
+        assert(table.concat(region.entry, ",") == "0,2",
+            "entry: " .. table.concat(region.entry, ","))
+        for _, slot in ipairs(region.entry) do
+            assert(region.slot_index[slot], "an entry slot is not in the slot table")
+        end
+    end)
+
+    test("every branch of a region stays inside it", function()
+        local region = found[1]
+        local last = region.last
+        assert(last <= #protos(HOT)[2].code, "the region ends inside the prototype")
+        local exits = 0
+        for i = 1, #region.ops do
+            local target = region.branches[i]
+            if target then
+                assert(target > region.first and target <= last + 1,
+                    "a branch leaves the region: " .. tostring(target))
+                if target == last + 1 then exits = exits + 1 end
+            end
+        end
+        assert(exits >= 1, "a loop has to be able to leave")
+    end)
+
+    test("a numeric while loop becomes a region too", function()
+        local all = regions_of(WHILE)
+        assert(#all == 1, "expected one region, got " .. #all)
+        assert(#all[1].ops >= numeric.MIN_OPS, "region is too short to matter")
+    end)
+
+    test("a table read in the loop keeps the whole loop in the interpreter", function()
+        assert(#regions_of("return function(t) local s = 0 for i = 1, #t do s = s + t[i] end return s end") == 0,
+            "a region must not contain a table read")
+    end)
+
+    test("a call in the loop is not a region", function()
+        assert(#regions_of("return function(n) local s = 0 for i = 1, n do s = s + math.floor(i) end return s end") == 0,
+            "a region must not contain a call")
+    end)
+
+    test("an upvalue read is a slot of its own kind", function()
+        local all = regions_of([[
+            local k = 3
+            return function(n) local s = 0 for i = 1, n do s = s + i * k end return s end
+        ]])
+        assert(#all >= 1, "expected a region")
+        local upvalue = nil
+        for _, region in ipairs(all) do
+            for _, slot in ipairs(region.slots) do
+                -- odd ids are upvalues (see M.LOCAL / M.UPVALUE)
+                if slot % 2 == 1 then upvalue = slot end
+            end
+        end
+        assert(upvalue, "the upvalue the loop reads is not in the region's slots")
+        assert(upvalue == 1, "the first upvalue is slot id 1, got " .. tostring(upvalue))
+    end)
+
+    test("a region never spans a return", function()
+        for _, region in ipairs(regions_of(WHILE)) do
+            for _, op in ipairs(region.ops) do
+                assert(op[1] ~= "RETURN", "a region contains a return")
+            end
+        end
+    end)
+
+    test("a stack-unbalanced run is refused", function()
+        -- `s = (i` alone pushes and never pops; the scanner has to stop rather
+        -- than hand C a region whose depth depends on the path taken.
+        local code = {
+            { "GETL", 1 }, { "GETL", 2 }, { "ADD" }, { "GETL", 3 },
+            { "JMP", 1 },
+        }
+        local region = numeric.scan(code, 1)
+        assert(region == nil or region.last < 4, "an unbalanced run was accepted")
+    end)
+
+    test("a branch out of the candidate run is refused", function()
+        local code = {
+            { "CONST", 1 }, { "CONST", 2 }, { "ADD" },
+            { "CONST", 3 }, { "CONST", 4 }, { "ADD" },
+            { "CONST", 5 }, { "CONST", 6 }, { "ADD" },
+            { "JMPF", 40 },
+        }
+        -- JMPF pops a number, not a boolean: refused for that reason, and in any
+        -- case 40 is outside the run.
+        local region = numeric.scan(code, 1)
+        assert(region == nil, "a run that jumps out of itself was accepted")
+    end)
+end
+
+-- --- end to end -----------------------------------------------------------
+
+local function have_compiler()
+    return sh("cc --version >/dev/null 2>&1") or sh("gcc --version >/dev/null 2>&1")
+end
+
+local COMPILER = have_compiler() and (sh("cc --version >/dev/null 2>&1") and "cc" or "gcc") or nil
+local SECRET = DIR .. "/secret.key"
+local LIB = DIR .. "/libox.so"
+local WORK = DIR .. "/build"
+
+-- The module has to be built from this tree's ox.c with the header the build
+-- generated next to it, exactly like `make native` does it.
+local function build_module(inc_path)
+    local key = assert(read_file(SECRET), "secret missing")
+    sh("mkdir -p '" .. WORK .. "'")
+    write_file(WORK .. "/ox_secret.h", native.header(key))
+    write_file(WORK .. "/ox.c", assert(read_file("native/ox.c")))
+    os.remove(WORK .. "/ox_num.inc")
+    os.remove(WORK .. "/ox_rt.inc")
+    os.remove(WORK .. "/ox_payload.inc")
+    if inc_path then
+        assert(sh("cp '" .. inc_path .. "' '" .. WORK .. "/ox_num.inc'"), "cannot copy the region header")
+    end
+    assert(sh(COMPILER .. " -O2 -fPIC -shared -o '" .. LIB .. "' '" .. WORK .. "/ox.c'"),
+        "the compiler failed to build the module")
+end
+
+local SOURCE = [[
+local function hot(n)
+    local s = 0
+    for i = 1, n do s = s + i * 2 end
+    return s
+end
+local function picky(n)
+    local s, i = 0, 0
+    while i < n do i = i + 1 s = s + i * i end
+    return s
+end
+print(hot(1000), picky(200), hot(0))
+]]
+
+local program = DIR .. "/program.lua"
+local artifact = DIR .. "/program.protected.lua"
+
+-- A run that reports what the module actually did: ox_num_stat() from the same
+-- process the artifact ran in. Without it "the answer is right" would also hold
+-- for a build whose regions never ran.
+local function run_with_stats(path)
+    local script = DIR .. "/stats.lua"
+    write_file(script, ([==[
+        local ffi = require("ffi")
+        ffi.cdef("int ox_num_stat(uint32_t*,uint32_t*); int ox_num_info(uint32_t*,uint32_t*);")
+        local lib = ffi.load("@LIB@")
+        dofile("@ARTIFACT@")
+        local r, s = ffi.new("uint32_t[1]"), ffi.new("uint32_t[1]")
+        lib.ox_num_stat(r, s)
+        local c, d = ffi.new("uint32_t[1]"), ffi.new("uint32_t[1]")
+        local rc = lib.ox_num_info(c, d)
+        io.write(string.format("\nSTAT runs=%d steps=%d rc=%d count=%d\n",
+            tonumber(r[0]), tonumber(s[0]), rc, tonumber(c[0])))
+    ]==]):gsub("@LIB@", (LIB:gsub("%%", "%%%%"))):gsub("@ARTIFACT@", (path:gsub("%%", "%%%%"))))
+    local code, output = run(script)
+    local runs, steps, rc, count = output:match("STAT runs=(%d+) steps=(%d+) rc=(%d+) count=(%d+)")
+    return code, output, tonumber(runs), tonumber(steps), tonumber(rc), tonumber(count)
+end
+
+if not COMPILER then
+    skip("an artifact with --native-num computes what the interpreter does",
+        "no C compiler")
+    skip("a module whose region table is not this build's is never run",
+        "no C compiler")
+else
+    local secret = native.write_secret(SECRET)
+    assert(secret and #secret == 32)
+    write_file(program, SOURCE)
+    local expected_code, expected = run(program)
+    assert(expected_code == 0, "the source program failed: " .. expected)
+
+    build_module(nil)
+    local inc_path = DIR .. "/ox_num.inc"
+    local artifact_text = protect.protect(SOURCE, {
+        vm = "on",
+        name = program,
+        -- The module is built from this suite's own secret: a build that used
+        -- the tree's native/secret.key would only open with native/libox.so.
+        native_secret = SECRET,
+        native_lib = LIB,
+        native_num = true,
+        native_num_inc = inc_path,
+        seed = 12345,
+        validate = false,
+    })
+    write_file(artifact, artifact_text)
+    -- The header is only worth anything once it is inside the module: `make
+    -- native` is what the flag needs in a real build, done here by hand.
+    build_module(inc_path)
+
+    test("an artifact with --native-num computes what the interpreter does", function()
+        local code, output, runs, steps, rc, count = run_with_stats(artifact)
+        assert(code == 0, "the artifact failed: " .. output)
+        assert(output:gsub("%s*STAT[^\n]*", ""):gsub("%s+$", "") ==
+            expected:gsub("%s+$", ""), "output differs: " .. output:gsub("\n", " | "))
+        assert(rc == 0 and count >= 1, "the module carries no regions (rc=" .. tostring(rc) .. ")")
+        assert(runs and runs >= 1, "no region ran: the C path was never taken")
+        assert(steps and steps > 100, "the regions ran too few instructions to be the loop")
+    end)
+
+    test("a module whose region table is not this build's is never run", function()
+        -- Another build's table, the same artifact: the digest has to refuse it,
+        -- and the artifact has to fall back to the interpreter and stay correct.
+        local other = protect.protect("return function(n) local s = 0 for i = 1, n do s = s + i end return s end", {
+            vm = "on",
+            name = "other",
+            native_secret = SECRET,
+            native_lib = LIB,
+            native_num = true,
+            native_num_inc = DIR .. "/other.inc",
+            seed = 999,
+            validate = false,
+        })
+        assert(other and read_file(DIR .. "/other.inc"), "the second header was not written")
+        build_module(DIR .. "/other.inc")
+        local code, output, runs = run_with_stats(artifact)
+        assert(code == 0, "the artifact failed: " .. output)
+        assert(runs == 0, "a region from another build ran: " .. tostring(runs) .. " runs")
+        assert(output:gsub("%s*STAT[^\n]*", ""):gsub("%s+$", "") ==
+            expected:gsub("%s+$", ""),
+            "output differs on the fallback path: " .. output:gsub("\n", " | "))
+    end)
+end
+
+print(string.format("%d/%d numeric region tests passed%s", total - failed, total,
+    skipped > 0 and (" (" .. skipped .. " skipped)") or ""))
+if failed > 0 then os.exit(1) end

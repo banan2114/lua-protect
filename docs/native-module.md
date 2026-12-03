@@ -99,7 +99,7 @@ artifact.lua ──ffi.load──► libox.so/dll
 
 ```c
 // реальный API M1–M2 + нативный загрузчик
-uint32_t ox_abi(void);                                     // 0x00020014
+uint32_t ox_abi(void);                                     // 0x00020015
 int ox_open(const uint8_t *salt, size_t n, uint32_t extra,
             uint32_t *out);                                // 0 = успех
 void ox_close(void);
@@ -323,6 +323,12 @@ payload, `ox_frame(i)` — текст одного кадра. В артефак
 
 ```c
 int ox_frames(uint32_t *count, uint32_t *digest);           // 0 ok, -1 аргументы, -3 нет payload
+
+// --native-num: числовые регионы (docs/native-num.md). info() отдаёт, что несёт
+// модуль, ещё до guard: это вопрос про файл, а не про окружение
+int ox_num_info(uint32_t *count, uint32_t *digest);         // 0 ok, -1 аргументы, -3 нет регионов
+int ox_num(uint32_t id, double *values, uint32_t nslots,
+           uint32_t limit, uint32_t *ran);                  // 0 конец, 2 предел, 1 опкод, -1/-2/-3
 int ox_frame(uint32_t index,                                // 0-based
              uint8_t *out, size_t out_cap, size_t *out_len);// 0 ok, 2 нужен буфер, 1 guard, -2 индекс
 ```
@@ -362,10 +368,15 @@ luajit tools/luaprotect.lua game/script.lua -o dist/script.lua --preset max \
 **Цена.** Модуль пересобирается на каждую сборку (как у `--native-runtime`):
 заголовок свой у каждого артефакта, общий `.so` на все сборки больше не
 годится. С `--native-embed` нужен `--native-cc` — сборка проходит дважды, чтобы
-вшить модуль, который уже знает свой payload. ABI `0x00020014`: старые артефакты
+вшить модуль, который уже знает свой payload. ABI `0x00020015`: старые артефакты
 (и старые модули, где payload отдавался одной строкой через `ox_payload()`)
 отвечают `native module mismatch`, поэтому Windows-модуль надо пересобрать
 (`native/build-windows.bat`).
+
+`--native-num` добавляет к этому третью таблицу — регионы числовых циклов
+(`native/ox_num.inc`, `ox_num`/`ox_num_info`/`ox_num_stat`): отдельный документ
+`docs/native-num.md`. Требование то же: заголовок свой у каждой сборки, модуль
+пересобирается, дайджест сверяется сборкой и артефактом.
 
 ## Вшитый модуль (`--native-embed`)
 

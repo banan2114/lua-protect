@@ -28,7 +28,9 @@ bytecode VM, a native key and licence module, and Windows x64 anti-debug checks.
 - LuaJIT 2.1+ — нужны `ffi` и `jit.util`. С PUC Lua инструменты не работают.
 - Windows x64 — только для `libs.*`. На других системах они загружаются, но
   каждая проверка отвечает `unsupported platform`.
-- `cc` или MSVC — если собираете нативный модуль `native/ox.c`.
+- `cc` или MSVC — если собираете нативный модуль `native/ox.c`. Сам модуль —
+  Linux и Windows: он держит ключ вне дампа через `prctl`, а на arm64 macOS
+  `syscall()` недоступен, поэтому macOS-порт — отдельная работа, а не флаг.
 
 ## Установка
 

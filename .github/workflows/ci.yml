@@ -170,7 +170,12 @@ jobs:
           # platform" off Windows, and "loads and says so" is a promise that has
           # to be checked where libs/* is not the product -- it is how the
           # ffi.copy(length) heap corruption in that suite was found at all.
-          for suite in smoke luavm differential luaobfuscator luaprotect ai signatures shape embed activation; do
+          #
+          # activation is not here: it builds native/ox.c, and that file is
+          # Windows + Linux on purpose -- it reaches for prctl/SYS_prctl to keep
+          # the key out of core dumps, and syscall() is not usable on arm64
+          # macOS at all. A macOS port is its own piece of work (roadmap.md).
+          for suite in smoke luavm differential luaobfuscator luaprotect ai signatures shape embed; do
             log="/tmp/${suite}.log"
             # LP_TEST_TRACE prints every test name before it runs and flushes:
             # a suite that dies inside a C call takes its buffered output with

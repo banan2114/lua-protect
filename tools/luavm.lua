@@ -188,8 +188,10 @@ local function pack_payload(constants, prototypes, compiler_source, append_sourc
         for k = 1, #proto.params do put_u(out, proto.params[k]) end
         put_u(out, #proto.local_names)
         for k = 1, #proto.local_names do put_str(out, proto.local_names[k]) end
-        put_u(out, #proto.next)
-        for k = 1, #proto.next do put_u(out, proto.next[k]) end
+        -- One seed instead of the whole successor chain. The runtime rebuilds
+        -- the permutation with the same LCG, so the stored order still is not
+        -- the execution order -- it is just not written down twice.
+        put_u(out, proto.next_seed or 0)
         put_u(out, proto.delta or 0)
         put_u(out, proto.linedefined or 0)
         put_u(out, proto.lastlinedefined or 0)
@@ -1324,10 +1326,20 @@ local function emit(program, source_name, options)
         -- the stored order is not the execution order. Fallthrough follows an
         -- explicit successor table, branch operands are tokens, and the entry
         -- token stays 1. Linear disassembly of the stream yields a wrong program.
+        -- The permutation itself is not stored: a 31-bit seed reproduces it,
+        -- and the runtime runs the same LCG below. A full `next` table was
+        -- 2.8 bytes per instruction -- 280 KB of a 1.2 MB artifact on a 3 000
+        -- statement file, most of it pointing at the instruction after it.
+        local perm_seed = rand(2147483646)
         local perm = {}
         for i = 1, count do perm[i] = i end
+        local state = perm_seed
         for i = count, 3, -1 do
-            local j = rand(i - 1) + 1
+            state = (state * 48271) % 2147483647
+            -- Slot 1 is never moved: it holds the entry instruction, and the
+            -- dispatch loop starts at token 1. The old code drew rand(i-1)+1,
+            -- which lands in [2, i] for the same reason.
+            local j = state % (i - 1) + 2
             perm[i], perm[j] = perm[j], perm[i]
         end
         local function token_of(target)
@@ -1346,7 +1358,7 @@ local function emit(program, source_name, options)
         -- position has its own offset, and pk itself comes from delta and the
         -- prototype id, so it is not stored anywhere either.
         local pk = (delta * 7 + pi * 13) % nops
-        local records, next_token, stored_lines = {}, {}, {}
+        local records, stored_lines = {}, {}
         local function source_line(pc)
             if line_mode == "none" then return 0 end
             if line_mode == "exact" then return (proto.lines and proto.lines[pc]) or 0 end
@@ -1405,7 +1417,6 @@ local function emit(program, source_name, options)
             end
             records[token]=table.concat(record)
             stored_lines[token]=source_line(pc)
-            next_token[token]= pc < count and perm[pc+1] or 0
         end
         -- Junk tail: plausible-looking bytes glued behind a random record. The
         -- decoder reads exactly as many operands as the arity says, so the tail
@@ -1440,7 +1451,7 @@ local function emit(program, source_name, options)
         -- "defined" at line 0, which would read as "unknown": clamp it to 1 the
         -- way the old per-instruction array did.
         local stored_linedefined = line_mode == "none" and 0 or math.max(proto.linedefined or 0, 1)
-        prototypes[pi]={code=encoded,id=pi,lines=stored_lines,next=next_token,delta=delta,up=up,params=proto.params,local_names=local_names,linedefined=stored_linedefined,lastlinedefined=proto.lastlinedefined or 0,vararg=proto.vararg and true or false,varslot=proto.vararg_slot or 0,slots=proto.slots or 0,name=source_name}
+        prototypes[pi]={code=encoded,id=pi,lines=stored_lines,next_seed=perm_seed,delta=delta,up=up,params=proto.params,local_names=local_names,linedefined=stored_linedefined,lastlinedefined=proto.lastlinedefined or 0,vararg=proto.vararg and true or false,varslot=proto.vararg_slot or 0,slots=proto.slots or 0,name=source_name}
     end
 
     -- Decoy prototypes: real-looking functions nobody calls. They carry a
@@ -1492,7 +1503,7 @@ local function emit(program, source_name, options)
             code = code,
             id = id,
             lines = from.lines,
-            next = from.next,
+            next_seed = from.next_seed,
             delta = from.delta,
             up = from.up,
             params = from.params,
@@ -1909,8 +1920,14 @@ local function __unpack_payload()
     for k=1,n do local v; v,p=__u(s,p); params[k]=v end
     n,p=__u(s,p); names={}
     for k=1,n do local nm; nm,p=__str(s,p); names[k]=nm end
-    n,p=__u(s,p); nxt={}
-    for k=1,n do local v; v,p=__u(s,p); nxt[k]=v end
+    -- The successor chain is not stored: its length is the code length, the
+    -- seed reproduces the builder's shuffle, and one pass turns that into the
+    -- chain the dispatch loop follows.
+    local nseed; nseed,p=__u(s,p); nxt={}
+    local cnt=#code
+    for k=1,cnt do nxt[k]=k end
+    do local st=nseed for i=cnt,3,-1 do st=(st*48271)%2147483647 local j=st%(i-1)+2 nxt[i],nxt[j]=nxt[j],nxt[i] end end
+    do local chain={} for pc=1,cnt do local nx=nxt[pc]; chain[nx]=pc<cnt and nxt[pc+1] or 0 end nxt=chain end
     local delta; delta,p=__u(s,p)
     ld,p=__u(s,p); lld,p=__u(s,p)
     va=s:byte(p)==1; p=p+1

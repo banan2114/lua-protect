@@ -162,7 +162,10 @@ end
 ---@return string
 function M.to_source(tokens, options)
     local compact = options and options.compact
-    local out, previous, next_line = {}, nil, nil
+    -- Start at line 1, not at "whatever the first token says": a script with a
+    -- shebang loses that line here (the lexer drops it), and without the offset
+    -- every line in the re-emitted text is one short.
+    local out, previous, next_line = {}, nil, 1
     for _, token in ipairs(tokens) do
         local text = token.replacement or token.raw
         local current = { raw = text, kind = token.kind }

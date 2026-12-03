@@ -29,6 +29,14 @@ local function lex(source)
         local c = source:sub(i, i)
         if c:match("%s") then
             advance(1)
+        elseif i == 1 and source:sub(i, i + 1) == "#!" then
+            -- A script that runs as `./tool.lua` starts with a shebang; Lua
+            -- skips one on the first line only. It still counts as a line, or
+            -- every line number in the artifact is one short -- and without the
+            -- numeric pass (which re-emits the source) this lexer is the one
+            -- that sees it, where it used to be "unsupported character".
+            local eol = source:find("\n", i, true)
+            advance(eol and (eol - i) or (n - i + 1))
         elseif source:sub(i, i + 1) == "--" then
             advance(2)
             local opener, eq = long_open(i)

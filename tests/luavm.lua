@@ -1592,5 +1592,45 @@ test("runtime errors keep the source line through the whole pipeline", function(
     assert(tostring(err3):find(":0:", 1, true), "none mode should say line 0: " .. tostring(err3))
 end)
 
+test("a shebang is a line, not a character the compiler refuses", function()
+    -- Scripts that run as `./tool.lua` start with `#!`. Lua skips one shebang on
+    -- the first line, and so must both lexers: without the skip the numeric
+    -- pass re-emitted the text and the artifact was one line short everywhere,
+    -- and without the re-emission the VM compiler answered "unsupported
+    -- character" for a file the host runs fine.
+    local source = "#!/usr/bin/env lua\nlocal function boom() error('x') end\nreturn boom()\n"
+    for _, mode in ipairs({ "exact", "proto", "none" }) do
+        local output = vm.emit(vm.compile(source), "shebang.lua", { seed = 301, line_numbers = mode })
+        local ok, err = pcall(assert(loadstring(output)))
+        assert(not ok, "boom() must raise")
+        local expected = mode == "exact" and ":2:" or (mode == "proto" and ":2:" or ":0:")
+        assert(tostring(err):find(expected, 1, true),
+            "shebang shifted the line map (" .. mode .. "): " .. tostring(err))
+    end
+    -- The same source without a shebang must not gain a leading blank line.
+    local plain = vm.emit(vm.compile("return 1\n"), "plain.lua", { seed = 301, line_numbers = "exact" })
+    assert(plain:sub(1, 1) ~= "\n", "a shebang-less source grew a leading line")
+end)
+
+test("deep recursion stops at the VM's own limit, and tail calls do not", function()
+    -- Each VM call is several host frames, so the host stack ran out at ~1100
+    -- and said "stack overflow" -- which reads like the host's problem, not a
+    -- documented limit of the artifact. The VM now refuses at a fixed depth and
+    -- says why; a tail call reuses the frame and is not affected.
+    local recursive = "local function r(n) if n == 0 then return 0 end return 1 + r(n - 1) end\nreturn r(%d)"
+    local ok, value = pcall(assert(loadstring(vm.emit(vm.compile(recursive:format(900)), "deep.lua", { seed = 302 }))))
+    assert(ok and value == 900, "900 nested calls must still work: " .. tostring(value))
+
+    local deep = assert(loadstring(vm.emit(vm.compile(recursive:format(5000)), "deep.lua", { seed = 302 })))
+    local ok2, err = pcall(deep)
+    assert(not ok2, "5000 nested calls cannot fit")
+    assert(tostring(err):find("call depth", 1, true), "wrong depth error: " .. tostring(err))
+    assert(not tostring(err):find("stack overflow", 1, true), "the host's message leaked: " .. tostring(err))
+
+    local tail = "local function t(n, acc) if n == 0 then return acc end return t(n - 1, acc + 1) end\nreturn t(100000, 0)"
+    local ok3, total = pcall(assert(loadstring(vm.emit(vm.compile(tail), "tail.lua", { seed = 302 }))))
+    assert(ok3 and total == 100000, "tail recursion must stay unlimited: " .. tostring(total))
+end)
+
 print(string.format("\n%d/%d VM tests passed", total - failed, total))
 if failed > 0 then os.exit(1) end

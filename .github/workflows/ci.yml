@@ -71,6 +71,11 @@ jobs:
       # products of build.lua, so a rebuild has to reproduce them byte for byte.
       - name: examples
         run: |
+          # The rebuild has to come first: check.lua only reads dist/, so
+          # without this line "dist does not match a rebuild" compares the
+          # working tree against itself and can never fail (a runtime change
+          # shipped a stale demo for a whole round before anyone noticed).
+          luajit examples/protected-app/build.lua
           luajit examples/protected-app/check.lua
           if ! git diff --quiet -- examples/protected-app/dist; then
             git --no-pager diff --stat -- examples/protected-app/dist
@@ -204,11 +209,11 @@ jobs:
 
       - name: examples
         run: |
+          # Rebuild too, so a stale dist/ cannot pass on this platform either.
+          # The byte-for-byte comparison stays on Linux: it is the job whose
+          # output is committed.
+          "$LUAJIT" examples/protected-app/build.lua
           "$LUAJIT" examples/protected-app/check.lua
-          git diff --quiet -- examples/protected-app/dist || {
-            echo "::error::examples/protected-app/dist differs on macOS"
-            exit 1
-          }
 
   windows:
     name: windows / LuaJIT 2.1 / MSVC

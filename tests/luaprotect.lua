@@ -458,6 +458,17 @@ test("runtime errors keep the author's line through the whole builder", function
     assert(tostring(err2):find(":1:", 1, true), "proto line lost: " .. tostring(err2))
 end)
 
+test("a shebang survives the builder with its line numbers intact", function()
+    local source = "#!/usr/bin/env lua\nlocal function boom() error('from line two') end\nreturn boom()\n"
+    for _, preset in ipairs({ "balanced", "max" }) do
+        local output = protect.protect(source, { preset = preset, line_numbers = "exact", seed = 118 })
+        local ok, err = pcall(assert(loadstring(output)))
+        assert(not ok, "boom() must raise")
+        assert(tostring(err):find(":2:", 1, true),
+            "the shebang line was dropped (" .. preset .. "): " .. tostring(err))
+    end
+end)
+
 test("option typos are rejected instead of silently ignored", function()
     local cases = {
         { "line_numbers", "weird", "line_numbers must be" },

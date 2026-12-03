@@ -2408,7 +2408,7 @@ local USAGE_GROUPS = {
   --layers N                  chained payload layers, 1..8 (default: 3)
   --name NAME                 source name embedded in runtime errors
   --line-numbers exact|proto|none  error line detail (default: proto)
-  --payload-frames N           chained payload frames (default: 1, a minimum)
+  --payload-frames N          minimum payload frames (default: 1)
   --payload-frame-bytes N     plaintext budget per frame (default: 16384, 0 = no cap)
   --quiet                     no summary line on stderr
   --version                   print the builder version and exit

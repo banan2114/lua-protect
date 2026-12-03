@@ -153,10 +153,24 @@ jobs:
           # The host layer (libs/*) is Windows-only and answers "unsupported
           # platform" here: the suites that matter on macOS are the portable
           # ones plus the builder itself.
+          #
+          # The binary is resolved, not assumed: the setup action's install
+          # location differs per platform, and "luajit: command not found" reads
+          # exactly like a failing suite in the annotation.
+          luajit_bin="$(command -v luajit || command -v lua || true)"
+          if [ -z "$luajit_bin" ]; then
+            echo "::error::no LuaJIT on PATH after the setup action"
+            ls -l ~/.lua/bin 2>/dev/null || true
+            exit 1
+          fi
+          echo "using $luajit_bin"
+          "$luajit_bin" -v
+          echo "LUAJIT=$luajit_bin" >> "$GITHUB_ENV"
           for suite in smoke luavm differential luaobfuscator luaprotect ai signatures shape embed activation; do
-            if ! luajit "tests/${suite}.lua" >"/tmp/${suite}.log" 2>&1; then
+            if ! "$luajit_bin" "tests/${suite}.lua" >"/tmp/${suite}.log" 2>&1; then
               echo "::error::suite ${suite} failed on macOS"
-              tail -n 6 "/tmp/${suite}.log" | sed 's/^/::error::/'
+              grep -E "^(FAIL|[0-9]+/[0-9]+ )" "/tmp/${suite}.log" | head -n 8 | sed 's/^/::error::/'
+              tail -n 10 "/tmp/${suite}.log" | sed 's/^/::error::/'
               exit 1
             fi
             echo "ok: ${suite}"
@@ -164,7 +178,7 @@ jobs:
 
       - name: examples
         run: |
-          luajit examples/protected-app/check.lua
+          "$LUAJIT" examples/protected-app/check.lua
           git diff --quiet -- examples/protected-app/dist || {
             echo "::error::examples/protected-app/dist differs on macOS"
             exit 1

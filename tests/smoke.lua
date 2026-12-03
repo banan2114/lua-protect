@@ -255,9 +255,9 @@ test("main.lua gates the payload on protect.run", function()
     assert_true(text:find("protection failed: stubbed reason", 1, true) ~= nil,
         "main.lua did not name the reason, said: " .. text)
 
-    ok, err, _, ran = run_main({ run = function() return true end })
-    assert_true(ok, "main.lua raised on the happy path: " .. tostring(err))
-    assert_true(ran, "the payload did not run after protection passed")
+    local happy_ok, happy_err, _, happy_ran = run_main({ run = function() return true end })
+    assert_true(happy_ok, "main.lua raised on the happy path: " .. tostring(happy_err))
+    assert_true(happy_ran, "the payload did not run after protection passed")
 
     package.loaded["libs.protect"], package.loaded["dummy"] = saved_protect, saved_dummy
 end)

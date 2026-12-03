@@ -302,6 +302,16 @@ test("lua.is_hooked never crashes on random bytes", function()
         local buf = malloc(#payload)
         ffi.copy(buf, payload)
 
+        if TRACE then
+            -- The payload is deterministic (fixed seed), so the last line before a
+            -- crash names the exact bytes that crashed a platform we cannot run.
+            for i = #payload + 1, 16 do payload = payload .. "?" end
+            io.stdout:write("  bytes: " .. (payload:gsub(".", function(c)
+                return string.format("%02X", c:byte())
+            end)) .. "\n")
+            io.stdout:flush()
+        end
+
         local ok, det, reason = pcall(lua.is_hooked, ffi.cast("void*", buf))
         assert_true(ok, "is_hooked crashed on random bytes")
         assert_true(type(det) == "boolean")

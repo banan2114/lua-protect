@@ -77,8 +77,9 @@ end
 
 -- Static type and stack check for one instruction. Returns the new depth plus
 -- the slots it reads and writes, or nil and a reason.
-local function analyse(op, ins, stack, delta, depth_ok)
+local function analyse(op, ins, stack, delta)
     local reads, writes, refs = {}, {}, {}
+    local _ -- the popped value, when the instruction does not need it
     local function read(slot)
         if type(slot) ~= "number" then return false end
         reads[#reads + 1] = slot
@@ -185,7 +186,6 @@ local function analyse(op, ins, stack, delta, depth_ok)
         return nil, "instruction " .. tostring(op) .. " is not numeric"
     end
     if delta > M.MAX_DEPTH or delta < 0 then return nil, "the operand stack is out of range" end
-    if delta > depth_ok then depth_ok = delta end
     -- A branch (and the region's exit, which is one) may only be taken from an
     -- empty stack: that is what makes the depth at every instruction
     -- independent of the path taken to it.
@@ -220,7 +220,7 @@ function M.scan(code, first)
                 break
             end
         end
-        local next_delta, op_reads, op_writes, op_refs = analyse(ins[1], ins, stack, delta, depth)
+        local next_delta, op_reads, op_writes, op_refs = analyse(ins[1], ins, stack, delta)
         if not next_delta then
             reason = op_reads
             break
@@ -252,12 +252,11 @@ function M.scan(code, first)
     -- instructions that were dropped still had entries, and a branch at the end
     -- of the kept part points at one of them (a `for` loop's FORTEST exit does
     -- exactly that).
-    local keep = {}
-    for index = 1, count do keep[first + index - 1] = index end
-    order = keep
+    for pc in pairs(order) do order[pc] = nil end
+    for index = 1, count do order[first + index - 1] = index end
     local last = first + count - 1
     for index = 1, count do
-        target = branches[index]
+        local target = branches[index]
         if target then
             if target > last + 1 then return nil, pc, "a branch leaves the region" end
             -- A target at `last + 1` is the region's exit: C stops and the
@@ -319,8 +318,8 @@ function M.entry_reads(region)
         for _, slot in ipairs(region.writes[i]) do set[slot] = true end
         writes_of[i] = set
     end
-    local succ, preds = {}, {}
-    for i = 1, n do succ[i], preds[i] = {}, {} end
+    local preds = {}
+    for i = 1, n do preds[i] = {} end
     for i = 1, n do
         local list = {}
         local op = ops[i][1]
@@ -333,7 +332,6 @@ function M.entry_reads(region)
         else
             list[#list + 1] = i + 1
         end
-        succ[i] = list
         for _, j in ipairs(list) do
             if j <= n and j >= 1 then preds[j][#preds[j] + 1] = i end
         end

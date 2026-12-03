@@ -1497,7 +1497,9 @@ local function emit(program, source_name, options)
             GETU = 25, SETU = 26, REFU = 27, MOD = 28,
         }
         local function encode_region(region)
-            local consts, const_index, ops = {}, {}, {}
+            -- `const_index` above is the emitter's own table of constants; this
+            -- one is the region's, so it gets a name of its own.
+            local consts, const_at, ops = {}, {}, {}
             -- The id an operand names depends on the instruction (the same index
             -- is a local for GETL and an upvalue for GETU), so the encoder maps
             -- the operand and then the position, never the operand alone.
@@ -1516,11 +1518,11 @@ local function emit(program, source_name, options)
                 local out = { code }
                 if op == "CONST" then
                     local key = tostring(ins[2])
-                    local k = const_index[key]
+                    local k = const_at[key]
                     if not k then
                         k = #consts + 1
                         consts[k] = ins[2]
-                        const_index[key] = k
+                        const_at[key] = k
                     end
                     out[2] = k - 1
                 elseif op == "GETL" or op == "SETL" or op == "REFL" then

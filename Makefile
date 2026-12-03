@@ -35,6 +35,7 @@ test: ## Прогнать smoke-, VM-, обфускатор-, release-builder-, 
 	$(LUAJIT) tests/luavm.lua
 	$(LUAJIT) tests/differential.lua
 	$(LUAJIT) tests/luaobfuscator.lua
+	$(LUAJIT) tests/vmselect.lua
 	$(LUAJIT) tests/luaprotect.lua
 	$(LUAJIT) tests/ai.lua
 	$(LUAJIT) tests/signatures.lua

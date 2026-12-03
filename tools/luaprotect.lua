@@ -87,7 +87,7 @@ local VERSIONS = { auto = true, on = true, off = true }
 -- disables itself.
 local OPTION_KEYS = {}
 for _, key in ipairs({
-    "vm", "string_mode", "line_numbers", "dispatch", "dirt", "self_hash",
+    "vm", "vm_fns", "string_mode", "line_numbers", "dispatch", "dirt", "self_hash",
     "proto_chain", "payload_frames", "layers", "junk_protos", "junk_count", "live_decoys",
     "vm_strings", "string_cache", "code_cache", "mangle_numbers", "shuffle_blocks",
     "encrypt_strings", "rename_locals", "superops", "hide_runtime", "string_cipher",
@@ -111,6 +111,17 @@ for _, key in ipairs({
     OPTION_KEYS[key] = true
 end
 
+local SELECTIVE_NATIVE = {
+    "native_lib", "native_loader", "native_runtime", "native_payload", "native_inc",
+    "native_embed", "native_guard", "native_names", "native_marks", "native_junk",
+    "native_cff", "native_constants", "native_sealed", "native_keys",
+}
+local SELECTIVE_OFF = {
+    "license", "license_tag", "activate_url", "activate_inc", "activate_grace",
+    "activate_cache", "activate_offline", "activate_transport", "activate_bind",
+    "bind_probe", "bind_auto", "bind_roots", "stego", "cover",
+}
+
 local function resolve_options(options)
     options = options or {}
     local resolved = M.preset(options.preset or "balanced")
@@ -125,8 +136,46 @@ local function resolve_options(options)
             resolved[key] = value
         end
     end
-    if not VERSIONS[resolved.vm or "auto"] then
-        error("vm must be 'auto', 'on' or 'off'", 2)
+    if not VERSIONS[resolved.vm or "auto"] and resolved.vm ~= "selective"
+        and resolved.vm ~= "except" then
+        error("vm must be 'auto', 'on', 'off', 'selective' or 'except'", 2)
+    end
+    if resolved.vm_fns ~= nil then
+        local list = resolved.vm_fns
+        if type(list) == "string" then
+            local split = {}
+            for name in tostring(list):gmatch("[^,%s]+") do split[#split + 1] = name end
+            list = split
+        end
+        if type(list) ~= "table" or #list == 0 then
+            error("vm_fns must be a non-empty list of function names", 2)
+        end
+        for _, name in ipairs(list) do
+            if type(name) ~= "string" or not name:match("^[%a_][%w_%.]*$") then
+                error("vm_fns holds an invalid function name: " .. tostring(name), 2)
+            end
+        end
+        resolved.vm_fns = list
+    end
+    if resolved.vm_fns and resolved.vm ~= "selective" and resolved.vm ~= "except" then
+        error("vm_fns needs --vm selective or --vm except (it names the functions on one side of the split)", 2)
+    end
+    -- Both split modes carry two halves: one VM payload and one plain chunk.
+    -- Flags that move, seal or gate *the* payload cannot describe that yet, and
+    -- a build that quietly ignored them would be selling something else.
+    if resolved.vm == "selective" or resolved.vm == "except" then
+        for _, key in ipairs(SELECTIVE_NATIVE) do
+            if resolved[key] then
+                error("--" .. key:gsub("_", "-") .. " is not supported with --vm " .. resolved.vm ..
+                    ": it moves one VM payload into a native module, and this build has two halves", 2)
+            end
+        end
+        for _, key in ipairs(SELECTIVE_OFF) do
+            if resolved[key] then
+                error("--" .. key:gsub("_", "-") .. " is not supported with --vm " .. resolved.vm ..
+                    ": it gates or wraps the whole chunk, and this build splits it in two", 2)
+            end
+        end
     end
     if resolved.string_mode ~= nil and resolved.string_mode ~= "inline"
         and resolved.string_mode ~= "cache" and resolved.string_mode ~= "cached"
@@ -797,6 +846,92 @@ local function build(source, resolved, flow, dynamic_compiler, string_mode)
     return output, info
 end
 
+-- Selective virtualization, both directions: `--vm selective` lifts only the
+-- functions marked `-- luaprotect: vm`, `--vm except` keeps only the ones marked
+-- `-- luaprotect: plain` at host speed. Each half is obfuscated on its own and
+-- the two are glued into one chunk, so the artifact still is a single file with
+-- the same top-level behaviour.
+local function protect_selective(source, resolved, dynamic_compiler, warnings)
+    -- `except` hands the host half to the VM through the environment: the table
+    -- has to be a global there. Its name is drawn per build (and stays fixed
+    -- with --seed) so it does not collide with anything the program uses.
+    local table_name
+    if resolved.vm == "except" then
+        local salt = resolved.seed or math.random(0, 65535)
+        table_name = string.format("__luaprotect_host_%04x", salt % 65536)
+    end
+
+    local parts, err = require("tools.vmselect").split(source, {
+        mode = resolved.vm == "except" and "except" or "selective",
+        names = resolved.vm_fns,
+        table = table_name,
+        name = resolved.name or resolved.source_name,
+    })
+    if not parts then error(tostring(err), 3) end
+
+    local plain_output, plain_info = build(parts.plain, resolved, false, nil)
+    if not plain_output then
+        error("the plain half does not build: " .. tostring(plain_info), 3)
+    end
+    local vm_output, vm_info = build(parts.vm, resolved, true, dynamic_compiler, "lazy")
+    if not vm_output then
+        if resolved.allow_fallback ~= true then
+            error("VM mode failed on the virtualized half (" ..
+                (resolved.vm == "except" and "everything but the marked functions" or
+                    "the functions marked `-- luaprotect: vm`") .. "): " .. tostring(vm_info) ..
+                "\nPass --allow-fallback to build the whole program at source level instead, " ..
+                "or keep the function that uses this construct out of the VM " ..
+                "(mark it `-- luaprotect: plain`).", 3)
+        end
+        warnings[#warnings + 1] = "the VM half did not compile, so the whole program was built " ..
+            "at source level: " .. tostring(vm_info)
+        local output = build(source, resolved, false, dynamic_compiler)
+        if not output then error("obfuscation failed: " .. tostring(output), 3) end
+        return output, {
+            mode = "source", fallback = tostring(vm_info), string_mode = plain_info.string_mode,
+            seed = plain_info.seed, bytes = #output, source_bytes = #source,
+            selective = { mode = resolved.vm, functions = parts.names },
+            warnings = warnings,
+        }
+    end
+
+    -- One chunk. `selective`: the plain half is a function body that runs after
+    -- the VM chunk (which hands back the lifted functions), so its statements
+    -- keep the author's lines to within the wrapper. `except`: the VM half is
+    -- the tail of the chunk, so its top-level `return` and `...` keep their
+    -- meaning, and the host half is a prologue in front of it.
+    local output
+    if parts.mode == "except" then
+        output = plain_output .. "\n" .. vm_output
+    else
+        output = parts.prologue .. plain_output .. parts.middle .. vm_output .. parts.epilogue
+    end
+    local valid, why = M.validate(output)
+    if not valid then
+        error("the combined artifact does not compile: " .. tostring(why), 3)
+    end
+    return output, {
+        mode = resolved.vm,
+        string_mode = vm_info.string_mode,
+        cipher = vm_info.cipher,
+        literal_codes = vm_info.literal_codes,
+        seed = vm_info.seed,
+        strings = vm_info.strings,
+        bytes = #output,
+        source_bytes = #source,
+        dynamic_compiler = dynamic_compiler,
+        selective = {
+            mode = resolved.vm,
+            count = parts.count,
+            functions = parts.names,
+            table = parts.table,
+            plain_bytes = #plain_output,
+            vm_bytes = #vm_output,
+        },
+        warnings = warnings,
+    }
+end
+
 --- Protect a Lua source string.
 ---@param source string
 -- One export of the module, asked by the name this build gave it. The export
@@ -878,7 +1013,6 @@ local function module_probe(path, names)
     if not handle then return nil end
     handle:write(script)
     handle:close()
-    local dbg = io.open("/tmp/probe_gen.lua", "wb") dbg:write(script) dbg:close()
     local pipe = io.popen("'" .. interp .. "' '" .. file .. "' 2>&1")
     local out = pipe and pipe:read("*a") or ""
     if pipe then pipe:close() end
@@ -1899,6 +2033,10 @@ local function protect_impl(source, options)
         dynamic_compiler = mentions_dynamic_loading(source)
     end
 
+    if resolved.vm == "selective" or resolved.vm == "except" then
+        return protect_selective(source, resolved, dynamic_compiler, warnings)
+    end
+
     local fallback, shape_info
     if resolved.vm ~= "off" then
         -- In VM builds the user's own strings live in the virtualized constant
@@ -2236,7 +2374,15 @@ local USAGE_GROUPS = {
         summary = "input, output, preset, budget: what a first build needs",
         lines = [[
   --preset fast|balanced|max   starting point (default: balanced)
-  --vm auto|on|off             VM virtualization policy (default: auto)
+  --vm auto|on|off|selective|except
+                             VM virtualization policy (default: auto).
+                             selective: only functions marked
+                             `-- luaprotect: vm` are virtualized, the rest of the
+                             chunk stays plain Lua at host speed.
+                             except: the whole chunk is virtualized except the
+                             functions marked `-- luaprotect: plain`.
+  --vm-fns a,b,c              mark functions by name (selective: lift these,
+                             except: keep these out) instead of the comments
   --allow-fallback             if the VM cannot take the input, build the
                              source-level artifact instead of failing. Without
                              this flag such a build is an error: a silent
@@ -2522,6 +2668,12 @@ local function usage(topic)
 support" -- and since 2026-11 that is an error, not a silent downgrade to
 source obfuscation (a different product: no virtualization, no payload).
 --allow-fallback accepts the downgrade on purpose.
+
+selective/except build one artifact out of two halves: the virtualized part and
+the rest, which is obfuscated but runs as ordinary Lua. A lifted function may
+read a chunk local only if that local is a value by then and is never replaced;
+the VM gets it through a table the plain half fills where the definition used to
+be. A `local` that changes later is refused by name instead of being frozen.
 ]]
     io.stdout:write(table.concat(parts))
 end
@@ -2629,6 +2781,8 @@ local function cli_main()
             opts.preset = need_value(i, a); i = i + 1
         elseif a == "--vm" then
             opts.vm = need_value(i, a); i = i + 1
+        elseif a == "--vm-fns" then
+            opts.vm_fns = need_value(i, a); i = i + 1
         elseif a == "--allow-fallback" then
             opts.allow_fallback = true
         elseif a == "--seed" then

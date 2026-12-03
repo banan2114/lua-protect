@@ -133,6 +133,21 @@ local rows = {
     -- `goto` and labels. This row used to be the fallback row: the VM refused
     -- the syntax, and `allow_fallback` turned the build into source obfuscation.
     -- The VM compiles it now (П4), so the row checks that the jump runs.
+    -- The split rows carry their own program: a selective/except build needs a
+    -- marker, and the shared SOURCE has none. They check mode and size; the
+    -- boundary rules and the results are covered by tests/vmselect.lua.
+    { name = "vm/selective", options = {
+        preset = "balanced", vm = "selective",
+        source = "local BASE = 7\n-- luaprotect: vm\nlocal function add(x) return x + BASE end\n" ..
+            "local function hot(n) local s = 0 for i = 1, n do s = s + add(i) end return s end\n" ..
+            "print('sum', hot(4), add(1), BASE)\n" },
+      mode = "selective" },
+    { name = "vm/except", options = {
+        preset = "balanced", vm = "except",
+        source = "local function add(x) return x + 7 end\n-- luaprotect: plain\n" ..
+            "local function hot(n) local s = 0 for i = 1, n do s = s + i end return s end\n" ..
+            "print('sum', add(hot(4)), hot(2))\n" },
+      mode = "except" },
     { name = "vm/goto", options = {
         preset = "balanced",
         source = "local s = 0 for i = 1, 5 do if i % 2 == 0 then goto skip end s = s + i ::skip:: end print(s)\n" },

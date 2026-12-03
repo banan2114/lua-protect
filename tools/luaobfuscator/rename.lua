@@ -23,6 +23,12 @@ local unary = { ["not"] = true, ["#"] = true, ["-"] = true, ["~"] = true }
 local function parse(source_tokens)
     local tokens, pos = source_tokens, 1
     local bindings = {}
+    -- Function definitions, in source order, with the token range they occupy
+    -- and the definition they are nested in. `--vm selective` needs exactly
+    -- this: which top-level functions it may lift out of the chunk, and which
+    -- outer locals each of them touches (a lifted function cannot carry a
+    -- local of the chunk it left).
+    local defs, current_def = {}, nil
     local function peek(offset) return tokens[pos + (offset or 0)] end
     local function value(offset) local t = peek(offset); return t and t.raw or "<eof>" end
     local function take() local t = peek(); if t then pos = pos + 1 end; return t end
@@ -47,7 +53,8 @@ local function parse(source_tokens)
     end
     local function new_scope(parent) return { parent = parent, names = {} } end
     local function bind(token, scope, can_rename)
-        local binding = { original = token and token.raw or "self", token = token, can_rename = can_rename ~= false }
+        local binding = { original = token and token.raw or "self", token = token,
+            can_rename = can_rename ~= false, owner = current_def }
         bindings[#bindings + 1] = binding
         scope.names[binding.original] = binding
         if token then token.rename_binding = binding end
@@ -62,7 +69,7 @@ local function parse(source_tokens)
         end
     end
 
-    local parse_expression, parse_block, parse_statement, parse_function_body
+    local parse_expression, parse_block, parse_statement, parse_function_body, open_def, close_def
 
     local function parse_expression_list(scope)
         parse_expression(1, scope)
@@ -147,7 +154,11 @@ local function parse(source_tokens)
             token.raw == "nil" or token.raw == "true" or token.raw == "false" or token.raw == "..." then
             take()
         elseif token.raw == "function" then
-            take(); parse_function_body(scope, false)
+            local start_index = pos
+            take()
+            local def = open_def("anonymous", start_index, {}, false)
+            parse_function_body(scope, false)
+            close_def(def)
         elseif token.raw == "{" then
             parse_table(scope)
         elseif token.raw == "(" or name_token(token) then
@@ -172,12 +183,24 @@ local function parse(source_tokens)
     local function parse_function_name(scope)
         local first = expect_name()
         resolve(first, scope)
-        local method = false
+        local names, method = { first }, false
         while at(".") or at(":") do
             if accept(":") then method = true else expect(".") end
-            expect_name()
+            names[#names + 1] = expect_name()
         end
-        return method
+        return method, names
+    end
+
+    open_def = function(kind, start_index, names, method)
+        local def = { kind = kind, start_index = start_index, names = names,
+            method = method, parent = current_def }
+        defs[#defs + 1] = def
+        current_def = def
+        return def
+    end
+    close_def = function(def)
+        def.end_index = pos - 1
+        current_def = def.parent
     end
 
     local function parse_scoped_block(parent, stops)
@@ -218,13 +241,19 @@ local function parse(source_tokens)
             for _, token in ipairs(vars) do bind(token, body_scope, true) end
             parse_block(body_scope, { ["end"] = true }); expect("end"); return
         elseif accept("function") then
-            local method = parse_function_name(scope)
-            parse_function_body(scope, method); return
+            local start_index = pos - 1
+            local method, names = parse_function_name(scope)
+            local def = open_def("global", start_index, names, method)
+            parse_function_body(scope, method)
+            close_def(def); return
         elseif accept("local") then
             if accept("function") then
+                local start_index = pos - 2
                 local token = expect_name()
                 bind(token, scope, true) -- visible recursively in the body
+                local def = open_def("local", start_index, { token }, false)
                 parse_function_body(scope, false)
+                close_def(def)
                 return
             end
             local vars = { expect_name() }
@@ -270,7 +299,15 @@ local function parse(source_tokens)
     local root = new_scope(nil)
     parse_block(root, {})
     if peek() then error_at(peek(), "unexpected trailing token") end
-    return bindings
+    return bindings, defs
+end
+
+-- Scope analysis without renaming: the bindings (each with the definition that
+-- owns it) and the function definitions with their token ranges.
+---@param tokens table
+---@return table bindings, table defs
+function M.analyze(tokens)
+    return parse(tokens)
 end
 
 function M.rename(tokens, seed)

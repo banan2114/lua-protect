@@ -59,6 +59,9 @@
 - ~~Runtime edge handling~~ — `load`/`loadstring`/`loadfile` dynamically compile
   back into the VM; VM-aware `getfenv`/`setfenv`, selected debug inspection APIs,
   coroutine frame stacks; ordinary FFI CData pass-through smoke coverage.
+- ~~Selective virtualization~~ — сделано: `--vm selective` / `--vm except`, метки
+  `-- luaprotect: vm` / `-- luaprotect: plain` и `--vm-fns`; граница функций,
+  мост для захваченных локальных, отказ вместо тихой подмены (`docs/vm-select.md`).
 - Expand differential/fuzz corpus and debug-hook mapping for Lua 5.1 edge semantics;
   remaining limitations are listed in `tools/luavm/README.md`.
 

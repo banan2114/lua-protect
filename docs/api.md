@@ -47,11 +47,17 @@ assert(loadstring(artifact))
 `allow_fallback = true` разрешает откат к source-сборке, и тогда
 `info.fallback` говорит, почему.
 
+`vm = "selective"` и `vm = "except"` собирают артефакт из двух половин
+(см. [`vm-select.md`](vm-select.md)); что унесено в VM, задаёт `vm_fns`
+(список имён) или метки `-- luaprotect: vm` / `-- luaprotect: plain` в
+исходнике. Границы, которые нельзя унести, — ошибка сборки, а не тихий пропуск.
+
 ## `info`
 
 | Поле | Что значит |
 |---|---|
-| `mode` | `"vm"` или `"source"` — что реально собрано |
+| `mode` | `"vm"`, `"source"`, `"selective"` или `"except"` — что реально собрано |
+| `selective` | у разрезанной сборки: `{ mode, count, functions, table, plain_bytes, vm_bytes }` — сколько функций унесено, какие, и размеры половин |
 | `bytes`, `source_bytes` | размер артефакта и исходника |
 | `seed` | фактическое зерно (при `seed = nil` — вытянутое) |
 | `string_mode`, `cipher`, `literal_codes` | как закодированы строки и каким шифром |

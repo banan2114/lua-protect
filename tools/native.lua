@@ -211,6 +211,7 @@ M.RENAMED_EXPORTS = {
     "ox_activation_nonce", "ox_activation_grace", "ox_offline_limit",
     "ox_require_activation", "ox_close", "ox_taint", "ox_taint_reason",
     "ox_vstr", "ox_strkey", "ox_unpack", "ox_runtime", "ox_frames", "ox_frame",
+    "ox_num_info", "ox_num", "ox_num_stat",
     "ox_has_payload", "ox_key_tag", "ox_secret_state", "ox_build_expires", "ox_lease_until",
 }
 

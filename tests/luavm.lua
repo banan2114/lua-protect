@@ -1502,5 +1502,33 @@ test("hex floats compile and the chunk keeps its own arguments", function()
     assert(empty.n == 1 and empty[1] == 0, "an argument-less call must see no varargs")
 end)
 
+test("error text never carries the interpreter's own identifiers", function()
+    -- The handler templates are renamed per build (`fn`, `args`, ...), so a raw
+    -- host message said "attempt to call local 'LiUjSd' (a nil value)" -- a
+    -- name that exists nowhere in the user's program. The scrub now runs in
+    -- both modes; --debug-symbols keeps the names the debug library reports.
+    local source = "local payload = nil\npayload(1)\n"
+    for _, options in ipairs({ { seed = 71 }, { seed = 71, debug_symbols = true } }) do
+        local chunk = assert(loadstring(vm.emit(vm.compile(source), "names.lua", options)))
+        local ok, err = pcall(chunk)
+        assert(not ok, "calling a nil local must raise")
+        err = tostring(err)
+        assert(err:find("attempt to call a nil value", 1, true), "wrong error: " .. err)
+        assert(not err:find("local '", 1, true), "a drawn identifier leaked: " .. err)
+    end
+
+    local probe = [[
+        local function probe(first)
+            return debug.getlocal(1, 1)
+        end
+        return probe(1)
+    ]]
+    -- Release builds answer nil, not "(stripped)": a placeholder is still a
+    -- slot count, and the slot count is structure.
+    assert(run(probe, { seed = 72 }) == nil, "release builds must not carry names")
+    assert(run(probe, { seed = 72, debug_symbols = true }) == "first",
+        "--debug-symbols lost the original local name")
+end)
+
 print(string.format("\n%d/%d VM tests passed", total - failed, total))
 if failed > 0 then os.exit(1) end

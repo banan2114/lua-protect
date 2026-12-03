@@ -229,6 +229,39 @@ test("dev/hook.lua dev tool exists and is not required by pipeline modules", fun
     end
 end)
 
+-- 5b. Точка входа: main.lua — не музейный экспонат. Пока проверялся только
+-- синтаксис, и опечатка в порядке "защита, потом нагрузка" прошла бы молча.
+test("main.lua gates the payload on protect.run", function()
+    local saved_protect, saved_dummy = package.loaded["libs.protect"], package.loaded["dummy"]
+    local real_print = print
+
+    local function run_main(protect_stub)
+        local printed, ran = {}, false
+        package.loaded["libs.protect"] = protect_stub
+        package.loaded["dummy"] = { run = function() ran = true end }
+        print = function(...)
+            local parts = {}
+            for i = 1, select("#", ...) do parts[i] = tostring((select(i, ...))) end
+            printed[#printed + 1] = table.concat(parts, " ")
+        end
+        local ok, err = pcall(assert(loadfile("main.lua")))
+        print = real_print
+        return ok, err, table.concat(printed, "\n"), ran
+    end
+
+    local ok, err, text, ran = run_main({ run = function() return false, "stubbed reason" end })
+    assert_true(ok, "main.lua raised: " .. tostring(err))
+    assert_true(not ran, "the payload ran although protection refused")
+    assert_true(text:find("protection failed: stubbed reason", 1, true) ~= nil,
+        "main.lua did not name the reason, said: " .. text)
+
+    ok, err, _, ran = run_main({ run = function() return true end })
+    assert_true(ok, "main.lua raised on the happy path: " .. tostring(err))
+    assert_true(ran, "the payload did not run after protection passed")
+
+    package.loaded["libs.protect"], package.loaded["dummy"] = saved_protect, saved_dummy
+end)
+
 -- 6. Пайплайн: fail-closed по ошибке шага + on_check_error=ignore.
 -- ВАЖНО: шаги регистрируются на весь процесс — эти тесты должны быть последними.
 test("protection.run: check error is fail-closed by default", function()

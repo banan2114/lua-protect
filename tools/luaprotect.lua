@@ -32,7 +32,7 @@ local M = {}
 local obfuscator = require("tools.luaobfuscator")
 local lexer = require("tools.lexer")
 
-M._VERSION = "0.2.0"
+M._VERSION = "0.2.1"
 
 -- Presets are starting points; explicit options always win.
 --   fast     - source level only, cached strings: fastest runtime
@@ -2217,10 +2217,24 @@ function M.protect(source, options)
     return output, info
 end
 
-local function usage()
-    io.stderr:write([[
-Usage: luajit tools/luaprotect.lua <input.lua> [-o output.lua] [options]
+-- A flat list of 87 flags is a wall. `--help` prints the group a first build
+-- needs plus an index, `--help GROUP` prints one group, `--help all` prints
+-- everything. The flags themselves never depend on the grouping.
+local USAGE_HEADER = [[
+Usage: luaprotect <input.lua> [-o output.lua] [options]
+       luaprotect - -o output.lua          (input from stdin)
+       luajit tools/luaprotect.lua ...     (from a checkout, same CLI)
 
+  `-` as the input reads stdin. Without -o the artifact goes to stdout, so
+  `luaprotect a.lua > dist/a.lua` works and the summary goes to stderr.
+  Exit codes: 0 built, 1 build failed, 2 bad usage.
+]]
+
+local USAGE_GROUPS = {
+    {
+        key = "build",
+        summary = "input, output, preset, budget: what a first build needs",
+        lines = [[
   --preset fast|balanced|max   starting point (default: balanced)
   --vm auto|on|off             VM virtualization policy (default: auto)
   --allow-fallback             if the VM cannot take the input, build the
@@ -2235,28 +2249,18 @@ Usage: luajit tools/luaprotect.lua <input.lua> [-o output.lua] [options]
                              a trace no longer separates them from real code.
                              VM mode, needs decoys (--junk-protos > 0)
   --layers N                  chained payload layers, 1..8 (default: 3)
-  --activate-url URL          opt-in online activation: the artifact asks this
-                             endpoint for a lease and the module refuses to hand
-                             out the payload key without one. Implies a rebuild
-                             of the module (pass --native-cc), see
-                             docs/activation.md for the wire contract
-  --activate-grace SECONDS   how long a cached lease may be reused after it
-                             expired (default 0: online every start)
-  --activate-offline N        how many starts a cached lease pays for while the
-                             server is unreachable (default 0 = no cap: the cache
-                             works until the lease and its grace run out). The
-                             count is sealed by the module, so editing it back
-                             to zero makes the cache unreadable, not fresh
-  --activate-cache PATH      where the artifact caches the last accepted lease
-                             (default: ~/.lua-protect-<build>.lease)
-  --activate-transport NAME  how the artifact reaches the endpoint: host (the
-                             program exposes _G.__lp_activate(url, body), the
-                             default) or curl (shells out to curl, no program
-                             changes needed)
-  --activate-bind KIND       tie a lease to this exact build (build, default) or
-                             to the product tag (tag: leases survive rebuilds)
-  --activate-inc PATH        header the module is compiled with (default:
-                             native/ox_build.inc, next to ox.c)
+  --name NAME                 source name embedded in runtime errors
+  --line-numbers exact|proto|none  error line detail (default: proto)
+  --payload-frames N           chained payload frames (default: 4)
+  --quiet                     no summary line on stderr
+  --version                   print the builder version and exit
+  -h, --help                  show this help
+]],
+    },
+    {
+        key = "vm",
+        summary = "the virtualized interpreter: strings, opcodes, dispatch",
+        lines = [[
   --string-mode lazy|inline|cache  lazy memoization (default), per-use or startup cache
   --max-steps N               VM instruction budget (VM mode only)
   --code-cache N              decoded prototypes kept in memory (0 = all, default
@@ -2265,32 +2269,8 @@ Usage: luajit tools/luaprotect.lua <input.lua> [-o output.lua] [options]
                              (default) or plain constants -- debug only, literals
                              travel unpooled
   --string-cache N            decoded literals kept in memory, 0 = none (default 64)
-  --name NAME                 source name embedded in runtime errors
   --string-cipher NAME       stream cipher for the artifact's string decoder:
                              auto (default, drawn per build), chacha or xtea
-  --ai-decoys N               prepend N decoy build manifests (comments) and a
-                             per-build mark; default 2 in VM mode, 0 for
-                             source builds (docs/anti-ai.md)
-  --mark-key PATH             sign the build mark with this key (16+ bytes); the
-                             tag proves a leaked build is yours, --read-mark checks it
-  --read-mark FILE            print the build mark of FILE and stop: reads the
-                             comment run, else asks the artifact (LP_BUILD_MARK=1)
-  --ai-mark HEX              force the twelve hex digit build id (default: from
-                             the build inputs)
-  --no-ai-decoys              same as --ai-decoys 0
-  --cover off|light|full       ordinary-looking module code (a settings table and
-                             a few helpers) above the artifact, with the packed
-                             blobs introduced as assets. Locals only, drawn per
-                             build, no runtime cost. Default: light in VM builds,
-                             off in source builds. It does not hide anything that
-                             was not hidden before -- it only stops the first
-                             glance from saying "packed blob"
-  --stego shape|off           print the artifact as ordinary-looking Lua: block
-                             indentation, no 40 KB line, long literals split
-                             into `..`-joined rows, body framed as a module with
-                             one entry point. Layout only; costs about 5% size
-                             (docs/shape.md)
-  --ai-plain                  keep those manifests pure ASCII (no lookalikes)
   --string-literal NAME      how ciphertext is written as a Lua literal:
                              auto (default, drawn per build), esc (\ddd), raw,
                              split (chunks joined with ..) or mixed
@@ -2314,6 +2294,41 @@ Usage: luajit tools/luaprotect.lua <input.lua> [-o output.lua] [options]
                              program before virtualization, so it survives a
                              lift (default: light with balanced/max, off with fast)
   --no-dynamic-compiler       drop the embedded dynamic compiler (VM mode)
+]],
+    },
+    {
+        key = "look",
+        summary = "what the file looks like and how a build is identified",
+        lines = [[
+  --cover off|light|full       ordinary-looking module code (a settings table and
+                             a few helpers) above the artifact, with the packed
+                             blobs introduced as assets. Locals only, drawn per
+                             build, no runtime cost. Default: light in VM builds,
+                             off in source builds. It does not hide anything that
+                             was not hidden before -- it only stops the first
+                             glance from saying "packed blob"
+  --stego shape|off           print the artifact as ordinary-looking Lua: block
+                             indentation, no 40 KB line, long literals split
+                             into `..`-joined rows, body framed as a module with
+                             one entry point. Layout only; costs about 5% size
+                             (docs/shape.md)
+  --ai-decoys N               prepend N decoy build manifests (comments) and a
+                             per-build mark; default 2 in VM mode, 0 for
+                             source builds (docs/anti-ai.md)
+  --ai-mark HEX              force the twelve hex digit build id (default: from
+                             the build inputs)
+  --no-ai-decoys              same as --ai-decoys 0
+  --ai-plain                  keep those manifests pure ASCII (no lookalikes)
+  --mark-key PATH             sign the build mark with this key (16+ bytes); the
+                             tag proves a leaked build is yours, --read-mark checks it
+  --read-mark FILE            print the build mark of FILE and stop: reads the
+                             comment run, else asks the artifact (LP_BUILD_MARK=1)
+]],
+    },
+    {
+        key = "bind",
+        summary = "binding the artifact to its host",
+        lines = [[
   --bind-auto                  unknown-host binding: gate the payload on the globals
                              the script itself dereferences (no API names needed)
   --bind-roots a,b,c           explicit list of host globals to gate on (implies
@@ -2323,6 +2338,12 @@ Usage: luajit tools/luaprotect.lua <input.lua> [-o output.lua] [options]
                              its value is mixed into the payload key (VM only)
   --bind-expect VALUE          value EXPR must produce; anything else leaves the
                              payload undecodable (rebuild when the game updates)
+]],
+    },
+    {
+        key = "native",
+        summary = "the native key holder and the checks that live in C",
+        lines = [[
   --native-lib PATH            native key holder (ox.so/ox.dll); the payload key
                              lives there, not in the artifact. With --vm off it
                              holds the string decoder's key instead
@@ -2416,22 +2437,98 @@ Usage: luajit tools/luaprotect.lua <input.lua> [-o output.lua] [options]
   --anti-emulator-only a,b,c   run only the listed checks (see tools/hostcheck.lua)
   --no-anti-emulator           disable the checks (default)
   --anti-debug                 refuse to run when a debug hook is installed
-  --line-numbers exact|proto|none  error line detail (default: proto)
-  --payload-frames N           chained payload frames (default: 4)
+]],
+    },
+    {
+        key = "activation",
+        summary = "online activation and leases",
+        lines = [[
+  --activate-url URL          opt-in online activation: the artifact asks this
+                             endpoint for a lease and the module refuses to hand
+                             out the payload key without one. Implies a rebuild
+                             of the module (pass --native-cc), see
+                             docs/activation.md for the wire contract
+  --activate-grace SECONDS   how long a cached lease may be reused after it
+                             expired (default 0: online every start)
+  --activate-offline N        how many starts a cached lease pays for while the
+                             server is unreachable (default 0 = no cap: the cache
+                             works until the lease and its grace run out). The
+                             count is sealed by the module, so editing it back
+                             to zero makes the cache unreadable, not fresh
+  --activate-cache PATH      where the artifact caches the last accepted lease
+                             (default: ~/.lua-protect-<build>.lease)
+  --activate-transport NAME  how the artifact reaches the endpoint: host (the
+                             program exposes _G.__lp_activate(url, body), the
+                             default) or curl (shells out to curl, no program
+                             changes needed)
+  --activate-bind KIND       tie a lease to this exact build (build, default) or
+                             to the product tag (tag: leases survive rebuilds)
+  --activate-inc PATH        header the module is compiled with (default:
+                             native/ox_build.inc, next to ox.c)
+]],
+    },
+    {
+        key = "debug",
+        summary = "for debugging the builder and the artifact",
+        lines = [[
   --plain-loader               keep the builder glue readable (debugging only)
   --no-hide-runtime            keep the VM interpreter as readable source
                              (for hosts that do not expose loadstring)
   --debug-symbols             keep original local/upvalue names (VM mode)
   --no-validate               skip the final loadstring() compile check
-  --quiet                     no summary line on stderr
-  --version                   print the builder version and exit
-  -h, --help                  show this help
+]],
+    },
+}
 
+local function usage_index()
+    local out = { "  Groups:" }
+    for _, group in ipairs(USAGE_GROUPS) do
+        out[#out + 1] = string.format("    --help %-11s %s", group.key, group.summary)
+    end
+    return table.concat(out, "\n")
+end
+
+local function usage_topic(topic)
+    for _, group in ipairs(USAGE_GROUPS) do
+        if group.key == topic then return group end
+    end
+end
+
+-- Explicitly asked for: stdout, exit 0. Errors print usage_hint() to stderr.
+local function usage(topic)
+    local parts = { USAGE_HEADER }
+    if topic == "all" then
+        for _, group in ipairs(USAGE_GROUPS) do
+            parts[#parts + 1] = "  " .. group.key:upper() .. " -- " .. group.summary .. "\n"
+        end
+        for _, group in ipairs(USAGE_GROUPS) do
+            parts[#parts + 1] = group.lines
+        end
+    elseif topic then
+        local group = usage_topic(topic)
+        if not group then
+            io.stderr:write("luaprotect: unknown help topic: " .. topic .. "\n" ..
+                usage_index() .. "\n")
+            os.exit(2)
+        end
+        parts[#parts + 1] = group.lines
+    else
+        parts[#parts + 1] = USAGE_GROUPS[1].lines
+        parts[#parts + 1] = "\n" .. usage_index() .. "\n" ..
+            "  --help all prints every group. A flag is never missing from a group.\n"
+    end
+    parts[#parts + 1] = [[
 "auto" means "virtualize unless the input uses syntax the VM subset does not
 support" -- and since 2026-11 that is an error, not a silent downgrade to
 source obfuscation (a different product: no virtualization, no payload).
 --allow-fallback accepts the downgrade on purpose.
-]])
+]]
+    io.stdout:write(table.concat(parts))
+end
+
+local function usage_hint()
+    io.stderr:write("Usage: luaprotect <input.lua> [-o output.lua] [options]\n" ..
+        "  --help for the groups, --help all for every flag\n")
 end
 
 -- --read-mark: what build is this file, and is its tag ours.
@@ -2483,7 +2580,10 @@ local function print_marks(path, key_path)
         os.exit(0)
     end
     local key_file, key_err = io.open(key_path, "rb")
-    if not key_file then io.stderr:write(tostring(key_err) .. "\n"); os.exit(1) end
+    if not key_file then
+        io.stderr:write("luaprotect: " .. tostring(key_err) .. "\n")
+        os.exit(1)
+    end
     local key = key_file:read("*a")
     key_file:close()
     local verdict = ai.verify_marks(marks, key)
@@ -2708,39 +2808,83 @@ local function cli_main()
         elseif a == "--debug-symbols" then opts.debug_symbols = true
         elseif a == "--no-validate" then opts.validate = false
         elseif a == "--quiet" then quiet = true
-        elseif a == "-h" or a == "--help" then usage(); os.exit(0)
+        elseif a == "-h" or a == "--help" then
+            -- A bare `--help` is the first build; `--help GROUP` the rest. The
+            -- topic is only taken when it does not look like another flag, so
+            -- `--help --preset max` still means "help, then a build".
+            local topic = arg[i + 1]
+            if topic and topic:sub(1, 1) ~= "-" then i = i + 1 end
+            usage(topic)
+            os.exit(0)
         elseif not input then input = a
-        else io.stderr:write("unexpected argument: " .. a .. "\n"); usage(); os.exit(2) end
+        else
+            io.stderr:write("luaprotect: unexpected argument: " .. a .. "\n")
+            usage_hint()
+            os.exit(2)
+        end
         i = i + 1
     end
 
     if read_mark then print_marks(read_mark, mark_key) end
-    if not input then usage(); os.exit(2) end
+    if not input then
+        io.stderr:write("luaprotect: no input file\n")
+        usage_hint()
+        os.exit(2)
+    end
     -- Errors from the artifact should name the script the author wrote, not a
     -- placeholder: the protected file is a drop-in replacement for it. Only the
     -- base name is embedded, so the build machine's directory layout stays out
     -- of the release.
     if mark_key then opts.mark_key = mark_key end
-    if opts.name == nil then opts.name = input:match("[^/\\]+$") or input end
     if opts.junk_count and (opts.junk_count < 0 or opts.junk_count > 100) then
-        io.stderr:write("--junk must be between 0 and 100\n"); os.exit(2)
+        io.stderr:write("luaprotect: --junk must be between 0 and 100\n"); os.exit(2)
     end
 
-    local file, err = io.open(input, "rb")
-    if not file then io.stderr:write(tostring(err) .. "\n"); os.exit(1) end
-    local source = file:read("*a")
-    file:close()
+    -- `-` reads stdin: a build script usually has the source in a pipe, and
+    -- making it write a temp file first is how stale artifacts are born. The
+    -- name embedded in runtime errors stays the author's file name, never the
+    -- temp path it came through.
+    local source, read_err
+    if input == "-" then
+        source, read_err = io.stdin:read("*a")
+        if opts.name == nil then opts.name = "stdin" end
+    else
+        local file, err = io.open(input, "rb")
+        if not file then
+            io.stderr:write("luaprotect: " .. tostring(err) .. "\n")
+            os.exit(1)
+        end
+        source, read_err = file:read("*a")
+        file:close()
+        if opts.name == nil then opts.name = input:match("[^/\\]+$") or input end
+    end
+    if not source then
+        -- A directory opens fine and fails on read; passing that on as "source
+        -- must be a string" pointed at the builder's own line number instead of
+        -- at the argument the user typed.
+        io.stderr:write("luaprotect: " .. input .. ": " ..
+            tostring(read_err or "cannot read it") .. "\n")
+        os.exit(1)
+    end
 
     local ok, result, info = pcall(M.protect, source, opts)
     if not ok then
-        io.stderr:write("luaprotect: " .. tostring(result) .. "\n")
+        -- The builder raises at level 2 so a test sees where it was called
+        -- from; in a CLI message that prefix is the builder's own path, and
+        -- "tools/luaprotect.lua:1510: input does not compile" says nothing
+        -- about the file the user passed.
+        local message = tostring(result):gsub("^.-luaprotect%.lua:%d+: ", "")
+        io.stderr:write("luaprotect: " .. message .. "\n")
         os.exit(1)
     end
 
     local target = io.stdout
     if output then
         local output_file, output_err = io.open(output, "wb")
-        if not output_file then io.stderr:write(tostring(output_err) .. "\n"); os.exit(1) end
+        if not output_file then
+            io.stderr:write("luaprotect: " .. tostring(output_err) .. "\n")
+            os.exit(1)
+        end
         target = output_file
     end
     target:write(result, "\n")

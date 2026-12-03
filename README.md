@@ -44,7 +44,7 @@ make test
 Как rock — если нужен `luaprotect` в PATH и импорт из других проектов:
 
 ```sh
-luarocks make lua-protect-0.2.0-1.rockspec
+luarocks make lua-protect-0.2.1-1.rockspec
 luaprotect game/script.lua -o dist/script.lua --preset max
 ```
 
@@ -70,7 +70,18 @@ luajit tools/luaprotect.lua game/script.lua -o dist/script.lua --preset max \
     --native-lib native/libox.so --native-guard
 ```
 
-Все флаги: `luajit tools/luaprotect.lua --help`.
+Поток без временных файлов и справка по группам:
+
+```sh
+luajit tools/luaprotect.lua - --preset balanced < game/script.lua > dist/script.lua
+luajit tools/luaprotect.lua --help          # группа, нужная первой сборке, и индекс
+luajit tools/luaprotect.lua --help native   # одна группа
+luajit tools/luaprotect.lua --help all      # все 87 флагов
+```
+
+Коды выхода: 0 — собрано, 1 — сборка не состоялась, 2 — неверная командная
+строка. Ошибки печатаются с префиксом `luaprotect:` и называют ваш файл, а не
+строку сборщика.
 
 ## Пресеты
 
@@ -168,17 +179,20 @@ KUSER_SHARED_DATA, аппаратные точки останова в теку�
 ## Тесты
 
 ```sh
-make test    # 393 проверки в 13 наборах, около 125 секунд
+make test    # 398 проверок в 13 наборах, около 125 секунд
 make fuzz    # 36 сборок по матрице флагов, около 16 секунд
 make bench   # plain LuaJIT против fast/balanced/max, по времени исполнения
 make lint    # luacheck
 ```
 
 На Linux проходят все наборы: платформенные ветки загейчены по `ffi.os`.
-GitHub Actions гоняет `make test`, `make fuzz` и `make lint` на LuaJIT 2.1 под
-Linux, а под Windows — тесты хоста, сборщик и сборку модуля через MSVC: то, что
-видно только на Windows (проверки анти-отладки, DLL), проверяется там, а не по
-README.
+GitHub Actions гоняет наборы на LuaJIT 2.1 под Linux (там же `make fuzz`,
+`make lint`, сборка и запуск rock), под macOS (переносимые наборы и примеры) и
+под Windows — тесты хоста, сборщик и сборку модуля через MSVC: то, что видно
+только на Windows (проверки анти-отладки, DLL), проверяется там, а не по
+README. Примеры — часть CI: `examples/protected-app/check.lua` пересобирает
+`dist/` из фиксированных сидов, и если байты разошлись с закоммиченными, сборка
+краснеет. Тег `v*` собирает архив и заметки к релизу из CHANGELOG.
 
 `make fuzz` проверяет не слои, а комбинации флагов: сборка обязана дать тот
 режим, который заказали, артефакт — напечатать то же, что исходник, а флаг без
@@ -186,9 +200,12 @@ README.
 
 ## Что это даёт и чего не даёт
 
-- VM работает около 8 млн инструкций/с. Это в сотни раз медленнее LuaJIT на
-  горячем коде: `max` и `balanced` годятся для инициализации и обработчиков
-  событий, но не для циклов, которые крутятся каждый кадр.
+- VM исполняет 10–20 млн инструкций/с; цифра зависит от набора инструкций, а не
+  от «скорости VM». Замер: цикл `s = s + i % 7` на 200 000 итераций — 26
+  инструкций на итерацию, 5.2 млн инструкций за 268 мс (считано бисекцией
+  `--max-steps`). Это в сотни раз медленнее LuaJIT на горячем коде: `max` и
+  `balanced` годятся для инициализации и обработчиков событий, но не для
+  циклов, которые крутятся каждый кадр.
 - Обфускация покупает время. Демо-приложение на 2.3 КБ человек восстановил в
   работающий Lua за минуты: строки через `string.char`, структуру по байткоду
   VM. На большом скрипте это дольше, но код исполняется на машине читателя.
@@ -213,6 +230,9 @@ README.
 - [`docs/native-module.md`](docs/native-module.md) — что даёт нативный модуль.
 - [`docs/cover.md`](docs/cover.md) — накрытие артефакта обычным кодом.
 - [`docs/activation.md`](docs/activation.md) — протокол активации.
+- [`docs/api.md`](docs/api.md) — программный интерфейс сборщика и поля `info`.
+- [`docs/troubleshooting.md`](docs/troubleshooting.md) — что делать с каждым
+  сообщением об ошибке, включая `bad payload`.
 - [`docs/host-binding.md`](docs/host-binding.md) — привязка к хосту.
 - [`docs/attribution.md`](docs/attribution.md) — подписанная метка сборки: чей
   это файл, если он утёк.

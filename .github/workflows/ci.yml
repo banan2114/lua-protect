@@ -1,6 +1,8 @@
 name: ci
 
 # The tests are cross-platform Lua scripts, so Linux covers almost everything.
+# macOS is checked because "cross-platform" that nobody runs is a guess: ffi.load,
+# path handling and the C dialect differ there from both other platforms.
 # Windows is the platform the host layer (libs/*) actually ships to, and the
 # MSVC path in native/build-windows.bat is the one that cannot be exercised from
 # a Linux checkout -- that is why it has its own job.
@@ -57,6 +59,18 @@ jobs:
           done
           exit $failed
 
+      # The examples are documentation that runs: an example nobody executes is
+      # a page that lies within a release or two. The committed dist/* are build
+      # products of build.lua, so a rebuild has to reproduce them byte for byte.
+      - name: examples
+        run: |
+          luajit examples/protected-app/check.lua
+          if ! git diff --quiet -- examples/protected-app/dist; then
+            git --no-pager diff --stat -- examples/protected-app/dist
+            echo "::error::examples/protected-app/dist does not match a rebuild (same seeds, different bytes)"
+            exit 1
+          fi
+
       # A signal kills the suite before it can print which test it was in. Run it
       # normally first, then again under gdb and put only the backtrace into the
       # annotations: they are capped, so every line spent on suite output is a
@@ -108,11 +122,53 @@ jobs:
       # case nobody notices until a user tries it.
       - name: rock
         run: |
-          luarocks make lua-protect-0.2.0-1.rockspec
+          luarocks make lua-protect-0.2.1-1.rockspec
           luaprotect --version
           printf 'local x = 6\nprint("rock", x * 7)\n' > /tmp/rock-in.lua
           luaprotect /tmp/rock-in.lua -o /tmp/rock-out.lua --preset balanced --seed 3 --quiet
           luajit /tmp/rock-out.lua
+
+  # "Cross-platform" was a claim checked on two platforms. The tool is plain
+  # LuaJIT, so macOS is cheap to check and the one place where ffi.load, paths
+  # and the C module's dialect differ from both Linux and Windows.
+  macos:
+    name: macos / LuaJIT 2.1
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: LuaJIT
+        uses: leafo/gh-actions-lua@v13
+        with:
+          luaVersion: "luajit-2.1"
+          buildCache: "false"
+
+      - name: versions
+        run: |
+          luajit -v
+          luajit tools/luaprotect.lua --version
+
+      - name: tests
+        run: |
+          # The host layer (libs/*) is Windows-only and answers "unsupported
+          # platform" here: the suites that matter on macOS are the portable
+          # ones plus the builder itself.
+          for suite in smoke luavm differential luaobfuscator luaprotect ai signatures shape embed activation; do
+            if ! luajit "tests/${suite}.lua" >"/tmp/${suite}.log" 2>&1; then
+              echo "::error::suite ${suite} failed on macOS"
+              tail -n 6 "/tmp/${suite}.log" | sed 's/^/::error::/'
+              exit 1
+            fi
+            echo "ok: ${suite}"
+          done
+
+      - name: examples
+        run: |
+          luajit examples/protected-app/check.lua
+          git diff --quiet -- examples/protected-app/dist || {
+            echo "::error::examples/protected-app/dist differs on macOS"
+            exit 1
+          }
 
   windows:
     name: windows / LuaJIT 2.1 / MSVC

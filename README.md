@@ -8,7 +8,8 @@
 Lua/LuaJIT code protection: a builder that compiles a script into a custom
 bytecode VM, a native key and licence module, and Windows x64 anti-debug checks.
 
-Версия 0.2.0, лицензия MIT, история изменений — [`CHANGELOG.md`](CHANGELOG.md).
+Текущая версия — в бейдже релиза выше (и в `luaprotect --version`), лицензия MIT,
+история изменений — [`CHANGELOG.md`](CHANGELOG.md).
 
 Защита Lua-кода и рантайма от чтения и правки.
 
@@ -46,7 +47,7 @@ make test
 Как rock — если нужен `luaprotect` в PATH и импорт из других проектов:
 
 ```sh
-luarocks make lua-protect-0.2.1-1.rockspec
+luarocks make lua-protect-0.3.0-1.rockspec
 luaprotect game/script.lua -o dist/script.lua --preset max
 ```
 
@@ -56,6 +57,14 @@ luaprotect game/script.lua -o dist/script.lua --preset max
 справочный материал.
 
 ## Быстрый старт
+
+Минимум — собрать артефакт из демо и запустить его (около секунды; файл демо
+2.3 КБ, на выходе 56 КБ байткода VM — в исходнике этого кода уже нет):
+
+```sh
+luajit tools/luaprotect.lua examples/protected-app/app.lua -o /tmp/app.lua --preset balanced
+luajit /tmp/app.lua ALPHA-2026
+```
 
 ```sh
 # защита самого кода (после luarocks — просто `luaprotect` без `luajit tools/`)

@@ -134,7 +134,7 @@ jobs:
       # case nobody notices until a user tries it.
       - name: rock
         run: |
-          luarocks make lua-protect-0.2.1-1.rockspec
+          luarocks make lua-protect-0.3.0-1.rockspec
           luaprotect --version
           printf 'local x = 6\nprint("rock", x * 7)\n' > /tmp/rock-in.lua
           luaprotect /tmp/rock-in.lua -o /tmp/rock-out.lua --preset balanced --seed 3 --quiet

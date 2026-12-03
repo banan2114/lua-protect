@@ -167,10 +167,14 @@ jobs:
           "$luajit_bin" -v
           echo "LUAJIT=$luajit_bin" >> "$GITHUB_ENV"
           for suite in smoke luavm differential luaobfuscator luaprotect ai signatures shape embed activation; do
-            if ! "$luajit_bin" "tests/${suite}.lua" >"/tmp/${suite}.log" 2>&1; then
+            log="/tmp/${suite}.log"
+            if ! "$luajit_bin" "tests/${suite}.lua" >"$log" 2>&1; then
+              # A failing grep under `bash -e` kills the step before the tail,
+              # and all the annotation then says is "suite X failed" -- which is
+              # how the first version of this job hid its own reason.
               echo "::error::suite ${suite} failed on macOS"
-              grep -E "^(FAIL|[0-9]+/[0-9]+ )" "/tmp/${suite}.log" | head -n 8 | sed 's/^/::error::/'
-              tail -n 10 "/tmp/${suite}.log" | sed 's/^/::error::/'
+              grep -E "^(FAIL|[0-9]+/[0-9]+ )" "$log" | head -n 3 | sed 's/^/::error::/' || true
+              tail -n 8 "$log" | sed 's/^/::error::/' || true
               exit 1
             fi
             echo "ok: ${suite}"

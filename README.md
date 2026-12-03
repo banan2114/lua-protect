@@ -168,7 +168,7 @@ KUSER_SHARED_DATA, аппаратные точки останова в теку�
 ## Тесты
 
 ```sh
-make test    # 387 проверок в 12 наборах, около 110 секунд
+make test    # 388 проверок в 12 наборах, около 110 секунд
 make fuzz    # 36 сборок по матрице флагов, около 16 секунд
 make bench   # plain LuaJIT против fast/balanced/max, по времени исполнения
 make lint    # luacheck
@@ -218,6 +218,8 @@ README.
   это файл, если он утёк.
 - [`docs/advice-review-2026-12-02.md`](docs/advice-review-2026-12-02.md) — разбор
   внешних советов «по v4»: что применимо, что уже сделано, что делать не нужно.
+- [`docs/sensors.md`](docs/sensors.md) — сенсоры, которые меняют ключи, а не
+  отказывают (почему это не «ещё один флаг»).
 - [`docs/anti-reader.md`](docs/anti-reader.md), [`docs/anti-ai.md`](docs/anti-ai.md),
   [`docs/shape.md`](docs/shape.md), [`docs/signatures.md`](docs/signatures.md) —
   детект читателя, слой против автоматического разбора, форма файла, статические

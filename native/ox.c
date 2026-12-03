@@ -377,6 +377,62 @@ static void ox_secret_wipe(void)
     g_secret_state = -1;
 }
 
+/* ------------------------------------------------------- tamper evidence ---
+ *
+ * Every sensor with something to say folds its verdict into g_tamper, and
+ * every key the module derives runs through that number (ox_key below).
+ *
+ * Why this and not a flag: a flag is one store, and one store is one patch --
+ * `g_guard = 1` opened the payload, the interpreter blob and the string pool at
+ * once. The sensors here are separate code paths, each with its own arithmetic,
+ * so removing one leaves the material wrong in its own way. There is nothing to
+ * compare, either: no branch that answers "caught", only key selection, and a
+ * payload that decodes to garbage exactly like a corrupted release.
+ *
+ * The clean case is untouched: with no sensor complaining g_tamper stays 0 and
+ * ox_key() returns the secret byte for byte, so every key the builder baked into
+ * the artifact still opens it. The checks add no new way for a good machine to
+ * fail, which is the one property that matters more than any of this.
+ */
+static uint32_t g_tamper = 0;
+
+#define OX_T_PROLOGUE 0xc2b2ae35u   /* an export prologue is not what it was */
+#define OX_T_TEXT     0x85ebca6bu   /* our own text differs from the baseline */
+#define OX_T_DEBUGGER 0x7f4a7c15u   /* a tracer is attached */
+#define OX_T_INJECTED 0x165667b1u   /* a library appeared that was not ours */
+#define OX_T_READER   0x27d4eb2fu   /* the artifact caught its own code being read */
+
+static void ox_tamper_xor(uint32_t v) { g_tamper ^= v; }
+static void ox_tamper_add(uint32_t v) { g_tamper = g_tamper * 3u + v; }
+static void ox_tamper_sub(uint32_t v) { g_tamper = g_tamper * 5u - v; }
+
+/* 0 while clean, and a number that changes every key when not. */
+static uint32_t ox_tamper_word(void)
+{
+    return g_tamper ? g_tamper * 2654435761u : 0;
+}
+
+/*
+ * The key material every consumer uses. Clean: the secret itself, so nothing
+ * about a good run changes and no header or artifact has to know about this.
+ * Otherwise: the secret with each of its 32 bytes moved by its own amount, so
+ * the two halves of a patched module (one that still verifies, one that does
+ * not) do not share a single key.
+ */
+static const unsigned char *ox_key(void)
+{
+    static unsigned char material[32];
+    const unsigned char *secret = ox_secret();
+    unsigned i;
+
+    if (g_tamper == 0 || g_secret_state != 1) return secret;
+    for (i = 0; i < 32; ++i) {
+        uint32_t mix = g_tamper * (uint32_t)(2 * i + 1) * 2654435761u;
+        material[i] = (unsigned char)(secret[i] ^ (unsigned char)(mix >> 24));
+    }
+    return material;
+}
+
 /* ------------------------------------------------------------ constants ---
  *
  * A strip of a stock module gives away the algorithm before it gives away
@@ -455,7 +511,7 @@ static void ox_consts_init(void)
     uint32_t state;
     if (g_consts_state != 0) return;
     g_consts_state = 1;                  /* re-entry guard: ox_secret() may come back */
-    state = ox_mix32(ox_const_seed(ox_secret(), 32) ^ OX_CONSTS_SALT);
+    state = ox_mix32(ox_const_seed(ox_key(), 32) ^ OX_CONSTS_SALT);
     ox_const_unmask(OX_SIGMA_MASKED, 4, g_sigma, &state);
     ox_const_unmask(OX_SHA_K_MASKED, 64, g_sha_k, &state);
     ox_const_unmask(OX_SHA_IV_MASKED, 8, g_sha_iv, &state);
@@ -707,7 +763,7 @@ static uint32_t ox_kdf(const unsigned char salt[16])
     while (state != OX_CFF_END) {
         switch (state) {
         case OX_CFF_S1:
-            chacha_block(ox_secret(), salt, load32_le(salt + 12), block);
+            chacha_block(ox_key(), salt, load32_le(salt + 12), block);
             state = OX_CFF_S2;
             break;
         case OX_CFF_S2:
@@ -740,7 +796,7 @@ static uint32_t ox_kdf(const unsigned char salt[16])
     unsigned char block[64];
     uint32_t w1, w2, k;
 
-    chacha_block(ox_secret(), salt, load32_le(salt + 12), block);
+    chacha_block(ox_key(), salt, load32_le(salt + 12), block);
     w1 = load32_le(block);
     w2 = load32_le(block + 4);
     k = w1 % OX_MOD;
@@ -1029,7 +1085,7 @@ static void signing_key(unsigned char out[32])
 
     while (state != OX_CFF_END) {
         switch (state) {
-        case OX_CFF_S1: memcpy(material, ox_secret(), 32); state = OX_CFF_S2; break;
+        case OX_CFF_S1: memcpy(material, ox_key(), 32); state = OX_CFF_S2; break;
         case OX_CFF_S2: memcpy(material + 32, label, n); state = OX_CFF_S3; break;
         case OX_CFF_S3: sha256(material, 32 + n, out); state = OX_CFF_S4; break;
         case OX_CFF_S4: memset(material, 0, sizeof(material)); state = OX_CFF_END; break;
@@ -1043,7 +1099,7 @@ static void signing_key(unsigned char out[32])
     const char *label = ox_mark(OX_M_LICENSE);
     size_t n = ox_len(label);
     unsigned char material[32 + 16];
-    memcpy(material, ox_secret(), 32);
+    memcpy(material, ox_key(), 32);
     memcpy(material + 32, label, n);
     sha256(material, 32 + n, out);
     memset(material, 0, sizeof(material));
@@ -1501,16 +1557,133 @@ static int prologue_hooked(const unsigned char *code)
 }
 
 #if defined(_WIN32)
+/*
+ * API hashing.
+ *
+ * The four functions below used to be imports, and an import table that reads
+ * IsDebuggerPresent / CheckRemoteDebuggerPresent / GetThreadContext / OpenThread
+ * tells a reader what to look for before one instruction is decoded. They are
+ * found at run time now, by walking kernel32's export table and comparing FNV-1a
+ * hashes of the export names, so the only names left in the file are the ones
+ * every Windows program has (GetModuleHandleA, LoadLibraryA, CloseHandle).
+ *
+ * This hides the surface, it does not defend it: whoever emulates the module
+ * still gets the answers. It removes the sign that says "start here".
+ *
+ * One name stays and cannot be helped here: `IsDebuggerPresent` is imported by
+ * the CRT itself (its invalid-parameter path), and a DLL with a single exported
+ * int and no other code imports it too -- measured with the same cl. /GS- does
+ * not change that. So the import table of this file still shows that one name;
+ * the calls, however, go through the resolved pointers below.
+ *
+ * The hashes are numbers on purpose -- a name spelled in a string literal is
+ * exactly what this is meant to keep out of the binary:
+ *   0x694a8c81 IsDebuggerPresent
+ *   0x4cfe97c1 CheckRemoteDebuggerPresent
+ *   0x85cca27e GetThreadContext
+ *   0xd435861d OpenThread
+ */
+static uint32_t ox_fnv1a(const char *text)
+{
+    uint32_t h = 2166136261u;
+    while (*text) { h ^= (unsigned char)*text++; h *= 16777619u; }
+    return h;
+}
+
+/* Resolve by hash. A forwarded export (kernel32 forwards most of this to
+ * kernelbase) points into the export directory instead of at code, so the
+ * forwarder string is followed once: it names another module and another hash,
+ * both taken from the image, not from this file. */
+static void *ox_export_by_hash(HMODULE module, uint32_t want, int depth)
+{
+    unsigned char *base = (unsigned char *)module;
+    IMAGE_DOS_HEADER *dos;
+    IMAGE_NT_HEADERS *nt;
+    IMAGE_DATA_DIRECTORY dir;
+    IMAGE_EXPORT_DIRECTORY *exports;
+    DWORD *names, *functions;
+    WORD *ordinals;
+    DWORD i;
+
+    if (!base || depth > 2) return 0;
+    dos = (IMAGE_DOS_HEADER *)base;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return 0;
+    nt = (IMAGE_NT_HEADERS *)(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return 0;
+    dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    if (!dir.VirtualAddress || !dir.Size) return 0;
+    exports = (IMAGE_EXPORT_DIRECTORY *)(base + dir.VirtualAddress);
+    names = (DWORD *)(base + exports->AddressOfNames);
+    ordinals = (WORD *)(base + exports->AddressOfNameOrdinals);
+    functions = (DWORD *)(base + exports->AddressOfFunctions);
+
+    for (i = 0; i < exports->NumberOfNames; ++i) {
+        const char *name = (const char *)(base + names[i]);
+        DWORD rva;
+        if (ox_fnv1a(name) != want) continue;
+        rva = functions[ordinals[i]];
+        if (rva >= dir.VirtualAddress && rva < dir.VirtualAddress + dir.Size) {
+            const char *forward = (const char *)(base + rva);
+            char dll[64];
+            size_t at = 0;
+            while (forward[at] && forward[at] != '.' && at + 5 < sizeof(dll)) {
+                dll[at] = forward[at];
+                ++at;
+            }
+            if (!forward[at]) return 0;
+            dll[at] = '.'; dll[at + 1] = 'd'; dll[at + 2] = 'l'; dll[at + 3] = 'l';
+            dll[at + 4] = 0;
+            return ox_export_by_hash(LoadLibraryA(dll), want, depth + 1);
+        }
+        return (void *)(base + rva);
+    }
+    return 0;
+}
+
+typedef struct {
+    int loaded;
+    BOOL (WINAPI *IsDebuggerPresent)(void);
+    BOOL (WINAPI *CheckRemoteDebuggerPresent)(HANDLE, PBOOL);
+    BOOL (WINAPI *GetThreadContext)(HANDLE, LPCONTEXT);
+    HANDLE (WINAPI *OpenThread)(DWORD, BOOL, DWORD);
+} ox_win_api;
+
+static ox_win_api g_api;
+
+static void ox_api_load(void)
+{
+    HMODULE kernel;
+
+    if (g_api.loaded) return;
+    g_api.loaded = 1;
+    kernel = GetModuleHandleA("kernel32.dll");
+    if (!kernel) return;
+    g_api.IsDebuggerPresent =
+        (BOOL (WINAPI *)(void))ox_export_by_hash(kernel, 0x694a8c81u, 0);
+    g_api.CheckRemoteDebuggerPresent =
+        (BOOL (WINAPI *)(HANDLE, PBOOL))ox_export_by_hash(kernel, 0x4cfe97c1u, 0);
+    g_api.GetThreadContext =
+        (BOOL (WINAPI *)(HANDLE, LPCONTEXT))ox_export_by_hash(kernel, 0x85cca27eu, 0);
+    g_api.OpenThread =
+        (HANDLE (WINAPI *)(DWORD, BOOL, DWORD))ox_export_by_hash(kernel, 0xd435861du, 0);
+}
+
 static int hardware_breakpoints(void)
 {
     CONTEXT ctx;
     DWORD thread_id = GetCurrentThreadId();
-    HANDLE thread = OpenThread(THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, thread_id);
+    HANDLE thread;
     int hit;
+
+    ox_api_load();
+    /* A function we could not resolve is not a reason to call the machine
+     * tampered: same rule as everywhere else, no false positives. */
+    if (!g_api.OpenThread || !g_api.GetThreadContext) return 0;
+    thread = g_api.OpenThread(THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, thread_id);
     if (!thread) return 0;
     memset(&ctx, 0, sizeof(ctx));
     ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
-    hit = GetThreadContext(thread, &ctx) ? 1 : 0;
+    hit = g_api.GetThreadContext(thread, &ctx) ? 1 : 0;
     CloseHandle(thread);
     if (!hit) return 0;
     if (ctx.Dr0 || ctx.Dr1 || ctx.Dr2 || ctx.Dr3) return 1;
@@ -1536,8 +1709,11 @@ static int peb_flags(void)
 static int debugger_present(void)
 {
     BOOL remote = FALSE;
-    if (IsDebuggerPresent()) return 1;
-    if (CheckRemoteDebuggerPresent(GetCurrentProcess(), &remote) && remote) return 1;
+
+    ox_api_load();
+    if (g_api.IsDebuggerPresent && g_api.IsDebuggerPresent()) return 1;
+    if (g_api.CheckRemoteDebuggerPresent &&
+        g_api.CheckRemoteDebuggerPresent(GetCurrentProcess(), &remote) && remote) return 1;
     if (peb_flags()) return 1;
     if (hardware_breakpoints()) return 1;
     return 0;
@@ -1713,7 +1889,7 @@ static void activation_key(unsigned char out[32])
     unsigned char material[32 + 16 + 8];
     size_t n = 0;
 
-    memcpy(material, ox_secret(), 32);
+    memcpy(material, ox_key(), 32);
     n = 32;
     memcpy(material + n, label, label_n);
     n += label_n;
@@ -1924,7 +2100,7 @@ OX_API int ox_activation_nonce(unsigned char *out)
 
     if (!out) return -1;
     counter += 1u;
-    memcpy(material, ox_secret(), 32);
+    memcpy(material, ox_key(), 32);
     n = 32;
     for (i = 0; i < 4; ++i) material[n++] = (unsigned char)(now >> (8 * i));
     for (i = 0; i < 4; ++i) material[n++] = (unsigned char)(cpu >> (8 * i));
@@ -2234,6 +2410,41 @@ OX_API int ox_secret_state(void)
     return g_secret_state;
 }
 
+#ifdef OX_TEST_SENSORS
+/*
+ * Test-only switches, compiled in with -DOX_TEST_SENSORS and absent from any
+ * release module: force a sensor verdict, and read the material the module
+ * would derive from it. tests/native.lua uses these to prove that each sensor
+ * lands in its own part of the key, which is the property a single "guard
+ * passed" flag cannot have.
+ */
+OX_API void ox_test_tamper(uint32_t bits) { g_tamper ^= bits; }
+
+OX_API void ox_test_key(unsigned char *out)
+{
+    if (!out) return;
+    memcpy(out, ox_key(), 32);
+}
+
+/* Which of the four hashed APIs actually resolved here: bit 0 IsDebuggerPresent,
+ * bit 1 CheckRemoteDebuggerPresent, bit 2 GetThreadContext, bit 3 OpenThread.
+ * A module that cannot resolve one of them skips that check, and a check that
+ * silently skips is worse than no check at all -- the Windows job in CI reads
+ * this and expects 0xf. Everywhere else there is nothing to hash. */
+OX_API uint32_t ox_test_api_mask(void)
+{
+#ifdef _WIN32
+    ox_api_load();
+    return (g_api.IsDebuggerPresent ? 1u : 0u) |
+           (g_api.CheckRemoteDebuggerPresent ? 2u : 0u) |
+           (g_api.GetThreadContext ? 4u : 0u) |
+           (g_api.OpenThread ? 8u : 0u);
+#else
+    return 0u;
+#endif
+}
+#endif
+
 /*
  * ox_key_tag: four bytes of SHA-256(secret || "LPKT").
  *
@@ -2355,10 +2566,13 @@ OX_API int ox_step(uint32_t index, uint32_t *out)
     if (g_step_key == 0) { *out = step_mix(0x5EED1234u, index); return 0; }
     if (ox_guard() != 0 || g_license < 0) {
         /* Silently wrong: no flag the caller could branch on. */
-        *out = step_mix(g_step_key ^ 0xA5A5A5A5u, index);
+        *out = step_mix(g_step_key ^ 0xA5A5A5A5u ^ ox_tamper_word(), index);
         return 0;
     }
-    key = step_mix(g_step_key, index);
+    /* The evidence rides along here as well: a step key is not just
+     * step_mix(base, index) any more, so a patched guard yields keys that are
+     * wrong in their own way rather than one flag's worth of wrong. */
+    key = step_mix(g_step_key ^ ox_tamper_word(), index);
     if (index != g_step_next || token != g_step_chain) {
         /* Out of order, replayed or wrong token: a stable, wrong key. The chain
          * is left untouched, so a second attempt with the right token works. */
@@ -2421,6 +2635,7 @@ static void erase_host_headers(void)
 OX_API void ox_taint(uint32_t reason)
 {
     if (!g_taint) g_taint = reason ? reason : 1;
+    ox_tamper_add(OX_T_READER);
     ox_secret_wipe();
 }
 OX_API uint32_t ox_taint_reason(void) { return g_taint; }
@@ -2446,7 +2661,7 @@ OX_API int ox_guard(void)
     slots[5] = (const unsigned char *)&ox_guard;
 
     for (i = 0; i < OX_GUARD_SLOTS; ++i) {
-        if (prologue_hooked(slots[i])) { g_guard = -1; return -1; }
+        if (prologue_hooked(slots[i])) { ox_tamper_xor(OX_T_PROLOGUE); g_guard = -1; return -1; }
     }
     if (!g_text_known) {
         for (i = 0; i < OX_GUARD_SLOTS; ++i)
@@ -2455,6 +2670,7 @@ OX_API int ox_guard(void)
     } else {
         for (i = 0; i < OX_GUARD_SLOTS; ++i) {
             if (memcmp(g_text_baseline + i * OX_TEXT_WINDOW, slots[i], OX_TEXT_WINDOW) != 0) {
+                ox_tamper_xor(OX_T_TEXT);
                 g_guard = -1;
                 return -2;
             }
@@ -2463,17 +2679,17 @@ OX_API int ox_guard(void)
     /* The six prologues above are the cheap check, run every call; this is the
      * whole executable segment, one 256-byte slice every OX_TEXT_CADENCE calls. */
     if (g_text_ready == 0) {
-        if (ox_text_capture() != 0) { g_guard = -1; return -5; }
+        if (ox_text_capture() != 0) { ox_tamper_add(OX_T_TEXT); g_guard = -1; return -5; }
     } else if (g_text_ready == 1 && (g_guard_calls % OX_TEXT_CADENCE) == 0) {
-        if (ox_text_verify_one()) { g_guard = -1; return -5; }
+        if (ox_text_verify_one()) { ox_tamper_sub(OX_T_TEXT); g_guard = -1; return -5; }
     }
-    if (debugger_present()) { g_guard = -1; return -3; }
+    if (debugger_present()) { ox_tamper_xor(OX_T_DEBUGGER); g_guard = -1; return -3; }
 
     ox_junk_stir();
 
 #if !defined(_WIN32)
     if (g_guard_calls % OX_GUARD_STRIDE == 0) {
-        if (injected_libraries()) { g_guard = -1; return -4; }
+        if (injected_libraries()) { ox_tamper_add(OX_T_INJECTED); g_guard = -1; return -4; }
         if (!g_dumpable_dropped) { drop_dumpable(); g_dumpable_dropped = 1; }
     }
 #else
@@ -2504,7 +2720,7 @@ static void ox_strkey_words(const unsigned char salt[16], uint32_t key[8])
 {
     unsigned char block[64];
     int i;
-    chacha_block(ox_secret(), salt, load32_le(salt + 12) ^ OX_STRK_DOMAIN, block);
+    chacha_block(ox_key(), salt, load32_le(salt + 12) ^ OX_STRK_DOMAIN, block);
     for (i = 0; i < 8; ++i) key[i] = load32_le(block + 4 * i);
     memset(block, 0, sizeof(block));
 }

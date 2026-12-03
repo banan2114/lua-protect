@@ -758,6 +758,7 @@ else
         local known = stdout2:find("bad bytecode operand", 1, true)
             or stdout2:find("invalid VM opcode", 1, true)
             or stdout2:find("attempt to index a nil value", 1, true)
+            or stdout2:find("truncated bytecode", 1, true)
         assert(known, "expected a decoder failure, got: " .. stdout2)
     end)
 
@@ -896,6 +897,74 @@ os.exit(ok and 0 or 1)
         module.ox_taint(7)
         assert(module.ox_secret_state() == -1,
             "the key survived a detected reader: it has to be gone, not just unused")
+    end)
+
+    test("each sensor lands in its own part of the key", function()
+        -- Пункт А из docs/advice-review-2026-12-02.md: не один рубильник, а
+        -- несколько независимых вердиктов, каждый в своём куске материала.
+        -- Модуль для теста собран с -DOX_TEST_SENSORS: в релизе этих
+        -- экспортов нет.
+        local dir = DIR .. "/sensors"
+        local lib = dir .. "/libox.so"
+        sh("mkdir -p '" .. dir .. "'")
+        build_module(lib, SECRET, "-DOX_TEST_SENSORS")
+
+        local ffi = require("ffi")
+        ffi.cdef [[
+            void ox_test_tamper(uint32_t bits);
+            void ox_test_key(unsigned char *out);
+        ]]
+        local module = ffi.load(lib)
+        local function key()
+            local out = ffi.new("unsigned char[32]")
+            module.ox_test_key(out)
+            return ffi.string(out, 32)
+        end
+        local function distance(a, b)
+            local n = 0
+            for i = 1, 32 do if a:byte(i) ~= b:byte(i) then n = n + 1 end end
+            return n
+        end
+
+        -- Сначала чистый модуль: материал — это ровно секрет, поэтому ни один
+        -- ключ, запечённый в артефакт при сборке, не меняется оттого, что
+        -- проверки появились. Это главное свойство: ложных отказов не бывает.
+        local secret = assert(read_file(SECRET))
+        assert(key() == secret, "a clean module does not derive the secret itself")
+        assert(module.ox_guard() == 0, "clean process failed the guard")
+        local salt = native.new_salt()
+        local out = ffi.new("uint32_t[1]")
+        assert(module.ox_open(salt, 16, 0, out) == 0, "ox_open failed")
+        local clean = tonumber(out[0])
+        local expected = native.kdf(secret, salt) % native.MOD
+        if expected == 0 then expected = 1 end
+        assert(clean == expected, "the clean module does not derive the builder's key")
+
+        -- Каждый вердикт двигает свой кусок ключа: 24 из 32 байт и больше, и
+        -- два разных вердикта не дают один и тот же ключ.
+        local verdicts = { 0x7f4a7c15, 0x85ebca6b, 0xc2b2ae35, 0x165667b1, 0x27d4eb2f }
+        local seen = { [secret] = true }
+        for i, bits in ipairs(verdicts) do
+            module.ox_test_tamper(bits)
+            local got = key()
+            assert(got ~= secret, "sensor " .. i .. " did not move the key")
+            assert(not seen[got], "two sensors produced the same key")
+            assert(distance(got, secret) >= 24,
+                "sensor " .. i .. " moved only " .. distance(got, secret) .. " of 32 bytes")
+            seen[got] = true
+            module.ox_test_tamper(bits)          -- снять вердикт
+            assert(key() == secret, "a verdict could not be taken back")
+        end
+
+        -- И рабочий ключ перестаёт совпадать с тем, что вывел сборщик: тот же
+        -- salt, тот же индекс, другой ответ. Данные не открыть, а сообщения
+        -- «я тебя поймал» нет — это и есть «мусор вместо отказа», только
+        -- сразу, а не через пять минут.
+        module.ox_test_tamper(verdicts[5])
+        assert(module.ox_open(salt, 16, 0, out) == 0, "ox_open failed after tampering")
+        assert(tonumber(out[0]) ~= clean,
+            "a tampered module still derives the key the builder used")
+        assert(key() ~= secret, "the key came back after tampering")
     end)
 
     test("native_secret auto gives every build its own key and module", function()

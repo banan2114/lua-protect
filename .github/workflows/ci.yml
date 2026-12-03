@@ -214,3 +214,40 @@ jobs:
           fi
           test -f native/ox.dll || { echo "::error::no native/ox.dll after the build"; exit 1; }
           luajit -e "local ffi=require('ffi') ffi.cdef('unsigned int ox_abi(void);') local m=ffi.load('native/ox.dll') print(string.format('abi 0x%08x', m.ox_abi()))"
+          # API hashing: three of the four debug APIs are resolved at run time
+          # by walking kernel32's export table (native/ox.c), so their names
+          # must not come back as imports -- if one does, the module points at
+          # itself again and this is the only place that would notice.
+          #
+          # IsDebuggerPresent is allowed exactly once: a one-export DLL built by
+          # this same cl imports it too (measured on this runner), so it comes
+          # from the CRT's invalid-parameter path, not from our code. /GS- does
+          # not change that either (measured: same name, same count).
+          if grep -a -q -E "CheckRemoteDebuggerPresent|GetThreadContext|OpenThread" native/ox.dll; then
+            echo "::error::the module still imports debug APIs it resolves by hash"
+            grep -a -o -E ".{0,24}(CheckRemoteDebuggerPresent|GetThreadContext|OpenThread).{0,24}" native/ox.dll | head -n 3 |
+              tr -cd '\11\12\15\40-\176' | while IFS= read -r line; do echo "::warning::raw[$line]"; done
+            exit 1
+          fi
+          count="$(grep -a -o -c "IsDebuggerPresent" native/ox.dll || true)"
+          if [ "${count:-0}" -gt 1 ]; then
+            echo "::error::IsDebuggerPresent appears $count times, the CRT baseline is one"
+            exit 1
+          fi
+          rm -f native/empty.c native/empty.dll native/empty.lib native/empty.exp
+          echo "no debug-API imports of our own in the module"
+          # Absence of the name is only half of it: the functions are found by
+          # walking an export table with forwarders, and a resolution that fails
+          # skips the check without a word. Build with the test exports and ask
+          # the module which of the four it actually has.
+          ( cd native && cl -nologo -LD -O2 -W3 -Brepro -DOX_TEST_SENSORS -DOX_BUILD_EXPIRES=0 ox.c -Fe:ox_sensors.dll >/dev/null 2>&1 )
+          luajit -e '
+            local ffi = require("ffi")
+            ffi.cdef("unsigned int ox_test_api_mask(void); int ox_guard(void);")
+            local m = ffi.load("native/ox_sensors.dll")
+            local mask = m.ox_test_api_mask()
+            io.write(string.format("resolved 0x%x\n", mask))
+            assert(mask == 0xf, "a hashed API did not resolve: mask 0x" .. string.format("%x", mask))
+            local guard = m.ox_guard()
+            assert(guard == 0, "the clean process failed its own guard: " .. guard)'
+          rm -f native/ox_sensors.dll native/ox_sensors.lib native/ox_sensors.exp

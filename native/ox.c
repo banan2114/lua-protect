@@ -656,7 +656,7 @@ static const uint32_t g_sha_k[64] = {
 extern "C" {
 #endif
 
-#define OX_ABI 0x00020013u
+#define OX_ABI 0x00020014u
 #define OX_MOD 2147483647u
 
 /* Offline lease: a build can be told to stop working after a moment in time.
@@ -2485,54 +2485,79 @@ OX_API int ox_has_payload(void)
 }
 
 /*
- * --native-payload: hand back the packed payload this binary was built with.
+ * --native-payload: the packed payload of this build, handed out one frame at
+ * a time.
  *
- * The artifact keeps only the numbers it has to pair with (length and digest);
- * the bytes stay here. They come back exactly as the builder assembled them --
- * base64, xored, framed -- so ox_unpack() still does the decoding and a harness
- * that wants the program has to call it, the same way it could copy the literal
- * out of the artifact before. What a leaked .lua contains now is nothing.
+ * The artifact keeps only what it has to pair with (the frame count and the
+ * digest); the bytes stay here. `ox_frame()` returns the text of one frame --
+ * base64, scrambled, LZSS-packed exactly as the builder left it -- so the
+ * artifact decodes a frame, parses it, drops it, and asks for the next one.
+ * Nothing in the process ever holds the whole payload, and a leaked .lua holds
+ * no payload at all.
  *
- *   out/out_cap -- caller buffer; pass out NULL and out_cap 0 for a size query
- *                  (returns OX_NEED_BUF with *out_len and *digest set, and this
- *                  one answers before the guard: no bytes leave, and the builder
- *                  asks it about a module that was rebuilt, not about a host)
- *   out_len     -- length of the packed payload
- *   digest      -- digest the builder computed over the packed payload; the
- *                  artifact compares it with its own copy, so an artifact paired
- *                  with the module of another build fails instead of running a
- *                  different program
+ *   count  -- number of frames this module carries
+ *   digest -- digest the builder computed over the whole payload text; the
+ *             artifact compares it with its own copy, so an artifact paired
+ *             with the module of another build fails instead of running a
+ *             different program
  *
- * Returns 0, OX_NEED_BUF, 1 (guard failed), -1 bad arguments, -3 when this
- * module was built without a payload.
+ * ox_frames() answers before the guard on purpose: it hands out no payload
+ * bytes, and the builder has to be able to ask a module it just rebuilt which
+ * payload it carries -- on the build machine, in a process where the guard
+ * never ran. "Does this .so hold the build I asked for" is a question about the
+ * file, not about the environment.
+ *
+ * Returns 0, -1 bad arguments, -3 when this module was built without a payload.
  */
-OX_API int ox_payload(unsigned char *out, size_t out_cap, size_t *out_len, uint32_t *digest)
+OX_API int ox_frames(uint32_t *count, uint32_t *digest)
 {
 #if defined(OX_PAYLOAD_INC) && OX_PAYLOAD_INC
-    const size_t len = sizeof(g_payload_blob) - 1;
-    if (!out_len || !digest) return -1;
-    /* The size query answers before the guard on purpose: it hands out no
-     * payload bytes, and the builder has to be able to ask a module it just
-     * rebuilt which payload it carries -- on the build machine, in a process
-     * where the guard never ran. "Does this .so hold the build I asked for" is
-     * a question about the file, not about the environment. */
-    if (!out || out_cap < len) {
-        *out_len = len;
-        *digest = g_payload_digest;
-        return OX_NEED_BUF;
-    }
-    if (g_guard != 1) {
-        if (out && out_cap) memset(out, 0, out_cap < 64 ? out_cap : 64);
-        return 1;
-    }
-    memcpy(out, g_payload_blob, len);
-    *out_len = len;
+    if (!count || !digest) return -1;
+    *count = (uint32_t)g_payload_count;
     *digest = g_payload_digest;
     return 0;
 #else
-    (void)out; (void)out_cap;
+    (void)count; (void)digest;
+    return -3;
+#endif
+}
+
+/*
+ * The text of one frame. Frames are indexed from zero; the artifact walks them
+ * in order, which is also the only order that opens them (the key of a frame is
+ * built from the plaintext digest of the one before).
+ *
+ *   index       -- 0 .. count-1, as ox_frames() reported it
+ *   out/out_cap -- caller buffer; pass out NULL (or a short buffer) for a size
+ *                  query: returns OX_NEED_BUF with *out_len set and copies
+ *                  nothing, so the caller learns the length before allocating
+ *   out_len     -- length of the frame text
+ *
+ * Returns 0, OX_NEED_BUF, 1 (guard failed: nothing is copied, and the first
+ * bytes of the caller's buffer are zeroed), -1 bad arguments, -2 index out of
+ * range, -3 when this module was built without a payload.
+ */
+OX_API int ox_frame(uint32_t index, unsigned char *out, size_t out_cap, size_t *out_len)
+{
+#if defined(OX_PAYLOAD_INC) && OX_PAYLOAD_INC
+    if (!out_len) return -1;
+    if ((size_t)index >= (size_t)g_payload_count) return -2;
+    const size_t len = (size_t)g_payload_lens[index];
+    if (!out || out_cap < len) {
+        *out_len = len;
+        return OX_NEED_BUF;
+    }
+    if (g_guard != 1) {
+        memset(out, 0, out_cap < 64 ? out_cap : 64);
+        *out_len = 0;
+        return 1;
+    }
+    memcpy(out, g_payload_blob + g_payload_offsets[index], len);
+    *out_len = len;
+    return 0;
+#else
+    (void)index; (void)out; (void)out_cap;
     if (out_len) *out_len = 0;
-    if (digest) *digest = 0;
     return -3;
 #endif
 }

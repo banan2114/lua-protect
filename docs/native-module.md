@@ -99,7 +99,7 @@ artifact.lua ──ffi.load──► libox.so/dll
 
 ```c
 // реальный API M1–M2 + нативный загрузчик
-uint32_t ox_abi(void);                                     // 0x00020013
+uint32_t ox_abi(void);                                     // 0x00020014
 int ox_open(const uint8_t *salt, size_t n, uint32_t extra,
             uint32_t *out);                                // 0 = успех
 void ox_close(void);
@@ -300,10 +300,10 @@ uint32_t ox_key_tag(void);   /* первые 4 байта SHA-256(секрет |
 отвечает, и так открывает все артефакты этой сборки. Вопрос задаётся в отдельном
 процессе — в билдере этот модуль уже загружен, и ответ был бы про старые байты.
 
-Тем же способом проверяется payload: `ox_payload(NULL, 0, &len, &digest)`
-отвечает **до** guard (он не отдаёт байтов), и билдер сверяет дайджест с тем,
-что только что записал в `ox_payload.inc`. Устаревший `.so` — ошибка сборки, а
-не `damaged payload` при старте.
+Тем же способом проверяется payload: `ox_frames(&count, &digest)` отвечает
+**до** guard (он не отдаёт байтов), и билдер сверяет дайджест с тем, что только
+что записал в `ox_payload.inc`. Устаревший `.so` — ошибка сборки, а не
+`damaged payload` при старте.
 
 `--native-secret auto` пишет не только заголовок, но и key-файл: `secret.key`
 рядом с заголовком (`--native-secret-file`, если путь нужен другой). Следующая
@@ -317,7 +317,15 @@ uint32_t ox_key_tag(void);   /* первые 4 байта SHA-256(секрет |
 (байткод прототипов, строковый пул, метаданные) по-прежнему едет в `.lua`.
 `--native-payload` переносит и его: сборка пишет `native/ox_payload.inc` (те же
 байты, что раньше лежали литералом), модуль собирается с этим заголовком и
-отдаёт их через `ox_payload()`; в артефакте остаются длина, дайджест и вызов.
+отдаёт их **по кадру**: `ox_frames()` сообщает число кадров и дайджест всего
+payload, `ox_frame(i)` — текст одного кадра. В артефакте остаются дайджест,
+число кадров и два вызова на кадр; целиком payload в Lua не попадает.
+
+```c
+int ox_frames(uint32_t *count, uint32_t *digest);           // 0 ok, -1 аргументы, -3 нет payload
+int ox_frame(uint32_t index,                                // 0-based
+             uint8_t *out, size_t out_cap, size_t *out_len);// 0 ok, 2 нужен буфер, 1 guard, -2 индекс
+```
 
 ```
 luajit tools/luaprotect.lua game/script.lua -o dist/script.lua --preset max \
@@ -354,9 +362,10 @@ luajit tools/luaprotect.lua game/script.lua -o dist/script.lua --preset max \
 **Цена.** Модуль пересобирается на каждую сборку (как у `--native-runtime`):
 заголовок свой у каждого артефакта, общий `.so` на все сборки больше не
 годится. С `--native-embed` нужен `--native-cc` — сборка проходит дважды, чтобы
-вшить модуль, который уже знает свой payload. ABI `0x00020013`: старые артефакты
-с новым модулем отвечают `native module mismatch`, поэтому Windows-модуль надо
-пересобрать (`native/build-windows.bat`).
+вшить модуль, который уже знает свой payload. ABI `0x00020014`: старые артефакты
+(и старые модули, где payload отдавался одной строкой через `ox_payload()`)
+отвечают `native module mismatch`, поэтому Windows-модуль надо пересобрать
+(`native/build-windows.bat`).
 
 ## Вшитый модуль (`--native-embed`)
 

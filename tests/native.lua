@@ -228,7 +228,8 @@ else
     test("C and Lua derive the same key", function()
         build_module(LIB, SECRET)
         local lib = ffi.load(LIB)
-        assert(lib.ox_abi() == 0x00020013, "unexpected ABI: " .. lib.ox_abi())
+        assert(lib.ox_abi() == require("tools.luavm").NATIVE_ABI,
+            "unexpected ABI: " .. lib.ox_abi())
         local secret = assert(native.read_secret(SECRET))
         -- ox_open() only derives a usable key after a passed guard.
         assert(lib.ox_guard() == 0, "clean process failed the guard")
@@ -641,7 +642,8 @@ else
             assert(not ok, "a module with another ABI was packaged (embed=" .. tostring(embed) .. ")")
             err = tostring(err)
             assert(err:find("ABI", 1, true), "wrong message: " .. err)
-            assert(err:find("0x0002000d", 1, true) and err:find("0x00020013", 1, true),
+            local wanted = string.format("0x%08x", require("tools.luavm").NATIVE_ABI)
+            assert(err:find("0x0002000d", 1, true) and err:find(wanted, 1, true),
                 "the message does not name both ABIs: " .. err)
             assert(err:find("rebuild", 1, true), "the message does not say what to do: " .. err)
         end
@@ -1774,10 +1776,10 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
             local map = {}
             for name, alias in header:gmatch("#define%s+(ox_%w+)%s+(lp%x+)") do map[name] = alias end
             local module = assert(read_file(where .. "/libox.so"))
-            assert(module:find(map.ox_payload, 1, true), "the module does not export the alias")
-            assert(not module:find("ox_payload", 1, true), "the module still exports ox_payload")
+            assert(module:find(map.ox_frame, 1, true), "the module does not export the alias")
+            assert(not module:find("ox_frame", 1, true), "the module still exports ox_frame")
             local text = assert(read_file(artifact))
-            assert(not text:find("ox_payload", 1, true) and not text:find("ox_open", 1, true),
+            assert(not text:find("ox_frame", 1, true) and not text:find("ox_open", 1, true),
                 "the artifact names the old exports")
             local code, output = run(artifact)
             assert(code == 0, "the payload build failed: " .. output)
@@ -2338,13 +2340,17 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
             local inc = assert(read_file(where .. "/ox_payload.inc"), "no payload header")
             assert(inc:find("g_payload_blob", 1, true) and inc:find("g_payload_digest", 1, true),
                 "the header does not carry the packed payload")
+            assert(inc:find("g_payload_offsets", 1, true) and inc:find("g_payload_lens", 1, true),
+                "the header has no frame table, so the module cannot hand out one frame")
             local code, output = run(artifact)
             assert(code == 0, "artifact failed: " .. output)
             assert(output:find("acc%s+1640"), "wrong output: " .. output)
 
             local text = assert(read_file(artifact))
-            assert(text:find("ox_payload", 1, true),
-                "the artifact does not ask the module for the payload")
+            assert(text:find("ox_frame", 1, true),
+                "the artifact does not ask the module for a payload frame")
+            assert(not text:find("ox_payload", 1, true),
+                "the artifact still asks for the whole payload")
             -- Control: the same program with the payload in the artifact.
             local plain_where = where .. "-plain"
             sh("mkdir -p '" .. plain_where .. "'")
@@ -2360,16 +2366,58 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
                 #plain - #text, #plain, #text))
 
             pcall(ffi.cdef, "int ox_has_payload(void); "
-                .. "int ox_payload(uint8_t*,size_t,size_t*,uint32_t*);")
+                .. "int ox_frames(uint32_t*,uint32_t*); "
+                .. "int ox_frame(uint32_t,uint8_t*,size_t,size_t*);")
             local lib = ffi.load(where .. "/libox.so")
             assert(lib.ox_has_payload() == 1, "the rebuilt module does not carry a payload")
-            local len, dg = ffi.new("size_t[1]"), ffi.new("uint32_t[1]")
+            local cnt, dg = ffi.new("uint32_t[1]"), ffi.new("uint32_t[1]")
             assert(lib.ox_guard() == 0, "clean process failed the guard")
-            assert(lib.ox_payload(nil, 0, len, dg) == 2, "a size query was not answered")
-            assert(tonumber(len[0]) > 2048, "implausible payload size: " .. tostring(len[0]))
+            assert(lib.ox_frames(cnt, dg) == 0, "the frame count was not answered")
+            assert(tonumber(cnt[0]) >= 1, "implausible frame count: " .. tostring(cnt[0]))
+            local len = ffi.new("size_t[1]")
+            -- The size query answers before the guard: it hands out no bytes, and
+            -- the builder asks a module it just rebuilt, not a host.
+            assert(lib.ox_frame(0, nil, 0, len) == 2, "a size query was not answered")
+            assert(tonumber(len[0]) > 1024, "implausible frame size: " .. tostring(len[0]))
             local buf = ffi.new("uint8_t[?]", tonumber(len[0]))
-            assert(lib.ox_payload(buf, tonumber(len[0]), len, dg) == 0, "the payload did not come back")
-            assert(lib.ox_payload(nil, 0, nil, dg) == -1, "missing out parameters were accepted")
+            assert(lib.ox_frame(0, buf, tonumber(len[0]), len) == 0, "the frame did not come back")
+            assert(lib.ox_frame(tonumber(cnt[0]), nil, 0, len) == -2,
+                "an index past the last frame was accepted")
+            assert(lib.ox_frame(0, nil, 0, nil) == -1, "missing out parameters were accepted")
+            assert(lib.ox_frames(nil, dg) == -1, "ox_frames accepted a missing argument")
+
+            -- The module hands the payload over by the frame, not as one string:
+            -- a build cut into small frames must produce several, and the whole
+            -- payload must not be one of them.
+            local many, many_where = payload_build("frames", { payload_frame_bytes = 512 })
+            local code3, out3 = run(many)
+            assert(code3 == 0, "a many-frame payload failed: " .. out3)
+            local inc3 = assert(read_file(many_where .. "/ox_payload.inc"))
+            local count3 = tonumber(inc3:match("g_payload_count = (%d+)"))
+            assert(count3 and count3 > 3, "the header was not split into frames: " .. tostring(count3))
+            local lib3 = ffi.load(many_where .. "/libox.so")
+            local cnt3 = ffi.new("uint32_t[1]")
+            assert(lib3.ox_frames(cnt3, dg) == 0 and tonumber(cnt3[0]) == count3,
+                "the module disagrees with the header about the frame count")
+            -- The size query answers before the guard; the bytes do not.
+            local total, biggest = 0, 0
+            assert(lib3.ox_frame(0, nil, 0, len) == 2, "frame 0 has no size")
+            local first_size = tonumber(len[0])
+            local probe_buf = ffi.new("uint8_t[?]", first_size)
+            assert(lib3.ox_frame(0, probe_buf, first_size, len) == 1,
+                "a frame came back before the guard passed")
+            assert(probe_buf[0] == 0 and probe_buf[63] == 0,
+                "the refused frame left bytes in the buffer")
+            assert(lib3.ox_guard() == 0, "the frame module failed the guard in a clean process")
+            for i = 0, count3 - 1 do
+                assert(lib3.ox_frame(i, nil, 0, len) == 2, "frame " .. i .. " has no size")
+                local size = tonumber(len[0])
+                total, biggest = total + size, math.max(biggest, size)
+                local frame = ffi.new("uint8_t[?]", size)
+                assert(lib3.ox_frame(i, frame, size, len) == 0, "frame " .. i .. " did not come back")
+            end
+            assert(biggest * 2 < total, string.format(
+                "one frame is half the payload: %d of %d", biggest, total))
         end)
 
         test("a module without a payload is refused, not half-started", function()

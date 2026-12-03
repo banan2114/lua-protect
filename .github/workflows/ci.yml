@@ -168,7 +168,10 @@ jobs:
           echo "LUAJIT=$luajit_bin" >> "$GITHUB_ENV"
           for suite in smoke luavm differential luaobfuscator luaprotect ai signatures shape embed activation; do
             log="/tmp/${suite}.log"
-            if ! "$luajit_bin" "tests/${suite}.lua" >"$log" 2>&1; then
+            # LP_TEST_TRACE prints every test name before it runs and flushes:
+            # a suite that dies inside a C call takes its buffered output with
+            # it, and the last name printed is the only clue left.
+            if ! LP_TEST_TRACE=1 "$luajit_bin" "tests/${suite}.lua" >"$log" 2>&1; then
               # A failing grep under `bash -e` kills the step before the tail,
               # and all the annotation then says is "suite X failed" -- which is
               # how the first version of this job hid its own reason.

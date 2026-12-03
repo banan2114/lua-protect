@@ -288,9 +288,10 @@ end)
 
 test("lua.is_hooked never crashes on random bytes", function()
     local lua = require("libs.lua")
-    ffi.cdef [[ void *malloc(size_t n); ]]
-    local malloc = ffi.C.malloc
-    assert_true(malloc ~= nil, "libc malloc not available")
+    -- GC-managed, 16-byte aligned and freed by the collector: the earlier
+    -- version malloc'd a fresh block per iteration and never freed it, which is
+    -- how a test about "never crashes" ended up owning 200 live allocations.
+    local buf = ffi.new("uint8_t[16]")
 
     math.randomseed(54321)
     for _ = 1, 200 do
@@ -299,7 +300,6 @@ test("lua.is_hooked never crashes on random bytes", function()
             bytes[i] = string.char(math.random(0, 255))
         end
         local payload = table.concat(bytes)
-        local buf = malloc(#payload)
         ffi.copy(buf, payload)
 
         if TRACE then
@@ -321,9 +321,7 @@ end)
 
 test("lua.is_hooked does not follow an indirect jump into nowhere", function()
     local lua = require("libs.lua")
-    ffi.cdef [[ void *malloc(size_t n); ]]
-    local buf = ffi.C.malloc(16)
-    assert_true(buf ~= nil, "libc malloc not available")
+    local buf = ffi.new("uint8_t[16]")
 
     -- FF 25 <disp32> -- the shape a PLT stub has. The displacement points the
     -- slot far outside every module, and following it was a dereference of an

@@ -179,7 +179,7 @@ KUSER_SHARED_DATA, аппаратные точки останова в теку�
 ## Тесты
 
 ```sh
-make test    # 400 проверок в 13 наборах, около 125 секунд
+make test    # 401 проверка в 13 наборах, около 125 секунд
 make fuzz    # 36 сборок по матрице флагов, около 16 секунд
 make bench   # plain LuaJIT против fast/balanced/max, по времени исполнения
 make lint    # luacheck

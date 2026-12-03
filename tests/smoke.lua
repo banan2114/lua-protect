@@ -300,7 +300,12 @@ test("lua.is_hooked never crashes on random bytes", function()
             bytes[i] = string.char(math.random(0, 255))
         end
         local payload = table.concat(bytes)
-        ffi.copy(buf, payload)
+        -- Explicit length, always: `ffi.copy(dst, str)` without one is a known
+        -- LuaJIT 2.1 trap -- with a collectgarbage() step in the loop it
+        -- corrupts the heap and the process dies somewhere else entirely
+        -- (that is how this suite crashed on macOS and, after a change of
+        -- allocation, on Linux too). See docs/troubleshooting.md.
+        ffi.copy(buf, payload, #payload)
 
         if TRACE then
             -- The payload is deterministic (fixed seed), so the last line before a
@@ -319,15 +324,32 @@ test("lua.is_hooked never crashes on random bytes", function()
     end
 end)
 
+test("an indirect jump is classified and a wild slot is not followed", function()
+    local lua = require("libs.lua")
+
+    -- FF 25 <disp32> is the shape a PLT stub has; match_bytes must name it as
+    -- ind32 and leave the target to is_hooked (tests/libs.lua drives that half
+    -- with mmap'd memory, where the slot it points at is real).
+    local verdict, why, kind = lua.match_bytes("\255\37\0\0\0\0\0\0\0\0\0\0\0\0\0\0")
+    assert_true(verdict == nil, "an indirect jump was decided from bytes alone")
+    assert_true(kind == "ind32", "wrong kind: " .. tostring(kind) .. " (" .. tostring(why) .. ")")
+
+    -- And the guard itself: a readable slot is followed, an unreadable one is not.
+    local slot = ffi.new("uint8_t[16]")
+    local bytes = "\255\37\0\0\0\0" .. string.rep("\0", 10)
+    assert_true(lua.jump_target(slot, "ind32", bytes, function() return false end) == nil,
+        "an unverified slot was followed")
+end)
+
 test("lua.is_hooked does not follow an indirect jump into nowhere", function()
     local lua = require("libs.lua")
     local buf = ffi.new("uint8_t[16]")
+    local code = ffi.cast("uint8_t*", buf)
 
     -- FF 25 <disp32> -- the shape a PLT stub has. The displacement points the
     -- slot far outside every module, and following it was a dereference of an
     -- address taken from the bytes under test: a SIGSEGV in the host process,
     -- which is the one thing this check promises never to do.
-    local code = ffi.cast("uint8_t*", buf)
     code[0], code[1] = 0xFF, 0x25
     ffi.cast("int32_t*", code + 2)[0] = 0x7FFF0000
     local det, why = lua.is_hooked(ffi.cast("void*", buf))

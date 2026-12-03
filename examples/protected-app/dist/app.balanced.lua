@@ -70,7 +70,7 @@ do
   jQ.defaults = Exw
 end
 
--- asset table (lzss over base32) by pack.lua
+-- asset table (lzss over base64) by pack.lua
 -- loader unpacks entries below
 local igYgQg,BZtbG=string.char,table.concat; 
   local ernOZb=bit; local UVCMmFS,eEkUMDbm,dXKthqnn,VxfZWDx=ernOZb.band,ernOZb.bxor,ernOZb.rol,ernOZb.rshift; 

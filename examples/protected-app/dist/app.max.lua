@@ -72,7 +72,7 @@ do
   Fd.defaults = fhS
 end
 
--- pack.lua: base32 over lzss assets
+-- pack.lua: base64 over lzss assets
 -- unpacked one entry at a time
 local XhAblKk,skOrZ=string.char,table.concat;
 

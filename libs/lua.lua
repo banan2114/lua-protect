@@ -184,6 +184,18 @@ local function vlog(fmt, ...)
     end
 end
 
+-- LP_TEST_TRACE is the switch every suite already uses to make a crash name its
+-- own stage; verbose is the user-facing one. A suite that dies on a platform we
+-- cannot run locally can only be debugged through the first of them.
+local TRACE = os.getenv("LP_TEST_TRACE") ~= nil
+
+local function trace(fmt, ...)
+    if verbose or TRACE then
+        io.stdout:write(string.format("[LUA] " .. fmt .. "\n", ...))
+        io.stdout:flush()
+    end
+end
+
 --- Чистая часть проверки: что говорят первые байты функции сами по себе.
 --- Отдельно от is_hooked(), чтобы это можно было тестировать на байтах,
 --- не выделяя исполняемую память.
@@ -373,11 +385,11 @@ lua.is_hooked = function(ptr)
     end
 
     local bytes = ffi.string(ffi.cast("uint8_t*", ptr), 16)
-    vlog("is_hooked: %s %s", tostring(ptr), (bytes:gsub(".", function(c)
+    trace("is_hooked: %s %s", tostring(ptr), (bytes:gsub(".", function(c)
         return string.format("%02X", c:byte())
     end)))
     local verdict, reason, kind = lua.match_bytes(bytes)
-    vlog("is_hooked: match %s (%s, %s)", tostring(verdict), tostring(reason), tostring(kind))
+    trace("is_hooked: match %s (%s, %s)", tostring(verdict), tostring(reason), tostring(kind))
 
     if verdict == false then
         return false, reason
@@ -394,7 +406,7 @@ lua.is_hooked = function(ptr)
     end
 
     local target = lua.jump_target(ptr, kind, bytes, in_image)
-    vlog("is_hooked: target %s", tostring(target))
+    trace("is_hooked: target %s", tostring(target))
 
     if target == nil then
         if kind == "ind32" then

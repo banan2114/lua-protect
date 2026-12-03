@@ -29,6 +29,14 @@ local function lex(source)
         local c = source:sub(i, i)
         if c:match("%s") then
             advance(1)
+        elseif i == 1 and source:sub(i, i + 1) == "#!" then
+            -- A script that runs as `./tool.lua` starts with a shebang; Lua
+            -- skips one on the first line only. It still counts as a line, or
+            -- every line number in the artifact is one short -- and without the
+            -- numeric pass (which re-emits the source) this lexer is the one
+            -- that sees it, where it used to be "unsupported character".
+            local eol = source:find("\n", i, true)
+            advance(eol and (eol - i) or (n - i + 1))
         elseif source:sub(i, i + 1) == "--" then
             advance(2)
             local opener, eq = long_open(i)
@@ -112,7 +120,23 @@ local function lex(source)
                 or source:match("^(%d+%.?%d*)", i)
                 or source:match("^(%.%d+)", i)
             if not num then syntax({line=l,col=cc}, "invalid number") end
-            advance(#num); add("number", tonumber(num), l, cc)
+            -- LuaJIT's int64 literals (`1LL`, `0x10ULL`) are integers wider than
+            -- a double: the value cannot ride in a Lua number, so the token
+            -- carries the source digits and the constant table rebuilds the
+            -- cdata at load time. The host is the judge of the spelling (`1e10LL`
+            -- and `18446744073709551616LL` are malformed for it too).
+            local suffix = source:match("^[uU]?[lL][lL]", i + #num)
+            if suffix then
+                local probe = loadstring("return " .. num .. suffix)
+                if probe and pcall(probe) then
+                    advance(#num + #suffix)
+                    add("number", { __i64 = num, unsigned = suffix:match("^[uU]") ~= nil }, l, cc)
+                else
+                    advance(#num); add("number", tonumber(num), l, cc)
+                end
+            else
+                advance(#num); add("number", tonumber(num), l, cc)
+            end
         else
             local l, cc = line, col
             local three, two = source:sub(i,i+2), source:sub(i,i+1)

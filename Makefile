@@ -28,7 +28,7 @@ NATIVE_SHARED ?= -shared
 NATIVE_LIB ?= $(NATIVE_DIR)/libox.so
 endif
 
-.PHONY: test lint check fuzz bench native native-force native-secret native-test
+.PHONY: test lint check fuzz bench examples native native-force native-secret native-test
 
 test: ## Прогнать smoke-, VM-, обфускатор-, release-builder-, decoy-, сигнатурные, embed- и нативные тесты
 	$(LUAJIT) tests/smoke.lua
@@ -56,6 +56,13 @@ bench: ## Сравнить plain LuaJIT и сборки по времени ис
 
 perf: ## Гейт: скорость VM и размер артефакта против бюджета (гоняется в CI)
 	$(LUAJIT) tools/perf.lua
+
+examples: ## Пересобрать dist/ демо и проверить его (то же, что делает CI)
+	$(LUAJIT) examples/protected-app/build.lua
+	$(LUAJIT) examples/protected-app/check.lua
+	@git diff --quiet -- examples/protected-app/dist || { \
+		echo "examples/protected-app/dist does not match a rebuild (same seeds, different bytes)"; \
+		exit 1; }
 
 lint: ## Статический анализ (требуется luacheck)
 	$(LUACHECK) --codes --no-color libs tools tests bin

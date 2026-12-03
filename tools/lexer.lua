@@ -60,6 +60,23 @@ local function lex(source)
     -- Matching from the token start (string.match with an init position and a
     -- leading `^`) keeps this linear: `source:sub(i)` copies the whole tail and
     -- made lexing quadratic on large inputs.
+    local function with_int64_suffix(candidate)
+        -- LuaJIT's int64 literals: a decimal or hex integer with `LL`/`ULL`
+        -- attached. The suffix is part of the token, not the name next to it:
+        -- split in two, `1LL` is "number 1, then a stray identifier LL", which
+        -- every consumer here rejects as a syntax error while the host runs it.
+        if not candidate then return nil end
+        local suffix = source:match("^[uU]?[lL][lL]", i + #candidate)
+        if not suffix then return candidate end
+        local full = candidate .. suffix
+        -- Not every suffix combines with every spelling (`1e10LL` and
+        -- `0x1p4LL` are malformed for the host too), so the host is the judge:
+        -- if it refuses, the text stays a plain number and the existing error
+        -- path keeps the message it had.
+        local chunk = loadstring("return " .. full)
+        if chunk and pcall(chunk) then return full end
+        return candidate
+    end
     local function scan_number()
         local patterns = {
             "^(0[xX][%da-fA-F]+%.[%da-fA-F]*[pP][%+%-]?%d+)",
@@ -72,13 +89,13 @@ local function lex(source)
         }
         for _, pattern in ipairs(patterns) do
             local candidate = source:match(pattern, i)
-            if candidate then return candidate end
+            if candidate then return with_int64_suffix(candidate) end
         end
         if source:sub(i, i + 1) ~= ".." then
             local decimal = source:match("^(%d+%.%d*)", i)
-            if decimal then return decimal end
+            if decimal then return with_int64_suffix(decimal) end
         end
-        return source:match("^(%d+)", i) or source:match("^(%.%d+)", i)
+        return with_int64_suffix(source:match("^(%d+)", i) or source:match("^(%.%d+)", i))
     end
     local operators = { "...", "..", "==", "~=", "<=", ">=", "::", "<<", ">>" }
 
@@ -162,7 +179,10 @@ end
 ---@return string
 function M.to_source(tokens, options)
     local compact = options and options.compact
-    local out, previous, next_line = {}, nil, nil
+    -- Start at line 1, not at "whatever the first token says": a script with a
+    -- shebang loses that line here (the lexer drops it), and without the offset
+    -- every line in the re-emitted text is one short.
+    local out, previous, next_line = {}, nil, 1
     for _, token in ipairs(tokens) do
         local text = token.replacement or token.raw
         local current = { raw = text, kind = token.kind }

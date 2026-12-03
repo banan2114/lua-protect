@@ -1592,5 +1592,77 @@ test("runtime errors keep the source line through the whole pipeline", function(
     assert(tostring(err3):find(":0:", 1, true), "none mode should say line 0: " .. tostring(err3))
 end)
 
+test("a shebang is a line, not a character the compiler refuses", function()
+    -- Scripts that run as `./tool.lua` start with `#!`. Lua skips one shebang on
+    -- the first line, and so must both lexers: without the skip the numeric
+    -- pass re-emitted the text and the artifact was one line short everywhere,
+    -- and without the re-emission the VM compiler answered "unsupported
+    -- character" for a file the host runs fine.
+    local source = "#!/usr/bin/env lua\nlocal function boom() error('x') end\nreturn boom()\n"
+    for _, mode in ipairs({ "exact", "proto", "none" }) do
+        local output = vm.emit(vm.compile(source), "shebang.lua", { seed = 301, line_numbers = mode })
+        local ok, err = pcall(assert(loadstring(output)))
+        assert(not ok, "boom() must raise")
+        local expected = mode == "exact" and ":2:" or (mode == "proto" and ":2:" or ":0:")
+        assert(tostring(err):find(expected, 1, true),
+            "shebang shifted the line map (" .. mode .. "): " .. tostring(err))
+    end
+    -- The same source without a shebang must not gain a leading blank line.
+    local plain = vm.emit(vm.compile("return 1\n"), "plain.lua", { seed = 301, line_numbers = "exact" })
+    assert(plain:sub(1, 1) ~= "\n", "a shebang-less source grew a leading line")
+end)
+
+test("deep recursion stops at the VM's own limit, and tail calls do not", function()
+    -- Each VM call is several host frames, so the host stack ran out at ~1100
+    -- and said "stack overflow" -- which reads like the host's problem, not a
+    -- documented limit of the artifact. The VM now refuses at a fixed depth and
+    -- says why; a tail call reuses the frame and is not affected.
+    local recursive = "local function r(n) if n == 0 then return 0 end return 1 + r(n - 1) end\nreturn r(%d)"
+    local ok, value = pcall(assert(loadstring(vm.emit(vm.compile(recursive:format(900)), "deep.lua", { seed = 302 }))))
+    assert(ok and value == 900, "900 nested calls must still work: " .. tostring(value))
+
+    local deep = assert(loadstring(vm.emit(vm.compile(recursive:format(5000)), "deep.lua", { seed = 302 })))
+    local ok2, err = pcall(deep)
+    assert(not ok2, "5000 nested calls cannot fit")
+    assert(tostring(err):find("call depth", 1, true), "wrong depth error: " .. tostring(err))
+    assert(not tostring(err):find("stack overflow", 1, true), "the host's message leaked: " .. tostring(err))
+
+    local tail = "local function t(n, acc) if n == 0 then return acc end return t(n - 1, acc + 1) end\nreturn t(100000, 0)"
+    local ok3, total = pcall(assert(loadstring(vm.emit(vm.compile(tail), "tail.lua", { seed = 302 }))))
+    assert(ok3 and total == 100000, "tail recursion must stay unlimited: " .. tostring(total))
+end)
+
+test("int64 literals survive the VM as the host's own cdata", function()
+    -- `1LL` is wider than a double, so it cannot ride in a constant the way
+    -- numbers do. A literal used to be lexed as "number 1, then a stray name
+    -- LL" and every build refused the file with "only function calls may be
+    -- used as statements" even though the host runs it.
+    local source = table.concat({
+        "local out = {}",
+        "local function add(v) out[#out+1] = tostring(v) end",
+        "add(1LL) add(1ULL) add(42ll) add(0xFFFFFFFFFFFFFFFFLL) add(0xFFFFFFFFFFFFFFFFULL)",
+        "add(9223372036854775807LL) add(9223372036854775808LL) add(-9223372036854775808LL)",
+        "add(1LL + 2LL) add(0x7FFFFFFFFFFFFFFFLL * 2LL) add(10LL / 2)",
+        "add(rawequal(5LL, 5LL))",
+        "return table.concat(out, '|')",
+    }, "\n")
+    local expected = "1LL|1ULL|42LL|-1LL|18446744073709551615ULL|9223372036854775807LL"
+        .. "|-9223372036854775808LL|-9223372036854775808LL|3LL|-2LL|5LL|false"
+    for _, mode in ipairs({ "exact", "proto", "none" }) do
+        local chunk = assert(loadstring(vm.emit(vm.compile(source), "i64.lua",
+            { seed = 303, line_numbers = mode })))
+        assert(chunk() == expected, "int64 literals differ (" .. mode .. ")")
+    end
+    -- The same file without the ffi library must say so instead of crashing
+    -- somewhere inside the decoder.
+    local packed = vm.emit(vm.compile("return 1LL"), "i64.lua", { seed = 303 })
+    local real = package.loaded.ffi
+    package.loaded.ffi = nil
+    local chunk = assert(loadstring(packed))
+    local ok, err = pcall(chunk)
+    package.loaded.ffi = real
+    assert(ok or tostring(err):find("ffi", 1, true), "unclear error without ffi: " .. tostring(err))
+end)
+
 print(string.format("\n%d/%d VM tests passed", total - failed, total))
 if failed > 0 then os.exit(1) end

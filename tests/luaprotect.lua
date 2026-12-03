@@ -469,6 +469,28 @@ test("a shebang survives the builder with its line numbers intact", function()
     end
 end)
 
+test("int64 literals build in both modes and keep their value", function()
+    -- `9223372036854775807LL` is valid LuaJIT, but it was rejected by the
+    -- obfuscator (source mode) and by the VM compiler alike: neither lexer
+    -- treated the suffix as part of the number. The host runs the file, so both
+    -- modes have to as well.
+    local source = table.concat({
+        "local parts = {}",
+        "parts[#parts+1] = tostring(9223372036854775807LL)",
+        "parts[#parts+1] = tostring(0xFFFFFFFFFFFFFFFFULL)",
+        "parts[#parts+1] = tostring(1LL + 2LL)",
+        "parts[#parts+1] = tostring(-9223372036854775808LL)",
+        "parts[#parts+1] = tostring(rawequal(5LL, 5LL))",
+        "return table.concat(parts, '|')",
+    }, "\n")
+    local expected = "9223372036854775807LL|18446744073709551615ULL|3LL|-9223372036854775808LL|false"
+    for _, preset in ipairs({ "fast", "balanced", "max" }) do
+        local output = protect.protect(source, { preset = preset, seed = 119 })
+        local chunk = assert(loadstring(output))
+        assert(chunk() == expected, "int64 literals differ (" .. preset .. ")")
+    end
+end)
+
 test("option typos are rejected instead of silently ignored", function()
     local cases = {
         { "line_numbers", "weird", "line_numbers must be" },

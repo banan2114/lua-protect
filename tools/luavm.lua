@@ -133,6 +133,11 @@ local function pack_payload(constants, prototypes, compiler_source, append_sourc
         elseif type(v) == "string" then
             out[#out+1] = "\2"
             put_str(out, v)
+        elseif type(v) == "table" and v.__i64 then
+            -- Wider than a double, so the digits travel and the cdata is built
+            -- at load time: "%.17g" would have flattened 9223372036854775807.
+            out[#out+1] = v.unsigned and "\6" or "\5"
+            put_str(out, v.__i64)
         elseif type(v) == "boolean" then
             out[#out+1] = v and "\3" or "\4"
         else
@@ -530,11 +535,11 @@ local function __unblob(s) if s:byte(1)==1 then return __lz(s:sub(2)) end return
 local DECODE_SOURCE = B32_SOURCE .. DESC_SOURCE .. LZ_SOURCE
 
 local APPEND_SOURCE = [[
-return function(__protos,__constants,__opcodes,__seed,__debug_symbols,__writeu)
+return function(__protos,__constants,__opcodes,__seed,__debug_symbols,__writeu,__mk_i64)
 local function __append_program(program,name)
   local base=#__protos
   for i=1,#program.protos do __protos[base+i]={} end
-  local function addconst(v) local id=#__constants+1; if type(v)=='string' then local key=(__seed+id*37)%251+1; local o={} for j=1,#v do o[j]=string.char((v:byte(j)+key+(j*11)%256)%256) end; __constants[id]={table.concat(o)} else __constants[id]=v end; return id end
+  local function addconst(v) local id=#__constants+1; if type(v)=='string' then local key=(__seed+id*37)%251+1; local o={} for j=1,#v do o[j]=string.char((v:byte(j)+key+(j*11)%256)%256) end; __constants[id]={table.concat(o)} elseif type(v)=='table' and v.__i64 then __constants[id]={__i64c=__mk_i64(v.__i64,v.unsigned)} else __constants[id]=v end; return id end
   for pi,p in ipairs(program.protos) do
     local chunks={}
     -- Same position-dependent rotation as the static emitter (delta is 0 for
@@ -644,9 +649,9 @@ local STR_BODY_NATIVE_TRANSIENT = "local d=__vdesc[a] " .. STR_NATIVE_DECODE ..
 
 -- Constant-table strings use a per-index key instead of a selector; ox_vstr()
 -- takes it as `sel` with offset 0, so one C entry point covers both pools.
-local GETCONST_LUA = "local function __getconst(i) local v=__constants[i]; if type(v)=='table' then local raw=v[1]; local key=(__seed+i*37)%251+1; local o={} for j=1,#raw do o[j]=string.char((raw:byte(j)-key-(j*11)%256)%256) end; v=table.concat(o); __constants[i]=v end; return v end\n"
+local GETCONST_LUA = "local function __getconst(i) local v=__constants[i]; if type(v)=='table' then if v.__i64c then return __copy_i64(v.__i64c) end; local raw=v[1]; local key=(__seed+i*37)%251+1; local o={} for j=1,#raw do o[j]=string.char((raw:byte(j)-key-(j*11)%256)%256) end; v=table.concat(o); __constants[i]=v end; return v end\n"
 
-local GETCONST_NATIVE = "local function __getconst(i) local v=__constants[i] " ..
+local GETCONST_NATIVE = "local function __getconst(i) local v=__constants[i]; if type(v)=='table' and v.__i64c then return __copy_i64(v.__i64c) end; " ..
     "if type(v)=='table' then local raw=v[1] local key=(__seed+i*37)%251+1 local n=#raw " ..
     "if __vcap==nil or __vcap<n then __vcap=n>0 and n or 1 __vbuf=__ffi.new('uint8_t[?]',__vcap) " ..
     "__vlen=__ffi.new('size_t[1]') end " ..
@@ -1009,7 +1014,11 @@ local function emit(program, source_name, options)
 
     local constants, const_index={},{}
     local function intern(v)
-        local key=type(v)..":"..tostring(v)
+        -- An int64 constant is a descriptor table; `tostring` on it is an
+        -- address, which would make the index (and the artifact) depend on the
+        -- run. Key it by its digits instead.
+        local key = type(v)=="table" and v.__i64 and ("i64:"..(v.unsigned and "u" or "s")..v.__i64)
+            or (type(v)..":"..tostring(v))
         if const_index[key] then return const_index[key] end
         local i=#constants+1; constants[i]=v; const_index[key]=i; return i
     end
@@ -1833,6 +1842,42 @@ local function __unframe(s,kin)
   end
   return table.concat(parts)
 end
+-- LuaJIT's `LL`/`ULL` literals hold 64 bits, which a Lua number cannot. The
+-- digits travel in the payload and are folded here into two 32-bit halves: every
+-- intermediate stays below 2^53, so the conversion is exact, and the halves are
+-- written into a uint64 through its own layout (no endianness assumption).
+local __i64_little
+local function __mk_i64(digits, unsigned)
+  local base = 10
+  if digits:sub(1,2)=='0x' or digits:sub(1,2)=='0X' then base, digits = 16, digits:sub(3) end
+  local lo, hi = 0, 0
+  for k = 1, #digits do
+    local l = lo * base + tonumber(digits:sub(k, k), base)
+    local carry = math.floor(l / 4294967296)
+    lo = l - carry * 4294967296
+    hi = (hi * base + carry) % 4294967296
+  end
+  local ok, ffi = pcall(require, 'ffi')
+  if not ok then __host_error('int64 constant needs the LuaJIT ffi library', 0) end
+  local u = ffi.new('union { uint64_t v; uint32_t w[2]; }')
+  if __i64_little == nil then
+    local probe = ffi.new('union { uint16_t s; uint8_t b[2]; }')
+    probe.s = 1
+    __i64_little = probe.b[0] == 1
+  end
+  if __i64_little then u.w[0], u.w[1] = lo, hi else u.w[0], u.w[1] = hi, lo end
+  if unsigned then return ffi.cast('uint64_t', u.v) end
+  return ffi.cast('int64_t', u.v)
+end
+-- LuaJIT builds a fresh cdata for every evaluation of an `LL` literal (two
+-- evaluations are not rawequal, and a cdata key in a table never matches). The
+-- constant is stored once, so hand out a copy instead of the stored object:
+-- same value, same identity rules as the host.
+local function __copy_i64(c)
+  local ok, ffi = pcall(require, 'ffi')
+  if not ok then __host_error('int64 constant needs the LuaJIT ffi library', 0) end
+  return ffi.new(ffi.typeof(c), c)
+end
 local function __unpack_payload()
   local s=__unframe(__desc(__b32(__blob,__blob_alpha),__blob_key):sub(1,__blob_size),__blob_key)
   local p=1
@@ -1844,6 +1889,8 @@ local function __unpack_payload()
     elseif tag==2 then local raw; raw,p=__str(s,p); constants[i]={__mkconst(raw,i)}
     elseif tag==3 then constants[i]=true
     elseif tag==4 then constants[i]=false
+    elseif tag==5 then local t; t,p=__str(s,p); constants[i]={__i64c=__mk_i64(t,false)}
+    elseif tag==6 then local t; t,p=__str(s,p); constants[i]={__i64c=__mk_i64(t,true)}
     else error('bad payload') end
   end
   local pn; pn,p=__u(s,p)
@@ -2043,7 +2090,7 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
             .. "end end\n") or "",
         dynamic_compiler and ("local __dynamic_compiler; if __host_loadstring then local chunk=__host_loadstring(__compiler_source," .. quote(embedded_name) .. "); if chunk then __dynamic_compiler=chunk() end end\n") or "",
         dynamic_compiler and "local function __writeu(out,v) v=math.floor(v); repeat local b=v%128; v=math.floor(v/128); if v>0 then b=b+128 end; out[#out+1]=string.char(b) until v==0 end\n" or "",
-        dynamic_compiler and ("local __append_program; if __host_loadstring then local __af=__host_loadstring(__append_source," .. quote(append_chunk_name) .. "); if __af then local __mk=__af(); if __mk then __append_program=__mk(__protos,__constants,__opcodes,__seed,__debug_symbols,__writeu) end end end\n") or "",
+        dynamic_compiler and ("local __append_program; if __host_loadstring then local __af=__host_loadstring(__append_source," .. quote(append_chunk_name) .. "); if __af then local __mk=__af(); if __mk then __append_program=__mk(__protos,__constants,__opcodes,__seed,__debug_symbols,__writeu,__mk_i64) end end end\n") or "",
         dynamic_compiler and "__vm_loadstring=function(src,name,mode,env) if type(src)=='number' then src=tostring(src) end if type(src)~='string' then __host_error(\"bad argument #1 to 'loadstring' (string expected, got \"..type(src)..\")\",2) end if mode~=nil and not (type(mode)=='string' and mode:find('t',1,true)) then return nil,'attempt to load chunk with wrong mode' end if not __dynamic_compiler or not __append_program then return nil,'dynamic compiler unavailable' end local ok,p=__host_pcall(__dynamic_compiler.compile,src) if not ok then return nil,__ename(p,name,src) end local good,id=pcall(__append_program,p,name or '=(loadstring)') if not good then return nil,__ename(id,name,src) end local frames=__getframes() local frame=frames[#frames] return __make_closure(id,type(env)=='table' and env or __global_env,{},frame and frame.budget or {steps=0}) end\n" or "",
         dynamic_compiler and "__vm_load=function(reader,name,mode,env) if type(reader)=='string' or type(reader)=='number' then return __vm_loadstring(reader,name,mode,env) end if type(reader)~='function' then __host_error(\"bad argument #1 to 'load' (function expected, got \"..type(reader)..\")\",2) end local chunks={} while true do local ok,x=__host_pcall(reader) if not ok then return nil,x end if x==nil then break end if type(x)~='string' then return nil,'reader must return a string' end chunks[#chunks+1]=x end return __vm_loadstring(table.concat(chunks),name or '=(load)',mode,env) end\n" or "",
         dynamic_compiler and "__vm_loadfile=function(path,mode,env) if type(path)~='string' then __host_error(\"bad argument #1 to 'loadfile' (string expected, got \"..type(path)..\")\",2) end local f,e=io.open(path,'rb') if not f then return nil,e end local src=f:read('*a') f:close() return __vm_loadstring(src,'@'..path,mode,env) end\n" or "",

@@ -120,7 +120,23 @@ local function lex(source)
                 or source:match("^(%d+%.?%d*)", i)
                 or source:match("^(%.%d+)", i)
             if not num then syntax({line=l,col=cc}, "invalid number") end
-            advance(#num); add("number", tonumber(num), l, cc)
+            -- LuaJIT's int64 literals (`1LL`, `0x10ULL`) are integers wider than
+            -- a double: the value cannot ride in a Lua number, so the token
+            -- carries the source digits and the constant table rebuilds the
+            -- cdata at load time. The host is the judge of the spelling (`1e10LL`
+            -- and `18446744073709551616LL` are malformed for it too).
+            local suffix = source:match("^[uU]?[lL][lL]", i + #num)
+            if suffix then
+                local probe = loadstring("return " .. num .. suffix)
+                if probe and pcall(probe) then
+                    advance(#num + #suffix)
+                    add("number", { __i64 = num, unsigned = suffix:match("^[uU]") ~= nil }, l, cc)
+                else
+                    advance(#num); add("number", tonumber(num), l, cc)
+                end
+            else
+                advance(#num); add("number", tonumber(num), l, cc)
+            end
         else
             local l, cc = line, col
             local three, two = source:sub(i,i+2), source:sub(i,i+1)

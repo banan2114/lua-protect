@@ -1632,5 +1632,37 @@ test("deep recursion stops at the VM's own limit, and tail calls do not", functi
     assert(ok3 and total == 100000, "tail recursion must stay unlimited: " .. tostring(total))
 end)
 
+test("int64 literals survive the VM as the host's own cdata", function()
+    -- `1LL` is wider than a double, so it cannot ride in a constant the way
+    -- numbers do. A literal used to be lexed as "number 1, then a stray name
+    -- LL" and every build refused the file with "only function calls may be
+    -- used as statements" even though the host runs it.
+    local source = table.concat({
+        "local out = {}",
+        "local function add(v) out[#out+1] = tostring(v) end",
+        "add(1LL) add(1ULL) add(42ll) add(0xFFFFFFFFFFFFFFFFLL) add(0xFFFFFFFFFFFFFFFFULL)",
+        "add(9223372036854775807LL) add(9223372036854775808LL) add(-9223372036854775808LL)",
+        "add(1LL + 2LL) add(0x7FFFFFFFFFFFFFFFLL * 2LL) add(10LL / 2)",
+        "add(rawequal(5LL, 5LL))",
+        "return table.concat(out, '|')",
+    }, "\n")
+    local expected = "1LL|1ULL|42LL|-1LL|18446744073709551615ULL|9223372036854775807LL"
+        .. "|-9223372036854775808LL|-9223372036854775808LL|3LL|-2LL|5LL|false"
+    for _, mode in ipairs({ "exact", "proto", "none" }) do
+        local chunk = assert(loadstring(vm.emit(vm.compile(source), "i64.lua",
+            { seed = 303, line_numbers = mode })))
+        assert(chunk() == expected, "int64 literals differ (" .. mode .. ")")
+    end
+    -- The same file without the ffi library must say so instead of crashing
+    -- somewhere inside the decoder.
+    local packed = vm.emit(vm.compile("return 1LL"), "i64.lua", { seed = 303 })
+    local real = package.loaded.ffi
+    package.loaded.ffi = nil
+    local chunk = assert(loadstring(packed))
+    local ok, err = pcall(chunk)
+    package.loaded.ffi = real
+    assert(ok or tostring(err):find("ffi", 1, true), "unclear error without ffi: " .. tostring(err))
+end)
+
 print(string.format("\n%d/%d VM tests passed", total - failed, total))
 if failed > 0 then os.exit(1) end

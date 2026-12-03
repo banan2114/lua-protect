@@ -1261,6 +1261,44 @@ VM call depth exhausted: 1000 nested calls (tail calls are not affected)
 `TAILCALL`, `__frames` при этом не растёт). Тест — `tests/luavm.lua`
 (900 проходит, 5000 даёт наше сообщение, 100 000 хвостовых проходит).
 
+### 11. Средне: int64-литералы не собирались ни в одном режиме
+
+`9223372036854775807LL` — штатный LuaJIT: суффикс `LL`/`ULL` даёт целое
+шире double. Защитить такой файл было нельзя:
+
+```
+$ luajit tools/luaprotect.lua /tmp/hunt/ll.lua --preset balanced
+luaprotect: VM mode failed: luavm:2:30: only function calls may be used as statements
+$ luajit tools/luaprotect.lua /tmp/hunt/ll.lua --preset fast
+luaprotect: obfuscation failed: luaobfuscator:3:38: expected ')', got 'LL'
+```
+
+Оба лексера видели «число 1, затем имя LL», то есть синтаксически битый код.
+`--allow-fallback` тоже не помогал: падал сам обфускатор, так что обходного
+пути не было вовсе.
+
+Правка: в `tools/lexer.lua` и `tools/luavm/compiler.lua` суффикс
+`[uU]?[lL][lL]` — часть числа; допустимость проверяет хост
+(`loadstring("return "..text)`), поэтому `1e10LL` и `18446744073709551616LL`
+по-прежнему отвергаются, как и в LuaJIT. В VM значение не может ехать числом
+(`%.17g` теряет точность), поэтому в payload лежат цифры (теги 5/6), а cdata
+собирается при загрузке: цифры складываются в две 32-битные половины
+(промежуточные < 2^53, значит точно), половины пишутся в `uint64_t` через
+`union` с определением порядка байт — без предположения о little-endian.
+
+Отдельно про идентичность: в LuaJIT каждое вычисление литерала даёт новый
+cdata, `rawequal(5LL, 5LL)` — `false`, и таблица с ключом-cdata не находит
+значение по другому литералу. Константа хранится одна, поэтому `__getconst`
+выдаёт копию (`ffi.new(ffi.typeof(c), c)`) — правила идентичности те же, что у
+хоста; проверено тестом.
+
+Замеры: 20 форм (decimal/hex, знак, заворот за 2^63, арифметика, сравнение,
+`tostring`, `loadstring` внутри артефакта, `ffi.cast`) — вывод совпадает с
+хостом в `balanced`, `max` и `fast`, а также с `--code-cache 0`,
+`--string-cache 0`, `--dispatch chain`, `--proto-chain`, `--line-numbers exact`;
+две сборки с одним seed побайтно равны. Цена: рантайм +1 045 B (102 621 →
+103 666) и `require('ffi')` при загрузке артефакта с таким литералом.
+
 ### 8. Тесты: проверки целостности искали payload по позиции
 
 Две проверки («corrupted runtime» и «packed payload rejects tampering») брали

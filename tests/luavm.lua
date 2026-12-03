@@ -1409,6 +1409,49 @@ return f6(9)
     assert(not ok2, "a wrong chain base still decoded the program")
 end)
 
+test("long string literals survive the pool boundary", function()
+    -- The pool descriptor keeps the length in 13 bits next to the offset and the
+    -- mask byte, so a literal of 8192 bytes could not be described: it was
+    -- truncated into the offset field (wrong value at 8192, "bad payload" past
+    -- ~16k). Literals above the limit now stay constants, and the pool keeps
+    -- doing what it is for -- the short ones.
+    for _, size in ipairs({ 100, 8191, 8192, 9000, 20000 }) do
+        local text = string.rep("x", size)
+        local got, head, tail = run("local s = [[" .. text .. "]] return #s, s:sub(1,1), s:sub(-1)", { seed = 77 })
+        assert(got == size, "literal of " .. size .. " bytes came back as " .. tostring(got))
+        assert(head == "x" and tail == "x", "literal of " .. size .. " bytes was corrupted")
+    end
+end)
+
+test("bitwise operators follow the host, not a lookup table", function()
+    -- LuaJIT's conversion is round-half-to-even into int32; NaN and infinities
+    -- land on 0. Every case is checked against the host itself, so the two
+    -- cannot drift apart silently.
+    local cases = {
+        "return 0xF0 | 0x0F, 0xF0 & 0x3C, 1 << 63, 1 >> 1, ~5",
+        "return 1 << 32, 1 << -1, -1 >> 0, -1 >> 31, 3 << 30",
+        "return 0.5 | 0, 1.5 | 0, 2.5 | 0, -1.5 | 0, 2^40 >> 1",
+        "local inf, nan = 1/0, 0/0 return inf | 0, nan | 0, ~0, ~(-1)",
+        "return 1 | 2 & 3, 1 + 1 | 2, 1 << 2 + 1, ~1 | 2, 2 ^ 3 | 1",
+        "local h = 5381 for i = 1, 20 do h = (h * 33) ~ i h = h & 0x7fffffff end return h",
+    }
+    for _, source in ipairs(cases) do
+        local expected = { assert(loadstring(source))() }
+        local got = { run(source, { seed = 78 }) }
+        assert(#got == #expected, "wrong number of results for: " .. source)
+        for i = 1, #expected do
+            assert(got[i] == expected[i],
+                ("case %d differs for %q: host %s, vm %s"):format(i, source,
+                    tostring(expected[i]), tostring(got[i])))
+        end
+    end
+    -- Non-numbers still raise the host's arithmetic error instead of returning
+    -- a number, which is what a bit library without a guard would do.
+    local ok, err = pcall(run, [[return "5" | 1]], { seed = 79 })
+    assert(not ok and tostring(err):find("perform arithmetic", 1, true),
+        "a string operand should raise an arithmetic error, got: " .. tostring(err))
+end)
+
 test("unary operators bind tighter than every binary operator", function()
     -- `not` used to parse its operand with the precedence of a comparison, so
     -- `not x == y` compiled as `not (x == y)`: valid Lua, wrong answer.

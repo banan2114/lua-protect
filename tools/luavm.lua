@@ -632,6 +632,32 @@ local GETCONST_NATIVE = "local function __getconst(i) local v=__constants[i] " .
     "if __nx.ox_vstr(raw,n,0,n,key,__vbuf,__vcap,__vlen)~=0 then error('damaged payload') end " ..
     "v=__ffi.string(__vbuf,tonumber(__vlen[0])) __constants[i]=v end return v end\n"
 
+-- Bitwise operators. LuaJIT accepts them, so a build that refused them refused
+-- whole programs -- hashing, checksums, flag arithmetic. Numbers go through the
+-- conversion LuaJIT uses (round half to even, then keep the low 32 bits, with
+-- NaN and infinities landing on 0), and the ops themselves use the host's `bit`
+-- library when it is there, with an arithmetic fallback for hosts without it.
+local BITOPS_SRC = "local __bit=__global_env.bit if type(__bit)~='table' or type(__bit.band)~='function' then __bit=nil end\n" ..
+    "local function __b32(x) if x~=x or x==1/0 or x==-1/0 then return 0 end " ..
+    "local f=math.floor(x) local d=x-f if d>0.5 or (d==0.5 and f%2~=0) then f=f+1 end " ..
+    "local m=f%4294967296 if m>=2147483648 then m=m-4294967296 end return m end\n" ..
+    "local function __bt(x) if type(x)~='number' then __host_error('attempt to perform arithmetic on a '..(type(x)=='nil' and 'nil value' or type(x)..' value'),2) end return __b32(x) end\n" ..
+    "local function __bnot(a) return __b32(-a-1) end\n" ..
+    "local __band,__bor,__bxor,__shl,__shr\n" ..
+    "if __bit then\n" ..
+    " __band=function(a,b) return __bit.band(a,b) end __bor=function(a,b) return __bit.bor(a,b) end\n" ..
+    " __bxor=function(a,b) return __bit.bxor(a,b) end __shl=function(a,b) return __bit.lshift(a,b) end __shr=function(a,b) return __bit.rshift(a,b) end\n" ..
+    "else\n" ..
+    " local function __bits(a,b,mode) local ua,ub=a%4294967296,b%4294967296 local r,m=0,1\n" ..
+    "  for i=1,32 do local x,y=ua%2,ub%2 local keep if mode==1 then keep=(x==1 and y==1) elseif mode==2 then keep=(x==1 or y==1) else keep=(x~=y) end\n" ..
+    "   if keep then r=r+m end ua=math.floor(ua/2) ub=math.floor(ub/2) m=m*2 end\n" ..
+    "  if r>=2147483648 then r=r-4294967296 end return r end\n" ..
+    " __band=function(a,b) return __bits(a,b,1) end __bor=function(a,b) return __bits(a,b,2) end __bxor=function(a,b) return __bits(a,b,3) end\n" ..
+    " __shl=function(a,b) local n=b%32 local u=a%4294967296 local h=n>16 and 16 or n\n" ..
+    "  u=(u*2^h)%4294967296 u=(u*2^(n-h))%4294967296 return __b32(u) end\n" ..
+    " __shr=function(a,b) local n=b%32 return __b32(math.floor((a%4294967296)/2^n)) end\n" ..
+    "end\n"
+
 local base_handlers={
     STR=STR_BODY,
     CONST="push(__getconst(a))", NIL="push(nil)", GETG="push(__getglobal(__frame,__getconst(a)))", SETG="__frame.env[__getconst(a)] = pop()",
@@ -641,6 +667,12 @@ local base_handlers={
     ASSIGN="__assign(a,b)", INITLOCALS="__initlocals(a,b)", POP="pop()", DUP="push(__stack[__top])", SWAP="local x,y=pop(),pop(); push(x); push(y)",
     NEG="push(-pop())", NOT="push(not pop())", LEN="push(#pop())",
     ADD="local y,x=pop(),pop(); push(x+y)", SUB="local y,x=pop(),pop(); push(x-y)", MUL="local y,x=pop(),pop(); push(x*y)", DIV="local y,x=pop(),pop(); push(x/y)", MOD="local y,x=pop(),pop(); push(x%y)", POW="local y,x=pop(),pop(); push(x^y)", CONCAT="local y,x=pop(),pop(); push(x..y)",
+    BAND="local y,x=pop(),pop(); push(__band(__bt(x),__bt(y)))",
+    BOR="local y,x=pop(),pop(); push(__bor(__bt(x),__bt(y)))",
+    BXOR="local y,x=pop(),pop(); push(__bxor(__bt(x),__bt(y)))",
+    SHL="local y,x=pop(),pop(); push(__shl(__bt(x),__bt(y)))",
+    SHR="local y,x=pop(),pop(); push(__shr(__bt(x),__bt(y)))",
+    BNOT="push(__bnot(__bt(pop())))",
     EQ="local y,x=pop(),pop(); push(x==y)", NE="local y,x=pop(),pop(); push(x~=y)", LT="local y,x=pop(),pop(); push(x<y)", GT="local y,x=pop(),pop(); push(x>y)", LE="local y,x=pop(),pop(); push(x<=y)", GE="local y,x=pop(),pop(); push(x>=y)",
     GETTABLE="local k,t=pop(),pop(); push(t[k])", NEWTABLE="push({})", SETTABLE_KEEP="local v,k=pop(),pop(); __stack[__top][k]=v", SETLISTM_KEEP="local vs=values(1); local k=pop(); local t=__stack[__top]; for i=1,vs.n do t[k+i-1]=vs[i] end",
     CLOSURE="push(__closure(a))", CALL1="local args=values(a); local fn=pop(); push(fn(__unpack(args,1,args.n)))", CALLM="__call(a,true)", VARARG1="push(__varargs[1])", VARARGM="push({tag=__multi_tag,v=__varargs,n=__varargs.n})",
@@ -663,7 +695,7 @@ local base_handlers={
         " for i=1,#np.__F_params do nl[np.__F_params[i]].v=args[i] end;" ..
         " local va={n=0}; if np.__F_vararg then for i=#np.__F_params+1,args.n do va.n=va.n+1; va[va.n]=args[i] end end;" ..
         " if np.__F_varslot>0 then nl[np.__F_varslot].v=va end; __varargs=va;" ..
-        " __up=st.up; __locals=nl; __stack={}; __top=0; __pc=1;" ..
+        " __budget.steps=__steps; __up=st.up; __locals=nl; __stack={}; __top=0; __pc=1; __steps=__budget.steps or __steps;" ..
         " __frame.proto=st.proto; __frame.env=st.env; __frame.fn=fn; __frame.state=st; __frame.locals=nl; __frame.pc=1; __frame.line=np.__F_lines[1] or 0 end",
 }
 
@@ -829,8 +861,14 @@ local function emit(program, source_name, options)
     local handlers = {}
     local str_body = native_strings and STR_BODY_NATIVE or STR_BODY
     local getconst_src = native_strings and GETCONST_NATIVE or GETCONST_LUA
+    -- Bitwise handlers only in a build whose program uses them: the helpers they
+    -- call are identical bytes in every artifact, and identical bytes are what a
+    -- signature compares. A program that never shifts or ands pays nothing.
+    local bit_names = { BAND=true, BOR=true, BXOR=true, SHL=true, SHR=true, BNOT=true }
     for name, body in pairs(base_handlers) do
-        handlers[name] = (name == "STR") and str_body or body
+        if not (bit_names[name] and not program.uses_bits) then
+            handlers[name] = (name == "STR") and str_body or body
+        end
     end
     for name, body in pairs(fuse.handlers) do handlers[name] = body end
 
@@ -1129,7 +1167,7 @@ local function emit(program, source_name, options)
     -- every instruction, so superinstructions replace decoy slots instead of
     -- adding to the chain: the decoding cost per instruction stays where it was.
     local base_count = 0
-    for _ in pairs(base_handlers) do base_count = base_count + 1 end
+    for _ in pairs(handlers) do base_count = base_count + 1 end
     local extra = #names - base_count
     local dead_count = math.max(3, math.floor(base_count * 0.22) - extra)
     local slots = {}
@@ -1157,10 +1195,19 @@ local function emit(program, source_name, options)
 
     local vpool, vdesc, vid_of = "", {}, {}
     if strings_vm then
+        -- A descriptor packs the length in 13 bits next to the offset and the
+        -- mask byte (see the `2097152` below and the `%8192` in the handlers),
+        -- so a string of 8192 bytes or more cannot be described: it used to be
+        -- truncated into the offset field, which surfaced as a wrong value at
+        -- 8192..~16k and "bad payload" beyond that. Long literals stay in the
+        -- constant table instead, masked like every other constant -- the pool
+        -- is an optimisation for the short ones, not a requirement.
+        local POOL_MAX = 8191
         local texts, seen = {}, {}
         for _, proto in ipairs(fused_protos) do
             for _, ins in ipairs(proto.code) do
-                if ins[1] == "CONST" and type(ins[2]) == "string" and not seen[ins[2]] then
+                if ins[1] == "CONST" and type(ins[2]) == "string" and #ins[2] <= POOL_MAX
+                    and not seen[ins[2]] then
                     seen[ins[2]] = true
                     texts[#texts + 1] = ins[2]
                 end
@@ -1168,7 +1215,7 @@ local function emit(program, source_name, options)
                 if keys then
                     for _, j in ipairs(keys) do
                         local v = ins[j]
-                        if type(v) == "string" and not seen[v] then
+                        if type(v) == "string" and #v <= POOL_MAX and not seen[v] then
                             seen[v] = true
                             texts[#texts + 1] = v
                         end
@@ -1279,11 +1326,13 @@ local function emit(program, source_name, options)
         end
         for pc,ins in ipairs(proto.code) do
             local op=ins[1]; local args={}
-            if strings_vm and op == "CONST" and type(ins[2]) == "string" then
+            local const_vid = (strings_vm and op == "CONST" and type(ins[2]) == "string")
+                and vid_of[ins[2]] or nil
+            if const_vid then
                 -- The literal is not a constant any more: the instruction names
                 -- a pool descriptor and the handler rebuilds the bytes.
                 op = "STR"
-                args[1] = vid_of[ins[2]]
+                args[1] = const_vid
             end
             -- Fused key operands travel like a CONST operand: a pool descriptor
             -- when strings are virtualised, a plain constant index otherwise.
@@ -1845,6 +1894,7 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
         .. "return __decode_core(proto) end\n",
         "local __ins_cache=setmetatable({}, {__mode='k'}); local __INS_LIMIT=64\n",
         "local __vcache={} local __vq={} local __VLIMIT=" .. tostring(string_cache_limit) .. "\n",
+        "local function __ename(err, name, src) err=tostring(err) local head,rest=err:match('^([^:\\n]*):(.*)$') if head and (head=='luavm' or head:sub(1,1)=='!') then if name then return name..':'..rest end local shown=src and src:sub(1,40) or '' return '[string \\''..shown:gsub('[\\n\\r]',' ')..'\\']:'..rest end return err end\n" ..
         "local __global_env=_G local __main_frames,__frame_map,__vm_functions={},setmetatable({}, {__mode='k'}),setmetatable({}, {__mode='k'}); local __host_pcall,__host_error=__global_env[" .. name_expression("pcall") .. "],__global_env[" .. name_expression("error") .. "]; local __self_name=",quote(runtime_chunk_name:sub(2)),"; local __host_getfenv,__host_setfenv=__global_env[" .. name_expression("getfenv") .. "],__global_env[" .. name_expression("setfenv") .. "]; local __host_loadfile=loadfile; local __vm_loadstring,__vm_load,__vm_loadfile,__debug_proxy; local __host_debug=debug; local __host_loadstring,__host_load=__global_env[" .. name_expression("loadstring") .. "],__global_env[" .. name_expression("load") .. "]\n",
         "local function __getframes() local co=coroutine.running(); if not co then return __main_frames end; local frames=__frame_map[co]; if not frames then frames={}; __frame_map[co]=frames end; return frames end\n",
         "local function __vm_getfenv(x) if x==nil then x=1 end; if type(x)=='number' then if x==0 then return __global_env end; local frames=__getframes(); local f=frames[#frames-x+1]; if f then return f.env end; return __host_getfenv(0) elseif type(x)=='function' then local s=__vm_functions[x]; if s then return s.env end; return __host_getfenv(x) end; return __host_getfenv(x) end\n",
@@ -1854,6 +1904,7 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
         -- through untouched so `pcall` users keep their structured errors.
         "local function __vm_error(message,level) level=tonumber(level) or 1; local mt=type(message); if (mt~='string' and mt~='number') or level<=0 then __host_error(message,0) end; local frames=__getframes(); local f=frames[#frames-level+1] or frames[#frames]; local name,line='source',1; if f then local p=__protos[f.proto]; if p then name=p.__F_name or 'source'; line=p.__F_lines[f.pc or 1] or 1 end end; __host_error(name..':'..line..': '..message,0) end\n",
         "local function __getglobal(frame,key) local v=frame.env[key]; if __host_getfenv and v==__host_getfenv then return __vm_getfenv elseif __host_setfenv and v==__host_setfenv then return __vm_setfenv elseif __host_loadstring and v==__host_loadstring then return __vm_loadstring elseif __host_load and v==__host_load then return __vm_load elseif __host_loadfile and v==__host_loadfile then return __vm_loadfile elseif __host_error and v==__host_error then return __vm_error elseif __host_debug and key=='debug' and v==__host_debug then return __debug_proxy end; return v end\n",
+        program.uses_bits and BITOPS_SRC or "",
         "local function __vm_debug_getinfo(subject,what,extra) local frame,state; if type(subject)=='thread' then local frames=__frame_map[subject] or {}; local level=what; what=extra; frame=frames[#frames-level+1]; if not frame then return nil end; state=frame.state elseif type(subject)=='number' then local frames=__getframes(); frame=frames[#frames-subject+1]; if not frame then return nil end; state=frame.state elseif type(subject)=='function' then state=__vm_functions[subject] end; if not state and not frame then return __host_debug.getinfo(subject,what,extra) end; local p=__protos[state and state.proto or frame.proto]; local info={source=p.__F_name,short_src=p.__F_name,what=(frame and frame.proto==1) and 'main' or 'Lua',linedefined=p.__F_linedefined or 0,lastlinedefined=p.__F_lastlinedefined or 0,currentline=frame and frame.line or -1,nups=#p.__F_up,nparams=#p.__F_params,isvararg=p.__F_vararg and true or false,func=subject}; if type(what)=='string' and not what:find('S',1,true) then info.source=nil; info.short_src=nil; info.what=nil; info.linedefined=nil; info.lastlinedefined=nil end; if type(what)=='string' and not what:find('l',1,true) then info.currentline=nil end; if type(what)=='string' and not what:find('u',1,true) then info.nups=nil; info.nparams=nil; info.isvararg=nil end; if type(what)=='string' and not what:find('f',1,true) then info.func=nil end; return info end\n",
         "local function __vm_debug_getupvalue(fn,n) local s=__vm_functions[fn]; if not s then return __host_debug.getupvalue(fn,n) end; local p=__protos[s.proto]; local d=p.__F_up[n]; if not d then return nil end; return d[3],s.up[n] and s.up[n].v end\n",
         "local function __vm_debug_setupvalue(fn,n,value) local s=__vm_functions[fn]; if not s then return __host_debug.setupvalue(fn,n,value) end; local p=__protos[s.proto]; local d=p.__F_up[n]; if not d then return nil end; if s.up[n] then s.up[n].v=value end; return d[3] end\n",
@@ -1909,7 +1960,7 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
         "__run=function(__proto_id,__env,__up,__args,__budget,__fn,__state)\n",
         " if __anti then __guard_sampled() end\n",
         " if __anti and not __core_checked then __core_checked=true; __guard_core() end\n",
-        " local __frames=__getframes(); local __proto=__protos[__proto_id]; local __stack,__top,__pc__CRDECL={},0,1; local __cache=__ins_cache[__proto] or {}; __ins_cache[__proto]=__cache; local __code=__code_of(__proto); local __next=__proto.__F_next; local __delta=__proto.__F_delta or 0; local __locals={}; local __multi_tag={}; local __frame={env=__env,fn=__fn,state=__state,budget=__budget,proto=__proto_id,locals=__locals,pc=0,line=__proto.__F_lines[1] or 0}; __frames[#__frames+1]=__frame\n",
+        " local __frames=__getframes(); local __proto=__protos[__proto_id]; local __stack,__top,__pc__CRDECL={},0,1; local __cache=__ins_cache[__proto] or {}; __ins_cache[__proto]=__cache; local __code=__code_of(__proto); local __next=__proto.__F_next; local __delta=__proto.__F_delta or 0; local __locals={}; local __multi_tag={}; local __frame={env=__env,fn=__fn,state=__state,budget=__budget,proto=__proto_id,locals=__locals,pc=0,line=__proto.__F_lines[1] or 0}; __frames[#__frames+1]=__frame\n  local __steps=__budget.steps or 0\n",
         " for i=1,__proto.__F_slots do __locals[i]={v=nil} end\n",
         " for i=1,#__proto.__F_params do __locals[__proto.__F_params[i]].v=__args[i] end\n",
         " local __varargs={n=0}; if __proto.__F_vararg then for i=#__proto.__F_params+1,__args.n do __varargs.n=__varargs.n+1; __varargs[__varargs.n]=__args[i] end end\n",
@@ -1934,12 +1985,12 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
         -- would not see `f` inside the body (its scope starts after the
         -- statement), and the self-hash would dump a nil.
         " local __loop\n __loop=function() while true do\n",
-        "  local pc=__pc; local ins=__cache[pc]; if not ins then local __o,__a=__decode(__proto,pc,__code); if not __o then return nil end; __o=(__o-1+__delta+(pc*((__delta*7+(__proto.__F_id or 1)*13)%__nops))%__nops)%__nops+1; local __sp=__map[__o]; if not __sp then __bad(__o) end; ins={__sp,__a}; local __cn=__cache[true] or 0; if __cn>=__INS_LIMIT then __cache={}; __ins_cache[__proto]=__cache; __cn=0 end; __cache[pc]=ins; __cache[true]=__cn+1 end; local __sp=ins[1]; local args=ins[2]; local a,b,c,d,e,f=args[1],args[2],args[3],args[4],args[5],args[6]; __frame.pc=pc; __frame.line=__proto.__F_lines[pc] or 0; __pc=__next[pc]\n",
+        "  local pc=__pc; local ins=__cache[pc]; if not ins then local __o,__a=__decode(__proto,pc,__code); if not __o then return nil end; __o=(__o-1+__delta+(pc*((__delta*7+(__proto.__F_id or 1)*13)%__nops))%__nops)%__nops+1; local __sp=__map[__o]; if not __sp then __bad(__o) end; ins={__sp,__a}; local __cn=__cache[true] or 0; if __cn>=__INS_LIMIT then __cache={}; __ins_cache[__proto]=__cache; __cn=0 end; __cache[pc]=ins; __cache[true]=__cn+1 end; local __sp=ins[1]; local args=ins[2]; local a,b,c,d,e,f=args[1],args[2],args[3],args[4],args[5],args[6]; __frame.pc=pc; __pc=__next[pc]\n",
         (emitted_line_tracking or "  __frame.pc=pc"),
-        "  __budget.steps=__budget.steps+1; if __max_steps>0 and __budget.steps>__max_steps then error('instruction limit exceeded') end; if __anti and __budget.steps%8192==0 then __guard() if __budget.steps%65536==0 then __guard_core() end end",
+        "  __steps=__steps+1; if __max_steps>0 and __steps>__max_steps then error('instruction limit exceeded') end; if __anti and __steps%8192==0 then __guard() if __steps%65536==0 then __guard_core() end end",
         (live_decoys and "; if __budget.cap and __budget.steps>__budget.cap then return nil end" or ""),
-        (options.native and options.native.beat and "; if __BEAT and __budget.steps%131072==0 then __BEAT() end" or ""),
-        (self_hash_steps > 0 and "; if __budget.steps%__self_every==0 then __self_check(__loop) end" or ""),
+        (options.native and options.native.beat and "; if __BEAT and __steps%131072==0 then __BEAT() end" or ""),
+        (self_hash_steps > 0 and "; if __steps%__self_every==0 then __self_check(__loop) end" or ""),
         (options.native and options.native.reader and
             -- A taint found between two decodes has to stop the run quickly, and
             -- the loop is the hot path: a countdown (one subtraction, one compare)
@@ -1951,7 +2002,7 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
         "\n",
         "  ",dispatch,"\n",
         " end end\n",
-        " local __result=__pack(__host_pcall(__loop))\n",
+        " local __result=__pack(__host_pcall(__loop))\n __budget.steps=__steps\n",
         " __frames[#__frames]=nil\n",
         " if not __result[1] then local err=__result[2]; if type(err)~='string' then __host_error(err,0) end; if __self_name~='' and err:sub(1,#__self_name+1)==__self_name..':' then err=err:sub(#__self_name+2):gsub('^%d+: ','',1); local ln=__proto.__F_lines[__frame.pc or 1] or 1; err=(__proto.__F_name or 'source')..':'..ln..': '..err end; if not __debug_symbols then err=err:gsub([[attempt to index local '[^']*' %((.-)%)]],[[attempt to index %1]]):gsub([[attempt to call local '[^']*' %((.-)%)]],[[attempt to call %1]]):gsub([[attempt to perform arithmetic on local '[^']*' %((.-)%)]],[[attempt to perform arithmetic on %1]]) end; __host_error(err,0) end\n",
         " return __unpack(__result,2,__result.n)\nend\n",
@@ -1967,9 +2018,9 @@ __blob,__blob_alpha,__blob_key,__blob_size,__blob_digest=nil,nil,nil,nil,nil
         dynamic_compiler and ("local __dynamic_compiler; if __host_loadstring then local chunk=__host_loadstring(__compiler_source," .. quote(embedded_name) .. "); if chunk then __dynamic_compiler=chunk() end end\n") or "",
         dynamic_compiler and "local function __writeu(out,v) v=math.floor(v); repeat local b=v%128; v=math.floor(v/128); if v>0 then b=b+128 end; out[#out+1]=string.char(b) until v==0 end\n" or "",
         dynamic_compiler and ("local __append_program; if __host_loadstring then local __af=__host_loadstring(__append_source," .. quote(append_chunk_name) .. "); if __af then local __mk=__af(); if __mk then __append_program=__mk(__protos,__constants,__opcodes,__seed,__debug_symbols,__writeu) end end end\n") or "",
-        dynamic_compiler and "__vm_loadstring=function(src,name) if type(src)~='string' then return nil,'string expected' end; if not __dynamic_compiler or not __append_program then return nil,'dynamic compiler unavailable' end; local ok,p=__host_pcall(__dynamic_compiler.compile,src); if not ok then return nil,p end; local good,id=pcall(__append_program,p,name or '=(loadstring)'); if not good then return nil,id end; local frames=__getframes(); local frame=frames[#frames]; return __make_closure(id,__global_env,{},frame and frame.budget or {steps=0}) end\n" or "",
-        dynamic_compiler and "__vm_load=function(reader,name) if type(reader)=='string' then return __vm_loadstring(reader,name) end; if type(reader)~='function' then return nil,'reader function expected' end; local chunks={}; while true do local ok,x=__host_pcall(reader); if not ok then return nil,x end; if x==nil then break end; if type(x)~='string' then return nil,'reader must return a string' end; chunks[#chunks+1]=x end; return __vm_loadstring(table.concat(chunks),name or '=(load)') end\n" or "",
-        dynamic_compiler and "__vm_loadfile=function(path) if type(path)~='string' then return nil,'filename expected' end; local f,e=io.open(path,'rb'); if not f then return nil,e end; local src=f:read('*a'); f:close(); return __vm_loadstring(src,'@'..path) end\n" or "",
+        dynamic_compiler and "__vm_loadstring=function(src,name,mode,env) if type(src)=='number' then src=tostring(src) end if type(src)~='string' then __host_error(\"bad argument #1 to 'loadstring' (string expected, got \"..type(src)..\")\",2) end if mode~=nil and not (type(mode)=='string' and mode:find('t',1,true)) then return nil,'attempt to load chunk with wrong mode' end if not __dynamic_compiler or not __append_program then return nil,'dynamic compiler unavailable' end local ok,p=__host_pcall(__dynamic_compiler.compile,src) if not ok then return nil,__ename(p,name,src) end local good,id=pcall(__append_program,p,name or '=(loadstring)') if not good then return nil,__ename(id,name,src) end local frames=__getframes() local frame=frames[#frames] return __make_closure(id,type(env)=='table' and env or __global_env,{},frame and frame.budget or {steps=0}) end\n" or "",
+        dynamic_compiler and "__vm_load=function(reader,name,mode,env) if type(reader)=='string' or type(reader)=='number' then return __vm_loadstring(reader,name,mode,env) end if type(reader)~='function' then __host_error(\"bad argument #1 to 'load' (function expected, got \"..type(reader)..\")\",2) end local chunks={} while true do local ok,x=__host_pcall(reader) if not ok then return nil,x end if x==nil then break end if type(x)~='string' then return nil,'reader must return a string' end chunks[#chunks+1]=x end return __vm_loadstring(table.concat(chunks),name or '=(load)',mode,env) end\n" or "",
+        dynamic_compiler and "__vm_loadfile=function(path,mode,env) if type(path)~='string' then __host_error(\"bad argument #1 to 'loadfile' (string expected, got \"..type(path)..\")\",2) end local f,e=io.open(path,'rb') if not f then return nil,e end local src=f:read('*a') f:close() return __vm_loadstring(src,'@'..path,mode,env) end\n" or "",
         (dynamic_compiler and "" or "local function __disabled_loader() return nil,'dynamic compilation disabled' end; __vm_loadstring=__disabled_loader; __vm_load=__disabled_loader; __vm_loadfile=__disabled_loader\n"),
         "return function(...)\n",
         -- The entry point receives whatever the loader was called with, and the

@@ -27,6 +27,7 @@ endif
 test: ## Прогнать smoke-, VM-, обфускатор-, release-builder-, decoy-, сигнатурные, embed- и нативные тесты
 	$(LUAJIT) tests/smoke.lua
 	$(LUAJIT) tests/luavm.lua
+	$(LUAJIT) tests/differential.lua
 	$(LUAJIT) tests/luaobfuscator.lua
 	$(LUAJIT) tests/luaprotect.lua
 	$(LUAJIT) tests/ai.lua

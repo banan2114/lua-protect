@@ -53,14 +53,16 @@ return fib(21) + #t
 local runs = 3
 local only = nil
 local numeric = false
+local hide = false
 local i = 1
 while i <= #arg do
     if arg[i] == "--runs" then runs = tonumber(arg[i + 1]) or runs; i = i + 2
     elseif arg[i] == "--only" then only = arg[i + 1]; i = i + 2
     elseif arg[i] == "--native-num" then numeric = true; i = i + 1
+    elseif arg[i] == "--native-num-hide" then numeric, hide = true, true; i = i + 1
     else
         io.stderr:write("usage: luajit tools/bench.lua [--runs N] [--only loop|calls|mixed]" ..
-            " [--native-num]\n")
+            " [--native-num|--native-num-hide]\n")
         os.exit(2)
     end
 end
@@ -144,10 +146,19 @@ for _, case in ipairs(CASES) do
                 -- with --native-num (which rewrites native/ox_num.inc and runs
                 -- `make native`), then time it from a child process.
                 local started = os.clock()
-                local text = protect.protect(case.source, {
+                -- --native-num-hide takes the proven regions out of the
+                -- payload. A preset that watches itself cannot hide (the checks
+                -- count instructions the region does not execute), so the row
+                -- is skipped there instead of measured under another build.
+                local ok, text = pcall(protect.protect, case.source, {
                     preset = preset, seed = 7, anti_debug = false,
-                    native_lib = NUM_LIB, native_num = true, native_cc = "make native",
+                    native_lib = NUM_LIB, native_num = hide and "hide" or true,
+                    native_cc = "make native",
                 })
+                if not ok then
+                    print(string.format("%-6s %-10s %s", case.name, preset .. "+hide", text))
+                    goto continue
+                end
                 local took = os.clock() - started
                 local file = assert(io.open(NUM_ARTIFACT, "wb"))
                 file:write(text)
@@ -164,7 +175,8 @@ for _, case in ipairs(CASES) do
                     os.exit(1)
                 end
                 print(string.format("%-6s %-10s %10.1f %9.0fx %8.0f %8d",
-                    case.name, preset .. "+num", dt, dt / math.max(plain * 1000, 1e-9), took * 1000, #text))
+                    case.name, preset .. (hide and "+hide" or "+num"), dt, dt / math.max(plain * 1000, 1e-9), took * 1000, #text))
+                ::continue::
             else
                 local chunk, took, size = build(case.source, preset)
                 check(case.name .. "/" .. preset, chunk, case.expected)

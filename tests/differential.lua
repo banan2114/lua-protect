@@ -180,6 +180,16 @@ local CASES = {
   { name="numeric key ordering", src=[=[local t = {} for i=10,1,-1 do t[i]=i end local s = 0 for k,v in pairs(t) do s = s + k end return s]=] },
 }
 
+-- String literals around the 13-bit length a pool descriptor has room for. A
+-- literal of 8192 bytes used to be packed into the offset field: the value came
+-- back truncated, and past ~16k the artifact died with "bad payload".
+for _, size in ipairs({ 4000, 8191, 8192, 9000, 20000 }) do
+    CASES[#CASES + 1] = {
+        name = "string literal " .. size .. " bytes",
+        src = "local s = [[" .. string.rep("x", size) .. "]] return #s, s:sub(1, 1), s:sub(-1)",
+    }
+end
+
 local function pack(...) return { n = select("#", ...), ... } end
 
 local function show(values)

@@ -1195,10 +1195,19 @@ local function emit(program, source_name, options)
 
     local vpool, vdesc, vid_of = "", {}, {}
     if strings_vm then
+        -- A descriptor packs the length in 13 bits next to the offset and the
+        -- mask byte (see the `2097152` below and the `%8192` in the handlers),
+        -- so a string of 8192 bytes or more cannot be described: it used to be
+        -- truncated into the offset field, which surfaced as a wrong value at
+        -- 8192..~16k and "bad payload" beyond that. Long literals stay in the
+        -- constant table instead, masked like every other constant -- the pool
+        -- is an optimisation for the short ones, not a requirement.
+        local POOL_MAX = 8191
         local texts, seen = {}, {}
         for _, proto in ipairs(fused_protos) do
             for _, ins in ipairs(proto.code) do
-                if ins[1] == "CONST" and type(ins[2]) == "string" and not seen[ins[2]] then
+                if ins[1] == "CONST" and type(ins[2]) == "string" and #ins[2] <= POOL_MAX
+                    and not seen[ins[2]] then
                     seen[ins[2]] = true
                     texts[#texts + 1] = ins[2]
                 end
@@ -1206,7 +1215,7 @@ local function emit(program, source_name, options)
                 if keys then
                     for _, j in ipairs(keys) do
                         local v = ins[j]
-                        if type(v) == "string" and not seen[v] then
+                        if type(v) == "string" and #v <= POOL_MAX and not seen[v] then
                             seen[v] = true
                             texts[#texts + 1] = v
                         end
@@ -1317,11 +1326,13 @@ local function emit(program, source_name, options)
         end
         for pc,ins in ipairs(proto.code) do
             local op=ins[1]; local args={}
-            if strings_vm and op == "CONST" and type(ins[2]) == "string" then
+            local const_vid = (strings_vm and op == "CONST" and type(ins[2]) == "string")
+                and vid_of[ins[2]] or nil
+            if const_vid then
                 -- The literal is not a constant any more: the instruction names
                 -- a pool descriptor and the handler rebuilds the bytes.
                 op = "STR"
-                args[1] = vid_of[ins[2]]
+                args[1] = const_vid
             end
             -- Fused key operands travel like a CONST operand: a pool descriptor
             -- when strings are virtualised, a plain constant index otherwise.

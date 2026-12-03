@@ -381,6 +381,184 @@ function M.entry_reads(region)
     return entry
 end
 
+-- ---------------------------------------------------------------------------
+-- Proving the entry reads numbers
+--
+-- A region runs in C only when every slot it reads before writing holds a
+-- number; otherwise the interpreter takes it back (that is the fallback, and it
+-- is why the instructions stay in the payload). Hiding the instructions from
+-- the payload removes that way out, so the builder has to know before the build
+-- -- not the program, not the user -- that the check cannot fail.
+--
+-- The proof looks at the straight-line block that falls into the region: the
+-- run of instructions from the last branch or jump target up to the region's
+-- first instruction. Inside one such block nothing can be skipped and nothing
+-- can arrive from the side, so a value watched being pushed is the value the
+-- instruction pops. Anything the simulation does not recognise ends the block
+-- and the region stays visible: a region that is not proven costs speed, a
+-- region that is wrong costs the program.
+local PROVEN = "num"
+
+-- Everything a block may contain, as { pops, pushes }. A missing opcode is not
+-- a guess: it ends the block.
+local EFFECT = {
+    CONST = { 0, 1 }, NIL = { 0, 1 }, STR = { 0, 1 },
+    GETL = { 0, 1 }, GETU = { 0, 1 }, GETG = { 0, 1 },
+    REFL = { 0, 1 }, REFU = { 0, 1 }, REFG = { 0, 1 }, REFT = { 2, 1 },
+    NEWTABLE = { 0, 1 }, GETTABLE = { 2, 1 },
+    SETL = { 1, 0 }, SETU = { 1, 0 }, SETG = { 1, 0 },
+    SETTABLE_KEEP = { 2, 0 }, SETLISTM_KEEP = { 2, 0 },
+    DUP = { 0, 1 }, SWAP = { 2, 2 }, POP = { 1, 0 },
+    NEG = { 1, 1 }, NOT = { 1, 1 }, LEN = { 1, 1 },
+    ADD = { 2, 1 }, SUB = { 2, 1 }, MUL = { 2, 1 }, DIV = { 2, 1 }, MOD = { 2, 1 },
+    POW = { 2, 1 }, CONCAT = { 2, 1 },
+    BAND = { 2, 1 }, BOR = { 2, 1 }, BXOR = { 2, 1 }, SHL = { 2, 1 }, SHR = { 2, 1 }, BNOT = { 1, 1 },
+    EQ = { 2, 1 }, NE = { 2, 1 }, LT = { 2, 1 }, GT = { 2, 1 }, LE = { 2, 1 }, GE = { 2, 1 },
+    FORINIT = { 3, 0 }, FORINC = { 0, 0 }, FORTEST = { 0, 0 }, NEWCELL = { 0, 0 },
+    INITLOCALS = { 0, 0 },
+    -- Fused forms that push a number, and the ones that only move it aside.
+    LDCR = { 0, 0 }, LDCRU = { 0, 0 },
+}
+
+-- Results that are numbers whatever went in. CONCAT is not among them: `..`
+-- builds a string, and a string is exactly what the region cannot hold.
+local NUMERIC_RESULT = {
+    ADD = true, SUB = true, MUL = true, DIV = true, MOD = true, POW = true,
+    BAND = true, BOR = true, BXOR = true, SHL = true, SHR = true, BNOT = true,
+}
+do
+    for _, op in ipairs({ "ADD", "SUB", "MUL", "DIV", "MOD", "POW", "CONCAT" }) do
+        EFFECT[op .. "LL"] = { 0, 1 }
+        EFFECT[op .. "CR"] = { 0, 1 }
+        if op ~= "CONCAT" then NUMERIC_RESULT[op .. "LL"], NUMERIC_RESULT[op .. "CR"] = true, true end
+    end
+end
+
+-- Branch operands of every instruction that ends a block by jumping. Return and
+-- a tail call end it too, and so does a jump target: a block that can be entered
+-- from the side has an operand stack the simulation did not see.
+local BLOCK_BRANCH = {
+    JMP = 2, JMPF = 2, JMPF_KEEP = 2, JMPTRUE_KEEP = 2, FORTEST = 5,
+    ITERN = 6, ITERNF = 6,
+    EQBR = 2, NEBR = 2, LTBR = 2, GTBR = 2, LEBR = 2, GEBR = 2,
+}
+local BLOCK_ENDS = { RETURN = true, TAILCALL = true }
+
+local function is_branch(op) return BLOCK_BRANCH[op] ~= nil end
+local function ends_block(op) return BLOCK_ENDS[op] or is_branch(op) end
+
+-- How deep the simulation remembers: an operand stack longer than this has
+-- values below the window, and a pop from below it is an unknown, not a guess.
+local WINDOW = 12
+
+-- Run the block that falls into `first` and return the slots it proved numeric
+-- at the end, or nil when the block cannot be modelled at all.
+local function prove_block(code, first, into)
+    local start = first
+    while start > 1 do
+        local pc = start - 1
+        if ends_block(code[pc][1]) or into[pc] then break end
+        start = pc
+    end
+    local stack, depth = {}, 0
+    local facts = {}
+    local function spush(kind)
+        depth = depth + 1
+        stack[depth] = kind
+        if depth > WINDOW then stack[depth - WINDOW] = nil end
+    end
+    local function spop()
+        local kind = depth > 0 and stack[depth] or nil
+        if depth > 0 then stack[depth] = nil; depth = depth - 1 end
+        return kind
+    end
+    for pc = start, first - 1 do
+        local ins = code[pc]
+        local op = ins[1]
+        local effect = EFFECT[op]
+        if not effect then return nil, "instruction " .. tostring(op) .. " is not modelled" end
+        local pops, pushes = effect[1], effect[2]
+        if op == "INITLOCALS" then
+            -- `local a, b = ...`: the pushed values in order, so the list is
+            -- consumed from the top of the stack down.
+            local slots, count = ins[2], ins[3]
+            if type(slots) ~= "table" or type(count) ~= "number" then return nil, "INITLOCALS is malformed" end
+            local values = {}
+            for i = count, 1, -1 do values[i] = spop() end
+            for i = 1, #slots do
+                if values[i] == PROVEN then facts[slot_of(M.LOCAL, slots[i])] = true
+                else facts[slot_of(M.LOCAL, slots[i])] = nil end
+            end
+        else
+            local popped = {}
+            for i = pops, 1, -1 do popped[i] = spop() end
+            -- NEWCELL rebinds the cell around the same value, so it has no case
+            -- of its own here: nothing to learn, nothing lost.
+            if op == "SETL" or op == "SETU" then
+                local kind = op == "SETL" and M.LOCAL or M.UPVALUE
+                local slot = slot_of(kind, ins[2])
+                if slot and popped[1] == PROVEN then facts[slot] = true else facts[slot] = nil end
+            elseif op == "FORINIT" then
+                -- FORINIT pops step, limit, start and stores them in the three
+                -- control slots; all three keep the type they arrived with.
+                local slots = { ins[2], ins[3], ins[4] }
+                for i = 1, 3 do
+                    local slot = slot_of(M.LOCAL, slots[i])
+                    if slot and popped[i] == PROVEN then facts[slot] = true else facts[slot] = nil end
+                end
+            end
+            for i = 1, pushes do
+                local kind = nil
+                if NUMERIC_RESULT[op] then kind = PROVEN
+                elseif op == "CONST" and type(ins[2]) == "number" then kind = PROVEN
+                elseif op == "NEG" and popped[1] == PROVEN then kind = PROVEN end
+                spush(kind)
+            end
+        end
+    end
+    return facts
+end
+
+-- True when the region may be entered only by falling into it, or by going
+-- round its own back edge -- the two ways the proof above accounts for.
+local function single_entry(code, region, into)
+    local first, last = region.first, region.last
+    for _, source in ipairs(into[first] or {}) do
+        if source ~= first - 1 and (source < first or source > last) then return false end
+    end
+    return not ends_block(code[first - 1][1])
+end
+
+-- Mark the regions whose entry reads are proven numbers. Only these may have
+-- their instructions taken out of the payload (see docs/native-num.md).
+function M.mark_exact(code, regions)
+    local into = {}
+    for pc = 1, #code do
+        local pos = BLOCK_BRANCH[code[pc][1]]
+        local target = pos and code[pc][pos]
+        if type(target) == "number" then
+            into[target] = into[target] or {}
+            local list = into[target]
+            list[#list + 1] = pc
+        end
+    end
+    local count = 0
+    for _, region in ipairs(regions) do
+        if region.first > 1 and single_entry(code, region, into) then
+            local facts = prove_block(code, region.first, into)
+            if facts then
+                local exact = true
+                for _, slot in ipairs(region.entry) do
+                    if not facts[slot] then exact = false break end
+                end
+                region.exact = exact or nil
+                if exact then count = count + 1 end
+            end
+        end
+    end
+    return count
+end
+
 -- All regions of one prototype, in execution order.
 function M.find(code)
     local regions = {}

@@ -8,7 +8,6 @@ CC ?= cc
 # Срок жизни сборки модуля (unix time, 0 = бессрочно): make native EXPIRES=1893456000
 EXPIRES ?= 0
 NATIVE_DIR ?= native
-NATIVE_LIB ?= $(NATIVE_DIR)/libox.so
 
 # Что остаётся в модуле, кроме кода: GCC дописывает в .comment свою версию (это
 # переживает -s: полоса остаётся секцией, а не отладочной информацией), ld --
@@ -18,8 +17,15 @@ NATIVE_LIB ?= $(NATIVE_DIR)/libox.so
 UNAME_S := $(shell uname -s 2>/dev/null)
 ifeq ($(UNAME_S),Darwin)
 NATIVE_HARDEN ?= -fno-ident
+# clang on macOS links a proper dylib only with -dynamiclib; -shared there
+# produces a file ffi.load refuses ("not a mach-o file"), and the extension is
+# how half the docs above name the module anyway.
+NATIVE_SHARED ?= -dynamiclib
+NATIVE_LIB ?= $(NATIVE_DIR)/libox.dylib
 else
 NATIVE_HARDEN ?= -fno-ident -fno-asynchronous-unwind-tables -fno-unwind-tables -Wl,--build-id=none
+NATIVE_SHARED ?= -shared
+NATIVE_LIB ?= $(NATIVE_DIR)/libox.so
 endif
 
 .PHONY: test lint check fuzz bench native native-force native-secret native-test
@@ -83,7 +89,7 @@ $(NATIVE_LIB): $(NATIVE_DIR)/ox.c $(NATIVE_DIR)/ox_secret.h $(wildcard $(NATIVE_
 	@# a seal describes exactly one linked file: left behind, it would make the next
 	@# plain build fail its own guard ("bad payload" with no visible reason)
 	rm -f $(NATIVE_DIR)/ox_text.h
-	$(CC) -O2 -fPIC -shared -fvisibility=hidden -s $(NATIVE_HARDEN) -DOX_BUILD_EXPIRES=$(EXPIRES) -o $@ $(NATIVE_DIR)/ox.c
+	$(CC) -O2 -fPIC $(NATIVE_SHARED) -fvisibility=hidden -s $(NATIVE_HARDEN) -DOX_BUILD_EXPIRES=$(EXPIRES) -o $@ $(NATIVE_DIR)/ox.c
 	@command -v objcopy >/dev/null 2>&1 && objcopy --remove-section=.comment $@ 2>/dev/null || true
 
 native-secret: $(NATIVE_DIR)/secret.key ## Только сгенерировать секрет

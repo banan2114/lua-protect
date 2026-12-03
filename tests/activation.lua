@@ -99,7 +99,10 @@ local function build_module(out_path, secret_path, define, activate_inc)
     if activate_inc then write_file(work .. "/ox_build.inc", activate_inc) else
         os.remove(work .. "/ox_build.inc")
     end
-    assert(sh(COMPILER .. " -O2 -fPIC -shared " .. (define or "") .. " -o '" .. out_path ..
+    -- Darwin links a bundle only with -dynamiclib; -shared there produces a
+    -- file ffi.load cannot open, which is how the macOS job first failed here.
+    local shared = jit and jit.os == "OSX" and "-dynamiclib" or "-shared"
+    assert(sh(COMPILER .. " -O2 -fPIC " .. shared .. " " .. (define or "") .. " -o '" .. out_path ..
         "' '" .. work .. "/ox.c'"), "compiler failed for " .. out_path)
     return out_path
 end

@@ -71,9 +71,14 @@ jobs:
           # source at the tag, so it can fail for reasons that have nothing to do
           # with this release -- the zip above is the artifact either way, and a
           # broken release would be hiding a working archive behind a nicety.
-          if luarocks pack "lua-protect-${version}-1.rockspec" > /tmp/pack.log 2>&1              && [ -f "lua-protect-${version}-1.src.rock" ]; then
-            cp "lua-protect-${version}-1.src.rock" dist/
-          else
+          packed=""
+          if luarocks pack "lua-protect-${version}-1.rockspec" > /tmp/pack.log 2>&1; then
+            if [ -f "lua-protect-${version}-1.src.rock" ]; then
+              cp "lua-protect-${version}-1.src.rock" dist/
+              packed="yes"
+            fi
+          fi
+          if [ -z "$packed" ]; then
             echo "::warning::luarocks pack did not produce a source rock; attaching the zip only"
             tail -n 5 /tmp/pack.log 2>/dev/null | sed 's/^/::warning::/' || true
           fi

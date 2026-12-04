@@ -246,8 +246,7 @@ KUSER_SHARED_DATA, аппаратные точки останова в теку�
 своих потоках (`SuspendThread` + `GetThreadContext`), приватные RWX-регионы,
 окна и процессы из блэклиста, первые байты нативных функций хоста (INT3,
 `mov r64, imm64`, переходы в анонимную память), байткод собственных модулей.
-Подробнее — `libs/protect.lua` и
-[`docs/checklist-review.md`](docs/checklist-review.md).
+Подробнее — `libs/protect.lua`.
 
 Для периодической проверки — `protect.loop()`; интервал соблюдает вызывающий
 код, пример в `dummy.lua`. Реакция в цикле наступает после
@@ -333,8 +332,6 @@ README. Примеры — часть CI: `examples/protected-app/check.lua` п�
 - [`docs/host-binding.md`](docs/host-binding.md) — привязка к хосту.
 - [`docs/attribution.md`](docs/attribution.md) — подписанная метка сборки: чей
   это файл, если он утёк.
-- [`docs/advice-review-2026-12-02.md`](docs/advice-review-2026-12-02.md) — разбор
-  внешних советов «по v4»: что применимо, что уже сделано, что делать не нужно.
 - [`docs/sensors.md`](docs/sensors.md) — сенсоры, которые меняют ключи, а не
   отказывают (почему это не «ещё один флаг»).
 - [`docs/anti-reader.md`](docs/anti-reader.md), [`docs/anti-ai.md`](docs/anti-ai.md),
@@ -346,12 +343,15 @@ README. Примеры — часть CI: `examples/protected-app/check.lua` п�
 - [`examples/protected-app/`](examples/protected-app/README.md) — готовый набор:
   четыре сборки и `check.lua`.
 - [`CHANGELOG.md`](CHANGELOG.md) — что менялось между версиями.
-- [`roadmap.md`](roadmap.md) — что дальше.
-- [`docs/audit-2026-12-02.md`](docs/audit-2026-12-02.md) — аудит 0.2.0: что
-  держится, что нет, и план на 0.3.
-- [`docs/audit-2026-12-03.md`](docs/audit-2026-12-03.md) — третий проход: три
-  бага (окружение `load`, битовые операторы, литералы от 8192 Б), ускорение
-  диспетчера и оставшиеся пределы.
+- [`roadmap.md`](roadmap.md) — что осталось, и одной строкой на пункт — что
+  сделано.
+- [`docs/audit-2026-12-02.md`](docs/audit-2026-12-02.md) и
+  [`docs/audit-2026-12-03.md`](docs/audit-2026-12-03.md) — два прохода, которые
+  в `audit.md` не вошли: план на 0.3 с замерами и три бага (окружение `load`,
+  битовые операторы, литералы от 8192 Б) с ускорением диспетчера.
 - [`SECURITY.md`](SECURITY.md) — что считается уязвимостью и как сообщить о ней.
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — как гонять тесты и что приветствуется.
 - [`LICENSE`](LICENSE) — MIT.
+
+Ссылки между документами проверяет `python3 tools/check_docs.py` (`make docs`):
+битая ссылка — это документ, которого больше нет, а не мелочь.

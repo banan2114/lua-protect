@@ -119,6 +119,12 @@ jobs:
             print(string.format("abi 0x%08x", module.ox_abi()))
             assert(module.ox_guard() == 0, "a clean module failed its own guard")'
 
+      # A deleted document leaves a link that points at nothing, and the only
+      # way anyone notices is by clicking it. Relative links only: the check is
+      # that a file we own is where we say it is, not that the internet is up.
+      - name: docs
+        run: python3 tools/check_docs.py
+
       - name: lint
         run: |
           luarocks install luacheck

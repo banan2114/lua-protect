@@ -91,6 +91,55 @@ and the artifact built with `--activate-url "https://lic.example.com/activate"`.
 The path is `/activate` exactly; `/health` is for the proxy or a monitor, not for
 the module.
 
+### Keep it running: systemd
+
+A shell started over ssh dies with the session. On a normal Linux box the unit
+below keeps the service up, restarts it after a crash, and puts the secret and
+the store where a non-root user can read only what it needs:
+
+```ini
+# /etc/systemd/system/lua-protect-activate.service
+[Unit]
+Description=lua-protect activation backend
+After=network-online.target
+
+[Service]
+Type=simple
+User=lua-protect
+Group=lua-protect
+Environment=ACTIVATION_HOST=127.0.0.1
+Environment=ACTIVATION_PORT=18080
+Environment=ACTIVATION_SECRET=/etc/lua-protect/secret.key
+Environment=ACTIVATION_STORE=/var/lib/lua-protect/store.json
+Environment=ACTIVATION_DAYS=1
+ExecStart=/usr/bin/python3 /opt/lua-protect/server/activate_server.py
+Restart=on-failure
+RestartSec=2
+
+# The process needs one secret and one JSON file, nothing else.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/lua-protect
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```sh
+sudo install -d -o lua-protect -g lua-protect /etc/lua-protect /var/lib/lua-protect
+sudo install -m 0600 -o lua-protect -g lua-protect native/secret.key /etc/lua-protect/secret.key
+sudo systemctl daemon-reload && sudo systemctl enable --now lua-protect-activate
+systemctl status lua-protect-activate --no-pager
+curl -s http://127.0.0.1:18080/health      # ok
+```
+
+`ExecStart` is the same command line as above; the unit only adds the restart
+and the sandbox. `ACTIVATION_SECRET` must be readable by `User=` -- a key in
+root's home is not, and the service exits with `set ACTIVATION_SECRET` rather
+than starting half-configured.
+
 ## Build an artifact against it
 
 ```sh

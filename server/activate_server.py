@@ -158,8 +158,14 @@ class Config:
         secret_path = os.environ.get("ACTIVATION_SECRET")
         if not secret_path:
             raise SystemExit("activate: set ACTIVATION_SECRET to the 32-byte key file")
-        with open(secret_path, "rb") as handle:
-            self.secret = handle.read()
+        try:
+            with open(secret_path, "rb") as handle:
+                self.secret = handle.read()
+        except OSError as bad:
+            # A unit file usually points at the key by path, and the common
+            # mistake is a key root can read but the service user cannot.
+            raise SystemExit("activate: cannot read ACTIVATION_SECRET %s: %s"
+                             % (secret_path, bad.strerror or bad))
         if len(self.secret) != 32:
             raise SystemExit("activate: the secret must be exactly 32 bytes")
         self.days = float(os.environ.get("ACTIVATION_DAYS", "1"))
@@ -170,7 +176,16 @@ class Config:
         # behind a proxy on the same host.
         self.host = os.environ.get("ACTIVATION_HOST", "0.0.0.0")
         self.port = int(os.environ.get("ACTIVATION_PORT", "8080"))
-        self.store = Store(os.environ.get("ACTIVATION_STORE"),
+        store_path = os.environ.get("ACTIVATION_STORE")
+        if store_path:
+            folder = os.path.dirname(os.path.abspath(store_path))
+            if not os.path.isdir(folder):
+                raise SystemExit("activate: no directory for ACTIVATION_STORE: %s"
+                                 % folder)
+            if not os.access(folder, os.W_OK):
+                raise SystemExit("activate: ACTIVATION_STORE directory is not "
+                                 "writable: %s" % folder)
+        self.store = Store(store_path,
                            int(os.environ.get("ACTIVATION_NONCE_WINDOW", "600")))
 
 

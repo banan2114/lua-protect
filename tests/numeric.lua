@@ -212,10 +212,11 @@ do
         assert(all[1].exact, "the region's entries are constants, so the proof has to hold")
     end)
 
-    test("a loop bounded by a parameter is not proven: the caller decides the type", function()
+    test("a loop bounded by a parameter is not proven inside the function", function()
         local all = exactness("return function(n) local s = 0 for i = 1, n do s = s + i * 2 end return s end")
         assert(#all == 1, "expected one region")
-        assert(not all[1].exact, "a parameter is not a proven number")
+        assert(not all[1].exact,
+            "a parameter is not a proven number until its callers are looked at (numeric.boundary)")
     end)
 
     test("an accumulator started from a string is not proven", function()
@@ -230,6 +231,101 @@ do
         local all = exactness("return function(a) local s = a + 1 for i = 1, 10 do s = s + i end return s end")
         assert(#all == 1, "expected one region")
         assert(all[1].exact, "ADD always produces a number")
+    end)
+end
+
+do
+    -- The boundary proof (--native-num hide): a parameter is a number in every
+    -- run of its function when every call passes one. The proof follows the
+    -- closure from the moment it is made to the places it is called, so these
+    -- are the shapes it has to get right in both directions -- every "not" here
+    -- is a program that would compute a different answer if the region were
+    -- hidden.
+    local function boundary_of(source)
+        local ok, program = pcall(vm.compile, source)
+        assert(ok, "compile failed: " .. tostring(program))
+        local list = {}
+        for pi, proto in ipairs(program.protos) do
+            list[pi] = { code = proto.code, params = proto.params, upvalues = proto.upvalues }
+        end
+        local proof = numeric.boundary(list)
+        return function(pi)
+            local slots = {}
+            for slot in pairs(proof[pi] or {}) do slots[#slots + 1] = slot end
+            table.sort(slots)
+            return table.concat(slots, ",")
+        end
+    end
+
+    local LOOP = "local s = 0 for i = 1, n do s = s + i end return s"
+
+    test("a parameter every call passes a number for is proven", function()
+        local params = boundary_of("local function hot(n) " .. LOOP ..
+            " end print(hot(1000))")
+        assert(params(2) == "1", "the parameter was not proven: [" .. params(2) .. "]")
+    end)
+
+    test("two calls, both numeric, prove the parameter", function()
+        local params = boundary_of("local function hot(n) " .. LOOP ..
+            " end print(hot(10), hot(20))")
+        assert(params(2) == "1", "the parameter was not proven: [" .. params(2) .. "]")
+    end)
+
+    test("a call that passes something else refuses the parameter", function()
+        local cases = {
+            { "a string", "print(hot('10'))" },
+            { "a global read", "print(hot(math.max(1, 2)))" },
+            { "a second call with a string", "print(hot(10), hot('x'))" },
+            { "no argument at all", "print(hot())" },
+        }
+        for _, case in ipairs(cases) do
+            local params = boundary_of("local function hot(n) " .. LOOP .. " end " .. case[2])
+            assert(params(2) == "", case[1] .. " was proven numeric: [" .. params(2) .. "]")
+        end
+    end)
+
+    test("a parameter the function rewrites is not the value the caller passed", function()
+        local params = boundary_of("local function hot(n) n = n or 1 " .. LOOP ..
+            " end print(hot(10))")
+        assert(params(2) == "", "a written parameter was proven: [" .. params(2) .. "]")
+    end)
+
+    test("a closure that goes anywhere but a call is not proven", function()
+        local cases = {
+            { "returned", "local function hot(n) " .. LOOP .. " end return hot" },
+            { "stored in a table", "local t = {} local function hot(n) " .. LOOP ..
+                " end t.f = hot print(t.f(10))" },
+            { "passed to another call", "local function hot(n) " .. LOOP ..
+                " end print(pcall(hot, 10))" },
+            { "captured by a nested function", "local function hot(n) " .. LOOP ..
+                " end local function g() return hot(10) end print(g())" },
+        }
+        for _, case in ipairs(cases) do
+            local params = boundary_of(case[2])
+            assert(params(2) == "", case[1] .. ": the closure was still proven [" .. params(2) .. "]")
+        end
+    end)
+
+    test("a closure called where it is made is proven", function()
+        local params = boundary_of("print((function(n) " .. LOOP .. " end)(10))")
+        assert(params(2) == "1", "an immediate call was not proven: [" .. params(2) .. "]")
+    end)
+
+    test("each parameter is proven on its own", function()
+        local params = boundary_of("local function f(a, b) local s = 0 for i = 1, a do s = s + i * b end " ..
+            "return s end print(f(10, 'x'))")
+        assert(params(2) == "", "the string argument was proven: [" .. params(2) .. "]")
+        local both = boundary_of("local function f(a, b) local s = 0 for i = 1, a do s = s + i * b end " ..
+            "return s end print(f(10, 2))")
+        assert(both(2) == "1,2", "both parameters should be proven: [" .. both(2) .. "]")
+    end)
+
+    test("a recursive call passes what the parameter is", function()
+        -- `f(n - 1)` is arithmetic, and arithmetic is a number or an error, so
+        -- the second call site proves the parameter as well as the first one.
+        local params = boundary_of("local function f(n) if n <= 0 then return 0 end " ..
+            "local s = 0 for i = 1, n do s = s + i end return s + f(n - 1) end print(f(5))")
+        assert(params(2) == "1", "a recursive call was not followed: [" .. params(2) .. "]")
     end)
 end
 
@@ -405,14 +501,68 @@ print(hot(), open_loop(500))
     test("a proven region leaves the payload and still computes the same answer", function()
         assert(hide_info.num_hidden and hide_info.num_hidden >= 1,
             "the build hid no region: " .. tostring(hide_info.num_hidden))
-        assert(hide_info.num_regions > hide_info.num_hidden,
-            "the parameter-bounded loop should stay in the payload as the fallback")
+        -- open_loop(500) is a parameter-bounded loop whose only caller passes a
+        -- number: the boundary proof hides it too, so nothing of either loop is
+        -- left for the interpreter to fall back to.
+        assert(hide_info.num_hidden == hide_info.num_regions,
+            string.format("%d of %d regions were hidden: the parameter-bounded loop " ..
+                "should be proven from its call site", hide_info.num_hidden or -1,
+                hide_info.num_regions or -1))
         build_module(hide_inc)
         local code, output, runs = run_with_stats(hide_artifact)
         assert(code == 0, "the artifact failed: " .. output)
         assert(runs and runs >= 1, "no region ran: the C path was never taken")
         assert(output:gsub("%s*STAT[^-\n]*", ""):gsub("%s+$", "") == hide_expected:gsub("%s+$", ""),
             "output differs: " .. output:gsub("\n", " | "))
+    end)
+
+    test("a parameter with an argument the walk cannot name stays in the payload", function()
+        -- `math.max(1, 500)` is a number at run time and nothing at build time:
+        -- one call site the proof cannot read is enough to keep the region and
+        -- its fallback, and the answer is the one the interpreter gives.
+        local source = "local function half(n) local s = 0 for i = 1, n do s = s + i end return s end " ..
+            "local n = math.max(1, 500) print(half(n), half(100))\n"
+        local path = DIR .. "/coerced.lua"
+        write_file(path, source)
+        local want_code, want = run(path)
+        assert(want_code == 0, "the source program failed: " .. want)
+        local text, info = protect.protect(source, {
+            vm = "on", dirt = "off", name = path,
+            native_secret = SECRET, native_lib = LIB,
+            native_num = "hide", native_num_inc = DIR .. "/coerced.inc",
+            seed = 606, validate = false,
+        })
+        local artifact_path = DIR .. "/coerced.protected.lua"
+        write_file(artifact_path, text)
+        assert(info.num_regions and info.num_regions >= 1, "the loop was not found")
+        assert((info.num_hidden or 0) == 0,
+            "an argument nobody can name was proven numeric: " .. tostring(info.num_hidden) ..
+            " hidden")
+        build_module(DIR .. "/coerced.inc")
+        local code, output = run(artifact_path)
+        assert(code == 0, "the artifact failed: " .. output)
+        assert(output:gsub("%s+$", "") == want:gsub("%s+$", ""),
+            "got [" .. output:gsub("\n", " ") .. "], want [" .. want:gsub("\n", " ") .. "]")
+    end)
+
+    test("a local holding a constant is an argument the proof can read", function()
+        local source = "local function half(n) local s = 0 for i = 1, n do s = s + i end return s end " ..
+            "local n = 500 print(half(n))\n"
+        local path = DIR .. "/localconst.lua"
+        write_file(path, source)
+        local want_code, want = run(path)
+        assert(want_code == 0, "the source program failed: " .. want)
+        local _, info = protect.protect(source, {
+            vm = "on", dirt = "off", name = path,
+            native_secret = SECRET, native_lib = LIB,
+            native_num = "hide", native_num_inc = DIR .. "/localconst.inc",
+            seed = 607, validate = false,
+        })
+        assert(info.num_regions and info.num_regions >= 1, "the loop was not found")
+        assert(info.num_hidden == info.num_regions,
+            string.format("%d of %d regions were hidden: a constant is a number",
+                info.num_hidden or -1, info.num_regions or -1))
+        assert(#want > 0)
     end)
 
     test("a hidden region with a foreign module is an error, not a wrong number", function()
@@ -444,21 +594,35 @@ print(hot(), open_loop(500))
         -- a numeric loop comes in around here: empty, counting down, conditional,
         -- fractional, negative bounds, and one that stays visible because it reads
         -- a table.
+        -- Each case is text, then how many of its regions the build must hide:
+        -- the boundary proof is what makes the parameter-bounded ones hide, and
+        -- "the answer is right" alone would not say whether they really left the
+        -- payload.
         local cases = {
-            { "an empty loop", "local s = 0 for i = 1, 0 do s = s + i end print(s)" },
-            { "a loop counting down", "local s = 0 for i = 10, 1, -1 do s = s + i * 2 end print(s)" },
-            { "a conditional body", "local s = 0 for i = 1, 100 do if i % 3 == 0 then s = s + i end end print(s)" },
-            { "fractions", "local s = 0 for i = 1, 100 do s = s + 1/3 end print(string.format('%.9f', s))" },
-            { "negative bounds", "local s = 0 for i = -5, 5 do s = s + i * i end print(s)" },
+            { "an empty loop", "local s = 0 for i = 1, 0 do s = s + i end print(s)", 1 },
+            { "a loop counting down", "local s = 0 for i = 10, 1, -1 do s = s + i * 2 end print(s)", 1 },
+            { "a conditional body", "local s = 0 for i = 1, 100 do if i % 3 == 0 then s = s + i end end print(s)", 1 },
+            { "fractions", "local s = 0 for i = 1, 100 do s = s + 1/3 end print(string.format('%.9f', s))", 1 },
+            { "negative bounds", "local s = 0 for i = -5, 5 do s = s + i * i end print(s)", 1 },
             { "a table read keeps the loop visible",
-                "local t = {} local s = 0 for i = 1, 50 do t[i] = i * i s = s + t[i] end print(s)" },
+                "local t = {} local s = 0 for i = 1, 50 do t[i] = i * i s = s + t[i] end print(s)", 0 },
+            { "a parameter, called with a literal",
+                "local function hot(n) local s = 0 for i = 1, n do s = s + i end return s end print(hot(500))", 1 },
+            { "a parameter, called with zero",
+                "local function hot(n) local s = 0 for i = 1, n do s = s + i end return s end print(hot(0))", 1 },
+            { "a parameter, counting down",
+                "local function down(n) local s = 0 for i = n, 1, -1 do s = s + i end return s end print(down(10))", 1 },
+            { "a parameter, fractions",
+                "local function frac(n) local s = 0 for i = 1, n do s = s + 0.5 end return s end print(frac(5))", 1 },
+            { "a parameter the caller computes",
+                "local function hot(n) local s = 0 for i = 1, n do s = s + i end return s end print(hot(math.max(1, 500)))", 0 },
         }
         for index, case in ipairs(cases) do
             local plain_path = DIR .. "/case" .. index .. ".lua"
             write_file(plain_path, case[2])
             local want_code, want = run(plain_path)
             assert(want_code == 0, case[1] .. ": the source program failed: " .. want)
-            local text = protect.protect(case[2], {
+            local text, info = protect.protect(case[2], {
                 vm = "on",
                 dirt = "off",
                 name = plain_path,
@@ -471,6 +635,9 @@ print(hot(), open_loop(500))
             })
             local artifact_path = DIR .. "/case" .. index .. ".protected.lua"
             write_file(artifact_path, text)
+            assert((info.num_hidden or 0) == case[3],
+                string.format("%s: %d of %d regions were hidden, expected %d", case[1],
+                    info.num_hidden or 0, info.num_regions or 0, case[3]))
             build_module(DIR .. "/case.inc")
             local got_code, got = run(artifact_path)
             assert(got_code == 0, case[1] .. ": the artifact failed: " .. got)

@@ -1447,7 +1447,28 @@ local function emit(program, source_name, options)
     local num_regions = {}
     local num_hidden = 0
     if num_enabled then
-        local function insert_regions(fused)
+        -- What the callers prove about the parameters (numeric.boundary): a
+        -- parameter that every call passes a number for is a number at the top
+        -- of the function, which is what lets a region reading it be hidden
+        -- (see --native-num-hide below).
+        local boundary = nil
+        if num_hide then
+            local protos = {}
+            for pi = 1, #fused_protos do
+                local proto = program.protos[pi]
+                protos[pi] = {
+                    code = fused_protos[pi].code,
+                    params = proto.params,
+                    upvalues = proto.upvalues,
+                }
+            end
+            -- The answer only ever adds hiding, so a proof that cannot run is a
+            -- proof that proves nothing: the build stays as it was.
+            numeric.use_effects(superops.STACK)
+            local ok, proof = pcall(numeric.boundary, protos)
+            boundary = ok and proof or nil
+        end
+        local function insert_regions(fused, proven)
             local found = numeric.find(fused.code)
             local n = #fused.code
             local insert = {}
@@ -1467,7 +1488,7 @@ local function emit(program, source_name, options)
                         list[#list + 1] = pc
                     end
                 end
-                numeric.mark_exact(fused.code, found)
+                numeric.mark_exact(fused.code, found, proven)
                 for _, region in ipairs(found) do
                     if region.exact then
                         -- Branches inside the run go away with it; a branch
@@ -1525,7 +1546,7 @@ local function emit(program, source_name, options)
             return { code = code, lines = lines }
         end
         for pi = 1, #program.protos do
-            fused_protos[pi] = insert_regions(fused_protos[pi])
+            fused_protos[pi] = insert_regions(fused_protos[pi], boundary and boundary[pi])
         end
     end
 

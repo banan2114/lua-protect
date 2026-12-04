@@ -269,7 +269,29 @@ local function handler_bodies(lit)
     return map
 end
 
---- Build this build's superinstruction set.
+--- What each superinstruction does to the operand stack, for the passes that
+-- read the fused stream and are not the VM: a pass that models the stack (the
+-- boundary proof in numeric.lua) stops at an instruction it has no effect for,
+-- and a fused read would look like a push out of nowhere. A fused read takes
+-- its operands from the instruction and pushes one value; a carry consumer takes
+-- the base from interpreter state and pushes one; a compare-branch consumes the
+-- two values it compares. Nothing here is a call -- CALLP is dispatched as a call
+-- by the same pass.
+local STACK = {
+    GTABK = { 1, 1 }, GTABKS = { 1, 1 }, REFTK = { 1, 1 }, REFTS = { 1, 1 },
+    GTABL = { 0, 1 }, GTABLS = { 0, 1 }, GTABU = { 0, 1 }, GTABUS = { 0, 1 },
+    GTABG = { 0, 1 }, GTABGS = { 0, 1 }, GTABLLS = { 0, 1 },
+    LDCR = { 0, 0 }, LDCRU = { 0, 0 },
+    GTABCR = { 0, 1 }, GTABCRS = { 0, 1 }, GTABUR = { 0, 1 }, GTABURS = { 0, 1 },
+}
+for _, op in ipairs(ARITH_ORDER) do
+    STACK[op .. "LL"] = { 0, 1 }
+    STACK[op .. "CR"] = { 0, 1 }
+end
+for _, op in ipairs(COMPARE_ORDER) do STACK[op .. "BR"] = { 2, 0 } end
+M.STACK = STACK
+
+-- Build this build's superinstruction set.
 --- opts: { rng = fn(1..n), pooled = bool, cache = bool, offer = fn(group, pct) }
 ---@return table catalogue
 function M.catalogue(opts)

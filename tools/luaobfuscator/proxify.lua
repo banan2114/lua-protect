@@ -63,8 +63,8 @@ function M.mutate(tokens, seed)
 
     if changed then
         local helper = string.format(
-            "local function %s(%s,%s) local %s={[%s]=%s} return %s[%s] end ",
-            fn_name, p_val, p_key, p_tbl, p_key, p_val, p_tbl, p_key)
+            "local %s={} local function %s(%s,%s) %s[%s]=%s return %s[%s] end ",
+            p_tbl, fn_name, p_val, p_key, p_tbl, p_key, p_val, p_tbl, p_key)
         table.insert(tokens, 1, { kind = "word", raw = helper })
     end
 end

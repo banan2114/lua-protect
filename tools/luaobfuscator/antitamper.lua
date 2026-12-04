@@ -44,6 +44,8 @@ function M.generate(seed)
         string.format("if type(%s)=='table' and type(%s.getinfo)=='function' then", v_dbg, v_dbg),
         string.format("local %s=%s.getinfo(%s,'S')", v_info, v_dbg, v_fn),
         string.format("if not %s or %s.what=='C' then while true do end end", v_info, v_info),
+        string.format("local %s_p=%s.getinfo(pcall,'S')", v_info, v_dbg),
+        string.format("if %s_p and %s_p.what~='C' then while true do end end", v_info, v_info),
         "end",
     }, " ")
 end

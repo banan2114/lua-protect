@@ -15,6 +15,12 @@ local function make_rng(seed)
     end
 end
 
+local KEYWORDS = {
+    ["and"] = true, ["or"] = true, ["not"] = true, ["return"] = true,
+    ["then"] = true, ["else"] = true, ["elseif"] = true, ["do"] = true,
+    ["in"] = true, ["until"] = true, ["while"] = true, ["if"] = true,
+}
+
 local function prev_significant(tokens, idx)
     for i = idx - 1, 1, -1 do
         local k = tokens[i].kind
@@ -31,7 +37,9 @@ function M.mutate(tokens, seed)
             local quote = raw:sub(1, 1)
             if (quote == '"' or quote == "'") and #raw >= 10 and not raw:find("\\", 1, true) then
                 local prev = prev_significant(tokens, i)
-                local is_sugar_call = prev and (prev.kind == "word" or prev.raw == ")" or prev.raw == "]" or prev.raw == "}")
+                local is_sugar_call = prev and (
+                    (prev.kind == "word" and not KEYWORDS[prev.raw])
+                    or prev.raw == ")" or prev.raw == "]" or prev.raw == "}")
                 if not is_sugar_call then
                     local inner = raw:sub(2, -2)
                     if #inner >= 8 then

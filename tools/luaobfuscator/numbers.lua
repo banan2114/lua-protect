@@ -25,16 +25,20 @@ function M.mutate(tokens, seed)
                 value <= math.floor((max_exact - 512) / 9) then
                 local n = string.format("%.0f", value)
                 local scale, offset = random(8) + 1, random(53)
-                local salt, shape = random(83) + 6, random(3)
+                local salt, shape = random(83) + 6, random(4)
                 if shape == 1 then
                     token.replacement = string.format("(((%s+%d)*%d-%d)/%d)", n, offset, scale,
                         offset * scale, scale)
                 elseif shape == 2 then
                     token.replacement = string.format("(((%s*%d+%d)-%d)/%d)", n, scale, salt,
                         salt, scale)
-                else
+                elseif shape == 3 then
                     token.replacement = string.format("(((%s-%d)*%d+%d)/%d)", n, offset, scale,
                         offset * scale, scale)
+                else
+                    local extra = random(37) + 3
+                    token.replacement = string.format("((((%s+%d)*%d+%d)-%d)/%d-%d)",
+                        n, extra, scale, salt, salt, scale, extra)
                 end
             end
         end

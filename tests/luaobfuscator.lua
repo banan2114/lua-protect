@@ -458,5 +458,71 @@ test("every generated decoder variant decrypts the same text", function()
         "unknown cipher accepted: " .. tostring(err))
 end)
 
+test("split_strings fragments long literals without breaking call sugar", function()
+    local source = [[
+        local a = "abcdefghijklmnopqrstuvwxyz"
+        local b = '0123456789abcdef'
+        local function id(s) return s end
+        local c = id "hello_world_sugar"
+        return a .. ":" .. b .. ":" .. c
+    ]]
+    local artifact = assert(obfuscator.obfuscate(source, {
+        seed = 77, split_strings = true, encrypt_strings = false,
+    }))
+    assert(not artifact:find("abcdefghijklmnopqrstuvwxyz", 1, true),
+        "long string was not split")
+    assert(not artifact:find("0123456789abcdef", 1, true),
+        "single-quoted string was not split")
+    assert(evaluate(artifact) == "abcdefghijklmnopqrstuvwxyz:0123456789abcdef:hello_world_sugar",
+        "split_strings changed runtime value")
+end)
+
+test("opaque_predicates injects CFG branches without changing behaviour", function()
+    local source = [[
+        local function sq(n) return n * n end
+        return sq(7)
+    ]]
+    for seed = 1, 5 do
+        local artifact = assert(obfuscator.obfuscate(source, {
+            seed = seed, opaque_predicates = true,
+        }))
+        assert(artifact:find("then", 1, true), "opaque_predicates did not emit branch")
+        assert(evaluate(artifact) == 49, "opaque_predicates changed runtime value")
+    end
+end)
+
+test("cff wraps plain code in a state machine without changing behaviour", function()
+    local source = [[
+        local function sum(n)
+            local s = 0
+            for i = 1, n do s = s + i end
+            return s
+        end
+        return sum(10)
+    ]]
+    for seed = 1, 5 do
+        local artifact = assert(obfuscator.obfuscate(source, {
+            seed = seed, cff = true,
+        }))
+        assert(artifact:find("while", 1, true), "cff did not emit while state machine")
+        assert(evaluate(artifact) == 55, "cff changed runtime value")
+    end
+end)
+
+test("proxify wraps local constant initializers without changing behaviour", function()
+    local source = [[
+        local a = 20
+        local b = 22
+        local ok = true
+        if ok then return a + b end
+        return 0
+    ]]
+    local artifact = assert(obfuscator.obfuscate(source, {
+        seed = 99, proxify = true, mangle_numbers = false,
+    }))
+    assert(artifact:find("setmetatable", 1, true), "proxify did not emit metatable proxy")
+    assert(evaluate(artifact) == 42, "proxify changed runtime value")
+end)
+
 print(string.format("\n%d/%d obfuscator tests passed", total - failed, total))
 if failed > 0 then os.exit(1) end

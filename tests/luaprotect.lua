@@ -1174,5 +1174,19 @@ test("docs: quoted payload frame defaults match the code", function()
     end
 end)
 
+test("anti_tamper runs cleanly in normal env and supports source and VM modes", function()
+    local source = [[
+        local function add(a, b) return a + b end
+        return add(20, 22)
+    ]]
+    for _, mode in ipairs({ "off", "auto" }) do
+        local artifact = assert(protect.protect(source, {
+            seed = 123, vm = mode, anti_tamper = true,
+        }))
+        local chunk = assert(loadstring(artifact))
+        assert(chunk() == 42, "anti_tamper broke valid execution in vm=" .. mode)
+    end
+end)
+
 print(string.format("\n%d/%d luaprotect tests passed", total - failed, total))
 if failed > 0 then os.exit(1) end

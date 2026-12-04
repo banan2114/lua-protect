@@ -8,6 +8,7 @@ local vm = require("tools.luavm")
 local numeric = require("tools.luavm.numeric")
 local protect = require("tools.luaprotect")
 local native = require("tools.native")
+local superops = require("tools.luavm.superops")
 
 local total, failed, skipped = 0, 0, 0
 
@@ -297,13 +298,103 @@ do
                 " end t.f = hot print(t.f(10))" },
             { "passed to another call", "local function hot(n) " .. LOOP ..
                 " end print(pcall(hot, 10))" },
-            { "captured by a nested function", "local function hot(n) " .. LOOP ..
-                " end local function g() return hot(10) end print(g())" },
+            { "returned from a nested function", "local function hot(n) " .. LOOP ..
+                " end local function g() return hot end print(g()(10))" },
+            { "captured and called with a value nobody names", "local function hot(n) " .. LOOP ..
+                " end local function g(x) return hot(x) end print(g(math.max(1, 10)))" },
         }
         for _, case in ipairs(cases) do
             local params = boundary_of(case[2])
             assert(params(2) == "", case[1] .. ": the closure was still proven [" .. params(2) .. "]")
         end
+    end)
+
+    test("the proof follows a wrapper to the call sites it stands for", function()
+        local one = boundary_of("local function hot(n) " .. LOOP ..
+            " end local function wrap(m) return hot(m) end print(wrap(10))")
+        assert(one(2) == "1", "the inner parameter was not proven: [" .. one(2) .. "]")
+        assert(one(3) == "1", "the wrapper parameter was not proven: [" .. one(3) .. "]")
+
+        local three = boundary_of("local function hot(n) " .. LOOP ..
+            " end local function b(m) return hot(m) end" ..
+            " local function c(k) return b(k) end print(c(10))")
+        assert(three(2) == "1" and three(3) == "1" and three(4) == "1",
+            "a chain of wrappers stopped short: [" .. three(2) .. "] [" .. three(3) .. "] [" .. three(4) .. "]")
+    end)
+
+    test("a wrapper does not launder a value it cannot name", function()
+        local head = "local function hot(n) " .. LOOP .. " end "
+        local cases = {
+            { "a string at the top",
+                "local function wrap(m) return hot(m) end print(wrap('10'))" },
+            { "a global at the top",
+                "local function wrap(m) return hot(m) end print(wrap(math.max(1, 10)))" },
+            { "one of two wrappers called with a string",
+                "local function o1(m) return hot(m) end local function o2(m) return hot(m) end" ..
+                " print(o1(10), o2('x'))" },
+            { "the inner function also called on its own",
+                "local function wrap(m) return hot(m) end print(wrap(10), hot(math.max(1, 10)))" },
+            { "the child writes the upvalue",
+                "local f = hot local function wrap(m) f = print return f(m) end print(wrap(10))" },
+            { "the child hands it to pcall",
+                "local function wrap(m) return pcall(hot, m) end print(wrap(10))" },
+            { "the child stores it",
+                "local function wrap(m) local t = {hot} return t[1](m) end print(wrap(10))" },
+            { "the child returns it",
+                "local function wrap(m) return hot, m end print(wrap(10))" },
+        }
+        for _, case in ipairs(cases) do
+            local params = boundary_of(head .. case[2])
+            assert(params(2) == "", case[1] .. ": the closure was still proven [" .. params(2) .. "]")
+        end
+    end)
+
+    test("a fused caller still shows its call sites", function()
+        -- The boundary proof reads the stream the build ships, and that stream
+        -- has superinstructions in it: `t.x` is one instruction, not a GETL, a
+        -- CONST and a GETTABLE. Without their stack effects the walk stops at
+        -- the field read, and a caller that happens to read a field proves
+        -- nothing.
+        local source = "local function hot(n) " .. LOOP ..
+            " end local function wrap(m) return hot(m) end" ..
+            " local t = {x = 1} print(t.x, wrap(10))"
+        local program = assert(vm.compile(source))
+        local catalogue = superops.catalogue({
+            rng = function() return 1 end,
+            offer = function() return true end,
+            limit = 64,
+            carry_pct = 0,
+            pooled = false,
+            protos = program.protos,
+        })
+        local fused = {}
+        for pi, proto in ipairs(program.protos) do
+            local code = superops.fuse(proto.code, proto.lines, {
+                rules = catalogue.rules, rng = function() return 1 end,
+                carry_pct = 0, hoist = 0,
+            })
+            fused[pi] = { code = code, params = proto.params, upvalues = proto.upvalues }
+        end
+        local fused_any = false
+        for _, proto in ipairs(fused) do
+            for _, ins in ipairs(proto.code) do
+                if superops.STACK[ins[1]] then fused_any = true end
+            end
+        end
+        assert(fused_any, "the test program did not fuse anything")
+
+        local blind = numeric.boundary(fused)
+        assert(next(blind[2] or {}) == nil and next(blind[3] or {}) == nil,
+            "a fused instruction proved nothing: [" .. (next(blind[2] or {}) and "hot" or "") .. "]")
+
+        numeric.use_effects(superops.STACK)
+        local proof = numeric.boundary(fused)
+        local slots = {}
+        for slot in pairs(proof[2] or {}) do slots[#slots + 1] = slot end
+        assert(#slots == 1, "the fused caller did not prove the inner parameter")
+        local wrapped = {}
+        for slot in pairs(proof[3] or {}) do wrapped[#wrapped + 1] = slot end
+        assert(#wrapped == 1, "the fused caller did not prove the wrapper parameter")
     end)
 
     test("a closure called where it is made is proven", function()
@@ -476,7 +567,10 @@ local function open_loop(n)
     for i = 1, n do s = s + i end
     return s
 end
-print(hot(), open_loop(500))
+local function across(m) return open_loop(m) end
+local t = {}
+t.total = across(300)
+print(hot(), open_loop(500), string.format("%d", t.total))
 ]]
     local hide_program = DIR .. "/hide.lua"
     local hide_artifact = DIR .. "/hide.protected.lua"
@@ -502,8 +596,9 @@ print(hot(), open_loop(500))
         assert(hide_info.num_hidden and hide_info.num_hidden >= 1,
             "the build hid no region: " .. tostring(hide_info.num_hidden))
         -- open_loop(500) is a parameter-bounded loop whose only caller passes a
-        -- number: the boundary proof hides it too, so nothing of either loop is
-        -- left for the interpreter to fall back to.
+        -- number, and across(300) reaches it through a wrapper: the boundary
+        -- proof hides both, so nothing of any loop is left for the interpreter
+        -- to fall back to.
         assert(hide_info.num_hidden == hide_info.num_regions,
             string.format("%d of %d regions were hidden: the parameter-bounded loop " ..
                 "should be proven from its call site", hide_info.num_hidden or -1,

@@ -597,6 +597,9 @@ end
 local CLOSURE_TAG = "closure:"
 local MULTI_TAG = "multi"
 local REF_TAG = "ref:"
+-- A reference to a table field: `ASSIGN` through it stores into the table, and
+-- no local changes, so it is not the "any local may have changed" case below.
+local TABLE_REF_TAG = "tref"
 
 -- CALLP is CALLM followed by POP, fused by superops: a call whose result is
 -- thrown away. It is still a call, and still a place a closure can be called
@@ -648,7 +651,7 @@ end
 -- that is written exactly once), so `GETL` can push it. Returns nil when the
 -- block cannot be followed: an unmodelled instruction, an arity that is not a
 -- number, a stack that goes negative.
-local function trace(code, start, into, slots, seed)
+local function trace(code, start, into, slots, seed, ups)
     local stack, depth = {}, 0
     -- What each local holds, as far as this block knows: the whole-prototype
     -- facts it starts with, and every write it makes on the way.
@@ -722,9 +725,11 @@ local function trace(code, start, into, slots, seed)
                     if closure_of(popped[targets + i]) then
                         stored[slot] = closure_of(popped[targets + i])
                     end
-                else
+                elseif popped[i] ~= TABLE_REF_TAG then
                     -- A write through a reference the block cannot name: any
-                    -- local of this prototype may change here.
+                    -- local of this prototype may change here. A table field is
+                    -- not one of them -- nothing that writes `t[k]` can rewrite a
+                    -- local variable.
                     blind = true
                 end
             end
@@ -763,6 +768,8 @@ local function trace(code, start, into, slots, seed)
                 elseif op == "CLOSURE" and tonumber(ins[2]) then tag = CLOSURE_TAG .. ins[2]
                 elseif op == "REFL" and tonumber(ins[2]) then tag = REF_TAG .. ins[2]
                 elseif op == "GETL" and tonumber(ins[2]) then tag = kinds[ins[2]]
+                elseif op == "GETU" and tonumber(ins[2]) and ups then tag = ups[tonumber(ins[2])]
+                elseif op == "REFT" or op == "REFTK" or op == "REFTS" then tag = TABLE_REF_TAG
                 elseif op == "CALLM" then tag = MULTI_TAG
                 end
                 depth = depth + 1
@@ -813,7 +820,7 @@ local function reachable(code)
     return seen
 end
 
-local function blocks(code, into, slots)
+local function blocks(code, into, slots, ups)
     local runs, entry = {}, { [1] = {} }
     local queue, head = { 1 }, 1
     local guard = 0
@@ -821,7 +828,7 @@ local function blocks(code, into, slots)
         guard = guard + 1
         local start = queue[head]; head = head + 1
         local seed = entry[start]
-        local run = seed ~= CONFLICT and trace(code, start, into, slots, seed) or nil
+        local run = seed ~= CONFLICT and trace(code, start, into, slots, seed, ups) or nil
         runs[start] = run or false
         if run then
             local last = run.stop - 1
@@ -879,6 +886,189 @@ end
 -- `protos[i]` carries `code`, `params` (the slot of every declared parameter)
 -- and `upvalues` (what prototype i captures: a list of { kind = "local" |
 -- "upvalue", index = ... }). The result is per prototype a set of local slots.
+--
+-- One round: what the call sites prove, given what earlier rounds already know
+-- about the parameters of the prototypes those call sites live in.
+local function boundary_round(protos, ctx, known)
+    local count = #protos
+    local into, captured = ctx.into, ctx.captured
+
+
+    -- Pass one: what each prototype writes and which of its slots holds exactly
+    -- one closure. A slot written twice is not a name for one function, and a
+    -- prototype with code the walk could not follow is not a name for anything.
+    local facts, blind, wrote, runs = {}, {}, {}, {}
+    for pi = 1, count do
+        local code = protos[pi].code
+        local first, first_open = blocks(code, into[pi], nil)
+        local writes, stored, unsure = {}, {}, first_open
+        for _, run in pairs(first) do
+            if run then
+                -- A write this block could not name: a local may change here,
+                -- so nothing about the slots holds past it.
+                if run.blind then unsure = true end
+                for slot, n in pairs(run.writes) do writes[slot] = (writes[slot] or 0) + n end
+                for slot, id in pairs(run.stored) do stored[slot] = id end
+            end
+        end
+        blind[pi], wrote[pi] = unsure, writes
+        local slots = {}
+        if not unsure then
+            local mutated_here = ctx.mutated[pi]
+            for slot, id in pairs(stored) do
+                -- A slot a nested function captures is still a name, as long as
+                -- the capture resolves (so its reads can be followed) and nobody
+                -- writes the variable behind this prototype's back -- a `SETU`
+                -- would put another closure there and the reads would be lies.
+                local unnameable = (captured[pi] and captured[pi][slot]) and ctx.capture_blind
+                if writes[slot] == 1 and not unnameable
+                    and not (mutated_here and mutated_here[slot]) then
+                    slots[slot] = CLOSURE_TAG .. id
+                end
+            end
+        end
+        facts[pi] = slots
+    end
+
+    -- What an upvalue holds: the same closure its owner slot holds, once the
+    -- parent has been walked. This is what lets a wrapper be followed -- the
+    -- inner function `outer` calls is an upvalue, not a local of `outer`'s.
+    local upvals = {}
+    for pi = 1, count do
+        upvals[pi] = {}
+        local up = protos[pi].upvalues
+        if up then
+            for index = 1, #up do
+                local owner, slot = ctx.resolve(pi, index)
+                local tag = owner and facts[owner] and facts[owner][slot]
+                if tag then upvals[pi][index] = tag end
+            end
+        end
+    end
+
+    -- Pass two, now that a `GETL` of a closure, a `GETU` of one and a parameter
+    -- an earlier round proved can all be named.
+    for pi = 1, count do
+        local code = protos[pi].code
+        local seeds = {}
+        for slot, tag in pairs(facts[pi]) do seeds[slot] = tag end
+        for slot in pairs(known[pi] or {}) do
+            if not seeds[slot] then seeds[slot] = PROVEN end
+        end
+        -- The second value blocks() returns says whether code was left
+        -- unwalked; the scan below reads that from the runs themselves.
+        runs[pi] = blocks(code, into[pi], seeds, upvals[pi])
+    end
+
+    -- Follow every call: who is called, and with what. A closure that goes
+    -- anywhere else -- an argument, a table, a global, an upvalue, the end of a
+    -- block, a prototype the walk could not follow -- is dropped.
+    local sites, escaped, unknown = {}, {}, {}
+    local function escape(tag)
+        local id = closure_of(tag)
+        if id then escaped[id] = true end
+    end
+    for pi = 1, count do
+        local code = protos[pi].code
+        local covered = {}
+        for _, run in pairs(runs[pi]) do
+            if not run then goto continue_run end
+            for _, tag in ipairs(run.left) do escape(tag) end
+            for pc, tags in pairs(run.used) do
+                covered[pc] = true
+                local ins = code[pc]
+                local op = ins[1]
+                if CALL_OPS[op] then
+                    local n = call_arity(ins)
+                    if n and #tags == n + 1 then
+                        local callee = tags[1]
+                        local args = {}
+                        for i = 1, n do args[i] = tags[i + 1] end
+                        local id = closure_of(callee)
+                        if id then
+                            sites[id] = sites[id] or {}
+                            local list = sites[id]
+                            list[#list + 1] = { args = args, multi = (n > 0 and args[n] == MULTI_TAG) }
+                            for i = 1, n do escape(args[i]) end
+                        else
+                            for i = 1, n + 1 do escape(tags[i]) end
+                        end
+                    else
+                        for _, tag in ipairs(tags) do escape(tag) end
+                    end
+                elseif op ~= "SETL" and op ~= "INITLOCALS" and op ~= "ASSIGN" then
+                    -- Storing a closure in a slot is what gives it a name;
+                    -- everything else that takes one off the stack loses it.
+                    for _, tag in ipairs(tags) do escape(tag) end
+                end
+            end
+            ::continue_run::
+        end
+        -- Code the walk could not follow: a closure created or read there can go
+        -- anywhere, so every prototype it names is dropped -- and if a call is
+        -- there, the block may have been reached after all, and the sites this
+        -- prototype shows are no longer all of its call sites.
+        for pc = 1, #code do
+            if not covered[pc] then
+                local ins = code[pc]
+                local index = tonumber(ins[2])
+                if CALL_OPS[ins[1]] then unknown[pi] = true end
+                if ins[1] == "CLOSURE" then
+                    unknown[pi] = true
+                    escape(CLOSURE_TAG .. tostring(ins[2]))
+                elseif ins[1] == "GETL" and index and facts[pi][index] then
+                    unknown[pi] = true
+                    escape(facts[pi][index])
+                elseif ins[1] == "GETU" and index and upvals[pi][index] then
+                    unknown[pi] = true
+                    escape(upvals[pi][index])
+                end
+            end
+        end
+    end
+
+    local proof = {}
+    for pi = 1, count do
+        proof[pi] = {}
+        local list = sites[pi]
+        if list and #list > 0 and not escaped[pi] and not blind[pi] and not unknown[pi] then
+            local params = protos[pi].params or {}
+            for index = 1, #params do
+                local slot = params[index]
+                -- A parameter the prototype writes is not the value the caller
+                -- passed, and one a nested function captures may be rewritten
+                -- from inside it.
+                local ok = not wrote[pi][slot] and not (captured[pi] and captured[pi][slot])
+                for _, site in ipairs(list) do
+                    if not ok then break end
+                    if site.multi or #site.args < index or site.args[index] ~= PROVEN then ok = false end
+                end
+                if ok then proof[pi][slot] = true end
+            end
+        end
+    end
+    return proof
+end
+
+-- Which parameters of which prototypes hold numbers in every call.
+--
+-- A round proves what the call sites show. Seeding the next round with those
+-- parameters is what carries the proof through a wrapper: `outer(m)` calling
+-- `inner(m)` passes a number once `outer`'s own callers have proved `m`, and
+-- nothing in a single round could say that. Facts only ever grow, and a
+-- prototype's parameters can only stop being in doubt, so a handful of rounds
+-- reaches the fixed point; the loop is capped rather than trusted.
+-- The walk reads the stream the build will ship, and that stream has
+-- superinstructions in it: a fused `t.x` is one instruction, and without its
+-- stack effect the walk stops there and a caller that merely reads a field
+-- proves nothing. The VM's own effects are not needed (the walk is not the VM),
+-- only how much each superinstruction moves -- superops.STACK.
+function M.use_effects(extra)
+    for op, effect in pairs(extra or {}) do
+        if not CALL_OPS[op] then BOUNDARY[op] = effect end
+    end
+end
+
 function M.boundary(protos)
     local count = #protos
     local into, children, parent = {}, {}, {}
@@ -935,115 +1125,54 @@ function M.boundary(protos)
         end
     end
 
-    -- Pass one: what each prototype writes and which of its slots holds exactly
-    -- one closure. A slot written twice is not a name for one function, and a
-    -- prototype with code the walk could not follow is not a name for anything.
-    local facts, blind, wrote, runs, open = {}, {}, {}, {}, {}
+    -- Two ways a name stops being a name. A nested function that writes the
+    -- upvalue puts another closure in the parent's slot, and a prototype with a
+    -- capture that does not resolve may read a slot in a way the walk cannot
+    -- follow, so neither its slot nor the slots of the prototype it reads from
+    -- can be trusted to hold one function.
+    local mutated, capture_blind = {}, false
+    for pi = 1, count do mutated[pi] = {} end
     for pi = 1, count do
+        local up = protos[pi].upvalues
+        if up then
+            for index = 1, #up do
+                if not resolve(pi, index) then capture_blind = true end
+            end
+        end
         local code = protos[pi].code
-        local first, first_open = blocks(code, into[pi], nil)
-        local writes, stored, unsure = {}, {}, first_open
-        for _, run in pairs(first) do
-            if run then
-                if run.blind then unsure = true end
-                for slot, n in pairs(run.writes) do writes[slot] = (writes[slot] or 0) + n end
-                for slot, id in pairs(run.stored) do stored[slot] = id end
-            end
-        end
-        blind[pi], wrote[pi] = unsure, writes
-        local slots = {}
-        if not unsure then
-            for slot, id in pairs(stored) do
-                if writes[slot] == 1 and not (captured[pi] and captured[pi][slot]) then
-                    slots[slot] = CLOSURE_TAG .. id
-                end
-            end
-        end
-        facts[pi] = slots
-        -- Pass two, now that a `GETL` of a closure can be named.
-        runs[pi], open[pi] = blocks(code, into[pi], slots)
-        if open[pi] then blind[pi] = true end
-    end
-
-    -- Follow every call: who is called, and with what. A closure that goes
-    -- anywhere else -- an argument, a table, a global, an upvalue, the end of a
-    -- block, a prototype the walk could not follow -- is dropped.
-    local sites, escaped = {}, {}
-    local function escape(tag)
-        local id = closure_of(tag)
-        if id then escaped[id] = true end
-    end
-    for pi = 1, count do
-        local code = protos[pi].code
-        local covered = {}
-        for _, run in pairs(runs[pi]) do
-            if not run then goto continue_run end
-            for _, tag in ipairs(run.left) do escape(tag) end
-            for pc, tags in pairs(run.used) do
-                covered[pc] = true
-                local ins = code[pc]
-                local op = ins[1]
-                if CALL_OPS[op] then
-                    local n = call_arity(ins)
-                    if n and #tags == n + 1 then
-                        local callee = tags[1]
-                        local args = {}
-                        for i = 1, n do args[i] = tags[i + 1] end
-                        local id = closure_of(callee)
-                        if id then
-                            sites[id] = sites[id] or {}
-                            local list = sites[id]
-                            list[#list + 1] = { args = args, multi = (n > 0 and args[n] == MULTI_TAG) }
-                            for i = 1, n do escape(args[i]) end
-                        else
-                            for i = 1, n + 1 do escape(tags[i]) end
-                        end
-                    else
-                        for _, tag in ipairs(tags) do escape(tag) end
-                    end
-                elseif op ~= "SETL" and op ~= "INITLOCALS" and op ~= "ASSIGN" then
-                    -- Storing a closure in a slot is what gives it a name;
-                    -- everything else that takes one off the stack loses it.
-                    for _, tag in ipairs(tags) do escape(tag) end
-                end
-            end
-            ::continue_run::
-        end
-        -- Code the walk could not follow: a closure created or read there can go
-        -- anywhere, so every prototype it names is dropped.
         for pc = 1, #code do
-            if not covered[pc] then
-                local ins = code[pc]
-                if ins[1] == "CLOSURE" then escape(CLOSURE_TAG .. tostring(ins[2])) end
-                if ins[1] == "GETL" and tonumber(ins[2]) and facts[pi][ins[2]] then
-                    escape(facts[pi][ins[2]])
+            local ins = code[pc]
+            if (ins[1] == "SETU" or ins[1] == "REFU") and tonumber(ins[2]) then
+                local owner, slot = resolve(pi, ins[2])
+                if owner and slot then
+                    mutated[owner][slot] = true
+                else
+                    capture_blind = true
                 end
             end
         end
     end
 
-    local proof = {}
-    for pi = 1, count do
-        proof[pi] = {}
-        local list = sites[pi]
-        if list and #list > 0 and not escaped[pi] and not blind[pi] then
-            local params = protos[pi].params or {}
-            for index = 1, #params do
-                local slot = params[index]
-                -- A parameter the prototype writes is not the value the caller
-                -- passed, and one a nested function captures may be rewritten
-                -- from inside it.
-                local ok = not wrote[pi][slot] and not (captured[pi] and captured[pi][slot])
-                for _, site in ipairs(list) do
-                    if not ok then break end
-                    if site.multi or #site.args < index or site.args[index] ~= PROVEN then ok = false end
+    local ctx = { into = into, children = children, parent = parent,
+        captured = captured, mutated = mutated, capture_blind = capture_blind, resolve = resolve }
+    local known, proof = {}, {}
+    for pi = 1, count do known[pi] = {} end
+    -- One round proves at least one more parameter or changes nothing, and there
+    -- are only so many prototypes, so this is the fixed point and not a budget.
+    for _ = 1, math.min(count + 2, 32) do
+        proof = boundary_round(protos, ctx, known)
+        local grew = false
+        for pi = 1, count do
+            for slot in pairs(proof[pi]) do
+                if not known[pi][slot] then
+                    known[pi][slot] = true
+                    grew = true
                 end
-                if ok then proof[pi][slot] = true end
             end
         end
+        if not grew then break end
     end
-    return proof, { sites = sites, escaped = escaped, blind = blind, wrote = wrote, open = open,
-        facts = facts, captured = captured, runs = runs }
+    return proof
 end
 
 -- All regions of one prototype, in execution order.

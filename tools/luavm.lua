@@ -1464,6 +1464,7 @@ local function emit(program, source_name, options)
             end
             -- The answer only ever adds hiding, so a proof that cannot run is a
             -- proof that proves nothing: the build stays as it was.
+            numeric.use_effects(superops.STACK)
             local ok, proof = pcall(numeric.boundary, protos)
             boundary = ok and proof or nil
         end

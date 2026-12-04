@@ -689,6 +689,36 @@ function M.obfuscate(source, options)
         })
     end
 
+    if options.cff and not options.flow then
+        source = require("tools.luaobfuscator.cff").flatten(source, seed)
+    end
+
+    if options.opaque_predicates and not options.flow then
+        local op = require("tools.luaobfuscator.opaque").generate(seed)
+        if source:sub(1, 2) == "#!" then
+            local nl = source:find("\n", 1, true)
+            if nl then
+                source = source:sub(1, nl) .. op .. " " .. source:sub(nl + 1)
+            else
+                source = source .. "\n" .. op
+            end
+        else
+            source = op .. " " .. source
+        end
+    end
+
+    if options.proxify and not options.flow then
+        local px_tokens = lex(source)
+        require("tools.luaobfuscator.proxify").mutate(px_tokens, seed)
+        source = to_source(px_tokens)
+    end
+
+    if options.split_strings and not options.flow then
+        local split_tokens = lex(source)
+        require("tools.luaobfuscator.splitstrings").mutate(split_tokens, seed)
+        source = to_source(split_tokens)
+    end
+
     local tokens = lex(source)
     if options.rename_locals and not options.flow then
         require("tools.luaobfuscator.rename").rename(tokens, seed)

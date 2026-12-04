@@ -92,7 +92,7 @@ for _, key in ipairs({
     "vm_strings", "string_cache", "code_cache", "mangle_numbers", "shuffle_blocks",
     "encrypt_strings", "rename_locals", "superops", "hide_runtime", "string_cipher",
     "string_literal", "ai_decoys", "ai_plain", "ai_mark",
-    "obfuscate_loader", "debug_symbols", "anti_debug", "anti_emulator", "flow",
+    "obfuscate_loader", "debug_symbols", "anti_debug", "anti_emulator", "anti_tamper", "split_strings", "opaque_predicates", "cff", "proxify", "flow",
     "strings", "seed", "max_steps", "dynamic_compiler", "bind_probe", "bind_expect",
     "bind_auto", "bind_roots", "bind_tolerate", "native_lib", "native_secret",
     "native_embed", "native_guard", "native_loader", "native_strings", "native", "native_key",
@@ -842,6 +842,10 @@ local function obfuscate_options(resolved, flow, dynamic_compiler, string_mode)
         rename_locals = resolved.rename_locals,
         junk_count = resolved.junk_count,
         mangle_numbers = resolved.mangle_numbers,
+        split_strings = resolved.split_strings,
+        opaque_predicates = resolved.opaque_predicates,
+        cff = resolved.cff,
+        proxify = resolved.proxify,
         flow = flow,
         seed = resolved.seed,
         max_steps = resolved.max_steps,
@@ -1772,6 +1776,20 @@ local function protect_impl(source, options)
         end
     end
 
+    if resolved.anti_tamper then
+        local at = require("tools.luaobfuscator.antitamper").generate(resolved.seed or 1)
+        if source:sub(1, 2) == "#!" then
+            local nl = source:find("\n", 1, true)
+            if nl then
+                source = source:sub(1, nl) .. at .. " " .. source:sub(nl + 1)
+            else
+                source = source .. "\n" .. at
+            end
+        else
+            source = at .. " " .. source
+        end
+    end
+
     -- The flags that only make sense with a payload are refused before the
     -- module is touched at all: otherwise a tree without native/secret.key
     -- answers "no such file" to a question that is really about the mode.
@@ -2585,6 +2603,10 @@ local USAGE_GROUPS = {
                              measured on a 3M-iteration loop: +5% at 131072,
                              cheaper at 262144 -- the check walks one slice)
   --dirt off|light|heavy       junk and constant entanglement injected into the
+  --split-strings              split long string literals before encryption
+  --opaque-predicates          inject deterministic opaque-predicate branches
+  --cff                        wrap plain code in a state-machine dispatcher
+  --proxify                    wrap local constant initializers in a proxy
                              program before virtualization, so it survives a
                              lift (default: light with balanced/max, off with fast)
   --no-dynamic-compiler       drop the embedded dynamic compiler (VM mode)
@@ -2741,6 +2763,7 @@ local USAGE_GROUPS = {
                              a rejected token silently ruins the payload key
   --license-tag LABEL          product tag the token must carry (default: default)
   --anti-emulator              refuse sandboxes: checks that only a real LuaJIT
+  --anti-tamper                inline Lua runtime integrity check (pcall/debug)
                              host passes (jit/bit/ffi/newproxy, dump magic, GC,
                              clocks, coroutine semantics, C primitives)
   --anti-emulator-only a,b,c   run only the listed checks (see tools/hostcheck.lua)
@@ -3124,6 +3147,16 @@ local function cli_main()
         elseif a == "--anti-emulator-only" then
             opts.anti_emulator = need_value(i, a); i = i + 1
         elseif a == "--no-anti-emulator" then opts.anti_emulator = false
+        elseif a == "--anti-tamper" then opts.anti_tamper = true
+        elseif a == "--no-anti-tamper" then opts.anti_tamper = false
+        elseif a == "--split-strings" then opts.split_strings = true
+        elseif a == "--no-split-strings" then opts.split_strings = false
+        elseif a == "--opaque-predicates" then opts.opaque_predicates = true
+        elseif a == "--no-opaque-predicates" then opts.opaque_predicates = false
+        elseif a == "--cff" then opts.cff = true
+        elseif a == "--no-cff" then opts.cff = false
+        elseif a == "--proxify" then opts.proxify = true
+        elseif a == "--no-proxify" then opts.proxify = false
         elseif a == "--bind-auto" then opts.bind_auto = true
         elseif a == "--bind-roots" then
             opts.bind_roots = need_value(i, a); i = i + 1

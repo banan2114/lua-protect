@@ -520,7 +520,7 @@ test("proxify wraps local constant initializers without changing behaviour", fun
     local artifact = assert(obfuscator.obfuscate(source, {
         seed = 99, proxify = true, mangle_numbers = false,
     }))
-    assert(artifact:find("local function", 1, true), "proxify did not emit proxy helper")
+    assert(artifact:find("setmetatable", 1, true), "proxify did not emit metatable proxy")
     assert(evaluate(artifact) == 42, "proxify changed runtime value")
 end)
 

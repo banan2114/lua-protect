@@ -58,6 +58,73 @@ Then run the artifact with the module next to it. First start talks to the
 server and writes the cache; later starts use the cache and do not need the
 network until the lease expires.
 
+## Windows
+
+No Docker needed, and nothing to pip install: the service is standard library
+only, so a machine with just Python runs it.
+
+```bat
+rem once: Python 3.10+ from python.org, tick "Add python.exe to PATH"
+copy native\secret.key server\secret.key
+server\start-windows.bat
+```
+
+`start-windows.bat` finds the key, sets the port and the store, and refuses with
+a readable message when Python or the key is missing.
+
+### Check that it works, without LuaJIT
+
+```powershell
+powershell -ExecutionPolicy Bypass -File server\smoke.ps1
+```
+
+It computes the same machine id the module does on Windows
+(`sha256(MachineGuid)[0..16]`), sends a real request, and checks the answer:
+76 bytes, `LA1`, this machine's hwid inside, the nonce echoed, and the MAC
+recomputed with the key from `native\secret.key`. Then it sends the same line
+again and expects a refusal. If all that passes, the service is signing with the
+right key -- which is the only way a wrong setup fails.
+
+### Check the whole thing, with the module
+
+This is the part that needs the module, so it needs a Windows LuaJIT
+(`luajit.org`, unpack `luajit.exe` + `lua51.dll`):
+
+```bat
+:: 1. the module, from a Windows toolchain (MSVC or MinGW, see native\README.md)
+native\build-windows.bat
+
+:: 2. the artifact, pointed at the local service
+luajit tools\luaprotect.lua app.lua -o dist\app.lua --preset max ^
+    --native-lib native\ox.dll --native-secret native\secret.key ^
+    --activate-url "http://127.0.0.1:8080/activate" ^
+    --activate-transport curl
+
+:: 3. the module has to sit next to the artifact at run time
+copy native\ox.dll dist\
+luajit dist\app.lua
+```
+
+Expect the program's output, and `%USERPROFILE%\.lua-protect-<fp>.lease` to
+appear. Kill the service and run again: it still starts from that cache. Delete
+the cache with the service still down and it fails with `damaged payload` --
+that is the gate working, not a bug.
+
+`--activate-transport curl` is the one to use on Windows: `curl.exe` ships with
+Windows 10 and later. The `host` transport needs `_G.__lp_activate` set by your
+program before the artifact loads.
+
+### What is different from Linux
+
+- the machine id comes from `MachineGuid` in the registry, not
+  `/etc/machine-id` -- the module computes it, `tools\hwid.lua --lib native\ox.dll`
+  prints it, and that is what your backend sees in the request;
+- `ox.dll` must sit next to the artifact (or in `PATH`), because
+  the loader looks beside the file first;
+- a module built with `--native-names` exports `lp<hex>` and only answers the
+  artifact built in the same run -- rebuild it (`native\\build-windows.bat`) before any other
+  build.
+
 ## Settings
 
 | variable | default | what it does |

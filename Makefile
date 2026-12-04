@@ -33,7 +33,7 @@ NATIVE_SHARED ?= -shared
 NATIVE_LIB ?= $(NATIVE_DIR)/libox.so
 endif
 
-.PHONY: test lint docs check fuzz bench examples native native-force native-named native-secret native-test
+.PHONY: test lint docs secrets check fuzz bench examples native native-force native-named native-secret native-test
 
 test: ## Прогнать smoke-, VM-, обфускатор-, release-builder-, decoy-, сигнатурные, embed- и нативные тесты
 	$(LUAJIT) tests/smoke.lua
@@ -76,6 +76,9 @@ docs: ## Проверить, что относительные ссылки ме
 
 lint: ## Статический анализ (требуется luacheck)
 	$(LUACHECK) --codes --no-color libs tools tests bin
+
+secrets: ## Проверить, что в дереве нет ключа, который не должен попасть в коммит
+	python3 tools/check_secrets.py
 
 check: test lint docs perf ## test + lint + ссылки в доках + бюджеты
 

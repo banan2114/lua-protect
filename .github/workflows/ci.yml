@@ -125,6 +125,13 @@ jobs:
       - name: docs
         run: python3 tools/check_docs.py
 
+      # The activation backend needs the same 32 bytes the module was built
+      # with, and a copy next to the service is the one file in this repo that
+      # nobody would think to ignore. `make native-secret` below creates the
+      # legitimate one, so this runs before it.
+      - name: no committed keys
+        run: python3 tools/check_secrets.py --tracked
+
       - name: lint
         run: |
           luarocks install luacheck

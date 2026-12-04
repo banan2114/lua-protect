@@ -127,6 +127,57 @@ class Store(unittest.TestCase):
         self.assertIsNone(store.accept(NONCE, HWID, 0, self.now))
 
 
+class Listening(unittest.TestCase):
+    """Binding is where a wrong setup fails first, so it gets a real socket."""
+
+    def setUp(self):
+        import tempfile
+        self.names = ("ACTIVATION_SECRET", "ACTIVATION_HOST", "ACTIVATION_PORT")
+        saved = {name: os.environ.pop(name, None) for name in self.names}
+        self.addCleanup(self._restore, saved)
+        with tempfile.NamedTemporaryFile(delete=False) as handle:
+            handle.write(b"k" * 32)
+        os.environ["ACTIVATION_SECRET"] = handle.name
+        self.addCleanup(os.unlink, handle.name)
+
+    def _restore(self, saved):
+        for name, value in saved.items():
+            os.environ.pop(name, None)
+            if value is not None:
+                os.environ[name] = value
+
+    def test_host_and_port_are_configurable(self):
+        os.environ.update(ACTIVATION_HOST="127.0.0.1", ACTIVATION_PORT="18080")
+        cfg = server.Config()
+        self.assertEqual((cfg.host, cfg.port), ("127.0.0.1", 18080))
+
+    def test_defaults_still_work(self):
+        cfg = server.Config()
+        self.assertEqual((cfg.host, cfg.port), ("0.0.0.0", 8080))
+
+    def test_a_busy_port_exits_with_a_hint_not_a_traceback(self):
+        import contextlib
+        import io as textio
+        import socket
+        busy = socket.socket()
+        busy.bind(("127.0.0.1", 0))
+        busy.listen(1)
+        self.addCleanup(busy.close)
+        os.environ.update(ACTIVATION_HOST="127.0.0.1",
+                          ACTIVATION_PORT=str(busy.getsockname()[1]))
+        server.Handler.config = server.Config()
+        err = textio.StringIO()
+        with contextlib.redirect_stderr(err):
+            with self.assertRaises(SystemExit) as raised:
+                server.main()
+        message = str(raised.exception.code)
+        self.assertIn("cannot listen on %s:%s" % (os.environ["ACTIVATION_HOST"],
+                                                  os.environ["ACTIVATION_PORT"]),
+                      message)
+        self.assertIn("ACTIVATION_PORT", message)
+        self.assertNotIn("Traceback", err.getvalue())
+
+
 class AgainstTheModule(unittest.TestCase):
     """The lease this server mints must be one the real toolchain accepts.
 

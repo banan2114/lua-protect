@@ -9,6 +9,7 @@
 # accepts it; that needs the module and is in docs/activation.md.
 
 param(
+    # Match whatever ACTIVATION_PORT the service was started with.
     [string]$Url = "http://127.0.0.1:8080/activate",
     [string]$SecretPath = "",
     [int]$Days = 1

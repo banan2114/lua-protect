@@ -17,8 +17,13 @@ services:
       # Bound to localhost on purpose: put a TLS terminator (nginx, Caddy, a load
       # balancer) in front. The wire contract is plain HTTP, and the lease is a
       # bearer token -- over the open internet it has to be wrapped in TLS.
-      - "127.0.0.1:8080:8080"
+      #
+      # The host side is ${ACTIVATION_BIND_PORT:-8080} because 8080 is nginx's
+      # on many boxes; 8081 is a free habit when it is. The container always
+      # listens on 8080 internally.
+      - "127.0.0.1:${ACTIVATION_BIND_PORT:-8080}:8080"
     environment:
+      ACTIVATION_HOST: "0.0.0.0"
       ACTIVATION_DAYS: "1"
       ACTIVATION_MAX_MACHINES: "0"
       ACTIVATION_SKEW: "900"

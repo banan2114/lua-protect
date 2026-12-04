@@ -165,6 +165,10 @@ class Config:
         self.days = float(os.environ.get("ACTIVATION_DAYS", "1"))
         self.max_skew = int(os.environ.get("ACTIVATION_SKEW", "900"))
         self.max_machines = int(os.environ.get("ACTIVATION_MAX_MACHINES", "0"))
+        # 8080 is nginx's on most boxes, so both halves are settable; the default
+        # host stays 0.0.0.0 because the process usually runs in a container or
+        # behind a proxy on the same host.
+        self.host = os.environ.get("ACTIVATION_HOST", "0.0.0.0")
         self.port = int(os.environ.get("ACTIVATION_PORT", "8080"))
         self.store = Store(os.environ.get("ACTIVATION_STORE"),
                            int(os.environ.get("ACTIVATION_NONCE_WINDOW", "600")))
@@ -234,9 +238,22 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     config = Config()
     Handler.config = config
-    server = ThreadingHTTPServer(("0.0.0.0", config.port), Handler)
-    print("activate: listening on 0.0.0.0:%d, leases %s day(s), %s machine limit"
-          % (config.port, config.days, config.max_machines or "no"), file=sys.stderr)
+    try:
+        server = ThreadingHTTPServer((config.host, config.port), Handler)
+    except OSError as busy:
+        # The default port, 8080, is nginx's on a great many machines. Say so
+        # instead of printing a traceback nobody can act on.
+        raise SystemExit(
+            "activate: cannot listen on %s:%d: %s\n"
+            "activate: pick another port, e.g. ACTIVATION_PORT=18080, and let "
+            "nginx proxy to it"
+            % (config.host, config.port, busy.strerror or busy))
+    print("activate: listening on %s:%d, leases %s day(s), %s machine limit"
+          % (config.host, config.port, config.days, config.max_machines or "no"),
+          file=sys.stderr)
+    if config.host not in ("127.0.0.1", "localhost", "::1"):
+        print("activate: reachable from other hosts -- terminate TLS in front",
+              file=sys.stderr)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

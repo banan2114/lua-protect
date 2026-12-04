@@ -35,6 +35,12 @@
 - **`server/Dockerfile` и `server/docker-compose.yml`** — простой запуск:
   не-root, read-only корень, секрет только монтированием, порт на localhost
   (TLS ставится перед сервисом). `docker compose up -d --build`.
+- **Порт 8080 больше никого не застаёт врасплох.** 8080 почти всегда занят
+  nginx'ом, и сервис падал трейсбеком `Address already in use`. Теперь адрес и
+  порт настраиваются (`ACTIVATION_HOST`, `ACTIVATION_PORT`; у compose — ещё
+  `ACTIVATION_BIND_PORT` для хостовой стороны), занятый порт — короткий отказ с
+  подсказкой, а в README есть готовый конфиг nginx: сервис на 127.0.0.1:18080,
+  публичный `/activate` с TLS — через nginx.
 
 ### Модуль сложнее разбирать
 

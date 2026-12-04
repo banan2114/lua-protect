@@ -27,17 +27,69 @@ docker compose -f server/docker-compose.yml up -d --build
 curl -s http://127.0.0.1:8080/health      # ok
 ```
 
-The service listens on `127.0.0.1:8080` on the host on purpose: **put a TLS
+**8080 is nginx's on most boxes.** If something already listens there, the
+service does not take the port over -- pick another one on the host side only:
+
+```sh
+echo 'ACTIVATION_BIND_PORT=8081' > server/.env   # compose reads it
+docker compose -f server/docker-compose.yml up -d
+curl -s http://127.0.0.1:8081/health
+```
+
+The container keeps listening on 8080 internally; only the host port moves. A
+port that is already taken is reported at once
+(`activate: cannot listen on …: Address already in use`) with that same hint,
+not as a traceback.
+
+The service is bound to `127.0.0.1` on the host on purpose: **put a TLS
 terminator in front** (nginx, Caddy, a cloud load balancer). The contract is
 plain HTTP and the lease is a bearer token.
 
 ## Run it without Docker
 
 ```sh
-ACTIVATION_SECRET=native/secret.key ACTIVATION_PORT=8080 \
+ACTIVATION_SECRET=native/secret.key \
+ACTIVATION_STORE=/var/lib/licence/store.json \
+ACTIVATION_HOST=127.0.0.1 ACTIVATION_PORT=18080 \
+python3 server/activate_server.py
+```
+
+`ACTIVATION_HOST` defaults to `0.0.0.0` (the container case). For a service
+behind nginx on the same host, bind `127.0.0.1` and let nginx proxy to the port
+you chose; the port does not have to be 8080 and usually should not be.
+
+### Behind nginx on the same host
+
+nginx most likely owns 8080 already, so do not fight it: bind the service to a
+private port and proxy the public path to it. This is also where TLS belongs.
+
+```nginx
+# /etc/nginx/sites-enabled/licence
+location = /activate {
+    proxy_pass http://127.0.0.1:18080;
+    proxy_set_header X-Real-IP $remote_addr;
+    client_max_body_size 8k;          # a request is one short line
+    limit_except POST { deny all; }
+}
+
+location = /health {
+    proxy_pass http://127.0.0.1:18080;
+    access_log off;
+}
+```
+
+with the service started as
+
+```sh
+ACTIVATION_HOST=127.0.0.1 ACTIVATION_PORT=18080 \
+ACTIVATION_SECRET=/etc/lua-protect/secret.key \
 ACTIVATION_STORE=/var/lib/licence/store.json \
 python3 server/activate_server.py
 ```
+
+and the artifact built with `--activate-url "https://lic.example.com/activate"`.
+The path is `/activate` exactly; `/health` is for the proxy or a monitor, not for
+the module.
 
 ## Build an artifact against it
 
@@ -130,7 +182,8 @@ program before the artifact loads.
 | variable | default | what it does |
 |---|---|---|
 | `ACTIVATION_SECRET` | — | path to the 32-byte key, required |
-| `ACTIVATION_PORT` | `8080` | listen port |
+| `ACTIVATION_HOST` | `0.0.0.0` | listen address; `127.0.0.1` behind a local proxy |
+| `ACTIVATION_PORT` | `8080` | listen port; pick a free one if 8080 is taken |
 | `ACTIVATION_DAYS` | `1` | lease length |
 | `ACTIVATION_MAX_MACHINES` | `0` | how many distinct machines get leases; `0` = unlimited |
 | `ACTIVATION_SKEW` | `900` | how far the artifact's clock may be off before the request is refused |

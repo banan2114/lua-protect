@@ -11,6 +11,7 @@ COPY activate_server.py /app/activate_server.py
 # The secret is mounted at run time, never baked in: an image with the key inside
 # gives the key to everyone who can pull it.
 ENV ACTIVATION_SECRET=/run/secrets/secret.key \
+    ACTIVATION_HOST=0.0.0.0 \
     ACTIVATION_PORT=8080 \
     ACTIVATION_STORE=/data/store.json
 

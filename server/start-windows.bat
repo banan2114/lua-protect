@@ -19,6 +19,7 @@ if not defined ACTIVATION_SECRET (
         set "ACTIVATION_SECRET=%~dp0..\native\secret.key"
     )
 )
+if not defined ACTIVATION_HOST set ACTIVATION_HOST=0.0.0.0
 if not defined ACTIVATION_PORT set ACTIVATION_PORT=8080
 if not defined ACTIVATION_STORE set "ACTIVATION_STORE=%CD%\store.json"
 
@@ -36,7 +37,7 @@ if errorlevel 1 (
 )
 
 echo activate: secret %ACTIVATION_SECRET%
-echo activate: listening on 0.0.0.0:%ACTIVATION_PORT% (Ctrl+C to stop)
+echo activate: listening on %ACTIVATION_HOST%:%ACTIVATION_PORT% (Ctrl+C to stop)
 echo activate: for anything but localhost, put TLS in front
 echo.
 python "%~dp0activate_server.py"

@@ -478,6 +478,69 @@ print(hot(), open_loop(500))
                 case[1] .. ": got [" .. got:gsub("\n", " ") .. "], want [" .. want:gsub("\n", " ") .. "]")
         end
     end)
+
+    -- Three headers, one module, one artifact. Each flag writes a header and
+    -- asks --native-cc to rebuild; doing that three times in one build is the
+    -- ordinary way to use them, and it used to fail twice over: make skipped a
+    -- header written in the same second as the previous rebuild, and the
+    -- verification after a rebuild asked the module this process had already
+    -- mapped (the one *before* the rebuild). Both are about telling a fresh
+    -- module from a stale one, so this is the test that keeps them fixed.
+    test("runtime, payload and regions share one module and one artifact", function()
+        local build = DIR .. "/combo"
+        sh("mkdir -p '" .. build .. "'")
+        assert(sh("cp native/ox.c '" .. build .. "/ox.c'"), "cannot copy native/ox.c")
+        write_file(build .. "/ox_secret.h", native.header(assert(read_file(SECRET), "secret missing")))
+        local lib = build .. "/libox.so"
+        local command = COMPILER .. " -O2 -fPIC -shared -o '" .. lib .. "' '" .. build .. "/ox.c'"
+        local source = "local s = 0 for i = 1, 1000 do s = s + i * 2 end print(s)\n"
+        local program_path = DIR .. "/combo.lua"
+        write_file(program_path, source)
+        local want_code, want = run(program_path)
+        assert(want_code == 0, "the source program failed: " .. want)
+        local text, info = protect.protect(source, {
+            vm = "on",
+            dirt = "off",
+            name = program_path,
+            native_secret = SECRET,
+            native_lib = lib,
+            native_cc = command,
+            native_loader = true,
+            native_runtime = true,
+            native_payload = true,
+            native_num = "hide",
+            native_inc = build .. "/ox_rt.inc",
+            native_payload_inc = build .. "/ox_payload.inc",
+            native_num_inc = build .. "/ox_num.inc",
+            seed = 4242,
+            validate = false,
+        })
+        assert(info and info.num_hidden >= 1, "the build hid no region")
+        -- Beside its own module: the loader looks next to the script first, and
+        -- an older libox.so of the same name (the one the earlier tests built in
+        -- DIR) would otherwise win and answer for another build.
+        local artifact_path = build .. "/app.lua"
+        write_file(artifact_path, text)
+        -- The module the builder verified is the one on disk, and it carries all
+        -- three: ask it directly, in a child, the way the builder does.
+        local probe = DIR .. "/probe.lua"
+        write_file(probe, table.concat({
+            'local ffi = require("ffi")',
+            'ffi.cdef("int ox_has_payload(void); int ox_num_info(uint32_t*,uint32_t*);")',
+            'local lib = ffi.load(', string.format("%q", lib), ')',
+            'local c, d = ffi.new("uint32_t[1]"), ffi.new("uint32_t[1]")',
+            'local rc = lib.ox_num_info(c, d)',
+            'io.write(string.format("payload=%d regions=%d rc=%d", lib.ox_has_payload(), tonumber(c[0]), rc))',
+        }, "\n"))
+        local code, output = run(probe)
+        assert(code == 0, "the probe failed: " .. output)
+        assert(output:find("payload=1", 1, true), "the module carries no payload: " .. output)
+        assert(output:find("regions=1", 1, true), "the module carries no regions: " .. output)
+        local art_code, art_out = run(artifact_path)
+        assert(art_code == 0, "the artifact failed: " .. art_out)
+        assert(art_out:gsub("%s+$", "") == want:gsub("%s+$", ""),
+            "got [" .. art_out:gsub("\n", " ") .. "], want [" .. want:gsub("\n", " ") .. "]")
+    end)
 end
 
 print(string.format("%d/%d numeric region tests passed%s", total - failed, total,

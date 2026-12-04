@@ -1041,15 +1041,20 @@ local function module_probe(path, names)
         'pcall(ffi.cdef, string.format("uint32_t %s(void);", sym("ox_key_tag")))',
         'pcall(ffi.cdef, string.format(' ..
             '"int %s(uint32_t*, uint32_t*);", sym("ox_frames")))',
+        'pcall(ffi.cdef, string.format(' ..
+            '"int %s(uint32_t*, uint32_t*);", sym("ox_num_info")))',
         'local ok, lib = pcall(ffi.load, ', q(path), ')',
-        'if not ok then io.write("0 0 0 0") return end',
+        'if not ok then io.write("0 0 0 0 0 -1") return end',
         'local tag = 0',
         'pcall(function() tag = tonumber(lib[sym("ox_key_tag")]()) or 0 end)',
         'local cnt, dig = ffi.new("uint32_t[1]"), ffi.new("uint32_t[1]")',
         'local rc = 0',
         'pcall(function() rc = tonumber(lib[sym("ox_frames")](cnt, dig)) or 0 end)',
-        'io.write(string.format("%d %d %d %d", tag, rc, tonumber(cnt[0]) or 0,' ..
-            ' tonumber(dig[0]) or 0))',
+        'local ncnt, ndig = ffi.new("uint32_t[1]"), ffi.new("uint32_t[1]")',
+        'local nrc = -1',
+        'pcall(function() nrc = tonumber(lib[sym("ox_num_info")](ncnt, ndig)) or -1 end)',
+        'io.write(string.format("%d %d %d %d %d %d", tag, rc, tonumber(cnt[0]) or 0,' ..
+            ' tonumber(dig[0]) or 0, nrc, tonumber(ndig[0]) or 0))',
     }, "\n")
     local file = os.tmpname()
     local handle = io.open(file, "wb")
@@ -1061,11 +1066,13 @@ local function module_probe(path, names)
     if pipe then pipe:close() end
     os.remove(file)
     -- rc can be negative (-3 "no payload"), so a bare %d+ would never match.
-    local tag, rc, len, digest = tostring(out):match("^([%d-]+) ([%d-]+) ([%d-]+) ([%d-]+)")
+    local tag, rc, len, digest, num_rc, num_digest =
+        tostring(out):match("^([%d-]+) ([%d-]+) ([%d-]+) ([%d-]+) ([%d-]+) ([%d-]+)")
     if not tag then return nil end
     return {
         tag = tonumber(tag), rc = tonumber(rc),
         len = tonumber(len), digest = tonumber(digest),
+        num_rc = tonumber(num_rc), num_digest = tonumber(num_digest),
     }
 end
 
@@ -1156,18 +1163,13 @@ end
 -- The region table a module carries (--native-num), or nil when it cannot say.
 -- Asked the same way as the payload digest: before the guard, because it hands
 -- out no code and the question is about the file, not the environment.
-local function module_num_digest(lib, names_map)
-    local ok, ffi = pcall(require, "ffi")
-    if not ok then return nil, "no ffi in this builder" end
-    local ok2, lib_handle = pcall(ffi.load, lib)
-    if not ok2 then return nil, "cannot load " .. tostring(lib) end
-    local name = "ox_num_info"
-    if names_map then name = names_map[name] or name end
-    pcall(ffi.cdef, "int " .. name .. "(uint32_t*,uint32_t*);")
-    local count, digest = ffi.new("uint32_t[1]"), ffi.new("uint32_t[1]")
-    local rc = pcall(function() return lib_handle[name](count, digest) end)
-    if not rc then return nil, "no " .. name end
-    return tonumber(digest[0])
+local function module_num_digest(path, names)
+    -- Asked in a child, for the reason module_probe documents: after a rebuild
+    -- an in-process ffi.load() still answers for the module this process mapped
+    -- first, which is exactly the module the rebuild replaced.
+    local probe = module_probe(path, names)
+    if not probe or probe.num_rc ~= 0 then return nil end
+    return probe.num_digest
 end
 
 -- Whether the module carries a payload (--native-payload compiled into
@@ -1488,6 +1490,50 @@ local function apply_native_activation(resolved, native)
     return path
 end
 
+-- The three headers below are written and then compiled into the module by
+-- `--native-cc`. `make` decides by timestamps, and two headers written inside
+-- the same second as a rebuild leave the second one looking older than the
+-- module: the module comes back from the *first* header, every check below
+-- catches it as stale, and the build fails for a combination that is perfectly
+-- ordinary (--native-runtime with --native-payload, say). So the rebuild is one
+-- helper, and it gets one retry with a header the module cannot consider old.
+local function write_native_header(path, content, what)
+    local file, err = io.open(path, "wb")
+    if not file then
+        error(what .. ": cannot write " .. path .. ": " .. tostring(err) ..
+            "\n(the header goes next to native/ox.c, so that directory must exist)", 2)
+    end
+    file:write(content)
+    file:close()
+end
+
+-- `verify` returns nil when the module carries this build, or the error to
+-- report. It runs after every attempt, so a check that only reads the module is
+-- enough -- the helper does not guess what "rebuilt" means.
+local function rebuild_native(resolved, path, content, what, verify)
+    write_native_header(path, content, what)
+    if not resolved.native_cc then return end
+    local function compile()
+        local ok = os.execute(resolved.native_cc)
+        if not (ok == 0 or ok == true) then
+            error(what .. ": `" .. resolved.native_cc ..
+                "` failed, so the module was not rebuilt from " .. path, 2)
+        end
+    end
+    compile()
+    local failure = verify()
+    if not failure then return end
+    -- Wait for the clock to move, then write the same header again: it is now
+    -- strictly newer than the module the first attempt produced, whatever the
+    -- filesystem's timestamp granularity happens to be.
+    local now = os.time()
+    while os.time() == now do end
+    write_native_header(path, content, what)
+    compile()
+    failure = verify()
+    if failure then error(failure, 2) end
+end
+
 -- --native-runtime: write the C header the module is rebuilt from. Returned
 -- together with its text, so the second pass (needed when the module ships
 -- inside the .lua) can prove the rebuild used exactly this header.
@@ -1498,36 +1544,24 @@ local function apply_native_runtime(resolved, native, info)
         error("native_runtime: the emitter produced no header", 2)
     end
     local path = resolved.native_inc or "native/ox_rt.inc"
-    local file, err = io.open(path, "wb")
-    if not file then
-        error("native_runtime: cannot write " .. path .. ": " .. tostring(err) ..
-            "\n(the header goes next to native/ox.c, so that directory must exist)", 2)
-    end
-    file:write(inc)
-    file:close()
-    if resolved.native_cc then
-        local ok = os.execute(resolved.native_cc)
-        if not (ok == 0 or ok == true) then
-            error("native_runtime: `" .. resolved.native_cc ..
-                "` failed, so the module was not rebuilt from " .. path, 2)
-        end
+    rebuild_native(resolved, path, inc, "native_runtime", function()
         -- The module the artifact will talk to is the one just built: a lease
         -- that ran out in the tree would only show up as "damaged payload" on
         -- the target, so it is refused here instead.
         local expires = module_expires(resolved.native_lib, resolved.native_names_map)
         if expires and expires ~= 0 and expires <= os.time() then
-            error("native_runtime: the module rebuilt by `" .. resolved.native_cc ..
-                "` is already expired (check the build lease in your command)", 2)
+            return "native_runtime: the module rebuilt by `" .. resolved.native_cc ..
+                "` is already expired (check the build lease in your command)"
         end
         local abi = module_abi(resolved.native_lib)
         local wanted_abi = require("tools.luavm").NATIVE_ABI
         if abi and abi ~= wanted_abi then
-            error(string.format(
+            return string.format(
                 "native_runtime: the module rebuilt by `%s` is ABI 0x%08x, expected " ..
                 "0x%08x (is %s built from this tree?)", resolved.native_cc, abi, wanted_abi,
-                tostring(resolved.native_lib)), 2)
+                tostring(resolved.native_lib))
         end
-    end
+    end)
     return path, inc
 end
 
@@ -1542,34 +1576,22 @@ local function apply_native_payload(resolved, native, info)
         error("native_payload: the emitter produced no header", 2)
     end
     local path = resolved.native_payload_inc or "native/ox_payload.inc"
-    local file, err = io.open(path, "wb")
-    if not file then
-        error("native_payload: cannot write " .. path .. ": " .. tostring(err) ..
-            "\n(the header goes next to native/ox.c, so that directory must exist)", 2)
-    end
-    file:write(inc)
-    file:close()
-    if resolved.native_cc then
-        local ok = os.execute(resolved.native_cc)
-        if not (ok == 0 or ok == true) then
-            error("native_payload: `" .. resolved.native_cc ..
-                "` failed, so the module was not rebuilt from " .. path, 2)
-        end
+    rebuild_native(resolved, path, inc, "native_payload", function()
         local abi = module_abi(resolved.native_lib)
         local wanted_abi = require("tools.luavm").NATIVE_ABI
         if abi and abi ~= wanted_abi then
-            error(string.format(
+            return string.format(
                 "native_payload: the module rebuilt by `%s` is ABI 0x%08x, expected " ..
                 "0x%08x (is %s built from this tree?)", resolved.native_cc, abi, wanted_abi,
-                tostring(resolved.native_lib)), 2)
+                tostring(resolved.native_lib))
         end
         -- The rebuild has to consume the header: a command that builds some
         -- other module leaves every start of this artifact at "native module has
         -- no payload", which is exactly what the flag promises to avoid.
         if module_has_payload(resolved.native_lib, resolved.native_names_map) == false then
-            error("native_payload: `" .. resolved.native_cc ..
+            return "native_payload: `" .. resolved.native_cc ..
                 "` produced a module without the payload; rebuild " ..
-                tostring(resolved.native_lib) .. " from " .. path, 2)
+                tostring(resolved.native_lib) .. " from " .. path
         end
         -- Presence is not enough: the module can carry the payload of an older
         -- build and still export ox_payload. Ask which one it holds.
@@ -1577,15 +1599,14 @@ local function apply_native_payload(resolved, native, info)
         if want then
             local got = module_payload_digest(resolved.native_lib, resolved.native_names_map)
             if got and got ~= want then
-                error(string.format(
+                return string.format(
                     "native_payload: %s still carries payload %d, this build is %d. `%s` " ..
-                    "did not rebuild it -- make usually decides that on timestamps, and a " ..
-                    ".so newer than the headers looks up to date. Run it with force " ..
-                    "(--native-cc \"make native-force\") or delete the module first.",
-                    tostring(resolved.native_lib), got, want, resolved.native_cc), 2)
+                    "did not rebuild it from %s (make decides on timestamps: force it " ..
+                    "with `make native-force`, or delete the module)", tostring(resolved.native_lib),
+                    got, want, resolved.native_cc, path)
             end
         end
-    end
+    end)
     return path, inc
 end
 
@@ -1675,39 +1696,27 @@ local function apply_native_num(resolved, native, info, warnings)
         return nil
     end
     local path = resolved.native_num_inc or "native/ox_num.inc"
-    local file, err = io.open(path, "wb")
-    if not file then
-        error("native_num: cannot write " .. path .. ": " .. tostring(err) ..
-            "\n(the header goes next to native/ox.c, so that directory must exist)", 2)
-    end
-    file:write(inc)
-    file:close()
-    if resolved.native_cc then
-        local ok = os.execute(resolved.native_cc)
-        if not (ok == 0 or ok == true) then
-            error("native_num: `" .. resolved.native_cc ..
-                "` failed, so the module was not rebuilt from " .. path, 2)
-        end
+    rebuild_native(resolved, path, inc, "native_num", function()
         local abi = module_abi(resolved.native_lib)
         local wanted_abi = require("tools.luavm").NATIVE_ABI
         if abi and abi ~= wanted_abi then
-            error(string.format(
+            return string.format(
                 "native_num: the module rebuilt by `%s` is ABI 0x%08x, expected " ..
                 "0x%08x (is %s built from this tree?)", resolved.native_cc, abi, wanted_abi,
-                tostring(resolved.native_lib)), 2)
+                tostring(resolved.native_lib))
         end
         local want = info and info.num_digest
         if want then
             local got = module_num_digest(resolved.native_lib, resolved.native_names_map)
             if got and got ~= want then
-                error(string.format(
+                return string.format(
                     "native_num: %s still carries region table %s, this build is %d. `%s` " ..
                     "did not compile %s into the module, so the artifact would run another " ..
                     "build's arithmetic", tostring(resolved.native_lib), tostring(got), want,
-                    resolved.native_cc, path), 2)
+                    resolved.native_cc, path)
             end
         end
-    end
+    end)
     return path, inc
 end
 

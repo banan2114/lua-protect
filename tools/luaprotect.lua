@@ -97,7 +97,7 @@ for _, key in ipairs({
     "bind_auto", "bind_roots", "bind_tolerate", "native_lib", "native_secret",
     "native_embed", "native_guard", "native_loader", "native_strings", "native", "native_key",
     "anti_reader",
-    "native_runtime", "native_payload", "native_inc", "native_payload_inc",
+    "native_runtime", "native_payload", "native_inc", "native_payload_inc", "native_num", "native_num_inc",
     "native_secret_header", "native_names", "native_names_header",
     "native_marks", "native_marks_header", "native_junk", "native_junk_header",
     "native_cff", "native_cff_header", "native_constants", "native_sealed", "native_sealed_header",
@@ -507,8 +507,42 @@ local function resolve_options(options)
     if resolved.native_inc ~= nil and not resolved.native_runtime then
         error("native_inc only applies with native_runtime: the header is generated there", 2)
     end
+    if resolved.native_num ~= nil and type(resolved.native_num) ~= "boolean"
+        and resolved.native_num ~= "hide" then
+        error("native_num must be a boolean, or \"hide\" to take the proven regions out of the payload", 2)
+    end
+    if resolved.native_num and resolved.native_lib == nil then
+        error("native_num needs native_lib: the regions are compiled into the module", 2)
+    end
+    if resolved.native_num_inc ~= nil and (type(resolved.native_num_inc) ~= "string"
+        or resolved.native_num_inc == "") then
+        error("native_num_inc must be a path", 2)
+    end
+    if resolved.native_num_inc ~= nil and not resolved.native_num then
+        error("native_num_inc only applies with native_num: the header is generated there", 2)
+    end
+    -- Hiding takes the fallback away: a region that cannot run is an error, not
+    -- a slower answer. That only holds when nothing has to interrupt it -- no
+    -- instruction budget, no periodic check that a run in C would starve.
+    if resolved.native_num == "hide" then
+        if resolved.max_steps and resolved.max_steps > 0 then
+            error("native_num = \"hide\" cannot honour max_steps: a hidden region runs to its " ..
+                "end or stops the program, so the instructions it replaced are not there to " ..
+                "finish the loop", 2)
+        end
+        if resolved.native_guard or resolved.anti_reader then
+            error("native_num = \"hide\" cannot keep the guard cadence: the checks run on the " ..
+                "instruction counter and a hidden region leaves none. Use native_num = true " ..
+                "with --native-guard/--anti-reader, or drop them to hide", 2)
+        end
+        if resolved.self_hash and resolved.self_hash > 0 then
+            error("native_num = \"hide\" cannot keep the self-hash cadence: the check runs on the " ..
+                "instruction counter and a hidden region leaves none. Use self_hash = 0 (or " ..
+                "native_num = true) to hide", 2)
+        end
+    end
     if resolved.native_cc ~= nil and not (resolved.native_runtime or resolved.native_payload
-        or resolved.native_embed
+        or resolved.native_num or resolved.native_embed
         or resolved.activate_url or resolved.native_lib) then
         error("native_cc only applies with native_lib, native_runtime, native_payload, " ..
             "native_embed or activate_url: there is nothing to rebuild before the build", 2)
@@ -1007,15 +1041,20 @@ local function module_probe(path, names)
         'pcall(ffi.cdef, string.format("uint32_t %s(void);", sym("ox_key_tag")))',
         'pcall(ffi.cdef, string.format(' ..
             '"int %s(uint32_t*, uint32_t*);", sym("ox_frames")))',
+        'pcall(ffi.cdef, string.format(' ..
+            '"int %s(uint32_t*, uint32_t*);", sym("ox_num_info")))',
         'local ok, lib = pcall(ffi.load, ', q(path), ')',
-        'if not ok then io.write("0 0 0 0") return end',
+        'if not ok then io.write("0 0 0 0 0 -1") return end',
         'local tag = 0',
         'pcall(function() tag = tonumber(lib[sym("ox_key_tag")]()) or 0 end)',
         'local cnt, dig = ffi.new("uint32_t[1]"), ffi.new("uint32_t[1]")',
         'local rc = 0',
         'pcall(function() rc = tonumber(lib[sym("ox_frames")](cnt, dig)) or 0 end)',
-        'io.write(string.format("%d %d %d %d", tag, rc, tonumber(cnt[0]) or 0,' ..
-            ' tonumber(dig[0]) or 0))',
+        'local ncnt, ndig = ffi.new("uint32_t[1]"), ffi.new("uint32_t[1]")',
+        'local nrc = -1',
+        'pcall(function() nrc = tonumber(lib[sym("ox_num_info")](ncnt, ndig)) or -1 end)',
+        'io.write(string.format("%d %d %d %d %d %d", tag, rc, tonumber(cnt[0]) or 0,' ..
+            ' tonumber(dig[0]) or 0, nrc, tonumber(ndig[0]) or 0))',
     }, "\n")
     local file = os.tmpname()
     local handle = io.open(file, "wb")
@@ -1027,11 +1066,13 @@ local function module_probe(path, names)
     if pipe then pipe:close() end
     os.remove(file)
     -- rc can be negative (-3 "no payload"), so a bare %d+ would never match.
-    local tag, rc, len, digest = tostring(out):match("^([%d-]+) ([%d-]+) ([%d-]+) ([%d-]+)")
+    local tag, rc, len, digest, num_rc, num_digest =
+        tostring(out):match("^([%d-]+) ([%d-]+) ([%d-]+) ([%d-]+) ([%d-]+) ([%d-]+)")
     if not tag then return nil end
     return {
         tag = tonumber(tag), rc = tonumber(rc),
         len = tonumber(len), digest = tonumber(digest),
+        num_rc = tonumber(num_rc), num_digest = tonumber(num_digest),
     }
 end
 
@@ -1117,6 +1158,18 @@ local function module_abi(path)
     local got, value = pcall(function() return tonumber(lib.ox_abi()) end)
     if not got then return nil, tostring(value) end
     return value
+end
+
+-- The region table a module carries (--native-num), or nil when it cannot say.
+-- Asked the same way as the payload digest: before the guard, because it hands
+-- out no code and the question is about the file, not the environment.
+local function module_num_digest(path, names)
+    -- Asked in a child, for the reason module_probe documents: after a rebuild
+    -- an in-process ffi.load() still answers for the module this process mapped
+    -- first, which is exactly the module the rebuild replaced.
+    local probe = module_probe(path, names)
+    if not probe or probe.num_rc ~= 0 then return nil end
+    return probe.num_digest
 end
 
 -- Whether the module carries a payload (--native-payload compiled into
@@ -1437,6 +1490,50 @@ local function apply_native_activation(resolved, native)
     return path
 end
 
+-- The three headers below are written and then compiled into the module by
+-- `--native-cc`. `make` decides by timestamps, and two headers written inside
+-- the same second as a rebuild leave the second one looking older than the
+-- module: the module comes back from the *first* header, every check below
+-- catches it as stale, and the build fails for a combination that is perfectly
+-- ordinary (--native-runtime with --native-payload, say). So the rebuild is one
+-- helper, and it gets one retry with a header the module cannot consider old.
+local function write_native_header(path, content, what)
+    local file, err = io.open(path, "wb")
+    if not file then
+        error(what .. ": cannot write " .. path .. ": " .. tostring(err) ..
+            "\n(the header goes next to native/ox.c, so that directory must exist)", 2)
+    end
+    file:write(content)
+    file:close()
+end
+
+-- `verify` returns nil when the module carries this build, or the error to
+-- report. It runs after every attempt, so a check that only reads the module is
+-- enough -- the helper does not guess what "rebuilt" means.
+local function rebuild_native(resolved, path, content, what, verify)
+    write_native_header(path, content, what)
+    if not resolved.native_cc then return end
+    local function compile()
+        local ok = os.execute(resolved.native_cc)
+        if not (ok == 0 or ok == true) then
+            error(what .. ": `" .. resolved.native_cc ..
+                "` failed, so the module was not rebuilt from " .. path, 2)
+        end
+    end
+    compile()
+    local failure = verify()
+    if not failure then return end
+    -- Wait for the clock to move, then write the same header again: it is now
+    -- strictly newer than the module the first attempt produced, whatever the
+    -- filesystem's timestamp granularity happens to be.
+    local now = os.time()
+    while os.time() == now do end
+    write_native_header(path, content, what)
+    compile()
+    failure = verify()
+    if failure then error(failure, 2) end
+end
+
 -- --native-runtime: write the C header the module is rebuilt from. Returned
 -- together with its text, so the second pass (needed when the module ships
 -- inside the .lua) can prove the rebuild used exactly this header.
@@ -1447,36 +1544,24 @@ local function apply_native_runtime(resolved, native, info)
         error("native_runtime: the emitter produced no header", 2)
     end
     local path = resolved.native_inc or "native/ox_rt.inc"
-    local file, err = io.open(path, "wb")
-    if not file then
-        error("native_runtime: cannot write " .. path .. ": " .. tostring(err) ..
-            "\n(the header goes next to native/ox.c, so that directory must exist)", 2)
-    end
-    file:write(inc)
-    file:close()
-    if resolved.native_cc then
-        local ok = os.execute(resolved.native_cc)
-        if not (ok == 0 or ok == true) then
-            error("native_runtime: `" .. resolved.native_cc ..
-                "` failed, so the module was not rebuilt from " .. path, 2)
-        end
+    rebuild_native(resolved, path, inc, "native_runtime", function()
         -- The module the artifact will talk to is the one just built: a lease
         -- that ran out in the tree would only show up as "damaged payload" on
         -- the target, so it is refused here instead.
         local expires = module_expires(resolved.native_lib, resolved.native_names_map)
         if expires and expires ~= 0 and expires <= os.time() then
-            error("native_runtime: the module rebuilt by `" .. resolved.native_cc ..
-                "` is already expired (check the build lease in your command)", 2)
+            return "native_runtime: the module rebuilt by `" .. resolved.native_cc ..
+                "` is already expired (check the build lease in your command)"
         end
         local abi = module_abi(resolved.native_lib)
         local wanted_abi = require("tools.luavm").NATIVE_ABI
         if abi and abi ~= wanted_abi then
-            error(string.format(
+            return string.format(
                 "native_runtime: the module rebuilt by `%s` is ABI 0x%08x, expected " ..
                 "0x%08x (is %s built from this tree?)", resolved.native_cc, abi, wanted_abi,
-                tostring(resolved.native_lib)), 2)
+                tostring(resolved.native_lib))
         end
-    end
+    end)
     return path, inc
 end
 
@@ -1491,34 +1576,22 @@ local function apply_native_payload(resolved, native, info)
         error("native_payload: the emitter produced no header", 2)
     end
     local path = resolved.native_payload_inc or "native/ox_payload.inc"
-    local file, err = io.open(path, "wb")
-    if not file then
-        error("native_payload: cannot write " .. path .. ": " .. tostring(err) ..
-            "\n(the header goes next to native/ox.c, so that directory must exist)", 2)
-    end
-    file:write(inc)
-    file:close()
-    if resolved.native_cc then
-        local ok = os.execute(resolved.native_cc)
-        if not (ok == 0 or ok == true) then
-            error("native_payload: `" .. resolved.native_cc ..
-                "` failed, so the module was not rebuilt from " .. path, 2)
-        end
+    rebuild_native(resolved, path, inc, "native_payload", function()
         local abi = module_abi(resolved.native_lib)
         local wanted_abi = require("tools.luavm").NATIVE_ABI
         if abi and abi ~= wanted_abi then
-            error(string.format(
+            return string.format(
                 "native_payload: the module rebuilt by `%s` is ABI 0x%08x, expected " ..
                 "0x%08x (is %s built from this tree?)", resolved.native_cc, abi, wanted_abi,
-                tostring(resolved.native_lib)), 2)
+                tostring(resolved.native_lib))
         end
         -- The rebuild has to consume the header: a command that builds some
         -- other module leaves every start of this artifact at "native module has
         -- no payload", which is exactly what the flag promises to avoid.
         if module_has_payload(resolved.native_lib, resolved.native_names_map) == false then
-            error("native_payload: `" .. resolved.native_cc ..
+            return "native_payload: `" .. resolved.native_cc ..
                 "` produced a module without the payload; rebuild " ..
-                tostring(resolved.native_lib) .. " from " .. path, 2)
+                tostring(resolved.native_lib) .. " from " .. path
         end
         -- Presence is not enough: the module can carry the payload of an older
         -- build and still export ox_payload. Ask which one it holds.
@@ -1526,15 +1599,14 @@ local function apply_native_payload(resolved, native, info)
         if want then
             local got = module_payload_digest(resolved.native_lib, resolved.native_names_map)
             if got and got ~= want then
-                error(string.format(
+                return string.format(
                     "native_payload: %s still carries payload %d, this build is %d. `%s` " ..
-                    "did not rebuild it -- make usually decides that on timestamps, and a " ..
-                    ".so newer than the headers looks up to date. Run it with force " ..
-                    "(--native-cc \"make native-force\") or delete the module first.",
-                    tostring(resolved.native_lib), got, want, resolved.native_cc), 2)
+                    "did not rebuild it from %s (make decides on timestamps: force it " ..
+                    "with `make native-force`, or delete the module)", tostring(resolved.native_lib),
+                    got, want, resolved.native_cc, path)
             end
         end
-    end
+    end)
     return path, inc
 end
 
@@ -1602,6 +1674,50 @@ local function resolve_secret(resolved, warnings)
         file:close()
     end
     return secret
+end
+
+-- --native-num: write the region table the module is rebuilt from. The table
+-- carries the arithmetic of this build's numeric loops, masked with a key the
+-- builder derived from the module secret, and the header is a prerequisite of
+-- the module: a build that ignores it would run another build's regions against
+-- these locals, which is a wrong answer rather than an error, so the digest is
+-- asked back from the module after the rebuild.
+local function apply_native_num(resolved, native, info, warnings)
+    if not (native and native.num) then return nil end
+    local inc = info and info.num_inc
+    if not inc then
+        -- A program with no numeric run worth handing over (no loop, only table
+        -- work, every candidate too short) is an ordinary program: the flag says
+        -- "use regions when there are some", not "there have to be some".
+        if warnings then
+            warnings[#warnings + 1] = "native_num: this program has no numeric region to " ..
+                "compile into the module, so --native-num changes nothing here"
+        end
+        return nil
+    end
+    local path = resolved.native_num_inc or "native/ox_num.inc"
+    rebuild_native(resolved, path, inc, "native_num", function()
+        local abi = module_abi(resolved.native_lib)
+        local wanted_abi = require("tools.luavm").NATIVE_ABI
+        if abi and abi ~= wanted_abi then
+            return string.format(
+                "native_num: the module rebuilt by `%s` is ABI 0x%08x, expected " ..
+                "0x%08x (is %s built from this tree?)", resolved.native_cc, abi, wanted_abi,
+                tostring(resolved.native_lib))
+        end
+        local want = info and info.num_digest
+        if want then
+            local got = module_num_digest(resolved.native_lib, resolved.native_names_map)
+            if got and got ~= want then
+                return string.format(
+                    "native_num: %s still carries region table %s, this build is %d. `%s` " ..
+                    "did not compile %s into the module, so the artifact would run another " ..
+                    "build's arithmetic", tostring(resolved.native_lib), tostring(got), want,
+                    resolved.native_cc, path)
+            end
+        end
+    end)
+    return path, inc
 end
 
 -- --native-sealed needs the secret and the module path after every header has
@@ -1937,6 +2053,22 @@ local function protect_impl(source, options)
             -- call, nothing else.
             native.payload = true
         end
+        if resolved.native_num then
+            -- --native-num: the numeric regions of this build are compiled into
+            -- the module, masked with a key derived from its secret, and the
+            -- artifact runs them through ox_num() instead of interpreting them.
+            -- The instructions stay in the payload as the fallback, so this buys
+            -- speed, not secrecy -- docs/native-num.md says so in as many words.
+            native.num = true
+            -- --native-num-hide (native_num = "hide"): the regions whose entry
+            -- reads the builder can prove numeric leave the payload. That is the
+            -- secrecy half of П2 for the arithmetic, at the cost of the
+            -- fallback -- a wrong module is then an error instead of a slow
+            -- answer, and nothing may interrupt a region once it started.
+            native.num_hide = (resolved.native_num == "hide") or nil
+            native.num_salt = native_mod.new_salt()
+            native.num_key = native_mod.kdf(secret, native.num_salt)
+        end
         if resolved.native_guard then
             native.guard = true
             native.beat = true
@@ -2058,7 +2190,8 @@ local function protect_impl(source, options)
         if output then
             local inc_path, inc_text = apply_native_runtime(resolved, native, info)
             local pl_path, pl_text = apply_native_payload(resolved, native, info)
-            if (inc_path or pl_path) and native.deferred_embed then
+            local num_path = apply_native_num(resolved, native, info, warnings)
+            if (inc_path or pl_path or num_path) and native.deferred_embed then
                 -- The module was rebuilt from the header above: embed that one
                 -- and rebuild, so the shipped .lua carries a matching binary.
                 -- The second pass reuses the seed the first one drew, so the
@@ -2106,6 +2239,9 @@ local function protect_impl(source, options)
                 anti_emulator = resolved.anti_emulator,
                 native = native,
                 native_inc = inc_path,
+                native_num_inc = num_path,
+                num_regions = info.num_regions and #info.num_regions or 0,
+                num_hidden = info.num_hidden or 0,
                 fallback = nil,
                 ai_decoys = decoys,
                 ai_mark = marks and marks.build or nil,
@@ -2408,7 +2544,7 @@ local USAGE_GROUPS = {
   --layers N                  chained payload layers, 1..8 (default: 3)
   --name NAME                 source name embedded in runtime errors
   --line-numbers exact|proto|none  error line detail (default: proto)
-  --payload-frames N           chained payload frames (default: 1, a minimum)
+  --payload-frames N          minimum payload frames (default: 1)
   --payload-frame-bytes N     plaintext budget per frame (default: 16384, 0 = no cap)
   --quiet                     no summary line on stderr
   --version                   print the builder version and exit
@@ -2570,6 +2706,21 @@ local USAGE_GROUPS = {
                              rebuilt from, see --native-payload-inc / --native-cc)
   --native-payload-inc PATH   where --native-payload writes that header
                              (default: native/ox_payload.inc, next to ox.c)
+  --native-num               run numeric regions in the module (ox_num): the
+                             arithmetic of a numeric loop stops being Lua, so a
+                             hot loop runs at the C rate (needs --native-lib and
+                             a rebuilt module; speed, not secrecy -- the same
+                             instructions stay in the payload as the fallback)
+  --native-num-inc PATH       where --native-num writes that header
+                             (default: native/ox_num.inc, next to ox.c)
+  --native-num-hide           as --native-num, and the regions whose entry reads
+                             the builder can prove numeric leave the payload
+                             entirely: the loop body is no longer there to read.
+                             Costs the fallback -- a module that is not this
+                             build's is an error, not a slow answer -- and cannot
+                             be combined with --native-guard, --anti-reader,
+                             --self-hash or --max-steps, which all count the
+                             instructions a hidden region does not execute
   --native-cc COMMAND         rebuild the module before it is used, e.g.
                              --native-cc "make native": after writing the header
                              (--native-runtime) and before embedding the bytes
@@ -2949,6 +3100,14 @@ local function cli_main()
         elseif a == "--native-payload" then opts.native_payload = true
         elseif a == "--native-payload-inc" then
             opts.native_payload_inc = need_value(i, a); i = i + 1
+        elseif a == "--native-num" then
+            opts.native_num = true
+        elseif a == "--native-num-hide" then
+            -- The proven regions leave the payload; the rest still run in C with
+            -- the interpreter behind them (see --native-num in the help text).
+            opts.native_num = "hide"
+        elseif a == "--native-num-inc" then
+            opts.native_num_inc = need_value(i, a); i = i + 1
         elseif a == "--native-inc" then
             opts.native_inc = need_value(i, a); i = i + 1
         elseif a == "--native-cc" then

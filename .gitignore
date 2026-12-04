@@ -24,6 +24,8 @@ native/ox_secret.h
 native/ox_rt.inc
 # --native-payload: payload одной сборки, вшиваемый в модуль
 native/ox_payload.inc
+# --native-num: регионы числовых циклов одной сборки, вшиваемые в модуль
+native/ox_num.inc
 native/ox_build.inc
 # --native-names: экспорты одной сборки, вшиваемые в модуль
 native/ox_names.h

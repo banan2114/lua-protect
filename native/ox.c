@@ -31,6 +31,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
+#include <math.h>
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -572,6 +573,16 @@ static const uint32_t g_sha_k[64] = {
 #  endif
 #endif
 
+/* --native-num: the numeric regions of one build (--native-num). The header is
+ * the region table, masked with a keystream derived from the module secret, so
+ * the numbers are not sitting in .rodata. Optional, like the other headers. */
+#if defined(__has_include)
+#  if __has_include("ox_num.inc")
+#    define OX_NUM_INC 1
+#    include "ox_num.inc"
+#  endif
+#endif
+
 /* --native-names: the export table of one build. The header is a list of
  * #defines (ox_open -> lp<hex12>), so the names below never enter the module's
  * symbol table as themselves and two builds have nothing in common to match on.
@@ -656,7 +667,7 @@ static const uint32_t g_sha_k[64] = {
 extern "C" {
 #endif
 
-#define OX_ABI 0x00020014u
+#define OX_ABI 0x00020015u
 #define OX_MOD 2147483647u
 
 /* Offline lease: a build can be told to stop working after a moment in time.
@@ -2558,6 +2569,303 @@ OX_API int ox_frame(uint32_t index, unsigned char *out, size_t out_cap, size_t *
 #else
     (void)index; (void)out; (void)out_cap;
     if (out_len) *out_len = 0;
+    return -3;
+#endif
+}
+
+/*
+ * --native-num: the numeric regions of one build, executed by this module.
+ *
+ * A region is a run of the compiled program whose whole effect is arithmetic on
+ * numbers and locals: the `for` header, the body of a numeric loop, its trailer.
+ * The builder finds them (tools/luavm/numeric.lua), writes them here as a flat
+ * op table (native/ox_num.inc) and leaves the same instructions in the payload
+ * as the fallback. The artifact enters a region through a NUM instruction, which
+ * copies the locals the region touches into a double array, calls ox_num() and
+ * copies them back.
+ *
+ * What this buys is speed and nothing else: the arithmetic of a region stops
+ * being Lua source and runs at the C rate instead of the dispatcher's. What it
+ * does not buy is secrecy -- the instructions stay in the payload for the
+ * fallback, so a reader who decodes the program gains nothing new here. That is
+ * the honest half of П2 (docs/native-num.md); the other half is a dispatcher for
+ * the whole instruction set, which is a different project.
+ *
+ * ox_num() is not gated on the guard, deliberately: it hands out no code, only
+ * the result of arithmetic the artifact asked for, and the same run is available
+ * through the interpreter anyway. A gate here would be theatre -- the guard
+ * matters where it changes a key.
+ */
+#if defined(OX_NUM_INC) && OX_NUM_INC
+
+enum {
+    OX_NUM_GETL = 1, OX_NUM_SETL, OX_NUM_CONST, OX_NUM_NEG,
+    OX_NUM_ADD, OX_NUM_SUB, OX_NUM_MUL, OX_NUM_DIV,
+    OX_NUM_EQ, OX_NUM_NE, OX_NUM_LT, OX_NUM_GT, OX_NUM_LE, OX_NUM_GE,
+    OX_NUM_DUP, OX_NUM_SWAP, OX_NUM_POP,
+    OX_NUM_REFL, OX_NUM_ASSIGN,
+    OX_NUM_JMP, OX_NUM_JMPF,
+    OX_NUM_FORINIT, OX_NUM_FORTEST, OX_NUM_FORINC,
+    /* Upvalue forms. The module never resolves an upvalue itself: the artifact
+     * hands it a flat array of the slots the region touches (locals and
+     * upvalues alike), so GETU is GETL on that array. The distinct opcode is
+     * kept because the two read different things in the artifact and a table
+     * that spelled both GETL would be wrong to reuse. */
+    OX_NUM_GETU, OX_NUM_SETU, OX_NUM_REFU,
+    /* `%` on two numbers. Lua defines it as a - floor(a/b)*b, which for doubles
+     * is fmod() with the sign of the divisor -- not fmod()'s own sign. A zero
+     * divisor gives NaN on both sides, so the case needs no guard. */
+    OX_NUM_MOD
+};
+/* Words per op: the opcode, three operands and a branch target. */
+#define OX_NUM_WORDS 5
+/* Deepest operand stack a region may use. tools/luavm/numeric.lua refuses a
+ * deeper one (MAX_DEPTH), so this is a ceiling and not a hint. */
+#define OX_NUM_STACK 32
+/* How many instructions one call may run before it has to hand control back: a
+ * numeric `while true do` loop is a real loop, and without a bound it would spin
+ * inside C where the interpreter's step budget cannot see it. 2^30 is about two
+ * seconds of this loop at the measured rate -- long enough that a normal numeric
+ * loop finishes in one call (which is where the speed comes from, since a region
+ * that stops half way is finished by the interpreter and never re-entered), and
+ * short enough that a runaway one still returns. */
+#define OX_NUM_LIMIT_DEFAULT 1073741824u
+
+/* A value on the region's own stack: a number, a boolean from a comparison, or
+ * a reference to a local, which only ASSIGN consumes. */
+typedef struct { double num; uint32_t ref; uint32_t kind; } ox_num_val;
+enum { OX_NUM_K_NUM = 0, OX_NUM_K_BOOL = 1, OX_NUM_K_REF = 2 };
+
+static uint32_t g_num_ops_plain[OX_NUM_OP_WORDS];
+static uint64_t g_num_consts_plain[OX_NUM_CONSTS];
+static int g_num_state = 0;                  /* 0 = masked, 1 = decoded */
+static uint32_t g_num_runs = 0, g_num_steps = 0;
+
+static uint32_t ox_num_step32(uint32_t x)
+{
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    return x ? x : 0x9E3779B9u;
+}
+
+/* tools/luavm.lua masks with the same stream: one step per 32-bit word, seeded
+ * from the live secret. A disagreement here would decode a different program
+ * and look like a wrong answer rather than a crash, so the builder asks the
+ * module for g_num_digest (ox_num_info) and refuses a module from another build. */
+static void ox_num_decode(void)
+{
+    uint32_t state, i;
+    if (g_num_state != 0) return;
+    g_num_state = 1;
+    state = ox_num_step32(ox_kdf(g_num_salt) ^ 0x4E554D31u);
+    for (i = 0; i < (uint32_t)OX_NUM_OP_WORDS; ++i) {
+        g_num_ops_plain[i] = g_num_ops_masked[i] ^ state;
+        state = ox_num_step32(state);
+    }
+    for (i = 0; i < (uint32_t)OX_NUM_CONSTS; ++i) {
+        uint32_t lo = (uint32_t)g_num_consts_masked[i];
+        uint32_t hi = (uint32_t)(g_num_consts_masked[i] >> 32);
+        lo ^= state; state = ox_num_step32(state);
+        hi ^= state; state = ox_num_step32(state);
+        g_num_consts_plain[i] = (uint64_t)lo | ((uint64_t)hi << 32);
+    }
+}
+
+/*
+ * Run one region to completion. `values` is the region's own slot array: the
+ * artifact filled it from the frame's locals and copies it back afterwards.
+ *
+ * Returns 0 when the region ran to its end, 2 when `limit` was reached (the
+ * caller then throws the local copy away and interprets the region, because a
+ * half-run region is not a state the interpreter knows how to resume), 1 for an
+ * op this build does not know.
+ */
+static int ox_num_exec(uint32_t id, double *values, uint32_t limit, uint32_t *ran)
+{
+    const uint32_t off = g_num_off[id];
+    const uint32_t len = g_num_len[id];
+    const double *konst = (const double *)g_num_consts_plain + g_num_c_off[id];
+    ox_num_val stack[OX_NUM_STACK];
+    uint32_t pc = 0, steps = 0;
+    int sp = 0;
+    double a, b;
+
+    while (pc < len) {
+        const uint32_t *op = g_num_ops_plain + (size_t)(off + pc) * OX_NUM_WORDS;
+        const uint32_t code = op[0];
+        ++pc;
+        switch (code) {
+        case OX_NUM_GETL:
+            stack[sp].num = values[op[1]]; stack[sp].kind = OX_NUM_K_NUM; ++sp; break;
+        case OX_NUM_SETL:
+            values[op[1]] = stack[--sp].num; break;
+        case OX_NUM_GETU:
+            stack[sp].num = values[op[1]]; stack[sp].kind = OX_NUM_K_NUM; ++sp; break;
+        case OX_NUM_SETU:
+            values[op[1]] = stack[--sp].num; break;
+        case OX_NUM_CONST:
+            stack[sp].num = konst[op[1]]; stack[sp].kind = OX_NUM_K_NUM; ++sp; break;
+        case OX_NUM_NEG:
+            stack[sp - 1].num = -stack[sp - 1].num; break;
+        case OX_NUM_ADD:
+            a = stack[sp - 2].num; b = stack[sp - 1].num; --sp;
+            stack[sp - 1].num = a + b; stack[sp - 1].kind = OX_NUM_K_NUM; break;
+        case OX_NUM_SUB:
+            a = stack[sp - 2].num; b = stack[sp - 1].num; --sp;
+            stack[sp - 1].num = a - b; stack[sp - 1].kind = OX_NUM_K_NUM; break;
+        case OX_NUM_MUL:
+            a = stack[sp - 2].num; b = stack[sp - 1].num; --sp;
+            stack[sp - 1].num = a * b; stack[sp - 1].kind = OX_NUM_K_NUM; break;
+        case OX_NUM_DIV:
+            a = stack[sp - 2].num; b = stack[sp - 1].num; --sp;
+            stack[sp - 1].num = a / b; stack[sp - 1].kind = OX_NUM_K_NUM; break;
+        case OX_NUM_MOD:
+            a = stack[sp - 2].num; b = stack[sp - 1].num; --sp;
+            {
+                double r = fmod(a, b);
+                if (r != 0.0 && ((r < 0.0) != (b < 0.0))) r += b;
+                stack[sp - 1].num = r;
+            }
+            stack[sp - 1].kind = OX_NUM_K_NUM; break;
+        case OX_NUM_EQ:
+            a = stack[sp - 2].num; b = stack[sp - 1].num; --sp;
+            stack[sp - 1].num = (a == b) ? 1.0 : 0.0; stack[sp - 1].kind = OX_NUM_K_BOOL; break;
+        case OX_NUM_NE:
+            a = stack[sp - 2].num; b = stack[sp - 1].num; --sp;
+            stack[sp - 1].num = (a != b) ? 1.0 : 0.0; stack[sp - 1].kind = OX_NUM_K_BOOL; break;
+        case OX_NUM_LT:
+            a = stack[sp - 2].num; b = stack[sp - 1].num; --sp;
+            stack[sp - 1].num = (a < b) ? 1.0 : 0.0; stack[sp - 1].kind = OX_NUM_K_BOOL; break;
+        case OX_NUM_GT:
+            a = stack[sp - 2].num; b = stack[sp - 1].num; --sp;
+            stack[sp - 1].num = (a > b) ? 1.0 : 0.0; stack[sp - 1].kind = OX_NUM_K_BOOL; break;
+        case OX_NUM_LE:
+            a = stack[sp - 2].num; b = stack[sp - 1].num; --sp;
+            stack[sp - 1].num = (a <= b) ? 1.0 : 0.0; stack[sp - 1].kind = OX_NUM_K_BOOL; break;
+        case OX_NUM_GE:
+            a = stack[sp - 2].num; b = stack[sp - 1].num; --sp;
+            stack[sp - 1].num = (a >= b) ? 1.0 : 0.0; stack[sp - 1].kind = OX_NUM_K_BOOL; break;
+        case OX_NUM_DUP:
+            stack[sp] = stack[sp - 1]; ++sp; break;
+        case OX_NUM_SWAP: {
+            ox_num_val t = stack[sp - 1];
+            stack[sp - 1] = stack[sp - 2]; stack[sp - 2] = t;
+        } break;
+        case OX_NUM_POP:
+            --sp; break;
+        case OX_NUM_REFL:
+            stack[sp].kind = OX_NUM_K_REF; stack[sp].ref = op[1]; ++sp; break;
+        case OX_NUM_REFU:
+            stack[sp].kind = OX_NUM_K_REF; stack[sp].ref = op[1]; ++sp; break;
+        case OX_NUM_ASSIGN: {
+            /* The interpreter pops the values first and the references after
+             * them, then assigns from the last target back to the first, so a
+             * repeated target keeps the value written last. Same order here. */
+            const uint32_t nt = op[1], ne = op[2];
+            double vs[OX_NUM_STACK];
+            uint32_t refs[OX_NUM_STACK], i;
+            if (nt > OX_NUM_STACK || ne > OX_NUM_STACK) return 1;
+            for (i = 1; i <= ne; ++i) vs[i] = stack[sp - i].num;
+            sp -= (int)ne;
+            for (i = 1; i <= nt; ++i) refs[i] = stack[sp - i].ref;
+            sp -= (int)nt;
+            for (i = 1; i <= nt; ++i) values[refs[i]] = vs[i];
+        } break;
+        case OX_NUM_JMP:
+            pc = op[1]; break;
+        case OX_NUM_JMPF:
+            --sp;
+            if (stack[sp].num == 0.0) pc = op[1];
+            break;
+        case OX_NUM_FORINIT: {
+            const double step = stack[sp - 1].num;
+            const double lim = stack[sp - 2].num;
+            const double init = stack[sp - 3].num;
+            sp -= 3;
+            values[op[1]] = init; values[op[2]] = lim; values[op[3]] = step;
+        } break;
+        case OX_NUM_FORTEST: {
+            const double x = values[op[1]], lim = values[op[2]], step = values[op[3]];
+            const int go = (step >= 0 && x <= lim) || (step < 0 && x >= lim);
+            if (!go) pc = op[4];
+        } break;
+        case OX_NUM_FORINC:
+            values[op[1]] += values[op[2]]; break;
+        default:
+            return 1;
+        }
+        if (++steps > limit) { *ran = steps; g_num_steps += steps; return 2; }
+    }
+    *ran = steps;
+    ++g_num_runs;
+    g_num_steps += steps;
+    return 0;
+}
+#endif /* OX_NUM_INC */
+
+/*
+ * Which regions this module carries. Like ox_frames(), it answers before the
+ * guard: it hands out no code, and the builder has to be able to ask a module it
+ * just rebuilt what it holds -- on the build machine, in a process where the
+ * guard never ran.
+ *
+ * Returns 0, -1 bad arguments, -3 when this module was built without regions.
+ */
+OX_API int ox_num_info(uint32_t *count, uint32_t *digest)
+{
+#if defined(OX_NUM_INC) && OX_NUM_INC
+    if (!count || !digest) return -1;
+    *count = (uint32_t)g_num_count;
+    *digest = g_num_digest;
+    return 0;
+#else
+    (void)count; (void)digest;
+    return -3;
+#endif
+}
+
+/*
+ * Run one numeric region. `values` carries the region's slots in the region's
+ * own order (`nslots` of them); the caller copies them back into the frame.
+ *
+ * `limit` bounds how many instructions one call may run (0 = this build's
+ * default). `ran` leaves with the number of instructions executed.
+ *
+ * Returns 0 when the region ran to its end, 2 when the limit was hit -- the
+ * caller must then discard `values` and interpret the region instead, because a
+ * half-run region is not a state anything can resume from -- 1 for an unknown
+ * op, -1 bad arguments, -2 no such region, -3 no regions in this module.
+ */
+OX_API int ox_num(uint32_t id, double *values, uint32_t nslots, uint32_t limit,
+                 uint32_t *ran)
+{
+#if defined(OX_NUM_INC) && OX_NUM_INC
+    if (!values || !ran) return -1;
+    if (id >= (uint32_t)g_num_count) return -2;
+    if (nslots < (uint32_t)g_num_s_len[id]) return -1;
+    ox_num_decode();
+    *ran = 0;
+    if (!limit) limit = OX_NUM_LIMIT_DEFAULT;
+    return ox_num_exec(id, values, limit, ran);
+#else
+    (void)id; (void)values; (void)nslots; (void)limit;
+    if (ran) *ran = 0;
+    return -3;
+#endif
+}
+
+/* Counters for tests and for tools/bench.lua: how many regions ran and how many
+ * instructions they executed. Not a security surface, so no guard here. */
+OX_API int ox_num_stat(uint32_t *runs, uint32_t *steps)
+{
+#if defined(OX_NUM_INC) && OX_NUM_INC
+    if (runs) *runs = g_num_runs;
+    if (steps) *steps = g_num_steps;
+    return 0;
+#else
+    if (runs) *runs = 0;
+    if (steps) *steps = 0;
     return -3;
 #endif
 }

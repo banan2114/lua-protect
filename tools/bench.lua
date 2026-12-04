@@ -6,6 +6,11 @@
 --   luajit tools/bench.lua               # все случаи, по 3 прогона
 --   luajit tools/bench.lua --runs 5
 --   luajit tools/bench.lua --only loop
+--   luajit tools/bench.lua --native-num  # те же VM-сборки с --native-num
+--
+-- --native-num собирает модуль под каждый пресет (native/ox_num.inc и
+-- `make native`), поэтому такой замер идёт отдельным процессом: модуль, с
+-- которым артефакт парный, на диске один, и в одном процессе его не заменить.
 --
 -- Время — os.clock() вокруг одного вызова, берётся лучший прогон: стенд меряет
 -- скорость кода, а не планировщик.
@@ -47,12 +52,17 @@ return fib(21) + #t
 
 local runs = 3
 local only = nil
+local numeric = false
+local hide = false
 local i = 1
 while i <= #arg do
     if arg[i] == "--runs" then runs = tonumber(arg[i + 1]) or runs; i = i + 2
     elseif arg[i] == "--only" then only = arg[i + 1]; i = i + 2
+    elseif arg[i] == "--native-num" then numeric = true; i = i + 1
+    elseif arg[i] == "--native-num-hide" then numeric, hide = true, true; i = i + 1
     else
-        io.stderr:write("usage: luajit tools/bench.lua [--runs N] [--only loop|calls|mixed]\n")
+        io.stderr:write("usage: luajit tools/bench.lua [--runs N] [--only loop|calls|mixed]" ..
+            " [--native-num|--native-num-hide]\n")
         os.exit(2)
     end
 end
@@ -86,6 +96,43 @@ local function check(label, chunk, expected)
     return value
 end
 
+-- --native-num needs the module rebuilt per preset, and a process can only hold
+-- one version of it, so the timed run happens in a child: the parent builds,
+-- asks the module, then asks the child for the number.
+local NUM_LIB = "native/libox.so"
+local NUM_ARTIFACT = (os.tmpname()):gsub("[/\\][^/\\]*$", "") .. "/lua-protect-bench-num.lua"
+local NUM_RUNNER = (os.tmpname()):gsub("[/\\][^/\\]*$", "") .. "/lua-protect-bench-num-run.lua"
+local function write_num_runner()
+    local text = [==[
+-- Loads one artifact and times `runs` calls of it; prints "<best ms>\t<value>".
+local path, count = arg[1], tonumber(arg[2])
+local file = assert(io.open(path, "rb"))
+local source = file:read("*a")
+file:close()
+local chunk = assert(loadstring(source, "@bench-num"))
+local best, value = math.huge, nil
+for _ = 1, count do
+    local started = os.clock()
+    value = chunk()
+    local took = os.clock() - started
+    if took < best then best = took end
+end
+print(string.format("%.1f\t%s", best * 1000, tostring(value)))
+]==]
+    local file = assert(io.open(NUM_RUNNER, "wb"))
+    file:write(text)
+    file:close()
+end
+local function run_num_child(path)
+    local pipe = assert(io.popen("'" .. ((arg and arg[-1]) or "luajit") .. "' '" .. NUM_RUNNER ..
+        "' '" .. path .. "' " .. runs .. " 2>&1"))
+    local output = pipe:read("*a")
+    pipe:close()
+    local ms, value = output:match("^([%d%.]+)\t(.*)%s*$")
+    if not ms then return nil, output end
+    return tonumber(ms), value
+end
+
 print(string.format("%-6s %-10s %10s %10s %8s %8s", "case", "build", "ms", "ratio", "build ms", "size"))
 for _, case in ipairs(CASES) do
     if not only or only == case.name then
@@ -94,11 +141,49 @@ for _, case in ipairs(CASES) do
         local plain = best(function() plain_chunk() end)
 
         for _, preset in ipairs({ "fast", "balanced", "max" }) do
-            local chunk, took, size = build(case.source, preset)
-            check(case.name .. "/" .. preset, chunk, case.expected)
-            local dt = best(function() chunk() end)
-            print(string.format("%-6s %-10s %10.1f %9.0fx %8.0f %8d",
-                case.name, preset, dt * 1000, dt / math.max(plain, 1e-9), took * 1000, size))
+            if numeric and preset ~= "fast" then
+                -- The region table is per build and the module is a file: build
+                -- with --native-num (which rewrites native/ox_num.inc and runs
+                -- `make native`), then time it from a child process.
+                local started = os.clock()
+                -- --native-num-hide takes the proven regions out of the
+                -- payload. A preset that watches itself cannot hide (the checks
+                -- count instructions the region does not execute), so the row
+                -- is skipped there instead of measured under another build.
+                local ok, text = pcall(protect.protect, case.source, {
+                    preset = preset, seed = 7, anti_debug = false,
+                    native_lib = NUM_LIB, native_num = hide and "hide" or true,
+                    native_cc = "make native",
+                })
+                if not ok then
+                    print(string.format("%-6s %-10s %s", case.name, preset .. "+hide", text))
+                    goto continue
+                end
+                local took = os.clock() - started
+                local file = assert(io.open(NUM_ARTIFACT, "wb"))
+                file:write(text)
+                file:close()
+                write_num_runner()
+                local dt, value = run_num_child(NUM_ARTIFACT)
+                if not dt then
+                    io.stderr:write(preset .. "/num: " .. tostring(value) .. "\n")
+                    os.exit(1)
+                end
+                if case.expected ~= nil and tonumber(value) ~= case.expected then
+                    io.stderr:write(string.format("%s/%s/num: wrong result %s (expected %s)\n",
+                        case.name, preset, tostring(value), tostring(case.expected)))
+                    os.exit(1)
+                end
+                print(string.format("%-6s %-10s %10.1f %9.0fx %8.0f %8d",
+                    case.name, preset .. (hide and "+hide" or "+num"), dt, dt / math.max(plain * 1000, 1e-9), took * 1000, #text))
+                ::continue::
+            else
+                local chunk, took, size = build(case.source, preset)
+                check(case.name .. "/" .. preset, chunk, case.expected)
+                local dt = best(function() chunk() end)
+                print(string.format("%-6s %-10s %10.1f %9.0fx %8.0f %8d",
+                    case.name, preset, dt * 1000, dt / math.max(plain, 1e-9), took * 1000, size))
+            end
         end
         print(string.format("%-6s %-10s %10.1f", case.name, "plain", plain * 1000))
     end

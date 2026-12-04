@@ -1120,5 +1120,59 @@ test("CLI: help is grouped and every group is reachable", function()
     end
 end)
 
+-- The docs quote the frame defaults in prose, and prose drifts: the luavm
+-- README still said "4" a whole default after the code moved to 1. Read the
+-- numbers out of the code and make every doc line that quotes a default agree.
+-- A line that names both options is skipped: one "default" cannot belong to two
+-- flags, and the tables keep them on separate lines anyway.
+test("docs: quoted payload frame defaults match the code", function()
+    local function slurp(path)
+        local file = assert(io.open(path, "rb"))
+        local text = file:read("*a")
+        file:close()
+        return text
+    end
+    local vm = slurp("tools/luavm.lua")
+    local frames = tonumber(vm:match("tonumber%(options%.payload_frames%) or (%d+)"))
+    local bytes = tonumber(vm:match("tonumber%(options%.payload_frame_bytes%) or (%d+)"))
+    assert(frames == 1, "payload_frames default moved: " .. tostring(frames))
+    assert(bytes == 16384, "payload_frame_bytes default moved: " .. tostring(bytes))
+    local names = {
+        { keys = { "payload_frames", "payload-frames" }, value = frames, seen = false },
+        { keys = { "payload_frame_bytes", "payload-frame-bytes" }, value = bytes, seen = false },
+    }
+    for _, path in ipairs({ "README.md", "tools/luavm/README.md", "docs/api.md",
+                            "docs/native-module.md", "docs/activation.md" }) do
+        for line in slurp(path):gmatch("[^\n]+") do
+            local hits = {}
+            for _, name in ipairs(names) do
+                if line:find(name.keys[1], 1, true) or line:find(name.keys[2], 1, true) then
+                    hits[#hits + 1] = name
+                end
+            end
+            -- A line without a default says nothing to contradict; only the
+            -- ones that do quote a number are checked.
+            if #hits == 1 then
+                local said = line:match("по умолчанию%s*(%d+)") or line:match("default[:%s]*(%d+)")
+                if said then
+                    assert(tonumber(said) == hits[1].value,
+                        path .. " quotes default " .. said .. " for " .. hits[1].keys[1] ..
+                        ", the code uses " .. hits[1].value .. ": " .. line)
+                    hits[1].seen = true
+                end
+            end
+        end
+        -- The API reference is where an option has to be findable at all.
+        if path == "tools/luavm/README.md" then
+            for _, name in ipairs(names) do
+                assert(name.seen, path .. " never states " .. name.keys[1])
+            end
+        end
+    end
+    for _, name in ipairs(names) do
+        assert(name.seen, "no doc quotes " .. name.keys[1])
+    end
+end)
+
 print(string.format("\n%d/%d luaprotect tests passed", total - failed, total))
 if failed > 0 then os.exit(1) end

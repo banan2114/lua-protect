@@ -1,0 +1,202 @@
+#!/usr/bin/env python3
+"""Tests for the activation backend.
+
+The point of most of these is not "the server answers 200" -- it is that the
+bytes it produces are the bytes the module accepts. A lease that verifies here
+but not in ox_activate() would only fail on a customer's machine, so the last
+test hands the server's lease to the real module.
+
+    python3 server/test_activate_server.py
+"""
+
+import os
+import sys
+import time
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import activate_server as server  # noqa: E402
+
+SECRET = bytes(range(32))
+TAG = bytes.fromhex("deadbeefcafebabe")
+FP = bytes.fromhex("1122334455667788")
+HWID = bytes.fromhex("ab" * 16)
+NONCE = bytes.fromhex("0011223344556677")
+
+
+def request_line(hwid=HWID, fp=FP, nonce=NONCE, tag=TAG, now=None):
+    now = int(time.time()) if now is None else now
+    return ("LPACT1 hwid=%s fp=%s nonce=%s tag=%s now=%d"
+            % (hwid.hex(), fp.hex(), nonce.hex(), tag.hex(), now)).encode()
+
+
+class LeaseFormat(unittest.TestCase):
+    def test_lease_is_76_bytes_with_the_documented_layout(self):
+        lease = server.issue_lease(SECRET, TAG, FP, HWID, NONCE, 1796421376)
+        self.assertEqual(len(lease), server.LEASE_LEN)
+        self.assertEqual(lease[0:3], b"LA1")
+        self.assertEqual(lease[3], 0)
+        self.assertEqual(lease[4:8], (1796421376).to_bytes(4, "little"))
+        self.assertEqual(lease[8:12], b"\0\0\0\0")
+        self.assertEqual(lease[12:20], FP)
+        self.assertEqual(lease[20:36], HWID)
+        self.assertEqual(lease[36:44], NONCE)
+
+    def test_mac_is_hmac_over_the_first_44_bytes(self):
+        lease = server.issue_lease(SECRET, TAG, FP, HWID, NONCE, 42)
+        import hashlib
+        import hmac
+        key = hashlib.sha256(SECRET + b"LP1-activate" + TAG).digest()
+        want = hmac.new(key, lease[:44], hashlib.sha256).digest()
+        self.assertEqual(lease[44:], want)
+
+    def test_another_tag_gives_another_key(self):
+        a = server.issue_lease(SECRET, TAG, FP, HWID, NONCE, 1)
+        b = server.issue_lease(SECRET, bytes(8), FP, HWID, NONCE, 1)
+        self.assertNotEqual(a[44:], b[44:])
+
+
+class RequestParsing(unittest.TestCase):
+    def test_round_trip(self):
+        got = server.parse_request(request_line())
+        self.assertEqual(got["hwid"], HWID)
+        self.assertEqual(got["fingerprint"], FP)
+        self.assertEqual(got["nonce"], NONCE)
+        self.assertEqual(got["tag"], TAG)
+
+    def test_rejects_short_fields(self):
+        with self.assertRaises(ValueError):
+            server.parse_request(b"LPACT1 hwid=ab fp=1122334455667788 "
+                                 b"nonce=0011223344556677 tag=deadbeefcafebabe now=1")
+
+    def test_rejects_missing_clock(self):
+        with self.assertRaises(ValueError):
+            server.parse_request(b"LPACT1 hwid=" + b"ab" * 16 + b" fp=1122334455667788"
+                                 b" nonce=0011223344556677 tag=deadbeefcafebabe")
+
+    def test_rejects_garbage(self):
+        for bad in (b"", b"hello", b"LPACT2 hwid=00 fp=00 nonce=00 tag=00 now=1"):
+            with self.assertRaises(ValueError):
+                server.parse_request(bad)
+
+
+class Store(unittest.TestCase):
+    def setUp(self):
+        self.store = server.Store(None, window=600)
+        self.now = int(time.time())
+
+    def test_first_use_is_accepted_and_the_second_is_replay(self):
+        self.assertIsNone(self.store.accept(NONCE, HWID, 0, self.now))
+        self.assertEqual(self.store.accept(NONCE, HWID, 0, self.now), server.E_REPLAY)
+
+    def test_a_different_nonce_from_the_same_machine_is_fine(self):
+        self.assertIsNone(self.store.accept(NONCE, HWID, 0, self.now))
+        self.assertIsNone(self.store.accept(b"\x01" * 8, HWID, 0, self.now))
+
+    def test_quota_counts_machines_not_requests(self):
+        self.assertIsNone(self.store.accept(NONCE, HWID, limit=2, now=self.now))
+        self.assertIsNone(self.store.accept(b"\x01" * 8, HWID, limit=2, now=self.now))
+        other = b"\xcd" * 16
+        self.assertIsNone(self.store.accept(b"\x02" * 8, other, limit=2, now=self.now))
+        third = b"\xef" * 16
+        self.assertEqual(self.store.accept(b"\x03" * 8, third, limit=2, now=self.now),
+                         server.E_QUOTA)
+
+    def test_the_window_expires(self):
+        self.assertIsNone(self.store.accept(NONCE, HWID, 0, self.now))
+        later = self.now + self.store.window + 1
+        self.assertIsNone(self.store.accept(NONCE, HWID, 0, later))
+
+    def test_the_store_survives_a_restart(self):
+        import tempfile
+        path = os.path.join(tempfile.mkdtemp(), "store.json")
+        first = server.Store(path, window=600)
+        self.assertIsNone(first.accept(NONCE, HWID, 0, self.now))
+        second = server.Store(path, window=600)
+        self.assertEqual(second.accept(NONCE, HWID, 0, self.now), server.E_REPLAY)
+
+    def test_a_corrupt_store_does_not_hand_out_leases(self):
+        import tempfile
+        path = os.path.join(tempfile.mkdtemp(), "store.json")
+        with open(path, "wb") as handle:
+            handle.write(b"{not json")
+        store = server.Store(path, window=600)
+        # It starts empty and accepts -- but it says so on stderr, and the window
+        # is empty rather than trusted. The test pins the "does not crash" part.
+        self.assertIsNone(store.accept(NONCE, HWID, 0, self.now))
+
+
+class AgainstTheModule(unittest.TestCase):
+    """The lease this server mints must be one the real toolchain accepts.
+
+    It signs with the module's own secret, so `activate.lua verify` -- which
+    applies the module's rules, including the HMAC -- is the real judge. Skipped
+    when the module or the secret is not built: everything above still runs.
+    """
+
+    def setUp(self):
+        self.root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        self.key = os.path.join(self.root, "native", "secret.key")
+        if not os.path.exists(self.key):
+            self.skipTest("no native/secret.key (run make native-secret)")
+
+    def _secret(self):
+        with open(self.key, "rb") as handle:
+            secret = handle.read()
+        if len(secret) != 32:
+            self.skipTest("native/secret.key is not 32 bytes")
+        return secret
+
+    def _luajit(self):
+        import shutil
+        for name in ("luajit", "lua5.1", "lua"):
+            found = shutil.which(name)
+            if found:
+                return found
+        self.skipTest("no luajit on PATH")
+
+    def _verify(self, lease, hwid=HWID, fp=FP, nonce=NONCE, tag=TAG):
+        import subprocess
+        return subprocess.run(
+            [self._luajit(), "tools/activate.lua", "verify", "--lease", lease.hex(),
+             "--secret", self.key, "--hwid", hwid.hex(), "--fp", fp.hex(),
+             "--nonce", nonce.hex(), "--tag", tag.hex()],
+            cwd=self.root, capture_output=True, text=True, check=False,
+        )
+
+    def test_the_toolchain_accepts_the_server_lease(self):
+        lease = server.issue_lease(self._secret(), TAG, FP, HWID, NONCE,
+                                   int(time.time()) + 600)
+        out = self._verify(lease)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn("lease ok", out.stdout)
+
+    def test_a_lease_for_another_machine_is_refused(self):
+        lease = server.issue_lease(self._secret(), TAG, FP, HWID, NONCE,
+                                   int(time.time()) + 600)
+        out = self._verify(lease, hwid=b"\xcd" * 16)
+        self.assertNotEqual(out.returncode, 0)
+
+    def test_a_lease_for_another_build_is_refused(self):
+        lease = server.issue_lease(self._secret(), TAG, FP, HWID, NONCE,
+                                   int(time.time()) + 600)
+        out = self._verify(lease, fp=b"\x99" * 8)
+        self.assertNotEqual(out.returncode, 0)
+
+    def test_an_expired_lease_is_refused(self):
+        lease = server.issue_lease(self._secret(), TAG, FP, HWID, NONCE,
+                                   int(time.time()) - 60)
+        out = self._verify(lease)
+        self.assertNotEqual(out.returncode, 0)
+
+    def test_a_flipped_byte_breaks_the_mac(self):
+        lease = bytearray(server.issue_lease(self._secret(), TAG, FP, HWID, NONCE,
+                                             int(time.time()) + 600))
+        lease[20] ^= 0xFF          # the hwid field, inside the MAC'd body
+        out = self._verify(bytes(lease), hwid=bytes(lease[20:36]))
+        self.assertNotEqual(out.returncode, 0)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

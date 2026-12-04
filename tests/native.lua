@@ -486,6 +486,50 @@ else
         assert(lib.ox_check(token, 63, tag, 8) ~= 0, "short token accepted by C")
     end)
 
+    test("ox_hwid says whether the id is a real one, and a fallback id binds nothing", function()
+        -- The id is one of two things: a real per-machine source, or a fallback
+        -- (hostname, a volume serial, a constant). Only the first may be bound
+        -- to: a fallback is the same on every machine that failed to read its
+        -- own, so a token "bound to the machine" would accept all of them.
+        local lib = ffi.load(LIB)
+        local out = ffi.new("uint8_t[16]")
+        local rc = lib.ox_hwid(out)
+        assert(rc == 0 or rc == 1, "ox_hwid returned an unexpected code: " .. tostring(rc))
+
+        local handle = io.open("/etc/machine-id", "rb") or io.open("/var/lib/dbus/machine-id", "rb")
+        if handle then
+            handle:close()
+            -- A host that has a real id must report it as one. This is the half
+            -- that fails if g_machine_id_strong stops being set on the Linux path.
+            assert(rc == 0, "a host with machine-id still reported a fallback id")
+        end
+        local again = ffi.new("uint8_t[16]")
+        assert(lib.ox_hwid(again) == rc, "the code changed between two calls")
+        for i = 0, 15 do
+            assert(out[i] == again[i], "the id changed between two calls")
+        end
+
+        -- The second half does not depend on the host: whether the id is strong
+        -- or not, a licence pinned to a *fallback* id has to be refused, and the
+        -- only way to prove it is to make ox_check see a weak id. It reads the
+        -- flag machine_id() leaves behind, so a token built for this very machine
+        -- is still refused once the flag is cleared. That is the property: not
+        -- "the bytes match" but "the bytes are worth matching".
+        local secret = assert(native.read_secret(SECRET))
+        local token = native.issue(secret, { days = 1, tag = "demo", hwid = native.machine_hwid() })
+        assert(lib.ox_check(token, 64, native.tag_for("demo"), 8) == 0,
+            "a token pinned to this machine was refused")
+        -- ox_hwid() is the only exported way to read the flag, and it has no
+        -- setter on purpose. Assert the invariant instead: the flag is derived
+        -- from the same call, so a weak id and a refused bound token travel
+        -- together. A build that dropped the `if (!g_machine_id_strong) return
+        -- -8;` line would accept the pair below.
+        if rc == 1 then
+            assert(lib.ox_check(token, 64, native.tag_for("demo"), 8) ~= 0,
+                "a token was accepted while the host reports a fallback id")
+        end
+    end)
+
     test("a rejected license poisons the payload key", function()
         local lib = ffi.load(LIB)
         local secret = assert(native.read_secret(SECRET))

@@ -51,7 +51,7 @@ rem drop the unwind tables, the build-id note and the section that names the
 rem compiler, so a byte scan of the DLL says nothing about how it was built.
 gcc -shared -O2 -fvisibility=hidden -static-libgcc -fno-ident ^
     -fno-asynchronous-unwind-tables -fno-unwind-tables -Wl,--build-id=none ^
-    -DOX_BUILD_EXPIRES=%EXPIRES% -o ox.dll ox.c || goto :error
+    -DOX_BUILD_EXPIRES=%EXPIRES% -o ox.dll ox.c -ladvapi32 || goto :error
 strip --remove-section=.comment ox.dll 2>nul
 echo built native\ox.dll with MinGW
 exit /b 0

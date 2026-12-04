@@ -1,0 +1,247 @@
+#!/usr/bin/env python3
+"""Activation backend for lua-protect leases.
+
+One HTTP endpoint, no dependencies outside the standard library. It speaks the
+wire contract from docs/activation.md exactly: one ASCII line in, one line out.
+
+    request   LPACT1 hwid=<32 hex> fp=<16 hex> nonce=<16 hex> tag=<16 hex> now=<unix>
+    reply     LPACT1 lease=<152 hex>          (200)
+    refusal   LPACT1 error=<reason>           (403; no `lease=`, so the artifact
+                                              falls back to its cache)
+
+Why this exists next to tools/activate.lua: that file is one function that mints
+a lease, and the docs say so. A deployment needs the four things it does not do --
+a machine quota, replay defence across workers, its own clock, and a secret that
+is not a file in the repo. Those are here, and the lease bytes are produced by
+the same arithmetic the module verifies, so the two cannot drift.
+
+    ACTIVATION_SECRET=/run/secrets/secret.key python3 server/activate_server.py
+
+Standard library only on purpose: the thing that guards your releases should not
+need a lockfile.
+"""
+
+import hashlib
+import hmac
+import json
+import os
+import struct
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+PREFIX = b"LPACT1"
+LEASE_LEN = 76
+ACTIVATION_LABEL = b"LP1-activate"
+
+# Errors the artifact understands. The string is for your logs; the artifact only
+# cares that the line has no `lease=`.
+E_REPLAY = "replay"
+E_QUOTA = "quota"
+E_CLOCK = "clock"
+E_MALFORMED = "malformed"
+E_SECRET = "secret"
+
+
+def activation_key(secret: bytes, tag: bytes) -> bytes:
+    """K = sha256(secret || "LP1-activate" || tag), the module's own derivation."""
+    return hashlib.sha256(secret + ACTIVATION_LABEL + tag).digest()
+
+
+def issue_lease(secret: bytes, tag: bytes, fingerprint: bytes, hwid: bytes,
+                nonce: bytes, expires: int, not_before: int = 0) -> bytes:
+    """Build the 76-byte lease: LA1 | flags | expires | nbf | fp | hwid | nonce | MAC."""
+    if not (len(tag) == 8 and len(fingerprint) == 8 and len(hwid) == 16 and len(nonce) == 8):
+        raise ValueError("lease fields have the wrong sizes")
+    body = (b"LA1" + b"\x00" + struct.pack("<II", expires & 0xFFFFFFFF, not_before & 0xFFFFFFFF)
+            + fingerprint + hwid + nonce)
+    assert len(body) == 44, len(body)
+    return body + hmac.new(activation_key(secret, tag), body, hashlib.sha256).digest()
+
+
+def parse_request(line: bytes):
+    """Parse one request line. Returns a dict, or raises ValueError."""
+    try:
+        text = line.decode("ascii").strip()
+    except UnicodeDecodeError:
+        raise ValueError(E_MALFORMED)
+    parts = text.split()
+    if len(parts) != 6 or parts[0] != PREFIX.decode():
+        raise ValueError(E_MALFORMED)
+    fields = {}
+    for item in parts[1:]:
+        key, _, value = item.partition("=")
+        fields[key] = value
+
+    def raw(name, size):
+        value = fields.get(name)
+        if value is None or len(value) != size * 2:
+            raise ValueError(E_MALFORMED)
+        try:
+            return bytes.fromhex(value)
+        except ValueError:
+            raise ValueError(E_MALFORMED)
+
+    try:
+        now = int(fields["now"])
+    except (KeyError, ValueError):
+        raise ValueError(E_MALFORMED)
+    return {
+        "hwid": raw("hwid", 16),
+        "fingerprint": raw("fp", 8),
+        "nonce": raw("nonce", 8),
+        "tag": raw("tag", 8),
+        "now": now,
+    }
+
+
+class Store:
+    """Machine quota + replay window.
+
+    Both live behind one lock in memory and are mirrored to a JSON file. That is
+    enough for one process; a deployment with several replicas wants a shared
+    store (Redis, a table) with the same two operations, not a different
+    contract: `seen(nonce)` must answer "this nonce was accepted before", and
+    `machines(hwid)` must answer "how many live leases has this machine".
+    """
+
+    def __init__(self, path: str | None, window: int):
+        self.path = path
+        self.window = window
+        self.lock = threading.Lock()
+        self.nonces: dict[str, int] = {}
+        self.machines: dict[str, int] = {}
+        self._load()
+
+    def _load(self):
+        if not self.path or not os.path.exists(self.path):
+            return
+        try:
+            with open(self.path, "r", encoding="utf-8") as handle:
+                data = json.load(handle)
+            self.nonces = {k: int(v) for k, v in data.get("nonces", {}).items()}
+            self.machines = {k: int(v) for k, v in data.get("machines", {}).items()}
+        except (OSError, ValueError):
+            # A corrupt store is not a reason to hand out leases. Start empty and
+            # say so: the operator can see it in the log.
+            print("activate: ignoring an unreadable store", file=sys.stderr)
+
+    def _save(self):
+        if not self.path:
+            return
+        tmp = self.path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as handle:
+            json.dump({"nonces": self.nonces, "machines": self.machines}, handle)
+        os.replace(tmp, self.path)
+
+    def accept(self, nonce: bytes, hwid: bytes, limit: int, now: int) -> str | None:
+        """Record an accepted nonce. Returns an error string or None."""
+        key = nonce.hex()
+        machine = hwid.hex()
+        with self.lock:
+            for old in [k for k, stamp in self.nonces.items() if stamp <= now - self.window]:
+                del self.nonces[old]
+            if key in self.nonces:
+                return E_REPLAY
+            live = self.machines.get(machine, 0)
+            if limit and machine not in self.machines and len(self.machines) >= limit:
+                return E_QUOTA
+            self.nonces[key] = now
+            self.machines[machine] = live + 1
+            self._save()
+        return None
+
+
+class Config:
+    def __init__(self):
+        secret_path = os.environ.get("ACTIVATION_SECRET")
+        if not secret_path:
+            raise SystemExit("activate: set ACTIVATION_SECRET to the 32-byte key file")
+        with open(secret_path, "rb") as handle:
+            self.secret = handle.read()
+        if len(self.secret) != 32:
+            raise SystemExit("activate: the secret must be exactly 32 bytes")
+        self.days = float(os.environ.get("ACTIVATION_DAYS", "1"))
+        self.max_skew = int(os.environ.get("ACTIVATION_SKEW", "900"))
+        self.max_machines = int(os.environ.get("ACTIVATION_MAX_MACHINES", "0"))
+        self.port = int(os.environ.get("ACTIVATION_PORT", "8080"))
+        self.store = Store(os.environ.get("ACTIVATION_STORE"),
+                           int(os.environ.get("ACTIVATION_NONCE_WINDOW", "600")))
+
+
+class Handler(BaseHTTPRequestHandler):
+    config: Config = None            # set by main()
+
+    def log_message(self, fmt, *args):      # noqa: N802 - the base class spells it this way
+        # Never log the body: it carries the hwid, and the reply carries a lease.
+        sys.stderr.write("activate: %s %s\n" % (self.address_string(), fmt % args))
+
+    def _reply(self, code: int, line: str):
+        body = (line + "\n").encode("ascii")
+        self.send_response(code)
+        self.send_header("Content-Type", "text/plain; charset=ascii")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):                        # noqa: N802 - http.server API
+        # For the container healthcheck and for a load balancer. It answers only
+        # that the process is up: no secret, no store contents, no version.
+        if self.path == "/health":
+            self._reply(200, "ok")
+        else:
+            self._reply(404, "not-found")
+
+    def do_POST(self):                       # noqa: N802 - http.server API
+        if self.path != "/activate":
+            self._reply(404, PREFIX.decode() + " error=not-found")
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            length = 0
+        if length <= 0 or length > 4096:
+            self._reply(400, PREFIX.decode() + " error=" + E_MALFORMED)
+            return
+        try:
+            request = parse_request(self.rfile.read(length))
+        except ValueError as bad:
+            self._reply(403, PREFIX.decode() + " error=" + str(bad))
+            return
+
+        cfg = self.config
+        now = int(time.time())
+        # The clock in the request is the artifact's, and it can be moved. It is
+        # only good enough to reject a wildly wrong one; the lease lifetime is
+        # counted from the server's own clock.
+        if abs(request["now"] - now) > cfg.max_skew:
+            self._reply(403, PREFIX.decode() + " error=" + E_CLOCK)
+            return
+
+        error = cfg.store.accept(request["nonce"], request["hwid"],
+                                 cfg.max_machines, now)
+        if error:
+            self._reply(403, PREFIX.decode() + " error=" + error)
+            return
+
+        expires = now + int(cfg.days * 86400)
+        lease = issue_lease(cfg.secret, request["tag"], request["fingerprint"],
+                            request["hwid"], request["nonce"], expires)
+        self._reply(200, PREFIX.decode() + " lease=" + lease.hex())
+
+
+def main():
+    config = Config()
+    Handler.config = config
+    server = ThreadingHTTPServer(("0.0.0.0", config.port), Handler)
+    print("activate: listening on 0.0.0.0:%d, leases %s day(s), %s machine limit"
+          % (config.port, config.days, config.max_machines or "no"), file=sys.stderr)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

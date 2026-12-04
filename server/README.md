@@ -79,7 +79,7 @@ powershell -ExecutionPolicy Bypass -File server\smoke.ps1
 ```
 
 It computes the same machine id the module does on Windows
-(`sha256(MachineGuid)[0..16]`), sends a real request, and checks the answer:
+(the first 16 bytes of `sha256(MachineGuid)`), sends a real request, and checks the answer:
 76 bytes, `LA1`, this machine's hwid inside, the nonce echoed, and the MAC
 recomputed with the key from `native\secret.key`. Then it sends the same line
 again and expects a refusal. If all that passes, the service is signing with the

@@ -18,12 +18,13 @@ $ErrorActionPreference = "Stop"
 
 function Hex([byte[]]$bytes) { -join ($bytes | ForEach-Object { $_.ToString("x2") }) }
 
-# The machine id the module computes on Windows: sha256(MachineGuid)[0..16].
+# The machine id the module computes on Windows: first 16 bytes of
+# sha256(MachineGuid), i.e. hwid = hex of that.
 function MachineId {
     $guid = (Get-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Cryptography" -Name MachineGuid).MachineGuid
     $sha = [System.Security.Cryptography.SHA256]::Create()
     $hash = $sha.ComputeHash([System.Text.Encoding]::ASCII.GetBytes($guid))
-    return $hash[0..15]
+    return $hash[0..15]   # first 16 bytes
 }
 
 $hwid = MachineId

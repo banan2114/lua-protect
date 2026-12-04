@@ -76,6 +76,18 @@ if not module_bytes then
     skip("embedded module: the module does not exist", "run `make native`")
 elseif not native.read_secret(SECRET) then
     skip("embedded module: no secret", "run `make native`")
+elseif not module_bytes:find("ox_unpack", 1, true) then
+    -- A module left over from a --native-names build exports lp<hex> and has no
+    -- ox_unpack string at all. It is not broken, but every test below builds a
+    -- plain artifact against it and would fail with a confusing message about a
+    -- lease instead of about the tree it was run in. skip() only records one
+    -- skip, so say it for each test that will not run and leave.
+    for _ = 1, 7 do
+        skip("embedded module: the module in native/ has renamed exports",
+            "run `make native` (a --native-names build leaves native/libox.so renamed)")
+    end
+    print(string.format("\n%d/%d embed tests passed, %d skipped", total - failed, total, skipped))
+    os.exit(0)
 end
 
 local SOURCE = [[

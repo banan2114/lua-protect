@@ -51,9 +51,12 @@ make native                   # native/libox.so (Linux/macOS)
 
 # Модуль собран с -fvisibility=hidden -s: символов в файле нет; чтобы не
 # осталось и имён экспортов, сборка артефакта берёт --native-names (пишет
-# native/ox_names.h, по умолчанию в этот каталог, в git не попадает), а
-# `make native` первым делом удаляет этот заголовок — иначе следующий обычный
-# модуль соберётся с чужими именами.
+# native/ox_names.h, по умолчанию в этот каталог, в git не попадает) и
+# пересобирает модуль через `make native-named`, то есть с -DOX_HAS_NAMES:
+# только эта компиляция включает карту. `make native` собирает обычный модуль
+# без макроса и карту игнорирует, поэтому оставшийся от прошлой сборки заголовок
+# не переименует ничего. Порядок важен: раньше `make native` удалял заголовок
+# первым шагом, и --native-names компилировал модуль без него.
 #
 # Поведенческих импортов у модуля два (memcpy, memmove): чтение /proc, prctl,
 # mlock/madvise, uname и время идут через syscall, поэтому таблица импортов
@@ -65,6 +68,16 @@ make native                   # native/libox.so (Linux/macOS)
 # секцию -s не убирает: она остаётся секцией, а не отладкой). Вместе это −272 Б
 # и −2 268 Б таблиц раскрутки; что именно осталось в файле — в docs/audit.md,
 # раунд 13.
+#
+# Уровень оптимизации по умолчанию -O3, не -O2: на одном и том же ox.c это
+# .text 15 889 -> 28 465 Б и 462 -> 768 ветвлений, то есть декомпилятору
+# достаётся заметно более грязный граф при той же работе кода (нативный набор
+# проходит на обоих). Переопределяется как `make native OPT=-O2`.
+#
+# Каталог native/ собирается двумя целями: `make native` — обычный модуль,
+# `make native-named` — тот же ox.c с -DOX_HAS_NAMES и картой из
+# native/ox_names.h (для --native-names). Вторая цель не собирает заголовок
+# сама: его пишет сборка артефакта.
 
 # Windows, MSVC (x64 Native Tools Command Prompt):
 cd native
@@ -127,7 +140,7 @@ luajit tools/luaprotect.lua game/script.lua -o dist/script.lua --preset max \
 | `--native-inc PATH` | куда писать заголовок с интерпретатором (по умолчанию `native/ox_rt.inc`, рядом с `ox.c`) |
 | `--activate-url URL` | онлайн-активация: сборщик пишет `native/ox_build.inc` (затвор `OX_REQUIRE_ACTIVATION`, грейс, тег, отпечаток сборки) и пересобирает модуль, так что без принятого лиза `ox_open()` не выдаёт ключ. Контракт — `docs/activation.md` |
 | `--native-cc COMMAND` | пересобрать модуль после записи заголовка, например `--native-cc "make native"`; обязателен вместе с `--native-embed` и со всеми флагами, которые пишут заголовок и пересобирают модуль (`--native-names`, `--native-marks`, `--native-junk`, `--native-cff`, `--native-constants`) |
-| `--native-names` | имена экспортов на сборку: пишется `native/ox_names.h` (27 `#define`, `ox_open` → `lp<12 hex>`), модуль пересобирается через `--native-cc`, артефакт зовёт псевдонимы. `ox_abi` остаётся собой, поэтому модуль без этой карты даёт `native module mismatch`, а не `nil`. Нужен `--native-lib` и VM-режим, не совмещается с `--native-embed`; путь — `--native-names-header PATH` |
+| `--native-names` | имена экспортов на сборку: пишется `native/ox_names.h` (31 `#define`, `ox_open` → `lp<12 hex>`), модуль пересобирается через `--native-cc`, артефакт зовёт псевдонимы. `ox_abi` остаётся собой, поэтому модуль без этой карты даёт `native module mismatch`, а не `nil`. Компиляция обязана пройти с `-DOX_HAS_NAMES` (`--native-cc "make native"` и `"make native-force"` сборщик сам заменяет на `make native-named`, а в прямую команду `cc ... -o ...` дописывает макрос); без заголовка такой модуль не соберётся, а сборка после пересборки проверяет, что он отвечает по новым именам. Нужен `--native-lib` и VM-режим, не совмещается с `--native-embed`; путь — `--native-names-header PATH` |
 | `--native-names-header PATH` | куда писать карту имён (по умолчанию `native/ox_names.h`, рядом с `ox.c`) |
 | `--native-marks` | метки модуля (`LP1-license`, `OXTK`, `OXSTEP`, `TracerPid:`, список `frida`/`ida64`/…) хранятся XOR-нутыми с байтом из `native/ox_marks.h` и разворачиваются в приватный буфер; `strings` по `.so` больше ничего не находит. Нужен `--native-cc`, формат не меняется |
 | `--native-marks-header PATH` | куда писать байт маски (по умолчанию `native/ox_marks.h`) |

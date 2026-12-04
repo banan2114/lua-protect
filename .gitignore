@@ -45,3 +45,12 @@ out/
 native-build.log
 __pycache__/
 *.pyc
+
+# Activation backend: the module key copied next to the service, the per-machine
+# lease cache and the store. A key here is the same 32 bytes that sign every
+# lease, so it is the last file that should ever reach a commit.
+server/secret.key
+server/*.key
+server/store.json
+server/*.lease
+*.lease

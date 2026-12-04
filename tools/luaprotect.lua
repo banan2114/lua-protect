@@ -92,8 +92,8 @@ for _, key in ipairs({
     "vm_strings", "string_cache", "code_cache", "mangle_numbers", "shuffle_blocks",
     "encrypt_strings", "rename_locals", "superops", "hide_runtime", "string_cipher",
     "string_literal", "ai_decoys", "ai_plain", "ai_mark",
-    "obfuscate_loader", "debug_symbols", "anti_debug", "anti_emulator", "anti_tamper", "split_strings", "opaque_predicates", "cff", "proxify", "flow",
-    "strings", "seed", "max_steps", "dynamic_compiler", "bind_probe", "bind_expect",
+    "obfuscate_loader", "debug_symbols", "anti_debug", "anti_emulator", "anti_tamper", "split_strings", "opaque_predicates", "cff", "proxify",
+    "seed", "max_steps", "dynamic_compiler", "bind_probe", "bind_expect",
     "bind_auto", "bind_roots", "bind_tolerate", "native_lib", "native_secret",
     "native_embed", "native_guard", "native_loader", "native_strings", "native", "native_key",
     "anti_reader",
@@ -340,6 +340,19 @@ local function resolve_options(options)
         if resolved.native_secret ~= "auto" and not resolved.native_constants then
             error("native_secret_header only applies with native_secret \"auto\" or " ..
                 "native_constants: there is no generated header otherwise", 2)
+        end
+    end
+    -- The key file --native-secret auto writes. It is read by key_file_for(),
+    -- which this build calls with the raw option table, so nothing else would
+    -- ever look at it: a number, a table or an empty string used to sail through
+    -- and fail later as a plain "cannot write <junk>".
+    if resolved.native_secret_file ~= nil then
+        if type(resolved.native_secret_file) ~= "string" or resolved.native_secret_file == "" then
+            error("native_secret_file must be a path", 2)
+        end
+        if resolved.native_secret ~= "auto" then
+            error("native_secret_file only applies with native_secret \"auto\": nothing else " ..
+                "writes a key file", 2)
         end
     end
     require_boolean("native_names", resolved.native_names)
@@ -1071,6 +1084,37 @@ local function module_probe(path, names)
     }
 end
 
+-- Does `path` export `symbol`? Asked in a child for the reason module_probe
+-- documents: a module rebuilt a moment ago must be answered by the new file, not
+-- by the handle this process already holds. Returns true/false, or nil when the
+-- question cannot be asked here (no ffi, another OS).
+local function module_probe_has(path, names, symbol)
+    local interp = probe_interpreter()
+    if not interp then return nil end
+    local alias = (names and names[symbol]) or symbol
+    local script = table.concat({
+        'local ffi = require("ffi")',
+        'local ok, lib = pcall(ffi.load, ' .. string.format("%q", tostring(path)) .. ')',
+        'if not ok then io.write("?") return end',
+        'local got = pcall(function() return lib[',
+        string.format("%q", alias), ']() end)',
+        'io.write(got and "1" or "0")',
+    }, "\n")
+    local file = os.tmpname()
+    local handle = io.open(file, "wb")
+    if not handle then return nil end
+    handle:write(script)
+    handle:close()
+    local pipe = io.popen("'" .. interp .. "' '" .. file .. "' 2>&1")
+    local out = pipe and pipe:read("*a") or ""
+    if pipe then pipe:close() end
+    os.remove(file)
+    local answer = tostring(out):match("([01?])")
+    if answer == "1" then return true end
+    if answer == "0" then return false end
+    return nil
+end
+
 -- The tag the module answers for the key it holds (ox_key_tag). nil means
 -- "cannot tell": no ffi in the builder, or a module for another OS.
 local function module_key_tag(path, names)
@@ -1505,11 +1549,42 @@ end
 -- `verify` returns nil when the module carries this build, or the error to
 -- report. It runs after every attempt, so a check that only reads the module is
 -- enough -- the helper does not guess what "rebuilt" means.
+-- The command that builds the module, with -DOX_HAS_NAMES added when this build
+-- drew an export map. --native-names renames the exports and ox.c only honours
+-- the header when the compile is told to; a plain `make native` does not, so the
+-- old code compiled the module without the map the builder had just written and
+-- shipped all 32 real names while reporting success. Make targets get the named
+-- variant, a raw compiler line gets the macro, and anything else is an error
+-- instead of a module the artifact cannot call.
+local function native_cc_for(resolved)
+    local cc = resolved.native_cc
+    if not cc or not resolved.native_names then return cc end
+    if cc:find("OX_HAS_NAMES", 1, true) then return cc end
+    if cc:find("make", 1, true) then
+        local before = cc
+        cc = cc:gsub("native%-force%s*$", "native-named")
+        if cc == before then cc = cc:gsub("native()%s*$", "native-named") end
+        if cc ~= before then return cc end
+        error("native_names: the rebuild command `" .. tostring(cc) .. "` has to compile " ..
+            "with -DOX_HAS_NAMES (or be `make native` / `make native-force`, which this " ..
+            "builder turns into `make native-named`), otherwise the module keeps its plain " ..
+            "ox_* exports and the artifact fails at start", 3)
+    end
+    if cc:find("%-o%s") then
+        local before = cc
+        cc = cc:gsub("^(%s*cc%s+)", "%1-DOX_HAS_NAMES ", 1)
+        if cc ~= before then return cc end
+    end
+    error("native_names: the rebuild command `" .. tostring(cc) .. "` has to compile with " ..
+        "-DOX_HAS_NAMES, otherwise the module keeps its plain ox_* exports and the artifact " ..
+        "fails at start", 3)
+end
+
 local function rebuild_native(resolved, path, content, what, verify)
     write_native_header(path, content, what)
     if not resolved.native_cc then return end
     local function compile()
-        local ok = os.execute(resolved.native_cc)
+        local ok = os.execute(native_cc_for(resolved))
         if not (ok == 0 or ok == true) then
             error(what .. ": `" .. resolved.native_cc ..
                 "` failed, so the module was not rebuilt from " .. path, 2)
@@ -1909,6 +1984,9 @@ local function protect_impl(source, options)
             -- probe below (payload? lease? which numbers?) and every rebuild in
             -- this build has to speak the names this module will export.
             native.names = native_mod.export_names()
+            -- Same table, named for what it is: the post-build step asks the
+            -- module by these names and must not confuse the map with the flag.
+            native.names_map = native.names
             local path = resolved.native_names_header or "native/ox_names.h"
             local file, err = io.open(path, "wb")
             if not file then
@@ -2396,12 +2474,23 @@ end
 function M.protect(source, options)
     local output, info = protect_impl(source, options)
     local names = info and info.native and info.native.names
+    -- The map the module was built with: `names` above only says the flag was
+    -- on. Every probe after the rebuild has to ask by these names, and the old
+    -- code passed the boolean instead, so each question read the plain symbol
+    -- and the answer was "no such function" -- which is what the misleading
+    -- "does not answer ox_build_expires" warning came from.
+    local names_map = info and info.native and info.native.names_map
     local marks = info and info.native and info.native.marks
     local junk = info and info.native and info.native.junk
     local cff = info and info.native and info.native.cff
     if names or marks or junk or cff then
         local cc = type(options) == "table" and options.native_cc or nil
         local lib = type(options) == "table" and options.native_lib or nil
+        -- One definition of "the command that builds a renamed module": the
+        -- rebuilds that happen inside protect_impl use the same helper.
+        if names then
+            cc = native_cc_for({ native_cc = cc, native_names = true })
+        end
         info.warnings = info.warnings or {}
         local function warn(text) info.warnings[#info.warnings + 1] = text end
         local ok = os.execute(cc)
@@ -2437,11 +2526,38 @@ function M.protect(source, options)
                 "ABI cannot be checked here (" .. tostring(abi_why) .. "): a module from " ..
                 "another tree would only fail on the target, as \"native module mismatch\"")
         end
+        -- Did the rename actually land? A module built without -DOX_HAS_NAMES
+        -- still exports `ox_open`, and the artifact then calls `lp<hex>` and dies
+        -- on the target with a missing symbol. Ask the file itself, in a child,
+        -- for the name the artifact is going to use: if it does not answer, the
+        -- rebuild did not carry the map and this build must stop here.
+        if names and names_map and lib then
+            local alias = names_map.ox_build_expires
+            if alias then
+                -- Asked in a child: an in-process ffi.load() answers for the
+                -- module this process mapped first, which is exactly the file
+                -- the rebuild just replaced.
+                local answered = module_probe_has(lib, names_map, alias)
+                local leaked = module_probe_has(lib, nil, "ox_build_expires")
+                if answered == false and leaked == true then
+                    error("native_names: " .. tostring(lib) .. " was rebuilt without " ..
+                        "native/ox_names.h (its exports are still the plain ox_* names), " ..
+                        "so the artifact would call " .. tostring(alias) .. " and fail at " ..
+                        "start. `" .. tostring(cc) .. "` has to compile with -DOX_HAS_NAMES " ..
+                        "-- `make native-named` does", 2)
+                end
+            end
+        end
         -- The lease question was skipped before the build on purpose when the
         -- module still had the old export table; ask it now, of the module this
-        -- build actually produced.
-        local _, why = module_expires(lib, names)
-        if why == "abi" then
+        -- build actually produced. module_expires() reports a plain zero as
+        -- "cannot tell", which is right where a lease is expected and wrong
+        -- here: EXPIRES=0 means "no lease" and is the default, so every ordinary
+        -- --native-names build used to warn that its module was compiled without
+        -- -DOX_BUILD_EXPIRES. Ask the symbol itself instead, and only complain
+        -- when it really is missing.
+        local _, why = module_expires(lib, names_map)
+        if why == "abi" and not module_symbol(lib, names_map, "uint32_t", "ox_build_expires") then
             warn("native_names: " .. tostring(lib) .. " does not answer ox_build_expires " ..
                 "after the rebuild (built without -DOX_BUILD_EXPIRES?), so an expired " ..
                 "module would not refuse to open")

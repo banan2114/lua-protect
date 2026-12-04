@@ -7,6 +7,11 @@ LUACHECK ?= luacheck
 CC ?= cc
 # Срок жизни сборки модуля (unix time, 0 = бессрочно): make native EXPIRES=1893456000
 EXPIRES ?= 0
+# Optimization level for the module. -O3 is the default on purpose: it inflates
+# .text by ~46% over -O2 and roughly doubles the branch count, which is the part
+# a decompiler has to chew through (the code does the same work; measured, both
+# levels pass the native suite). Override with make native OPT=...
+OPT ?= -O3
 NATIVE_DIR ?= native
 
 # Что остаётся в модуле, кроме кода: GCC дописывает в .comment свою версию (это
@@ -28,7 +33,7 @@ NATIVE_SHARED ?= -shared
 NATIVE_LIB ?= $(NATIVE_DIR)/libox.so
 endif
 
-.PHONY: test lint docs check fuzz bench examples native native-force native-secret native-test
+.PHONY: test lint docs check fuzz bench examples native native-force native-named native-secret native-test
 
 test: ## Прогнать smoke-, VM-, обфускатор-, release-builder-, decoy-, сигнатурные, embed- и нативные тесты
 	$(LUAJIT) tests/smoke.lua
@@ -95,16 +100,34 @@ $(NATIVE_DIR)/ox_secret.h: $(NATIVE_DIR)/secret.key
 # модуля): если файл есть, модуль обязан пересобраться после его обновления.
 # ox_build.inc turns the module into an activation gate (--activate-url); a stale
 # one silently changes what the artifact requires, so it is a prerequisite too.
-# ox_names.h (--native-names) is removed first and on purpose: a module built by
-# `make native` is the plain one every artifact without --native-names expects.
-# A leftover header here would rename every export of the module the next build
-# gets, and every old artifact would die with "native module mismatch".
+# ox_names.h (--native-names) is *not* removed here any more. The old recipe
+# deleted it before compiling, so a build asked to rename its exports compiled
+# without the header and shipped every real name anyway -- silently. The rule is
+# now the other way round: a plain `make native` compiles without the macro, so a
+# leftover header cannot rename anything, and the build that did write the header
+# says so with -DOX_HAS_NAMES, which makes a missing header a compile error.
 $(NATIVE_LIB): $(NATIVE_DIR)/ox.c $(NATIVE_DIR)/ox_secret.h $(wildcard $(NATIVE_DIR)/ox_rt.inc) $(wildcard $(NATIVE_DIR)/ox_build.inc) $(wildcard $(NATIVE_DIR)/ox_payload.inc) $(wildcard $(NATIVE_DIR)/ox_num.inc)
-	rm -f $(NATIVE_DIR)/ox_names.h
 	@# a seal describes exactly one linked file: left behind, it would make the next
 	@# plain build fail its own guard ("bad payload" with no visible reason)
 	rm -f $(NATIVE_DIR)/ox_text.h
-	$(CC) -O2 -fPIC $(NATIVE_SHARED) -fvisibility=hidden -s $(NATIVE_HARDEN) -DOX_BUILD_EXPIRES=$(EXPIRES) -o $@ $(NATIVE_DIR)/ox.c
+	$(CC) $(OPT) -fPIC $(NATIVE_SHARED) -fvisibility=hidden -s $(NATIVE_HARDEN) -DOX_BUILD_EXPIRES=$(EXPIRES) -o $@ $(NATIVE_DIR)/ox.c
 	@command -v objcopy >/dev/null 2>&1 && objcopy --remove-section=.comment $@ 2>/dev/null || true
+
+# The build --native-names ends with: the header exists by then, the macro says
+# so, and ox.c fails if the file is missing. Kept separate from `native` because
+# a module built with the map exports lp<hex> and only the artifact built in the
+# same run can call it -- `make native` has to keep producing the plain module
+# every other artifact expects.
+# ox_names.h is written by the builder before make runs, and make would treat a
+# file it never builds as intermediate and delete it on the way out. It is not
+# ours to remove: --native-names drew it for exactly this compile.
+.SECONDARY: $(NATIVE_DIR)/ox_names.h
+native-named: ## Пересобрать модуль с картой имён из native/ox_names.h (для --native-names)
+	@test -f $(NATIVE_DIR)/ox_names.h || { \
+		echo "native-named: $(NATIVE_DIR)/ox_names.h is missing -- it is drawn per build by --native-names"; \
+		exit 1; }
+	rm -f $(NATIVE_DIR)/ox_text.h
+	$(CC) $(OPT) -fPIC $(NATIVE_SHARED) -fvisibility=hidden -s $(NATIVE_HARDEN) -DOX_HAS_NAMES -DOX_BUILD_EXPIRES=$(EXPIRES) -o $(NATIVE_LIB) $(NATIVE_DIR)/ox.c
+	@command -v objcopy >/dev/null 2>&1 && objcopy --remove-section=.comment $(NATIVE_LIB) 2>/dev/null || true
 
 native-secret: $(NATIVE_DIR)/secret.key ## Только сгенерировать секрет

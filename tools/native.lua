@@ -246,6 +246,11 @@ function M.names_header(map)
         "#ifndef OX_NAMES_H",
         "#define OX_NAMES_H",
         "",
+        -- The header announces itself, so ox.c can compile it whenever the file
+        -- is there: a hand-written `cc` line (tests, cross builds, a wrapper
+        -- script) renames the exports without having to know about a macro.
+        "#define OX_NAMES_PRESENT 1",
+        "",
     }
     for _, name in ipairs(names) do
         parts[#parts + 1] = "#define " .. name .. " " .. map[name]

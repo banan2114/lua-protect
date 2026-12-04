@@ -120,6 +120,15 @@ static long ox_sys6(long n, long a, long b, long c, long d, long e, long f)
     (long)(c), (long)(d), (long)(e), (long)(f))
 
 /* One file, read whole and NUL-terminated; 0 when it cannot be opened. */
+/* --native-marks: the /proc paths are stored under the build mask like every
+ * other marked string, so the file does not answer "this module reads the host's
+ * maps and tracer state" to a plain `strings`. ox_mark() is defined with the rest
+ * of the mark machinery further down; these are the three thin accessors the
+ * code above needs before it. */
+static const char *ox_path_auxv(void);
+static const char *ox_path_maps(void);
+static const char *ox_path_status(void);
+
 static size_t ox_read_file(const char *path, char *buf, size_t cap)
 {
     long fd;
@@ -215,7 +224,7 @@ static long ox_page_size(void)
 {
 #if defined(__LP64__) || defined(_LP64)
     unsigned char auxv[512];
-    size_t n = ox_read_file("/proc/self/auxv", (char *)auxv, sizeof(auxv));
+    size_t n = ox_read_file(ox_path_auxv(), (char *)auxv, sizeof(auxv));
     size_t i;
     for (i = 0; i + 16 <= n; i += 16) {
         unsigned long type, value;
@@ -587,11 +596,17 @@ static const uint32_t g_sha_k[64] = {
  * #defines (ox_open -> lp<hex12>), so the names below never enter the module's
  * symbol table as themselves and two builds have nothing in common to match on.
  * ox_abi is left alone on purpose: it is the handshake behind the clean
- * "native module mismatch" message. Optional, like the other generated headers. */
-#if defined(__has_include)
-#  if __has_include("ox_names.h")
-#    include "ox_names.h"
-#  endif
+ * "native module mismatch" message. Optional, like the other generated headers.
+ *
+ * A compile opts in with -DOX_HAS_NAMES, and the header has to be there: this is
+ * the build --native-names asks for, and a missing file is an error instead of a
+ * module that keeps every real name. A compile without the macro ignores the
+ * header on purpose -- a stale ox_names.h must not rename the plain module every
+ * artifact without --native-names expects. The old recipe had it backwards: it
+ * deleted the header first, so the build that *wanted* the map compiled without
+ * it and nothing failed. */
+#if defined(OX_HAS_NAMES)
+#  include "ox_names.h"
 #endif
 
 /* --native-marks: one byte that says how the marks below are stored. The builder
@@ -975,9 +990,14 @@ enum {
     OX_M_NEEDLE_8,
     OX_M_NEEDLE_9,
     OX_M_NEEDLE_10,
+    OX_M_PROC_AUXV,
+    OX_M_PROC_MAPS,
+    OX_M_PROC_STATUS,
     OX_M_COUNT,
-    OX_M_ENCODED = 138,
-    OX_M_POOL = 138 + OX_M_COUNT
+    /* One entry per marked string, sum(g_mark_len): 138 before the three
+       /proc/self paths below moved in, and those are 15 + 15 + 17 bytes. */
+    OX_M_ENCODED = 185,
+    OX_M_POOL = 185 + OX_M_COUNT
 };
 
 static const unsigned char g_mark_enc[OX_M_ENCODED] = {
@@ -998,11 +1018,20 @@ static const unsigned char g_mark_enc[OX_M_ENCODED] = {
     OX_MK('l'), OX_MK('i'), OX_MK('b'), OX_MK('i'), OX_MK('n'), OX_MK('j'), OX_MK('e'), OX_MK('c'), OX_MK('t'),
     OX_MK('x'), OX_MK('6'), OX_MK('4'), OX_MK('d'), OX_MK('b'), OX_MK('g'),
     OX_MK('i'), OX_MK('d'), OX_MK('a'), OX_MK('6'), OX_MK('4'),
+    OX_MK('/'), OX_MK('p'), OX_MK('r'), OX_MK('o'), OX_MK('c'), OX_MK('/'), OX_MK('s'),
+    OX_MK('e'), OX_MK('l'), OX_MK('f'), OX_MK('/'), OX_MK('a'), OX_MK('u'), OX_MK('x'),
+    OX_MK('v'),
+    OX_MK('/'), OX_MK('p'), OX_MK('r'), OX_MK('o'), OX_MK('c'), OX_MK('/'), OX_MK('s'),
+    OX_MK('e'), OX_MK('l'), OX_MK('f'), OX_MK('/'), OX_MK('m'), OX_MK('a'), OX_MK('p'), OX_MK('s'),
+    OX_MK('/'), OX_MK('p'), OX_MK('r'), OX_MK('o'), OX_MK('c'), OX_MK('/'), OX_MK('s'),
+    OX_MK('e'), OX_MK('l'), OX_MK('f'), OX_MK('/'), OX_MK('s'), OX_MK('t'), OX_MK('a'),
+    OX_MK('t'), OX_MK('u'), OX_MK('s'),
 };
 
 static const unsigned char g_mark_len[OX_M_COUNT] = {
     11, 12, 11, 4, 6, 10,
-    5, 6, 6, 9, 11, 12, 9, 6, 9, 6, 5
+    5, 6, 6, 9, 11, 12, 9, 6, 9, 6, 5,
+    15, 15, 17
 };
 
 /* One length per mark, or ox_marks_init() walks off the encoded table. */
@@ -1030,6 +1059,10 @@ static const char *ox_mark(int id)
     if (!g_marks_ready) ox_marks_init();
     return (const char *)(g_mark_pool + g_mark_at[id]);
 }
+
+static const char *ox_path_auxv(void) { return ox_mark(OX_M_PROC_AUXV); }
+static const char *ox_path_maps(void) { return ox_mark(OX_M_PROC_MAPS); }
+static const char *ox_path_status(void) { return ox_mark(OX_M_PROC_STATUS); }
 
 /* --------------------------------------------------------------- junk ---
  *
@@ -1393,7 +1426,7 @@ static int ox_text_bounds(const unsigned char **base, size_t *len)
 {
     static char maps[OX_MAPS_BYTES];
     char *cursor = maps, *line;
-    if (ox_read_file("/proc/self/maps", maps, sizeof(maps)) == 0) return -1;
+    if (ox_read_file(ox_path_maps(), maps, sizeof(maps)) == 0) return -1;
     while ((line = ox_next_line(&cursor)) != NULL) {
         const char *p = line;
         unsigned long start, end;
@@ -1747,7 +1780,7 @@ static int injected_libraries(void)
     char *cursor = maps, *line;
     int hit = 0, i, n = (int)(sizeof(marks) / sizeof(marks[0]));
 
-    if (ox_read_file("/proc/self/maps", maps, sizeof(maps)) == 0) return 0;
+    if (ox_read_file(ox_path_maps(), maps, sizeof(maps)) == 0) return 0;
     while (!hit && (line = ox_next_line(&cursor)) != NULL) {
         for (i = 0; i < n; ++i) {
             if (ox_find(line, ox_mark(marks[i]))) { hit = 1; break; }
@@ -1768,7 +1801,7 @@ static int debugger_present(void)
 {
     static char status[4096];
     long pid;
-    if (ox_read_file("/proc/self/status", status, sizeof(status)) == 0) return 0;
+    if (ox_read_file(ox_path_status(), status, sizeof(status)) == 0) return 0;
     pid = ox_status_number(status, ox_mark(OX_M_TRACER));
     return pid > 0;
 }

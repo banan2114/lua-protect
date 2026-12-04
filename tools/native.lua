@@ -213,6 +213,7 @@ M.RENAMED_EXPORTS = {
     "ox_vstr", "ox_strkey", "ox_unpack", "ox_runtime", "ox_frames", "ox_frame",
     "ox_num_info", "ox_num", "ox_num_stat",
     "ox_has_payload", "ox_key_tag", "ox_secret_state", "ox_build_expires", "ox_lease_until",
+    "ox_lease_lapsed",
 }
 
 -- A per-build export table: 12 hex characters behind an "lp" prefix. Two builds

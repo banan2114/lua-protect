@@ -211,6 +211,9 @@ appear. Kill the service and run again: it still starts from that cache. Delete
 the cache with the service still down and it fails with `damaged payload` --
 that is the gate working, not a bug.
 
+Plain `http://` is accepted for loopback only (`127.0.0.1`, `localhost`,
+`::1`); a real host needs `https://`, and the build refuses the rest.
+
 `--activate-transport curl` is the one to use on Windows: `curl.exe` ships with
 Windows 10 and later. The `host` transport needs `_G.__lp_activate` set by your
 program before the artifact loads.
@@ -236,7 +239,10 @@ program before the artifact loads.
 | `ACTIVATION_DAYS` | `1` | lease length |
 | `ACTIVATION_MAX_MACHINES` | `0` | how many distinct machines get leases; `0` = unlimited |
 | `ACTIVATION_SKEW` | `900` | how far the artifact's clock may be off before the request is refused |
-| `ACTIVATION_NONCE_WINDOW` | `600` | seconds a used nonce is remembered (replay defence) |
+| `ACTIVATION_NONCE_WINDOW` | lease length | seconds a used nonce is remembered; shorter than the lease is raised to it |
+| `ACTIVATION_RATE` | `5` | accepted requests per second per client address (`0` = off) |
+| `ACTIVATION_BURST` | `20` | how many may arrive at once |
+| `ACTIVATION_DENY_FP` | — | revoked build fingerprints, comma separated 16-hex; their requests get `error=revoked` |
 | `ACTIVATION_STORE` | — | JSON file for nonces and machines; unset = memory only |
 
 ## What it does and does not do

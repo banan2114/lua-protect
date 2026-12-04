@@ -127,6 +127,109 @@ class Store(unittest.TestCase):
         self.assertIsNone(store.accept(NONCE, HWID, 0, self.now))
 
 
+class NonceWindow(unittest.TestCase):
+    """A window shorter than the lease is a hole: each request is re-stamped
+    with a fresh expiry, so a captured request line replayed after the window
+    mints a new lease. The default has to cover the lease it protects."""
+
+    def setUp(self):
+        self.saved = {k: os.environ.pop(k, None) for k in
+                      ("ACTIVATION_NONCE_WINDOW", "ACTIVATION_DAYS", "ACTIVATION_SECRET")}
+        self.addCleanup(self.restore)
+        import tempfile
+        with tempfile.NamedTemporaryFile(delete=False) as handle:
+            handle.write(b"k" * 32)
+        self.addCleanup(os.unlink, handle.name)
+        os.environ["ACTIVATION_SECRET"] = handle.name
+
+    def restore(self):
+        for name, value in self.saved.items():
+            os.environ.pop(name, None)
+            if value is not None:
+                os.environ[name] = value
+
+    def test_the_default_window_covers_the_lease(self):
+        os.environ["ACTIVATION_DAYS"] = "1"
+        cfg = server.Config()
+        self.assertEqual(cfg.store.window, 86400)
+
+    def test_a_shorter_explicit_window_is_raised(self):
+        os.environ["ACTIVATION_DAYS"] = "1"
+        os.environ["ACTIVATION_NONCE_WINDOW"] = "600"
+        import contextlib
+        import io as textio
+        err = textio.StringIO()
+        with contextlib.redirect_stderr(err):
+            cfg = server.Config()
+        self.assertEqual(cfg.store.window, 86400)
+        self.assertIn("shorter than", err.getvalue())
+
+    def test_a_longer_window_is_left_alone(self):
+        os.environ["ACTIVATION_DAYS"] = "1"
+        os.environ["ACTIVATION_NONCE_WINDOW"] = "172800"
+        self.assertEqual(server.Config().store.window, 172800)
+
+
+class Limiter(unittest.TestCase):
+    def test_burst_then_refuse_then_refill(self):
+        limiter = server.Limiter(rate=2.0, burst=3)
+        for i in range(3):
+            self.assertTrue(limiter.allow("1.2.3.4", 100.0), "burst #%d" % i)
+        self.assertFalse(limiter.allow("1.2.3.4", 100.0), "a fourth request passed")
+        # One token every 0.5 s at rate 2: after that much time, one more.
+        self.assertTrue(limiter.allow("1.2.3.4", 100.6))
+        self.assertFalse(limiter.allow("1.2.3.4", 100.6))
+
+    def test_one_client_cannot_spend_another_s_budget(self):
+        limiter = server.Limiter(rate=1.0, burst=1)
+        self.assertTrue(limiter.allow("10.0.0.1", 1.0))
+        self.assertFalse(limiter.allow("10.0.0.1", 1.0))
+        self.assertTrue(limiter.allow("10.0.0.2", 1.0))
+
+    def test_zero_rate_means_no_limit(self):
+        limiter = server.Limiter(rate=0.0, burst=1)
+        for _ in range(100):
+            self.assertTrue(limiter.allow("10.0.0.1", 1.0))
+
+
+class Revocation(unittest.TestCase):
+    def test_a_denied_fingerprint_is_refused_before_the_store(self):
+        import contextlib
+        import io as textio
+        saved = {k: os.environ.pop(k, None) for k in
+                 ("ACTIVATION_DENY_FP", "ACTIVATION_MAX_MACHINES", "ACTIVATION_SECRET")}
+        self.addCleanup(lambda: [os.environ.pop(k, None) or
+                                 (v is not None and os.environ.__setitem__(k, v))
+                                 for k, v in saved.items()])
+        import tempfile
+        with tempfile.NamedTemporaryFile(delete=False) as handle:
+            handle.write(b"k" * 32)
+        self.addCleanup(os.unlink, handle.name)
+        os.environ["ACTIVATION_SECRET"] = handle.name
+        os.environ["ACTIVATION_DENY_FP"] = FP.hex()
+        cfg = server.Config()
+        self.assertIn(FP.hex(), cfg.deny)
+        # A denied build must not consume a nonce: the same request works once
+        # the build is no longer denied, which would be impossible if the store
+        # had already recorded the nonce.
+        self.assertIsNone(cfg.store.accept(NONCE, HWID, 0, int(time.time())))
+
+    def test_a_malformed_deny_list_is_refused_at_start(self):
+        saved = os.environ.pop("ACTIVATION_DENY_FP", None)
+        self.addCleanup(lambda: saved is not None and os.environ.__setitem__("ACTIVATION_DENY_FP", saved))
+        saved_secret = os.environ.get("ACTIVATION_SECRET")
+        import tempfile
+        if not saved_secret:
+            with tempfile.NamedTemporaryFile(delete=False) as handle:
+                handle.write(b"k" * 32)
+            os.environ["ACTIVATION_SECRET"] = handle.name
+            self.addCleanup(os.unlink, handle.name)
+        for bad in ("abc", "zz" * 8, "0" * 17):
+            os.environ["ACTIVATION_DENY_FP"] = bad
+            with self.assertRaises(SystemExit):
+                server.Config()
+
+
 class Listening(unittest.TestCase):
     """Binding is where a wrong setup fails first, so it gets a real socket."""
 

@@ -1920,6 +1920,9 @@ static uint32_t cpu_seconds(void)
  * calls return garbage rather than a usable key: the failure stays silent, as
  * everywhere else in this module.
  */
+/* Defined with the lease code below; the beat checks the lease as well. */
+static int lease_expired(uint32_t now);
+
 #define OX_BEAT_ROLLBACK 5u     /* seconds a clock may step back */
 #define OX_BEAT_FREEZE   2u     /* CPU seconds with a frozen clock */
 
@@ -1933,6 +1936,7 @@ OX_API int ox_beat(uint32_t now)
         g_license = -1;
         return -3;
     }
+    if (lease_expired(now)) return -5;   /* the lease did, same rule */
     if (g_last_seen != 0 && now + OX_BEAT_ROLLBACK < g_last_seen) {
         g_license = -1;
         return -2;
@@ -2007,6 +2011,10 @@ static int lease_verify(const unsigned char *lease, size_t n, uint32_t now,
 
     if (!lease || n != OX_LEASE_LEN) return -2;
     if (lease[0] != 'L' || lease[1] != 'A' || lease[2] != '1') return -3;
+    /* Byte 3 is reserved: it is signed, so a lease that carries a flag this
+     * version does not know was minted for a newer format. Refusing beats
+     * ignoring: ignoring a flag called "revoked" would be the last mistake. */
+    if (lease[3] != 0) return -3;
 
     activation_key(key);
     hmac_sha256(key, 32, lease, 44, mac);
@@ -2031,6 +2039,30 @@ static int lease_verify(const unsigned char *lease, size_t n, uint32_t now,
     if (not_before != 0 && now != 0 && now < not_before) return -7;
     if (limit != 0 && now != 0 && (uint64_t)now > (uint64_t)limit) return -8;
     return 0;
+}
+
+/*
+ * The lease ran out while the process was running.
+ *
+ * Setting g_lease_ok once and never looking at the expiry again meant "a lease
+ * lasts until the process exits", while the document says "a lease lasts as
+ * long as it says". The VM calls this on every prototype decode and the loader
+ * on every beat, so a long run loses a lease that expired during it -- the same
+ * way ox_beat() already does for the licence token.
+ *
+ * Returns 1 when a lease that used to be good is now past its expiry. `0` means
+ * "never expires", so it is not a deadline. The grace is not applied here: it
+ * is an offline-start allowance counted by the loader, not permission to run a
+ * live process past the end of the lease.
+ */
+static int lease_expired(uint32_t now)
+{
+    if (!g_lease_ok) return 0;
+    if (g_lease_expiry == 0 || now == 0) return 0;
+    if ((uint64_t)now <= (uint64_t)g_lease_expiry) return 0;
+    g_lease_ok = 0;
+    g_lease_expiry = 0;
+    return 1;
 }
 
 /*
@@ -2176,8 +2208,20 @@ OX_API int ox_activate_cached2(const unsigned char *lease, size_t n, uint32_t no
 /* Expiry of the accepted lease, 0 when never or when no lease was accepted. */
 OX_API uint32_t ox_lease_until(void) { return g_lease_ok ? g_lease_expiry : 0; }
 
+/* 1 when the lease accepted earlier has run out; the VM asks on every decode.
+ * Returns 0 when there is no lease or it never expires. */
+OX_API int ox_lease_lapsed(uint32_t now) { return lease_expired(now); }
+
 /* 1 when this module was built for an artifact that requires activation. */
 OX_API int ox_require_activation(void) { return OX_REQUIRE_ACTIVATION; }
+
+/* The lease check under a name a test can call.
+ *
+ * With --native-names the artifact's calls are lp<hex> and a test cannot know
+ * them, so this stays under its real name and forwards. It is not a way in:
+ * asking whether the lease lapsed changes nothing, and only the artifact's own
+ * module has it. */
+OX_API int ox_lease_lapsed_plain(uint32_t now) { return lease_expired(now); }
 
 /*
  * Per-run nonce for the activation request (8 bytes). It is not a secret, it
@@ -2240,6 +2284,11 @@ OX_API int ox_open(const unsigned char *salt, size_t salt_len,
      * loader that deleted the ox_guard() call altogether (g_guard == 0).
      * Without this an attacker could drop the anti-debug call and keep a
      * working key — the check would only be a Lua-level if(). */
+    /* Time passes between ox_activate() and the first decode: a lease that is
+     * stale by now is not a grant, whatever flag was set earlier. */
+    if (g_lease_ok && lease_expired(ox_now_seconds())) {
+        /* lease_expired() already cleared the flag; nothing else to do here */
+    }
     if (g_license < 0 || g_guard != 1 || g_taint || expired ||
         (OX_REQUIRE_ACTIVATION && !g_lease_ok))
         k = (uint32_t)(((uint64_t)k * 7919u + 104729u) % OX_MOD);

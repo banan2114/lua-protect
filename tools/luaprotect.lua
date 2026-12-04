@@ -122,6 +122,26 @@ local SELECTIVE_OFF = {
     "bind_probe", "bind_auto", "bind_roots", "stego", "cover",
 }
 
+-- One-key predicates for the checks that repeat verbatim more than a dozen
+-- times each. They take a single option, not a list, on purpose: validation
+-- order is user-visible (the first complaint names one option), so each call
+-- stays exactly where its hand-written block used to be. The message text is
+-- the contract -- tests and docs quote it -- so it is passed in whole.
+local function require_boolean(option, value)
+    if value ~= nil and type(value) ~= "boolean" then
+        error(option .. " must be a boolean", 2)
+    end
+end
+
+-- Ranges are inclusive and integers are checked without the libc round trip:
+-- 1.5 must fail as "between", not pass as "not an integer".
+local function require_integer(option, value, low, high)
+    if value ~= nil and not (type(value) == "number" and value % 1 == 0
+        and value >= low and value <= high) then
+        error(string.format("%s must be an integer between %d and %d", option, low, high), 2)
+    end
+end
+
 local function resolve_options(options)
     options = options or {}
     local resolved = M.preset(options.preset or "balanced")
@@ -204,32 +224,13 @@ local function resolve_options(options)
             error("self_hash must be a non-negative integer (0 disables the check)", 2)
         end
     end
-    if resolved.proto_chain ~= nil and type(resolved.proto_chain) ~= "boolean" then
-        error("proto_chain must be a boolean", 2)
-    end
-    if resolved.payload_frames ~= nil then
-        local frames = resolved.payload_frames
-        if type(frames) ~= "number" or frames % 1 ~= 0 or frames < 1 or frames > 32 then
-            error("payload_frames must be an integer between 1 and 32", 2)
-        end
-    end
-    if resolved.payload_frame_bytes ~= nil then
-        local bytes = resolved.payload_frame_bytes
-        -- The budget is what bounds the plaintext the runtime holds at once:
-        -- 0 turns it off (frames then come from payload_frames alone).
-        if type(bytes) ~= "number" or bytes % 1 ~= 0 or bytes < 0 or bytes > 1048576 then
-            error("payload_frame_bytes must be an integer between 0 and 1048576", 2)
-        end
-    end
-    if resolved.layers ~= nil then
-        local count = resolved.layers
-        if type(count) ~= "number" or count % 1 ~= 0 or count < 1 or count > 8 then
-            error("layers must be an integer between 1 and 8", 2)
-        end
-    end
-    if resolved.live_decoys ~= nil and type(resolved.live_decoys) ~= "boolean" then
-        error("live_decoys must be a boolean", 2)
-    end
+    require_boolean("proto_chain", resolved.proto_chain)
+    require_integer("payload_frames", resolved.payload_frames, 1, 32)
+    -- The budget is what bounds the plaintext the runtime holds at once:
+    -- 0 turns it off (frames then come from payload_frames alone).
+    require_integer("payload_frame_bytes", resolved.payload_frame_bytes, 0, 1048576)
+    require_integer("layers", resolved.layers, 1, 8)
+    require_boolean("live_decoys", resolved.live_decoys)
     if resolved.live_decoys and resolved.vm == "off" then
         error("live_decoys needs VM mode: decoys are prototypes of the payload", 2)
     end
@@ -245,17 +246,15 @@ local function resolve_options(options)
     if resolved.vm_strings ~= nil and resolved.vm_strings ~= "vm" and resolved.vm_strings ~= "const" then
         error("vm_strings must be 'vm' or 'const'", 2)
     end
-    if resolved.string_cache ~= nil then
-        local limit = resolved.string_cache
-        if type(limit) ~= "number" or limit % 1 ~= 0 or limit < 0 or limit > 100000 then
-            error("string_cache must be an integer between 0 and 100000 (0 keeps no decoded literal)", 2)
-        end
+    if resolved.string_cache ~= nil and not (type(resolved.string_cache) == "number"
+        and resolved.string_cache % 1 == 0 and resolved.string_cache >= 0
+        and resolved.string_cache <= 100000) then
+        error("string_cache must be an integer between 0 and 100000 (0 keeps no decoded literal)", 2)
     end
-    if resolved.code_cache ~= nil then
-        local limit = resolved.code_cache
-        if type(limit) ~= "number" or limit % 1 ~= 0 or limit < 0 or limit > 100000 then
-            error("code_cache must be an integer between 0 and 100000 (0 disables eviction)", 2)
-        end
+    if resolved.code_cache ~= nil and not (type(resolved.code_cache) == "number"
+        and resolved.code_cache % 1 == 0 and resolved.code_cache >= 0
+        and resolved.code_cache <= 100000) then
+        error("code_cache must be an integer between 0 and 100000 (0 disables eviction)", 2)
     end
     local probe, expect = resolved.bind_probe, resolved.bind_expect
     if (probe == nil) ~= (expect == nil) then
@@ -269,9 +268,7 @@ local function resolve_options(options)
             error("bind_expect must be a string", 2)
         end
     end
-    if resolved.bind_auto ~= nil and type(resolved.bind_auto) ~= "boolean" then
-        error("bind_auto must be a boolean", 2)
-    end
+    require_boolean("bind_auto", resolved.bind_auto)
     if resolved.bind_roots ~= nil then
         local roots = resolved.bind_roots
         if type(roots) == "string" then
@@ -325,9 +322,7 @@ local function resolve_options(options)
                 "native_constants: there is no generated header otherwise", 2)
         end
     end
-    if resolved.native_names ~= nil and type(resolved.native_names) ~= "boolean" then
-        error("native_names must be a boolean", 2)
-    end
+    require_boolean("native_names", resolved.native_names)
     if resolved.native_names and resolved.native_lib == nil then
         error("native_names needs native_lib: the names are the module's exports", 2)
     end
@@ -336,15 +331,11 @@ local function resolve_options(options)
             "into the artifact while it is being built, before it is rebuilt with the " ..
             "new names, so the embedded copy would export the old ones", 2)
     end
-    if resolved.native_marks ~= nil and type(resolved.native_marks) ~= "boolean" then
-        error("native_marks must be a boolean", 2)
-    end
+    require_boolean("native_marks", resolved.native_marks)
     if resolved.native_marks and resolved.native_lib == nil then
         error("native_marks needs native_lib: the marks live in the module", 2)
     end
-    if resolved.native_cff ~= nil and type(resolved.native_cff) ~= "boolean" then
-        error("native_cff must be a boolean", 2)
-    end
+    require_boolean("native_cff", resolved.native_cff)
     if resolved.native_cff and resolved.native_lib == nil then
         error("native_cff needs native_lib: the flattened functions live in the module", 2)
     end
@@ -360,9 +351,7 @@ local function resolve_options(options)
                 "are generated there", 2)
         end
     end
-    if resolved.native_junk ~= nil and type(resolved.native_junk) ~= "boolean" then
-        error("native_junk must be a boolean", 2)
-    end
+    require_boolean("native_junk", resolved.native_junk)
     if resolved.native_junk and resolved.native_lib == nil then
         error("native_junk needs native_lib: the bytes go into the module", 2)
     end
@@ -391,9 +380,7 @@ local function resolve_options(options)
                 "generated there", 2)
         end
     end
-    if resolved.native_constants ~= nil and type(resolved.native_constants) ~= "boolean" then
-        error("native_constants must be a boolean", 2)
-    end
+    require_boolean("native_constants", resolved.native_constants)
     if resolved.native_constants and resolved.native_lib == nil then
         error("native_constants needs native_lib: the tables it hides live in the module", 2)
     end
@@ -402,9 +389,7 @@ local function resolve_options(options)
             "secret header and the module has to be rebuilt from it, or the stock tables " ..
             "stay in the file and nothing was hidden", 2)
     end
-    if resolved.native_sealed ~= nil and type(resolved.native_sealed) ~= "boolean" then
-        error("native_sealed must be a boolean", 2)
-    end
+    require_boolean("native_sealed", resolved.native_sealed)
     if resolved.native_sealed and resolved.native_lib == nil then
         error("native_sealed needs native_lib: the digest is of the module's own code", 2)
     end
@@ -438,9 +423,7 @@ local function resolve_options(options)
         error("native_secret auto needs native_cc: the module has to be rebuilt with the " ..
             "new key, or every artifact built with it fails at \"bad payload\"", 2)
     end
-    if resolved.native_embed ~= nil and type(resolved.native_embed) ~= "boolean" then
-        error("native_embed must be a boolean", 2)
-    end
+    require_boolean("native_embed", resolved.native_embed)
     if resolved.native_embed and resolved.native_lib == nil then
         error("native_embed needs native_lib", 2)
     end
@@ -454,21 +437,13 @@ local function resolve_options(options)
         error("license needs VM mode: a token gates the payload key, and " ..
             "source mode has no payload", 2)
     end
-    if resolved.native_guard ~= nil and type(resolved.native_guard) ~= "boolean" then
-        error("native_guard must be a boolean", 2)
-    end
-    if resolved.native_loader ~= nil and type(resolved.native_loader) ~= "boolean" then
-        error("native_loader must be a boolean", 2)
-    end
+    require_boolean("native_guard", resolved.native_guard)
+    require_boolean("native_loader", resolved.native_loader)
     if resolved.native_loader and resolved.native_lib == nil then
         error("native_loader needs native_lib: the decoder lives in the module", 2)
     end
-    if resolved.native_runtime ~= nil and type(resolved.native_runtime) ~= "boolean" then
-        error("native_runtime must be a boolean", 2)
-    end
-    if resolved.native_payload ~= nil and type(resolved.native_payload) ~= "boolean" then
-        error("native_payload must be a boolean", 2)
-    end
+    require_boolean("native_runtime", resolved.native_runtime)
+    require_boolean("native_payload", resolved.native_payload)
     if resolved.native_payload and resolved.native_lib == nil then
         error("native_payload needs native_lib: the payload lives in the module", 2)
     end
@@ -614,9 +589,7 @@ local function resolve_options(options)
     if resolved.native_guard and resolved.native_lib == nil then
         error("native_guard needs native_lib: the checks live in the module", 2)
     end
-    if resolved.anti_reader ~= nil and type(resolved.anti_reader) ~= "boolean" then
-        error("anti_reader must be a boolean", 2)
-    end
+    require_boolean("anti_reader", resolved.anti_reader)
     if resolved.anti_reader and resolved.native_lib == nil then
         -- The detection itself could live in Lua, but the answer cannot: what
         -- stops a reader is the payload key, and that one is in the module.
@@ -664,9 +637,7 @@ local function resolve_options(options)
             error("string_literal must be 'auto', 'esc', 'raw', 'split' or 'mixed'", 2)
         end
     end
-    if resolved.native_strings ~= nil and type(resolved.native_strings) ~= "boolean" then
-        error("native_strings must be a boolean", 2)
-    end
+    require_boolean("native_strings", resolved.native_strings)
     if resolved.native_strings and resolved.native_lib == nil then
         error("native_strings needs native_lib: ox_vstr() lives in the module", 2)
     end
@@ -2520,7 +2491,7 @@ function M.protect(source, options)
     return output, info
 end
 
--- A flat list of 87 flags is a wall. `--help` prints the group a first build
+-- A flat list of 96 flags is a wall. `--help` prints the group a first build
 -- needs plus an index, `--help GROUP` prints one group, `--help all` prints
 -- everything. The flags themselves never depend on the grouping.
 local USAGE_HEADER = [[
@@ -2952,6 +2923,42 @@ local function cli_main()
         return value
     end
 
+    -- Three shapes repeat through the flag table: a number, an integer with a
+    -- range, and a closed set of words. They exit 2 (a command line that cannot
+    -- be parsed, as opposed to 1, a build that failed) and print the same
+    -- messages the hand-written branches did.
+    local function need_number(i, flag)
+        local value = tonumber(need_value(i, flag))
+        if not value then
+            io.stderr:write(flag .. " requires a number\n")
+            os.exit(2)
+        end
+        return value
+    end
+
+    local function need_integer(i, flag, low, high, hint)
+        local value = need_number(i, flag)
+        if value < low or value > high then
+            io.stderr:write(hint or (flag .. " expects " .. low .. ".." .. high .. "\n"))
+            os.exit(2)
+        end
+        return math.floor(value)
+    end
+
+    -- "expects off, light or heavy": commas between the choices, one "or"
+    -- before the last. That is the wording the hand-written branches printed,
+    -- and scripts that grep for it already match it.
+    local function need_choice(i, flag, allowed)
+        local value = need_value(i, flag)
+        if allowed[value] then return value end
+        local names = allowed[1]
+        for index = 2, #allowed do
+            names = names .. (index == #allowed and " or " or ", ") .. allowed[index]
+        end
+        io.stderr:write(flag .. " expects " .. names .. "\n")
+        os.exit(2)
+    end
+
     local i = 1
     while i <= #arg do
         local a = arg[i]
@@ -2972,31 +2979,24 @@ local function cli_main()
         elseif a == "--allow-fallback" then
             opts.allow_fallback = true
         elseif a == "--seed" then
-            opts.seed = tonumber(need_value(i, a)); i = i + 1
-            if not opts.seed then io.stderr:write("--seed requires a number\n"); os.exit(2) end
+            opts.seed = need_number(i, a); i = i + 1
         elseif a == "--junk" then
-            opts.junk_count = tonumber(need_value(i, a)); i = i + 1
-            if not opts.junk_count then io.stderr:write("--junk requires a number\n"); os.exit(2) end
+            opts.junk_count = need_number(i, a); i = i + 1
         elseif a == "--string-mode" or a == "--strings" then
             opts.string_mode = need_value(i, a); i = i + 1
         elseif a == "--max-steps" then
-            opts.max_steps = tonumber(need_value(i, a)); i = i + 1
-            if not opts.max_steps then io.stderr:write("--max-steps requires a number\n"); os.exit(2) end
+            opts.max_steps = need_number(i, a); i = i + 1
         elseif a == "--layers" then
-            opts.layers = tonumber(need_value(i, a)); i = i + 1
-            if not opts.layers then io.stderr:write("--layers requires a number\n"); os.exit(2) end
+            opts.layers = need_number(i, a); i = i + 1
         elseif a == "--live-decoys" then opts.live_decoys = true
         elseif a == "--junk-protos" then
-            opts.junk_protos = tonumber(need_value(i, a)); i = i + 1
-            if not opts.junk_protos then io.stderr:write("--junk-protos requires a number\n"); os.exit(2) end
+            opts.junk_protos = need_number(i, a); i = i + 1
         elseif a == "--code-cache" then
-            opts.code_cache = tonumber(need_value(i, a)); i = i + 1
-            if not opts.code_cache then io.stderr:write("--code-cache requires a number\n"); os.exit(2) end
+            opts.code_cache = need_number(i, a); i = i + 1
         elseif a == "--vm-strings" then
             opts.vm_strings = need_value(i, a); i = i + 1
         elseif a == "--string-cache" then
-            opts.string_cache = tonumber(need_value(i, a)); i = i + 1
-            if not opts.string_cache then io.stderr:write("--string-cache requires a number\n"); os.exit(2) end
+            opts.string_cache = need_number(i, a); i = i + 1
         elseif a == "--name" then
             opts.name = need_value(i, a); i = i + 1
         elseif a == "--activate-url" then
@@ -3010,10 +3010,7 @@ local function cli_main()
         elseif a == "--activate-cache" then
             opts.activate_cache = need_value(i, a); i = i + 1
         elseif a == "--activate-offline" then
-            opts.activate_offline = tonumber(need_value(i, a)); i = i + 1
-            if not opts.activate_offline then
-                io.stderr:write("--activate-offline requires a number\n"); os.exit(2)
-            end
+            opts.activate_offline = need_number(i, a); i = i + 1
         elseif a == "--activate-transport" then
             opts.activate_transport = need_value(i, a); i = i + 1
         elseif a == "--activate-bind" then
@@ -3053,19 +3050,9 @@ local function cli_main()
             end
             opts.self_hash = math.floor(value)
         elseif a == "--dirt" then
-            local value = arg[i + 1]
-            if value ~= "off" and value ~= "light" and value ~= "heavy" then
-                io.stderr:write("--dirt expects off, light or heavy\n"); os.exit(2)
-            end
-            opts.dirt = value
-            i = i + 1
+            opts.dirt = need_choice(i, a, { "off", "light", "heavy" }); i = i + 1
         elseif a == "--dispatch" then
-            local value = arg[i + 1]
-            if value ~= "tree" and value ~= "chain" then
-                io.stderr:write("--dispatch expects tree or chain\n"); os.exit(2)
-            end
-            opts.dispatch = value
-            i = i + 1
+            opts.dispatch = need_choice(i, a, { "tree", "chain" }); i = i + 1
         elseif a == "--no-superops" then opts.superops = false
         elseif a == "--superops" then opts.superops = true
         elseif a == "--no-dynamic-compiler" then opts.dynamic_compiler = false
@@ -3073,26 +3060,12 @@ local function cli_main()
         elseif a == "--no-hide-runtime" then opts.hide_runtime = false
         elseif a == "--hide-runtime" then opts.hide_runtime = true
         elseif a == "--line-numbers" then
-            local value = arg[i + 1]
-            if value ~= "exact" and value ~= "proto" and value ~= "none" then
-                io.stderr:write("--line-numbers expects exact, proto or none\n"); os.exit(2)
-            end
-            opts.line_numbers = value
-            i = i + 1
+            opts.line_numbers = need_choice(i, a, { "exact", "proto", "none" }); i = i + 1
         elseif a == "--payload-frames" then
-            local value = tonumber(arg[i + 1])
-            if not value or value < 1 or value > 32 then
-                io.stderr:write("--payload-frames expects 1..32\n"); os.exit(2)
-            end
-            opts.payload_frames = value
-            i = i + 1
+            opts.payload_frames = need_integer(i, a, 1, 32); i = i + 1
         elseif a == "--payload-frame-bytes" then
-            local value = tonumber(arg[i + 1])
-            if not value or value < 0 or value > 1048576 then
-                io.stderr:write("--payload-frame-bytes expects 0..1048576 (0 = no cap)\n"); os.exit(2)
-            end
-            opts.payload_frame_bytes = value
-            i = i + 1
+            opts.payload_frame_bytes = need_integer(i, a, 0, 1048576,
+                "--payload-frame-bytes expects 0..1048576 (0 = no cap)\n"); i = i + 1
         elseif a == "--native-lib" then
             opts.native_lib = need_value(i, a); i = i + 1
         elseif a == "--native-secret" then
@@ -3161,9 +3134,7 @@ local function cli_main()
         elseif a == "--bind-roots" then
             opts.bind_roots = need_value(i, a); i = i + 1
         elseif a == "--bind-tolerate" then
-            local value = tonumber(need_value(i, a)); i = i + 1
-            if not value then io.stderr:write("--bind-tolerate requires a number\n"); os.exit(2) end
-            opts.bind_tolerate = value
+            opts.bind_tolerate = need_number(i, a); i = i + 1
         elseif a == "--bind-probe" then
             opts.bind_probe = need_value(i, a); i = i + 1
         elseif a == "--bind-expect" then

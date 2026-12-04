@@ -23,7 +23,8 @@ goto :find_gcc
 :msvc
 rem /Brepro: no timestamp in the image, so a rebuild of the same tree gives the
 rem same bytes instead of a different file with a different date in it.
-cl /nologo /LD /O2 /W3 /Brepro /DOX_BUILD_EXPIRES=%EXPIRES% ox.c /Fe:ox.dll || goto :error
+rem advapi32: the machine id reads MachineGuid with RegGetValueA.
+cl /nologo /LD /O2 /W3 /Brepro /DOX_BUILD_EXPIRES=%EXPIRES% ox.c /Fe:ox.dll advapi32.lib || goto :error
 echo built native\ox.dll with MSVC
 exit /b 0
 

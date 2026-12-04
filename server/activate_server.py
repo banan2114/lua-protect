@@ -41,6 +41,8 @@ E_REPLAY = "replay"
 E_QUOTA = "quota"
 E_CLOCK = "clock"
 E_MALFORMED = "malformed"
+E_REVOKED = "revoked"
+E_RATE = "rate"
 E_SECRET = "secret"
 
 
@@ -153,6 +155,39 @@ class Store:
         return None
 
 
+class Limiter:
+    """Token bucket per client address.
+
+    Not a security boundary -- a client can change address -- but the endpoint
+    is unauthenticated by design (the artifact cannot keep a secret), so the
+    only thing standing between it and a loop that spends the machine quota is
+    a limit. Idle buckets are dropped, so the dict follows real traffic, not
+    the number of addresses ever seen.
+    """
+
+    def __init__(self, rate: float, burst: int):
+        self.rate = max(rate, 0.0)
+        self.burst = max(burst, 1)
+        self.lock = threading.Lock()
+        self.buckets: dict[str, tuple[float, float]] = {}
+
+    def allow(self, who: str, now: float) -> bool:
+        if self.rate <= 0:
+            return True
+        with self.lock:
+            tokens, stamp = self.buckets.get(who, (float(self.burst), now))
+            tokens = min(float(self.burst), tokens + (now - stamp) * self.rate)
+            if tokens < 1.0:
+                self.buckets[who] = (tokens, now)
+                return False
+            self.buckets[who] = (tokens - 1.0, now)
+            if len(self.buckets) > 4096:
+                for old in [k for k, (_, t) in self.buckets.items()
+                            if now - t > 60]:
+                    del self.buckets[old]
+            return True
+
+
 class Config:
     def __init__(self):
         secret_path = os.environ.get("ACTIVATION_SECRET")
@@ -171,6 +206,23 @@ class Config:
         self.days = float(os.environ.get("ACTIVATION_DAYS", "1"))
         self.max_skew = int(os.environ.get("ACTIVATION_SKEW", "900"))
         self.max_machines = int(os.environ.get("ACTIVATION_MAX_MACHINES", "0"))
+        # Revoking one build: its fingerprint is in every request, so a deny
+        # list is the cheapest form of revocation the protocol allows. Comma
+        # separated 16-hex fingerprints; empty means nothing is revoked.
+        self.deny = set()
+        for item in (os.environ.get("ACTIVATION_DENY_FP") or "").split(","):
+            item = item.strip().lower()
+            if not item:
+                continue
+            if len(item) != 16 or item.strip("0123456789abcdef"):
+                raise SystemExit("activate: ACTIVATION_DENY_FP wants 16-hex "
+                                 "fingerprints, got %r" % item)
+            self.deny.add(item)
+        # Requests per second per client address. A lease is minted once per
+        # program start, so anything near this is a script; the limit is here so
+        # that one client cannot spend the machine quota or the CPU.
+        self.rate = float(os.environ.get("ACTIVATION_RATE", "5"))
+        self.burst = int(os.environ.get("ACTIVATION_BURST", "20"))
         # 8080 is nginx's on most boxes, so both halves are settable; the default
         # host stays 0.0.0.0 because the process usually runs in a container or
         # behind a proxy on the same host.
@@ -185,8 +237,20 @@ class Config:
             if not os.access(folder, os.W_OK):
                 raise SystemExit("activate: ACTIVATION_STORE directory is not "
                                  "writable: %s" % folder)
-        self.store = Store(store_path,
-                           int(os.environ.get("ACTIVATION_NONCE_WINDOW", "600")))
+        # A replay window shorter than the lease is a hole: every request is
+        # stamped with a fresh expiry, so a captured request line replayed after
+        # the window closes mints a brand-new lease. The default therefore
+        # follows the lease, and a smaller explicit value is raised to it with a
+        # warning -- silently accepting the smaller number is how this went
+        # unnoticed the first time.
+        lease_seconds = int(self.days * 86400)
+        window = int(os.environ.get("ACTIVATION_NONCE_WINDOW", str(lease_seconds)))
+        if 0 < window < lease_seconds:
+            print("activate: ACTIVATION_NONCE_WINDOW=%d is shorter than the %d s lease; "
+                  "using %d" % (window, lease_seconds, lease_seconds), file=sys.stderr)
+            window = lease_seconds
+        self.store = Store(store_path, window)
+        self.limiter = Limiter(self.rate, self.burst)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -213,6 +277,9 @@ class Handler(BaseHTTPRequestHandler):
             self._reply(404, "not-found")
 
     def do_POST(self):                       # noqa: N802 - http.server API
+        if not self.config.limiter.allow(self.client_address[0], time.monotonic()):
+            self._reply(429, PREFIX.decode() + " error=" + E_RATE)
+            return
         if self.path != "/activate":
             self._reply(404, PREFIX.decode() + " error=not-found")
             return
@@ -236,6 +303,12 @@ class Handler(BaseHTTPRequestHandler):
         # counted from the server's own clock.
         if abs(request["now"] - now) > cfg.max_skew:
             self._reply(403, PREFIX.decode() + " error=" + E_CLOCK)
+            return
+
+        if request["fingerprint"].hex() in cfg.deny:
+            # Revoked build. Checked before the store so a revoked build cannot
+            # burn a nonce or a machine slot.
+            self._reply(403, PREFIX.decode() + " error=" + E_REVOKED)
             return
 
         error = cfg.store.accept(request["nonce"], request["hwid"],

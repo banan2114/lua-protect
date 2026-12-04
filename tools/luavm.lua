@@ -687,7 +687,7 @@ local base_handlers={
     BNOT="push(__bnot(__bt(pop())))",
     EQ="local y,x=pop(),pop(); push(x==y)", NE="local y,x=pop(),pop(); push(x~=y)", LT="local y,x=pop(),pop(); push(x<y)", GT="local y,x=pop(),pop(); push(x>y)", LE="local y,x=pop(),pop(); push(x<=y)", GE="local y,x=pop(),pop(); push(x>=y)",
     GETTABLE="local k,t=pop(),pop(); push(t[k])", NEWTABLE="push({})", SETTABLE_KEEP="local v,k=pop(),pop(); __stack[__top][k]=v", SETLISTM_KEEP="local vs=values(1); local k=pop(); local t=__stack[__top]; for i=1,vs.n do t[k+i-1]=vs[i] end",
-    CLOSURE="push(__closure(a))", CALL1="local args=values(a); local fn=pop(); push(fn(__unpack(args,1,args.n)))", CALLM="__call(a,true)", VARARG1="push(__varargs[1])", VARARGM="push({tag=__multi_tag,v=__varargs,n=__varargs.n})",
+    CLOSURE="push(__closure(a))", CALL1="local args=values(a); local fn=pop(); __lapsecheck() push(fn(__unpack(args,1,args.n)))", CALLM="__call(a,true)", VARARG1="push(__varargs[1])", VARARGM="push({tag=__multi_tag,v=__varargs,n=__varargs.n})",
     JMP="__pc=a", JMPF="if not pop() then __pc=a end", JMPF_KEEP="if not __stack[__top] then __pc=a else pop() end", JMPTRUE_KEEP="if __stack[__top] then __pc=a else pop() end",
     FORINIT="__forinit(a,b,c)", FORTEST="if not __fortest(a,b,c) then __pc=d end", FORINC="__locals[a].v=__locals[a].v+__locals[b].v",
     ITERN="if not __itern(a,b,c,d,f) then __pc=e end", ITERNF="if not __iternf(a,b,c,d,f) then __pc=e end",
@@ -699,7 +699,7 @@ local base_handlers={
     -- of nesting another interpreter, so `return f(...)` recursion has no depth
     -- limit. A host callee is simply returned from.
     TAILCALL="do local args=values(a); local fn=pop(); local st=__vm_functions[fn];" ..
-        " if not st then return fn(__unpack(args,1,args.n)) end;" ..
+        " if not st then __lapsecheck() return fn(__unpack(args,1,args.n)) end;" ..
         " local np=__protos[st.proto]; __proto=np; __code=__code_of(np);" ..
         " local cache=__ins_cache[np]; if not cache then cache={}; __ins_cache[np]=cache end; __cache=cache;" ..
         " __next=np.__F_next; __delta=np.__F_delta or 0;" ..
@@ -2280,14 +2280,24 @@ local function emit(program, source_name, options)
         })
     end
 
+    -- A lease is a deadline. This is the one check that runs on every host
+    -- call, so a program that spends its time in os.execute/sleep/io and
+    -- decodes nothing still stops when the lease dies. Without a lease the
+    -- function is empty, so ordinary builds carry no branch at all.
+    local LAPSE_CHECK_SOURCE = table.concat({
+        "-- A lease that ran out stops a host call, not only a decode.\n",
+        "__lapsecheck=(function() if not __LAPSE then return function() end end\n",
+        " return function() if __LAPSE() then error('damaged payload') end end end)()\n",
+    })
     local runtime=table.concat({
-        "return function(__NF,__G,__L,__RD,__ENV,__CHUNK,__BEAT,__STEP,__nx,__ffi,__TAINT)\nlocal __alpha=",
+        "return function(__NF,__G,__L,__RD,__ENV,__CHUNK,__BEAT,__STEP,__nx,__ffi,__TAINT,__LAPSE)\nlocal __alpha=",
         b64_literal(b64_alphabet),
         "\nlocal __blob_key=(", tostring(runtime_key_base), "+__RD)%2147483647\nif __blob_key==0 then __blob_key=1 end\nlocal __dig_key=", tostring(payload_digest_key), "\n",
         (num_enabled and ("local __numregs=" .. num_literal .. " local __numdigest=" .. num_digest .. "\n") or ""),
         "local __need_step=", tostring(step_base and true or false), "\nlocal __max_steps=", tostring(math.floor(max_steps)), "\nlocal __seed=", tostring(seed), "\nlocal __debug_symbols=", tostring(debug_symbols), "\nlocal __anti=", tostring(options.anti_debug and true or false), "\n",
         "local function __mkconst(v,i) local key=(__seed+i*37)%251+1; local o={} for j=1,#v do o[j]=string.char((v:byte(j)+key+(j*11)%256)%256) end; return table.concat(o) end\n",
         "local function __unmask(v,i) local key=(__seed+i*37)%251+1; local o={} for j=1,#v do o[j]=string.char((v:byte(j)-key-(j*11)%256)%256) end; return table.concat(o) end\n",
+        LAPSE_CHECK_SOURCE,
         DECODE_SOURCE, ((step_base or proto_chain) and STEP_XOR_SOURCE or ""),
         (native_strings and "local __vbuf,__vlen,__vcap\n" or ""),
         [[local function __u(s,p) local v,m=0,1; while true do local b=s:byte(p); if not b then error('bad payload') end; p=p+1; v=v+(b%128)*m; if b<128 then return v,p end; m=m*128; if m>2147483648 then error('bad payload') end end end
@@ -2557,7 +2567,7 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         "__run=function(__proto_id,__env,__up,__args,__budget,__fn,__state)\n",
         " if __anti then __guard_sampled() end\n",
         " if __anti and not __core_checked then __core_checked=true; __guard_core() end\n",
-        " local __frames=__getframes(); local __proto=__protos[__proto_id]; local __stack,__top,__pc__CRDECL={},0,1; local __cache=__ins_cache[__proto] or {}; __ins_cache[__proto]=__cache; local __code=__code_of(__proto); local __next=__proto.__F_next; local __delta=__proto.__F_delta or 0; local __locals={}; local __multi_tag={}; local __frame={env=__env,fn=__fn,state=__state,budget=__budget,proto=__proto_id,locals=__locals,pc=0,line=__proto.__F_lines[1] or __proto.__F_linedefined or 0}; __frames[#__frames+1]=__frame\n  if #__frames>__max_frames then error('VM call depth exhausted: '..__max_frames..' nested calls (tail calls are not affected)',0) end\n  local __steps=__budget.steps or 0\n",
+        " local __frames=__getframes(); local __proto=__protos[__proto_id]; local __stack,__top,__pc__CRDECL={},0,1; local __cache=__ins_cache[__proto] or {}; __ins_cache[__proto]=__cache; if __LAPSE then if __LAPSE() then error('damaged payload') end end; local __code=__code_of(__proto); local __next=__proto.__F_next; local __delta=__proto.__F_delta or 0; local __locals={}; local __multi_tag={}; local __frame={env=__env,fn=__fn,state=__state,budget=__budget,proto=__proto_id,locals=__locals,pc=0,line=__proto.__F_lines[1] or __proto.__F_linedefined or 0}; __frames[#__frames+1]=__frame\n  if #__frames>__max_frames then error('VM call depth exhausted: '..__max_frames..' nested calls (tail calls are not affected)',0) end\n  local __steps=__budget.steps or 0\n",
         " for i=1,__proto.__F_slots do __locals[i]={v=nil} end\n",
         " for i=1,#__proto.__F_params do __locals[__proto.__F_params[i]].v=__args[i] end\n",
         " local __varargs={n=0}; if __proto.__F_vararg then for i=#__proto.__F_params+1,__args.n do __varargs.n=__varargs.n+1; __varargs[__varargs.n]=__args[i] end end\n",
@@ -2636,7 +2646,12 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         " local function assign_ref(r,v) if r.k==1 then r.c.v=v elseif r.k==2 then r.e[r.n]=v else r.t[r.n]=v end end\n",
         " local function __assign(nt,ne) local vs=values(ne); local refs={}; for i=nt,1,-1 do refs[i]=pop() end; for i=nt,1,-1 do assign_ref(refs[i],vs[i]) end end\n",
         " local function __initlocals(slots,ne) local vs=values(ne); for i=1,#slots do __locals[slots[i]].v=vs[i] end end\n",
-        " local function __call(n,multi) local args=values(n); local fn=pop(); local r=__pack(fn(__unpack(args,1,args.n))); if multi then push({tag=__multi_tag,v=r,n=r.n}) else push(r[1]) end end\n",
+        -- Every host call goes through here, and a host call is the one
+        -- reliable sign of time passing in a program that spends it in
+        -- os.execute/io/sleep instead of in instructions. A lease that is
+        -- asked about only on decode or every N steps would let such a program
+        -- run to the end of its work hours after the lease died.
+        " local function __call(n,multi) local args=values(n); local fn=pop(); if __LAPSE and __LAPSE() then error('damaged payload') end; local r=__pack(fn(__unpack(args,1,args.n))); if multi then push({tag=__multi_tag,v=r,n=r.n}) else push(r[1]) end end\n",
         " local function __closure(id) local p=__protos[id]; local up={}; for i,d in ipairs(p.__F_up) do up[i]=d[1]==1 and __locals[d[2]] or __up[d[2]] end; return __make_closure(id,__frame.env,up,__budget) end\n",
         " local function __forinit(v,l,s) local step,limit,init=pop(),pop(),pop(); __locals[v].v=init; __locals[l].v=limit; __locals[s].v=step end\n",
         " local function __fortest(v,l,s) local x,limit,step=__locals[v].v,__locals[l].v,__locals[s].v; return step>=0 and x<=limit or step<0 and x>=limit end\n",
@@ -2655,6 +2670,10 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         "  __steps=__steps+1; if __max_steps>0 and __steps>__max_steps then error('instruction limit exceeded') end; if __anti and __steps%8192==0 then __guard() if __steps%65536==0 then __guard_core() end end",
         (live_decoys and "; if __budget.cap and __budget.steps>__budget.cap then return nil end" or ""),
         (options.native and options.native.beat and "; if __BEAT and __steps%131072==0 then __BEAT() end" or ""),
+        -- Long run without new prototypes: the lease is asked here too, so a
+        -- loop that never decodes anything still loses an expired lease.
+        (options.native and options.native.activate and
+            "; if __LAPSE and __steps%8192==0 then if __LAPSE() then error('damaged payload') end end" or ""),
         (self_hash_steps > 0 and "; if __steps%__self_every==0 then __self_check(__loop) end" or ""),
         (options.native and options.native.reader and
             -- A taint found between two decodes has to stop the run quickly, and
@@ -2983,6 +3002,7 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
                 "const uint8_t*,uint32_t*);"
             cdef[#cdef + 1] =
                 "int ox_cache_seal(const uint8_t*,size_t,uint32_t,uint32_t,uint8_t*);"
+            cdef[#cdef + 1] = "int ox_lease_lapsed(uint32_t);"
         end
         if native.reader then
             cdef[#cdef + 1] = "void ox_taint(uint32_t);"
@@ -3334,6 +3354,13 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         loader_stmts[#loader_stmts + 1] = table.concat({
             " if __nx.ox_open(__ns,#__ns,__rd,__nk)~=0 then error('damaged payload') end",
             " __rd=tonumber(__nk[0])",
+            -- A lease is a deadline, not a one-time ticket: the runtime asks
+            -- the module on every prototype decode, so a process that outlives
+            -- the lease loses it the same way an expired licence token does.
+            -- The check is in C (ox_lease_lapsed) because the Lua half is the
+            -- half an attacker rewrites; deleting the call here does not bring
+            -- the lease back -- the module has already dropped the grant.
+            " __lapsed=function() return __nx.ox_lease_lapsed(os.time())==1 end",
             " __st=__ff.new('uint32_t[1]')",
             " __step=function(i) " .. ((options.native and options.native.reader) and
                 "if __poisoned then error('damaged payload') end " or "") ..
@@ -3423,10 +3450,14 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
     loader_stmts[#loader_stmts + 1] = "__env=_G"
     loader_stmts[#loader_stmts + 1] =
         "if type(debug)=='table' and type(debug.getinfo)=='function' then __t=debug.getinfo(1,'f') if __t then __cfn=__t.func end end"
+    if native and native.activate then
+        loader_stmts[#loader_stmts + 1] = " __haslease=1"
+    end
     local loader_tail = "return __mk(__nf,__pg,__plen,__rd,__env,__cfn," .. ((options.native and options.native.beat) and "__beat" or "nil") ..
         "," .. (step_base and "__step" or "nil") ..
         "," .. (native_strings and "__nx,__ff" or "nil,nil") ..
-        "," .. ((options.native and options.native.reader) and "__taint" or "nil") .. ")(...)\n"
+        "," .. ((options.native and options.native.reader) and "__taint" or "nil") ..
+        "," .. ((native and native.activate) and "__lapsed" or "nil") .. ")(...)\n"
 
     -- Bind the loader's own calls to the early reads, but never inside a string
     -- literal: anti-emulator checks travel as quoted expressions, and rewriting

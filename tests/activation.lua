@@ -5,6 +5,7 @@ package.path = "./?.lua;" .. package.path
 
 local ffi = require("ffi")
 local native = require("tools.native")
+local sha256 = require("tools.sha256")
 local luaprotect = require("tools.luaprotect")
 
 local passed, failed, skipped = 0, 0, 0
@@ -121,6 +122,8 @@ local function load_module(path)
         int ox_activate_cached(const uint8_t*, size_t, uint32_t, uint32_t, uint32_t*);
         uint32_t ox_lease_until(void);
         int ox_require_activation(void);
+        int ox_lease_lapsed(uint32_t now);
+        int ox_beat(uint32_t now);
     ]])
     return lib
 end
@@ -250,6 +253,50 @@ else
             "a truncated lease was accepted")
     end)
 
+    test("a lease that runs out during the run is lost, not kept until exit", function()
+        -- The first version set g_lease_ok once and never looked at the expiry
+        -- again: a lease said "a day", the process could run for a month. The
+        -- module now answers ox_lease_lapsed() and poisons the grant, and the
+        -- VM asks on every prototype decode and every beat.
+        local f = fields()
+        local now = os.time()
+        local lease = native.issue_lease(SECRET, {
+            tag = f.tag, fingerprint = f.fingerprint, hwid = f.hwid, nonce = f.nonce,
+            expires = now + 2,
+        })
+        local expiry = ffi.new("uint32_t[1]")
+        assert(lib.ox_activate(lease, #lease, now, f.nonce, expiry) == 0, "activate")
+        assert(lib.ox_lease_lapsed(now + 1) == 0, "a live lease was reported lapsed")
+        assert(tonumber(lib.ox_lease_until()) ~= 0, "a live lease was dropped")
+        assert(lib.ox_lease_lapsed(now + 3) == 1, "an expired lease was not reported lapsed")
+        assert(tonumber(lib.ox_lease_until()) == 0, "the expired lease was still on record")
+        -- Once lost, it is lost: the grant does not come back by asking again.
+        assert(lib.ox_lease_lapsed(now + 3) == 0, "a lost lease kept reporting")
+        assert(tonumber(lib.ox_lease_until()) == 0, "a lost lease came back")
+        -- And the beat agrees, so a build with --native-guard and no decoder
+        -- still loses the lease.
+        assert(lib.ox_activate(lease, #lease, now, f.nonce, expiry) == 0, "re-activate")
+        assert(lib.ox_beat(now + 3) == -5, "ox_beat did not see the expired lease")
+    end)
+
+    test("a lease with an unknown flag byte is refused, not ignored", function()
+        local f = fields()
+        local now = os.time()
+        local lease = native.issue_lease(SECRET, {
+            tag = f.tag, fingerprint = f.fingerprint, hwid = f.hwid, nonce = f.nonce,
+            expires = now + 3600,
+        })
+        -- Byte 3 is reserved and signed. Flip it and re-sign, so the only thing
+        -- wrong with the lease is the flag: this is what a newer format would
+        -- send, and an old module must refuse rather than guess.
+        -- issue_lease cannot set the flags byte, so patch and re-MAC by hand.
+        local body = lease:sub(1, 3) .. string.char(1) .. lease:sub(5, 44)
+        local flagged = body .. sha256.hmac_sha256(native.activation_key(SECRET, f.tag), body)
+        local expiry = ffi.new("uint32_t[1]")
+        local rc = lib.ox_activate(flagged, #flagged, now, f.nonce, expiry)
+        assert(rc == -3, "a lease with a reserved flag was accepted: " .. rc)
+    end)
+
     test("a cached lease works offline, within grace, and never against the clock", function()
         local f = fields()
         local now = os.time()
@@ -300,10 +347,12 @@ else
 
     test("activating needs a module, a hidden runtime and a rebuild", function()
         local cases = {
-            { { activate_url = "http://x/", }, "native_lib" },
-            { { activate_url = "http://x/", native_lib = LIB, hide_runtime = false }, "hidden runtime" },
+            -- https, so the scheme check does not answer first: each row is
+            -- supposed to fail for the reason it names.
+            { { activate_url = "https://x/" }, "native_lib" },
+            { { activate_url = "https://x/", native_lib = LIB, hide_runtime = false }, "hidden runtime" },
             { { activate_grace = 60 }, "activate_url" },
-            { { activate_url = "http://x/", native_lib = LIB, activate_transport = "smoke" }, "transport" },
+            { { activate_url = "https://x/", native_lib = LIB, activate_transport = "smoke" }, "transport" },
         }
         for _, case in ipairs(cases) do
             local ok, err = pcall(luaprotect.protect, "print(1)", case[1])
@@ -750,6 +799,93 @@ else
             assert(#hex == 152, "the cache no longer holds a whole lease")
             assert(hex ~= lease:match("^(%x+)"), "the cache was not refreshed by the new lease")
         end)
+    -- ------------------------------------------- the lease is a deadline
+    -- The first version of the gate set "lease accepted" once and never looked
+    -- at the expiry again, so a lease that said six seconds covered a process
+    -- that ran for minutes. These two tests build a program that does nothing
+    -- but sleep in host calls (no instructions, no decodes: exactly the shape
+    -- that hid the bug) and give it a lease that dies halfway.
+    if COMPILER then
+        local SLEEPER = DIR .. "/sleeper.lua"
+        local SLEEPY = DIR .. "/sleepy.lua"
+        local SLEEP_CACHE = DIR .. "/sleep.lease"
+        -- Every activation build lets install_activate_inc() write the tag and
+        -- the fingerprint: a header made by hand is overwritten before the
+        -- compiler sees it. The tag comes from license_tag instead.
+        write_file(SLEEPER, table.concat({
+            "local t0=os.time()\n",
+            "for i=1,40 do os.execute('sleep 0.1') if i%10==0 then print('tick',i,os.time()-t0) end end\n",
+            "print('survived',os.time()-t0)\n",
+        }))
+        -- The lease the fake curl hands back: two seconds, and every field has
+        -- to match this build or the module refuses it before the clock matters.
+        local function short_lease_curl(seconds)
+            -- handle parses the request line the artifact sent, so tag, fp and
+            -- hwid are the ones this build really has; only the expiry is ours.
+            return table.concat({
+                "#!/bin/sh\n",
+                "for a in \"$@\"; do case \"$a\" in @*) body=\"${a#@}\" ;; esac; done\n",
+                "exec \"$FAKE_LUAJIT\" \"$FAKE_REPO/tools/activate.lua\" handle",
+                " --secret \"$FAKE_SECRET\" --expires \"$(( $(date +%s) + ",
+                tostring(seconds), " ))\" < \"$body\"\n",
+            })
+        end
+        local function build_sleeper()
+            local ok, err = pcall(function()
+                local text = luaprotect.protect(read_file(SLEEPER), {
+                    preset = "balanced", seed = 7,
+                    native_lib = LIB_PATH, native_secret = SECRET_PATH,
+                    native_cc = CC, activate_inc = INC_PATH,
+                    license_tag = "demo",
+                    activate_url = "http://127.0.0.1:9/activate",
+                    activate_transport = "curl",
+                    activate_cache = SLEEP_CACHE,
+                })
+                write_file(SLEEPY, text)
+            end)
+            assert(ok, "sleeper build failed: " .. tostring(err))
+        end
+
+        local function run_sleeper(seconds)
+            build_sleeper()
+            sh("rm -rf '" .. FAKE .. "/*'")
+            write_file(BIN .. "/curl", short_lease_curl(seconds))
+            sh("chmod +x '" .. BIN .. "/curl'")
+            sh("rm -f '" .. SLEEP_CACHE .. "'")
+            return run(SLEEPY, nil, {
+                HOME = DIR .. "/home",
+                PATH = BIN .. ":" .. (os.getenv("PATH") or "/usr/bin:/bin"),
+                FAKE_DIR = FAKE, FAKE_SECRET = SECRET_PATH, FAKE_REPO = REPO,
+                FAKE_LUAJIT = LUAJIT,
+            })
+        end
+
+        -- Order matters: the long lease runs first. The short run leaves a dead
+        -- lease in the cache, and the next test would read that instead of the
+        -- fresh one its fake curl just minted.
+        test("the same build runs to the end when the lease outlives it", function()
+            local out, ok = run_sleeper(600)
+            assert(ok and out:find("survived", 1, true),
+                "a live lease was dropped early: " .. out)
+        end)
+
+        test("a lease that expires mid-run stops a program that only sleeps", function()
+            local out = run_sleeper(2)
+            assert(not out:find("survived", 1, true),
+                "a 2 s lease covered a 4 s run: " .. out)
+            -- The first tick proves it started; the failure has to be the same
+            -- one a spoiled build gives, not a crash of its own.
+            assert(out:find("damaged payload", 1, true),
+                "the run stopped, but not the way a spoiled build does: " .. out)
+            local ticks = 0
+            for _ in out:gmatch("tick") do ticks = ticks + 1 end
+            assert(ticks > 0, "the program never started: " .. out)
+        end)
+
+    else
+        skip("a lease that expires mid-run stops a program that only sleeps", "no C compiler")
+    end
+
     else
         skip("the curl transport keeps $HOME free of the request body", "POSIX shell only")
     end

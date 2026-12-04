@@ -567,6 +567,21 @@ local function resolve_options(options)
             error("activate_url must not contain whitespace, quotes, a backslash, " ..
                 "a backtick or '$' (found " .. string.format("%q", url_bad) .. ")", 2)
         end
+        -- Plain HTTP carries the hwid and the lease in the clear, and the
+        -- lease is a bearer token. Loopback is the one place where there is
+        -- nobody to intercept it; everywhere else the exchange needs TLS, and a
+        -- build that asks for http is a configuration a user cannot repair at
+        -- run time. Refusing at build time is the only moment it is cheap.
+        local scheme, host = resolved.activate_url:match("^(%a[%w+.-]*)://([^/:?#]+)")
+        if scheme ~= "https" then
+            local loopback = host == "127.0.0.1" or host == "localhost"
+                or host == "::1" or host == "[::1]"
+            if scheme ~= "http" or not loopback then
+                error("activate_url must be https:// (plain http only for " ..
+                    "127.0.0.1/localhost): the lease travels as a bearer token, " ..
+                    "and the request carries the machine id", 2)
+            end
+        end
         if resolved.native_lib == nil then
             error("activate_url needs native_lib: the lease is verified inside the module", 2)
         end

@@ -1246,6 +1246,35 @@ test("option validation keeps its order and its message", function()
     end
 end)
 
+test("source-only flags refuse or warn instead of doing nothing", function()
+    -- cff/opaque_predicates/proxify/split_strings rewrite Lua text. A VM build
+    -- compiles the program directly and obfuscates the loader only, so the text
+    -- they would rewrite is never rebuilt from the source: before this check the
+    -- artifact was byte-identical with and without the flag, and the summary
+    -- said nothing (`--preset max --cff` was a silent no-op, exit 0).
+    local source = "local t = {} for i = 1, 3 do t[i] = i end return t"
+    for _, key in ipairs({ "cff", "opaque_predicates", "proxify", "split_strings" }) do
+        -- Explicit --vm on: the mode is already known, so refuse up front.
+        local ok, err = pcall(protect.protect, source, { seed = 1, vm = "on", [key] = true })
+        assert(not ok, key .. ": vm=on with a source-only flag should be refused")
+        assert(tostring(err):find("--" .. key:gsub("_", "-"), 1, true),
+            key .. ": the refusal should name the flag: " .. tostring(err))
+        -- --vm auto decides late; the warning has to name the same flag.
+        local artifact, info = protect.protect(source, { seed = 1, vm = "auto", [key] = true })
+        assert(artifact, key .. ": vm=auto should still build")
+        if info.mode == "vm" then
+            local named = false
+            for _, warning in ipairs(info.warnings or {}) do
+                if warning:find("--" .. key:gsub("_", "-"), 1, true) then named = true end
+            end
+            assert(named, key .. ": a VM build should warn that the flag did nothing")
+        end
+        -- --vm off is where the flag works; it must still build.
+        assert(protect.protect(source, { seed = 1, vm = "off", [key] = true }),
+            key .. ": vm=off should apply the flag, not refuse it")
+    end
+end)
+
 test("anti_tamper runs cleanly in normal env and supports source and VM modes", function()
     local source = [[
         local function add(a, b) return a + b end

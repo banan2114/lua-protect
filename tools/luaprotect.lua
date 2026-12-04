@@ -121,6 +121,9 @@ local SELECTIVE_OFF = {
     "activate_cache", "activate_offline", "activate_transport", "activate_bind",
     "bind_probe", "bind_auto", "bind_roots", "stego", "cover",
 }
+-- Source-level rewrites: they transform Lua text, and a VM build compiles the
+-- program itself instead of shipping that text. See the check in resolve_options.
+local SOURCE_ONLY = { "cff", "opaque_predicates", "proxify", "split_strings" }
 
 -- One-key predicates for the checks that repeat verbatim more than a dozen
 -- times each. They take a single option, not a list, on purpose: validation
@@ -194,6 +197,23 @@ local function resolve_options(options)
             if resolved[key] then
                 error("--" .. key:gsub("_", "-") .. " is not supported with --vm " .. resolved.vm ..
                     ": it gates or wraps the whole chunk, and this build splits it in two", 2)
+            end
+        end
+    end
+    -- These four rewrite the plain source before the VM compiler sees it, and a
+    -- VM build never starts from that source: it compiles the program directly
+    -- and obfuscates the loader only. So the flags were a silent no-op in every
+    -- `vm = "auto"` / `vm = "on"` build -- which is both of the presets people
+    -- actually use -- and the artifact came out byte-identical to a build
+    -- without them. Same class as a misspelt key: configured on paper, absent
+    -- in the file. Refuse when the mode is explicit, warn when `auto` still
+    -- gets to choose.
+    if resolved.vm == "on" then
+        for _, key in ipairs(SOURCE_ONLY) do
+            if resolved[key] then
+                error("--" .. key:gsub("_", "-") .. " rewrites the source, and --vm " ..
+                    resolved.vm .. " never hands it that source: the flag would do nothing. " ..
+                    "Use --vm auto/off, or drop the flag", 2)
             end
         end
     end
@@ -2206,6 +2226,17 @@ local function protect_impl(source, options)
             end
             output, shape_info = apply_stego(output, resolved)
             output, cover_info = cover_prefix(output, resolved, source, "vm")
+            -- `vm = "auto"` picks the mode here, after the source-rewriting
+            -- flags were already accepted. Say which of them are not in the
+            -- file; a warning is the only place left because the choice was
+            -- never the user's (see resolve_options for the explicit case).
+            for _, key in ipairs(SOURCE_ONLY) do
+                if resolved[key] then
+                    warnings[#warnings + 1] = "--" .. key:gsub("_", "-") ..
+                        " only rewrites the source, and this build went to VM mode: " ..
+                        "the flag changed nothing. Use --vm off to get it"
+                end
+            end
             -- One marks table per build: the zero width run in the comments and
             -- the stamp the artifact prints have to say the same thing.
             local marks = marks_for(resolved, source, "vm")
@@ -2580,6 +2611,9 @@ local USAGE_GROUPS = {
   --proxify                    wrap local constant initializers in a proxy
                              program before virtualization, so it survives a
                              lift (default: light with balanced/max, off with fast)
+                             These four rewrite the source, so they need
+                             --vm off: a VM build compiles the program itself
+                             and never ships that text (refused, not ignored)
   --no-dynamic-compiler       drop the embedded dynamic compiler (VM mode)
 ]],
     },

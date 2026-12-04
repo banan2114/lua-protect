@@ -1110,6 +1110,22 @@ test("CLI: help is grouped and every group is reachable", function()
         documented[#documented + 1] = flag
     end
     assert(#documented > 80, "the help shrank to " .. #documented .. " flags")
+
+    -- The README and the note above USAGE_GROUPS both quote this number, and
+    -- both had drifted (88 and 87 against 96 real flags). Prose that counts
+    -- flags goes stale the moment a group grows, so the count is checked.
+    for _, target in ipairs({
+        { path = "README.md", pattern = "все (%d+) флаг" },
+        { path = "tools/luaprotect.lua", pattern = "flat list of (%d+) flags" },
+    }) do
+        local handle = assert(io.open(target.path, "rb"))
+        local text = handle:read("*a")
+        handle:close()
+        local claimed = tonumber(text:match(target.pattern))
+        assert(claimed, "no flag count found in " .. target.path)
+        assert(claimed == #documented,
+            target.path .. " claims " .. claimed .. " flags, the help prints " .. #documented)
+    end
     for _, flag in ipairs(documented) do
         if not parsed[flag] then
             -- --[no-]native-strings stands for the pair; both halves exist.
@@ -1171,6 +1187,91 @@ test("docs: quoted payload frame defaults match the code", function()
     end
     for _, name in ipairs(names) do
         assert(name.seen, "no doc quotes " .. name.keys[1])
+    end
+end)
+
+test("option validation keeps its order and its message", function()
+    -- resolve_options validates in a fixed order and each key owns one message.
+    -- Both are user-visible: the first complaint names one option, and scripts
+    -- and docs quote the wording. The checks themselves are table/family driven
+    -- now, so this is the test that notices when a refactor moves one.
+    local function message(options)
+        local ok, err = pcall(protect.protect, "return 1", options)
+        assert(not ok, "expected a refusal, the build succeeded")
+        return (tostring(err):gsub("^.-luaprotect%.lua:%d+: ", ""))
+    end
+
+    -- A value of the wrong type for each family reports that family's wording.
+    local SHAPE = {
+        { { proto_chain = 1 }, "proto_chain must be a boolean" },
+        { { live_decoys = "yes" }, "live_decoys must be a boolean" },
+        { { native_embed = 1 }, "native_embed must be a boolean" },
+        { { anti_reader = 0 }, "anti_reader must be a boolean" },
+        { { payload_frames = 0 }, "payload_frames must be an integer between 1 and 32" },
+        { { payload_frames = 1.5 }, "payload_frames must be an integer between 1 and 32" },
+        { { layers = 9 }, "layers must be an integer between 1 and 8" },
+        { { junk_protos = -1 }, "junk_protos must be an integer between 0 and 4096 (0 disables decoys)" },
+        { { string_cache = -1 }, "string_cache must be an integer between 0 and 100000 (0 keeps no decoded literal)" },
+        { { code_cache = 1.5 }, "code_cache must be an integer between 0 and 100000 (0 disables eviction)" },
+        { { native_lib = "" }, "native_lib must be a module path" },
+        { { native_inc = 5 }, "native_inc must be a path" },
+        { { native_cc = "" }, "native_cc must be a command" },
+        { { native_num = 5 }, "native_num must be a boolean" },
+    }
+    for _, case in ipairs(SHAPE) do
+        -- Prefix, not equality: native_num's message continues with why "hide"
+        -- exists, and that explanation is worth keeping.
+        local got = message(case[1])
+        assert(got:sub(1, #case[2]) == case[2],
+            "wrong message for " .. next(case[1]) .. ": " .. got)
+    end
+
+    -- When two options are wrong at once, the one validated first wins. These
+    -- pairs cross family boundaries on purpose: a table-driven pass that ran
+    -- all booleans before all ranges would answer the second one, not the first.
+    local ORDER = {
+        { { native_guard = 1, native_loader = 1 }, "native_guard" },
+        { { native_embed = 1, layers = 99 }, "layers" },
+        { { native_cc = 5, native_payload_inc = 5 }, "native_cc" },
+        { { native_num = 5, native_num_inc = 5 }, "native_num" },
+        { { activate_cache = "/x" }, "activate_cache" },
+        { { activate_grace = -1 }, "activate_grace" },
+        { { native_junk = 1, native_sealed = 1 }, "native_junk" },
+        { { proto_chain = 1, payload_frames = 0 }, "proto_chain" },
+    }
+    for _, case in ipairs(ORDER) do
+        local got = message(case[1])
+        assert(got:find(case[2], 1, true),
+            "validation order changed: expected " .. case[2] .. ", got " .. got)
+    end
+end)
+
+test("source-only flags refuse or warn instead of doing nothing", function()
+    -- cff/opaque_predicates/proxify/split_strings rewrite Lua text. A VM build
+    -- compiles the program directly and obfuscates the loader only, so the text
+    -- they would rewrite is never rebuilt from the source: before this check the
+    -- artifact was byte-identical with and without the flag, and the summary
+    -- said nothing (`--preset max --cff` was a silent no-op, exit 0).
+    local source = "local t = {} for i = 1, 3 do t[i] = i end return t"
+    for _, key in ipairs({ "cff", "opaque_predicates", "proxify", "split_strings" }) do
+        -- Explicit --vm on: the mode is already known, so refuse up front.
+        local ok, err = pcall(protect.protect, source, { seed = 1, vm = "on", [key] = true })
+        assert(not ok, key .. ": vm=on with a source-only flag should be refused")
+        assert(tostring(err):find("--" .. key:gsub("_", "-"), 1, true),
+            key .. ": the refusal should name the flag: " .. tostring(err))
+        -- --vm auto decides late; the warning has to name the same flag.
+        local artifact, info = protect.protect(source, { seed = 1, vm = "auto", [key] = true })
+        assert(artifact, key .. ": vm=auto should still build")
+        if info.mode == "vm" then
+            local named = false
+            for _, warning in ipairs(info.warnings or {}) do
+                if warning:find("--" .. key:gsub("_", "-"), 1, true) then named = true end
+            end
+            assert(named, key .. ": a VM build should warn that the flag did nothing")
+        end
+        -- --vm off is where the flag works; it must still build.
+        assert(protect.protect(source, { seed = 1, vm = "off", [key] = true }),
+            key .. ": vm=off should apply the flag, not refuse it")
     end
 end)
 

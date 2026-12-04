@@ -28,7 +28,7 @@ NATIVE_SHARED ?= -shared
 NATIVE_LIB ?= $(NATIVE_DIR)/libox.so
 endif
 
-.PHONY: test lint check fuzz bench examples native native-force native-secret native-test
+.PHONY: test lint docs check fuzz bench examples native native-force native-secret native-test
 
 test: ## Прогнать smoke-, VM-, обфускатор-, release-builder-, decoy-, сигнатурные, embed- и нативные тесты
 	$(LUAJIT) tests/smoke.lua
@@ -66,10 +66,13 @@ examples: ## Пересобрать dist/ демо и проверить его 
 		echo "examples/protected-app/dist does not match a rebuild (same seeds, different bytes)"; \
 		exit 1; }
 
+docs: ## Проверить, что относительные ссылки между документами живые
+	python3 tools/check_docs.py
+
 lint: ## Статический анализ (требуется luacheck)
 	$(LUACHECK) --codes --no-color libs tools tests bin
 
-check: test lint perf ## test + lint + бюджеты
+check: test lint docs perf ## test + lint + ссылки в доках + бюджеты
 
 native: $(NATIVE_LIB) ## Собрать нативный модуль (ключ внутри .so/.dll)
 

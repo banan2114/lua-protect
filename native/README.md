@@ -82,10 +82,10 @@ make native                   # native/libox.so (Linux/macOS)
 # Windows, MSVC (x64 Native Tools Command Prompt):
 cd native
 luajit ..\tools\native.lua header secret.key ox_secret.h
-cl /LD /O2 /Brepro ox.c /Fe:ox.dll
+cl /LD /O2 /Brepro ox.c /Fe:ox.dll advapi32.lib
 # или MinGW:
 gcc -shared -O2 -static-libgcc -fno-ident -fno-asynchronous-unwind-tables \
-    -fno-unwind-tables -Wl,--build-id=none ox.c -o ox.dll
+    -fno-unwind-tables -Wl,--build-id=none ox.c -o ox.dll -ladvapi32
 strip --remove-section=.comment ox.dll
 #   -static-libgcc: артефакт пишет модуль в %TEMP% и грузит его оттуда, а
 #   Windows ищет зависимости рядом с DLL, а не рядом с gcc

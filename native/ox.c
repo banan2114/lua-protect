@@ -1158,26 +1158,66 @@ static int constant_time_equal(const unsigned char *a, const unsigned char *b, s
     return diff == 0;
 }
 
+/* True when the id really came from this machine. The caller uses it to keep a
+ * fallback id out of the licence path: an id built from a constant is the same
+ * on every machine that failed to produce one, so a token "bound to the machine"
+ * would be bound to all of them. */
+static int g_machine_id_strong = 0;
+
 static void machine_id(unsigned char out[16])
 {
+    g_machine_id_strong = 0;
     unsigned char material[512];
     size_t used = 0;
     unsigned char digest[32];
 
 #if defined(_WIN32)
     {
-        DWORD serial = 0;
-        char name[MAX_COMPUTERNAME_LENGTH + 1];
-        DWORD name_len = (DWORD)sizeof(name);
-        if (GetVolumeInformationA("C:\\", NULL, 0, &serial, NULL, NULL, NULL, 0) && used + 4 < sizeof(material)) {
-            material[used++] = (unsigned char)(serial);
-            material[used++] = (unsigned char)(serial >> 8);
-            material[used++] = (unsigned char)(serial >> 16);
-            material[used++] = (unsigned char)(serial >> 24);
+        /* MachineGuid: written once by Windows setup, survives updates, does not
+         * need elevation. The volume serial below it is not a machine id at all
+         * (it changes on format and two boxes can share one), and the computer
+         * name is a label the user edits. Both stay as fallbacks only, and
+         * neither sets g_machine_id_strong. */
+        char guid[128];
+        DWORD guid_len = (DWORD)sizeof(guid);
+        if (RegGetValueA(HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Cryptography",
+                         "MachineGuid", RRF_RT_REG_SZ, NULL, guid, &guid_len) == 0 &&
+            guid_len > 1) {
+            used = (size_t)(guid_len - 1);           /* without the terminating NUL */
+            if (used > sizeof(material)) used = sizeof(material);
+            memcpy(material, guid, used);
+            if (used > 0) g_machine_id_strong = 1;
         }
-        if (GetComputerNameA(name, &name_len) && used + name_len < sizeof(material)) {
-            memcpy(material + used, name, name_len);
-            used += name_len;
+        if (used == 0) {
+            /* SMBIOS UUID: tied to the firmware, so it survives a reinstall. Some
+             * VMs report all-zeros (or all-FFs); that is not an id. */
+            unsigned char raw[16];
+            if (GetSystemFirmwareTable('R', 'BC', raw, sizeof(raw)) == (DWORD)sizeof(raw)) {
+                size_t i;
+                int real = 0;
+                for (i = 0; i < sizeof(raw); ++i)
+                    if (raw[i] != 0x00 && raw[i] != 0xFF) real = 1;
+                if (real) {
+                    memcpy(material, raw, sizeof(raw));
+                    used = sizeof(raw);
+                    g_machine_id_strong = 1;
+                }
+            }
+        }
+        if (used == 0) {
+            DWORD serial = 0;
+            char name[MAX_COMPUTERNAME_LENGTH + 1];
+            DWORD name_len = (DWORD)sizeof(name);
+            if (GetVolumeInformationA("C:\\", NULL, 0, &serial, NULL, NULL, NULL, 0) && used + 4 < sizeof(material)) {
+                material[used++] = (unsigned char)(serial);
+                material[used++] = (unsigned char)(serial >> 8);
+                material[used++] = (unsigned char)(serial >> 16);
+                material[used++] = (unsigned char)(serial >> 24);
+            }
+            if (GetComputerNameA(name, &name_len) && used + name_len < sizeof(material)) {
+                memcpy(material + used, name, name_len);
+                used += name_len;
+            }
         }
     }
 #else
@@ -1186,7 +1226,7 @@ static void machine_id(unsigned char out[16])
         size_t i;
         for (i = 0; i < sizeof(paths) / sizeof(paths[0]); ++i) {
             used = ox_read_file(paths[i], (char *)material, sizeof(material));
-            if (used > 0) break;
+            if (used > 0) { g_machine_id_strong = 1; break; }
         }
         if (used == 0) {
             char host[256];
@@ -1304,6 +1344,11 @@ static int license_valid(const unsigned char *token, size_t n,
     flags = token[3];
     if ((flags & 1u) != 0) {
         machine_id(hwid);
+        /* A fallback id is the same on every machine that could not produce a
+         * real one, so a "machine-bound" token checked against it would accept
+         * any of them. Refuse instead of accepting everyone: -8 is "this host
+         * cannot be identified", and the caller sees the usual damaged payload. */
+        if (!g_machine_id_strong) return -8;
         if (!constant_time_equal(hwid, token + 16, 16)) return -7;
     }
     return 0;
@@ -1818,11 +1863,19 @@ OX_API uint32_t ox_build_expires(void) { return OX_BUILD_EXPIRES; }
 
 /* Stable 16-byte machine id: volume serial + computer name on Windows,
  * /etc/machine-id (or the host name) elsewhere. */
+/* Fills `out` with the 16-byte machine id.
+ *
+ * Returns 0 when the id came from a real machine source, 1 when only a fallback
+ * was available (a constant when nothing else could be read). The caller can
+ * refuse to bind a licence to a fallback id: every machine that fails the same
+ * way produces the same 16 bytes, so a token bound to it is bound to nothing.
+ * The code stays a number on purpose -- like every other verdict in this module,
+ * the failure never leaves C as a message. */
 OX_API int ox_hwid(unsigned char *out)
 {
     if (!out) return -1;
     machine_id(out);
-    return 0;
+    return g_machine_id_strong ? 0 : 1;
 }
 
 /*
@@ -1966,6 +2019,7 @@ static int lease_verify(const unsigned char *lease, size_t n, uint32_t now,
     if (!constant_time_equal(lease + 12, fp, 8)) return -5;
 
     machine_id(hwid);
+    if (!g_machine_id_strong) return -8;
     if (!constant_time_equal(hwid, lease + 20, 16)) return -6;
 
     /* A lease is honoured in the exchange it was minted for: the server echoes

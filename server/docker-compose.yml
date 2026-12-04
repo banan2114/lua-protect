@@ -1,0 +1,39 @@
+# Run the activation backend.
+#
+#   printf '%s' "$(head -c 32 /dev/urandom)" > server/secret.key
+#   echo '{}' > server/store.json
+#   docker compose -f server/docker-compose.yml up -d
+#
+# The secret in server/secret.key must be the same 32 bytes the module was built
+# with (native/secret.key). Whoever holds it can mint leases, so it is a secret,
+# not a build artefact -- mount a real secret store here in production.
+services:
+  activate:
+    build:
+      context: .
+    image: lua-protect-activate:local
+    restart: unless-stopped
+    ports:
+      # Bound to localhost on purpose: put a TLS terminator (nginx, Caddy, a load
+      # balancer) in front. The wire contract is plain HTTP, and the lease is a
+      # bearer token -- over the open internet it has to be wrapped in TLS.
+      - "127.0.0.1:8080:8080"
+    environment:
+      ACTIVATION_DAYS: "1"
+      ACTIVATION_MAX_MACHINES: "0"
+      ACTIVATION_SKEW: "900"
+      ACTIVATION_STORE: /data/store.json
+    volumes:
+      - ./secret.key:/run/secrets/secret.key:ro
+      - activate-data:/data
+    read_only: true
+    # /tmp is needed by the interpreter; everything else stays read-only.
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+volumes:
+  activate-data:

@@ -132,7 +132,8 @@ class Listening(unittest.TestCase):
 
     def setUp(self):
         import tempfile
-        self.names = ("ACTIVATION_SECRET", "ACTIVATION_HOST", "ACTIVATION_PORT")
+        self.names = ("ACTIVATION_SECRET", "ACTIVATION_HOST", "ACTIVATION_PORT",
+                      "ACTIVATION_STORE")
         saved = {name: os.environ.pop(name, None) for name in self.names}
         self.addCleanup(self._restore, saved)
         with tempfile.NamedTemporaryFile(delete=False) as handle:
@@ -145,6 +146,20 @@ class Listening(unittest.TestCase):
             os.environ.pop(name, None)
             if value is not None:
                 os.environ[name] = value
+
+    def test_a_missing_key_is_an_error_line_not_a_traceback(self):
+        os.environ["ACTIVATION_SECRET"] = "/nonexistent/secret.key"
+        with self.assertRaises(SystemExit) as raised:
+            server.Config()
+        message = str(raised.exception.code)
+        self.assertIn("cannot read ACTIVATION_SECRET", message)
+        self.assertIn("/nonexistent/secret.key", message)
+
+    def test_a_store_directory_that_does_not_exist_is_named(self):
+        os.environ["ACTIVATION_STORE"] = "/nonexistent/dir/store.json"
+        with self.assertRaises(SystemExit) as raised:
+            server.Config()
+        self.assertIn("/nonexistent/dir", str(raised.exception.code))
 
     def test_host_and_port_are_configurable(self):
         os.environ.update(ACTIVATION_HOST="127.0.0.1", ACTIVATION_PORT="18080")

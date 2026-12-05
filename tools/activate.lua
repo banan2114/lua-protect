@@ -282,6 +282,26 @@ local function admin(argv)
         return answer:find("^%{") and 0 or 1
     end
 
+    -- Anything but a JSON body is a failure, not an empty queue. Two cases that
+    -- both used to print "approval mode: ?" and exit 0:
+    --   * nothing answered -- curl prints its own diagnostic and exits non-zero;
+    --   * the admin port answered 401/403 -- the body is "unauthorized", which
+    --     the field patterns below turn into question marks.
+    -- An operator reading question marks concludes that nobody is waiting.
+    if not answer:find("^%s*{") then
+        local detail = answer:gsub("\n", " "):sub(1, 200)
+        die("no JSON answer from " .. url .. (detail ~= "" and (": " .. detail) or
+            " (is the admin API running, and is the port forwarded?)"))
+    end
+    -- The admin API reports its own refusals in JSON: {"error": "bad or missing
+    -- token"}, {"error": "no such machine id ..."}. Printing question marks for
+    -- those reads as "empty queue" and hides a wrong token, which is the first
+    -- thing to get wrong. Print the message and fail.
+    local api_error = answer:match('"error"%s*:%s*"([^"]*)"')
+    if api_error and not raw then
+        die(api_error)
+    end
+
     if command == "status" then
         local function field(name)
             return answer:match('"' .. name .. '":%s*([^,}]+)')

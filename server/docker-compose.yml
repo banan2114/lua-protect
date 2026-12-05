@@ -1,8 +1,12 @@
 # Run the activation backend.
 #
-#   printf '%s' "$(head -c 32 /dev/urandom)" > server/secret.key
-#   echo '{}' > server/store.json
+#   cp native/secret.key server/secret.key
+#   chown 10001:10001 server/secret.key      # the container runs as uid 10001
+#   chmod 600 server/secret.key
 #   docker compose -f server/docker-compose.yml up -d
+#
+# store.json is created on the first request and lives in the activate-data
+# volume, not in this directory.
 #
 # The secret in server/secret.key must be the same 32 bytes the module was built
 # with (native/secret.key). Whoever holds it can mint leases, so it is a secret,

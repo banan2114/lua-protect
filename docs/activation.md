@@ -384,13 +384,298 @@ HTTPServer(("0.0.0.0", 8080), Activate).serve_forever()
    с кодом; `activate.lua` принимает `--secret PATH`.
 5. **Логи**: `hwid`, `tag`, вердикт — без лизов и без nonce (они одноразовые).
 
+## Проверить всё самому, от начала до конца
+
+Ниже — сценарий, который прогнан целиком: сервер в Docker на одной машине,
+артефакт на другой. Всё, что здесь написано, проверено командами из этого
+раздела, а не «должно работать».
+
+### 0. Что понадобится
+
+| где | что |
+|---|---|
+| сервер | Docker + compose, доступ по SSH |
+| ваш ПК | LuaJIT, C-компилятор (для сборки `ox.dll`/`libox.so`), сам репозиторий |
+| сеть | домен или IP сервера + TLS (см. шаг 3: `https://` обязателен) |
+
+### 1. Ключи (один раз, на своей машине)
+
+```sh
+luajit tools/native.lua gen native/secret.key          # секрет модуля
+luajit tools/activate.lua keygen --out signer.key       # ключ издателя
+```
+
+`native/secret.key` — **общий** для сборки и сервера: он выводит ключ MAC.
+`signer.key` — только у вас; в сборку едет его публичная половина, на сервер —
+он сам. `keygen` печатает публичную половину и не перезаписывает файл.
+
+### 2. Сервер: разложить файлы
+
+```sh
+# на сервере
+git clone <репозиторий> /opt/lua-protect && cd /opt/lua-protect
+
+# 1) секрет: ровно те 32 байта, с которыми собран артефакт
+scp yourpc:native/secret.key server/secret.key
+
+# 2) ключ издателя, если подписываете лизы (иначе пропустите)
+scp yourpc:signer.key server/signer.key
+
+# 3) .env рядом с compose-файлом: compose читает его сам
+cat > server/.env <<'EOF'
+ACTIVATION_APPROVE=approve
+ACTIVATION_ADMIN=1
+ACTIVATION_ADMIN_TOKEN=0123456789abcdef0123456789abcdef
+ACTIVATION_BIND_PORT=8080
+ACTIVATION_ADMIN_BIND_PORT=8081
+EOF
+# 4) права: файл читает uid 10001 внутри контейнера
+chown 10001:10001 server/secret.key server/signer.key
+chmod 600 server/secret.key server/signer.key
+chmod 600 server/.env
+```
+
+`compose` монтирует `./secret.key` и `./signer.key` (пути **относительно**
+`server/`, потому что так указано в `docker-compose.yml`), поэтому ключи
+кладутся прямо туда, без подкаталога.
+
+**`chown 10001` обязателен.** В контейнере процесс идёт под `uid 10001`
+(`USER activate` в `Dockerfile`), а `chmod 600` на хосте закрывает файл для
+всех остальных — включая этот uid. Симптом: контейнер падает при старте с
+`cannot read ACTIVATION_SECRET ...: Permission denied`, и `docker compose ps`
+показывает `Restarting`. `chmod 644` вместо `chown` тоже «работает», но
+открывает секрет всем пользователям хоста. Если `docker compose` запускается
+с rootless Docker или в другом юзернеймспейсе — сверьтесь с `id` внутри
+контейнера (`docker compose run --rm activate id`).
+
+Токен — свой, минимум 16 символов; сервер не стартует с админкой без токена.
+`ACTIVATION_APPROVE=approve` включает очередь заявок, `ACTIVATION_ADMIN=1` —
+админ-API. `store.json` создаётся сам при первом запросе; `echo '{}'` не нужен.
+
+### 3. TLS перед сервисом
+
+Сборка принимает только `https://` (кроме `127.0.0.1`), поэтому между
+интернетом и контейнером нужен TLS-терминатор. Минимальный nginx:
+
+```nginx
+server {
+    listen 443 ssl;
+    server_name lic.example.com;
+    ssl_certificate     /etc/letsencrypt/live/lic.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/lic.example.com/privkey.pem;
+    location /activate {
+        proxy_pass http://127.0.0.1:8080/activate;
+        proxy_set_header Host $host;
+    }
+}
+```
+
+`/activate` — единственный путь, который нужен интернету. Админ-порт
+`127.0.0.1:8081` наружу не выставляется вообще.
+
+### 4. Запуск
+
+```sh
+cd /opt/lua-protect
+docker compose -f server/docker-compose.yml up -d --build
+docker compose -f server/docker-compose.yml ps           # healthy?
+curl -s https://lic.example.com/health                   # ok
+curl -s http://127.0.0.1:8080/health                     # ok, с самого сервера
+docker compose -f server/docker-compose.yml logs -f      # что происходит
+```
+
+Если подписываете лизы, раскомментируйте в `docker-compose.yml` пару строк
+`ACTIVATION_SIGN_KEY` + `./signer.key:...` — они идут вместе. Проверка:
+`admin status` покажет `signing: true`, в логах при старте будет
+`signing leases with key <8 байт>`.
+
+`ACTIVATION_SIGN_KEY` принимает 32 сырых байта или 64 hex-символа.
+Сборка с `--activate-sign-key` **требует** подписи (76-байтный лиз она
+отвергает), поэтому «сервер без ключа + сборка с ключом» = «damaged payload»
+на каждом запуске.
+
+### 5. Сборка артефакта (на своём ПК)
+
+```sh
+# Linux/macOS: -o не создаёт каталог, сделайте его заранее
+mkdir -p out
+luajit tools/luaprotect.lua myapp.lua -o out/myapp.lua \
+    --preset max \
+    --native-lib native/libox.so --native-secret native/secret.key \
+    --native-embed --native-loader --native-guard \
+    --native-cc "make native" \
+    --activate-url https://lic.example.com/activate \
+    --activate-transport curl \
+    --activate-offline 2 \
+    --activate-grace 0 \
+    --activate-sign-key signer.key
+```
+
+```bat
+rem Windows: build-win.bat собирает ox.dll и знает про активацию
+set ACTIVATION_URL=https://lic.example.com/activate
+set ACTIVATION_SIGN_KEY=signer.key
+set ACTIVATION_OFFLINE=2
+build-win.bat myapp.lua out\myapp.win.lua
+```
+
+`build-win.bat` без `ACTIVATION_URL` собирает точно так же, как раньше (без
+активации), поэтому старые сценарии не меняются. С переменной он сам
+добавляет `--activate-url`, `--activate-transport curl`,
+`--native-cc native\build-windows.bat`, `--activate-offline` и
+`--activate-grace 0`, а секрет берёт из `native\secret.key` — тот же, что
+монтируется в контейнер.
+
+Шесть вещей, на которых спотыкаются (проверено на живом прогоне):
+
+1. **`--native-cc` обязателен, как только в сборке есть активация.** Модуль
+   собирается из `native/ox_build.inc`, который эта же сборка и пишет; без
+   пересборки артефакт гейтован только в Lua, и это отказ в открытую.
+   Сообщение: `activate: native/ox_build.inc changed, so the module has to be
+   rebuilt; pass --native-cc`. Команда должна быть именно той, что собирает
+   `--native-lib`: `--native-cc "make native"` на Linux, `"native\build-windows.bat"`
+   на Windows. `make native` сам сделает `native/ox_secret.h` из
+   `native/secret.key`, если заголовка нет.
+2. **`--native-secret` — явный путь.** Без него `max` + `--native-cc` берёт
+   `auto`: генерирует свежий ключ на каждую сборку. Для схемы «один сервер,
+   много сборок» ключ должен быть **один** и тот же, что лежит на сервере.
+3. **`--activate-transport curl`.** По умолчанию транспорт `host`: артефакт
+   ищет `_G.__lp_activate` и, не найдя, отвечает `damaged payload` — а
+   запрос на сервер не уходит вообще. Для «просто запустить» нужен `curl`
+   (в Windows 10+ он есть). Если `curl` нет на машине пользователя —
+   `--activate-transport host` и встроить свой транспорт.
+4. **`--activate-sign-key` нужен на обеих сторонах сразу.** Сборка без ключа
+   принимает любой лиз и подпись не проверяет (140-байтный хвост она просто
+   игнорирует) — то есть защиты от подделки лизов, знающих секрет, нет.
+   Сборка *с* ключом требует 140 байт и отвергает 76-байтный лиз (−2),
+   поэтому если сервер собран без `ACTIVATION_SIGN_KEY`, каждый запуск
+   получит `damaged payload`. Проверка: `admin status` показывает
+   `signing: true|false`, и это должно совпадать с ключом в сборке.
+5. **Каталог для `-o` должен существовать.** `luaprotect` не создаёт его:
+   `luaprotect: out/myapp.lua: No such file or directory`. `build-win.bat`
+   делает `mkdir out` сам, ручной вызов — нет.
+6. **`make` должен видеть `luajit` в `PATH`.** `--native-cc "make native"`
+   — это отдельный процесс; если `luajit` не в `PATH`, падает на
+   `native/ox_secret.h` (`luajit: No such file or directory`), и сборка
+   останавливается с `the module was not rebuilt`.
+
+### 6. Проверка: заявка → одобрение → запуск
+
+```sh
+./out/myapp.lua                  # 1-й раз: "damaged payload" — это норма
+```
+
+Это **не** ошибка сборки: сервер ответил `error=pending`, артефакт не получил
+лиз и не выдал ключ. Отличить «нет разрешения» от «не дошло до сервера» можно
+по логу контейнера: после запуска там должен быть `POST /activate`. Если его
+нет — смотрите пункт 3 выше (транспорт) и URL.
+
+```sh
+# на сервере
+export ACTIVATION_ADMIN_TOKEN=…     # тот же, что в .env
+cd /opt/lua-protect
+luajit tools/activate.lua admin status
+#   approval mode: true
+#   machines: 0, pending: ['39cf…'], approved: 0, denied: 0
+luajit tools/activate.lua admin approve --hwid 39cf…
+```
+
+`admin` без `--url` ходит на `http://127.0.0.1:8081` — то есть **на самом
+сервере**, а не с вашего ПК: порт админки наружу не выставлен и по SSH не
+проброшен. Снаружи он недоступен, и это задумано.
+
+```sh
+./out/myapp.lua                  # 2-й раз: программа запускается
+```
+
+Первый успешный запуск кладёт лиз в кэш (`~/.lua-protect-<fp>.lease`,
+326 байт). Дальше артефакт стартует из него, не спрашивая сервер, пока лиз
+жив. Это и есть поведение «по умолчанию»: `--activate-grace 0`.
+
+| проверить | как | ожидание |
+|---|---|---|
+| кэш/офлайн | отключите сеть, запустите снова | запускается, пока лиз не истёк |
+| отказ машины | `admin deny --hwid …`, удалить кэш | «damaged payload», в логе `error=denied` |
+| отзыв сборки | `admin revoke --fp …`, удалить кэш | «damaged payload», в логе `error=revoked` |
+| отзыв сборки | `admin revoke --fp …`, кэш **не** удалять | без `offline` не мешает; с `offline 2` — ещё 2 запуска, потом отказ |
+| отзыв без API | `echo <fp> >> /data/revoke.txt` в контейнере | то же в течение секунды |
+| чужой ключ подписи | соберите с другим `signer.key` | сервер ответит 200, сборка откажет (−11) |
+| чужой секрет модуля | соберите с другим `secret.key` | сервер ответит 200, сборка откажет («damaged payload») |
+
+Две последние строки — главная диагностическая развилка. **Если сервер
+отвечает 200, а артефакт всё равно говорит `damaged payload`**, дело не в
+разрешениях и не в сети, а в ключах: `secret.key` в сборке не совпадает с
+тем, что смонтирован в контейнер, либо `signer.key` не тот, чей публичный
+ключ вшит в сборку. Проверка: `admin status` → `signing: true` и первые
+байты ключа в логе сервера должны совпадать с публичной половиной вашего
+`signer.key` (`luajit tools/activate.lua keygen` печатает её повторно, файл
+не трогая).
+
+### Отзыв: что именно он отбирает (проверено)
+
+Это самая неочевидная часть, и её лучше понять до того, как обещать
+покупателю «отключим мгновенно».
+
+Артефакт при каждом старте идёт на сервер. Если сервер ответил `error=revoked`
+(или `denied`, или 403), артефакт **откатывается на локальный кэш** и
+запускается из него — если кэш ещё жив. Поэтому:
+
+| сборка | что делает `admin revoke` |
+|---|---|
+| по умолчанию (`--activate-offline` не задан) | пока машина выходит в сеть, **ничего**: каждый запуск получает свежий лиз и продлевает кэш. Отзыв сработает, только когда сервер станет недоступен (тогда кэш доживёт до своего срока) |
+| `--activate-offline N` | сервер отвечает `revoked`, кэш оплачивает ещё N стартов, потом «damaged payload» |
+
+Второй строкой и объясняется, зачем бюджет нужен: с ним отзыв работает,
+даже когда машина в сети — артефакт не может бесконечно черпать свежие лизы.
+Без бюджета `revoke` — это «перестать продлевать», а не «отключить».
+
+Проверено на живом прогоне с `--activate-offline 2`: после `admin revoke`
+артефакт запустился ещё **два** раза (сервер каждый раз отвечал `revoked`,
+артефакт шёл в кэш), а на третьем — `damaged payload`. Счётчик запечатан
+модулем: урезать его в файле кэша нельзя, файл станет нечитаемым.
+
+Проверено и обратное: без бюджета (`--activate-offline` не задан) `revoke`
+не мешает запускам с сетью вообще — каждый старт получает новый лиз, и
+`exp` в кэше сдвигается вперёд. Отзыв «включится» только в момент, когда
+машина останется без сервера.
+
+Практический вывод: `--activate-offline 2..3` — разумный компромисс
+(человек переживёт короткий сбой сети, а отзыв всё равно сработает в течение
+нескольких запусков). Если бюджет не нужен вовсе, оставьте его выключенным:
+тогда артефакт всегда спрашивает сервер, но и работает без сети до конца
+срока лиза.
+
+Мгновенного отзыва «по воздуху» не бывает по устройству: артефакт должен
+спросить сервер, а кэш — это ровно разрешение не спрашивать. Чем короче лиз
+(`ACTIVATION_DAYS`) и чем меньше бюджет, тем ближе отзыв к мгновенному.
+
+Удалить кэш руками (`rm ~/.lua-protect-*.lease`) — тоже способ проверить
+отзыв немедленно.
+
+### 7. Отдать человеку
+
+Ему нужны два файла: `out/myapp.win.lua` и LuaJIT для Windows. `ox.dll`
+рядом не нужен — при `--native-embed` модуль лежит внутри артефакта
+(проверено: артефакт запускается в каталоге, где нет ни `.dll`, ни `.so`).
+
+Порядок:
+
+1. Он запускает `luajit myapp.win.lua` → `damaged payload`.
+2. Вы на сервере: `admin status` → в `pending` его `hwid`.
+3. `admin approve --hwid <его hwid>`.
+4. Он запускает снова → программа работает.
+
+Если он запустил, а заявки нет — почти всегда транспорт: сборка сделана без
+`--activate-transport curl` (тогда нужен `_G.__lp_activate`), либо у него нет
+`curl` в `PATH`. Проверяется одной командой в его консоли: `curl --version`.
+
 ## Что теперь можно не пересобирать
 
 | хотите | как |
 |---|---|
-| отозвать доступ | перестать выдавать лиз (кэш доживёт максимум на срок лиза + грейс) |
+| отозвать доступ | `admin revoke` (сборка) или `admin deny` (машина); кэш живёт по бюджету `--activate-offline` |
 | продлить | выдать новый лиз, артефакт не меняется |
-| ограничить машины | сверять `hwid` с базой |
+| ограничить машины | `ACTIVATION_MAX_MACHINES` или `admin deny` |
 | закрыть утечку сборки | лиз привязан к `fp` (`--activate-bind build`): на другой сборке он не работает |
 
 `--activate-bind tag` — обратный компромисс: лиз переживает пересборку, но

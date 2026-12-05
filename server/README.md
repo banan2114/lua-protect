@@ -21,11 +21,19 @@ restart, a clock of its own, and a secret that lives outside the repo.
 ```sh
 # The same 32 bytes the module was built with (native/secret.key).
 cp native/secret.key server/secret.key
-echo '{}' > server/store.json
+# The container runs as uid 10001: chmod 600 alone locks it out.
+chown 10001:10001 server/secret.key
+chmod 600 server/secret.key
 
 docker compose -f server/docker-compose.yml up -d --build
 curl -s http://127.0.0.1:8080/health      # ok
 ```
+
+`store.json` is created on the first request; there is nothing to prepare. The
+file lives in the `activate-data` volume, not in `server/`, so do not look for
+it on the host. `chown 10001` matters: without it the container restarts with
+`cannot read ACTIVATION_SECRET …: Permission denied`, because `chmod 600`
+closes the file for the uid inside the container as well.
 
 **8080 is nginx's on most boxes.** If something already listens there, the
 service does not take the port over -- pick another one on the host side only:

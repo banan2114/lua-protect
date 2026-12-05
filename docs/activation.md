@@ -149,6 +149,40 @@ luajit tools/activate.lua handle --secret native/secret.key \
 
 `tools/activate.lua verify` показывает вердикт теми же правилами, что модуль.
 
+## Заявки и разрешения (`ACTIVATION_APPROVE=approve`)
+
+По умолчанию сервис решает сам: HMAC, квота, deny list. В режиме `approve`
+каждая **новая** машина — это заявка, а не лиз:
+
+```
+артефакт → POST /activate → 403 LPACT1 error=pending   (машина попадает в лог)
+оператор → POST /admin/approve (или CLI)
+артефакт → POST /activate → 200 LPACT1 lease=…
+```
+
+Отказ — `error=denied` на каждый следующий старт; отзыв сборки — `error=revoked`
+даже для одобренных машин. Так же работает «скиньте мне hwid»: `approve
+--force` разрешает id, который ещё не запускался.
+
+Админ-API слушает **отдельный loopback-порт** и требует bearer-токен:
+
+```sh
+export ACTIVATION_ADMIN_TOKEN=…
+luajit tools/activate.lua admin status
+luajit tools/activate.lua admin approve --hwid <32 hex>
+luajit tools/activate.lua admin revoke  --fp <16 hex>
+```
+
+Четыре замка, каждый независим: сокет привязан к loopback-адресу (а не
+`0.0.0.0`), адрес пира перепроверяется на каждом запросе, заголовок `Host`
+обязан быть loopback (иначе реверс-прокси снаружи достучался бы), и токен
+сравнивается в постоянное время. Процесс не стартует без токена, с токеном
+короче 16 символов или с `ACTIVATION_ADMIN_HOST` не на loopback.
+
+Отзыв без перезапуска — файл: одна hex-строка на сборку в
+`ACTIVATION_REVOKE_FILE`, наблюдается раз в секунду. Файл и админ-API
+складываются: снять сборку может любой из них, и один не отменяет другой.
+
 ## Nonce и replay
 
 Nonce выдаёт модуль (`ox_activation_nonce`) — 8 байт из часов, счётчика,

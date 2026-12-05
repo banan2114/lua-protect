@@ -140,6 +140,96 @@ and the sandbox. `ACTIVATION_SECRET` must be readable by `User=` -- a key in
 root's home is not, and the service exits with `set ACTIVATION_SECRET` rather
 than starting half-configured.
 
+## Approving machines (the operator's side)
+
+By default the service decides by itself: a good HMAC, inside the quota, not on
+the deny list. Set `ACTIVATION_APPROVE=approve` and every machine that has never
+been seen becomes a **request** instead:
+
+```
+artifact  → POST /activate   →  403 LPACT1 error=pending
+                                 (and the machine is logged)
+operator  → POST /admin/approve, or the CLI below
+artifact  → POST /activate   →  200 LPACT1 lease=…
+```
+
+That is the "send me your machine id, I will let you in" flow. Approve and the
+next start works; deny and every start gets `error=denied`; revoke the build and
+even approved machines get `error=revoked`.
+
+### The admin CLI
+
+```sh
+export ACTIVATION_ADMIN_TOKEN=…          # the one the service runs with
+
+luajit tools/activate.lua admin status
+luajit tools/activate.lua admin requests
+luajit tools/activate.lua admin approve --hwid <32 hex>
+luajit tools/activate.lua admin approve --hwid <32 hex> --force   # pre-approve
+luajit tools/activate.lua admin deny    --hwid <32 hex>
+luajit tools/activate.lua admin revoke  --fp <16 hex>
+luajit tools/activate.lua admin unrevoke --fp <16 hex>
+```
+
+`--url` defaults to `http://127.0.0.1:8081`. `approve` without `--force` only
+accepts an id that is in the request log (the queue); `--force` lets you
+pre-approve a customer who has not run the build yet.
+
+Or plain `curl`, if you prefer:
+
+```sh
+curl -H "Authorization: Bearer $ACTIVATION_ADMIN_TOKEN" http://127.0.0.1:8081/admin/status
+curl -X POST -H "Authorization: Bearer $ACTIVATION_ADMIN_TOKEN" \
+     -d '{"hwid":"ab…","force":true}' http://127.0.0.1:8081/admin/approve
+```
+
+| method | path | what |
+|---|---|---|
+| GET | `/admin/status` | counters, pending ids, revoked builds, mode |
+| GET | `/admin/requests` | every machine that ever asked, with first/last time |
+| POST | `/admin/approve` | `{"hwid": …, "force": false}` — let the machine in |
+| POST | `/admin/deny` | `{"hwid": …}` — refuse it from now on |
+| POST | `/admin/revoke` | `{"fp": …}` — pull the build for everyone |
+| POST | `/admin/unrevoke` | `{"fp": …}` — undo a pull |
+
+### Why the admin API cannot be reached from the internet
+
+Three independent locks, each of which alone would be enough for a mistake but
+not for a determined one:
+
+1. **The socket is bound to a loopback address**, not `0.0.0.0`. The server
+   rebinds explicitly (`LoopbackServer.server_bind`) because Python's
+   `HTTPServer` otherwise binds `0.0.0.0` for a plain IPv4 host — the address in
+   the environment said `127.0.0.1` while the port was on every interface.
+2. **The peer address is re-checked per request**, so a forward that does reach
+   the socket (an SSH tunnel from another host, a container bridge) is refused.
+3. **The `Host` header must be loopback too**, so a reverse proxy that
+   terminates outside and forwards in is refused even when it connects from
+   `127.0.0.1` — that is exactly the shape that must not reach an admin token.
+4. A **bearer token**, compared in constant time, because loopback is shared by
+   every account on the machine.
+
+The process refuses to start if the token is missing, shorter than 16
+characters, or if `ACTIVATION_ADMIN_HOST` is not a loopback address. In
+`docker-compose.yml` the admin port is published as `127.0.0.1:8081` only; with
+`ACTIVATION_ADMIN` unset nothing listens there at all.
+
+**The honest part:** an admin API over plain HTTP on loopback is still a
+bearer token in the clear on that host. If the box is multi-user, tunnel it
+(`ssh -L 8081:127.0.0.1:8081 host`) rather than exposing the port.
+
+### Pulling a build without a restart
+
+The one action that cannot wait for a deploy. Put fingerprints in a file:
+
+```sh
+echo 1122334455667788 >> /var/lib/licence/revoke.txt     # ACTIVATION_REVOKE_FILE
+```
+
+The file is watched once a second; the next request for that build gets
+`error=revoked`. Fingerprints from the file and from `POST /admin/revoke` are a
+union: either source can pull a build, neither can quietly undo the other.
+
 ## Build an artifact against it
 
 ```sh
@@ -244,6 +334,12 @@ program before the artifact loads.
 | `ACTIVATION_BURST` | `20` | how many may arrive at once |
 | `ACTIVATION_DENY_FP` | — | revoked build fingerprints, comma separated 16-hex; their requests get `error=revoked` |
 | `ACTIVATION_STORE` | — | JSON file for nonces and machines; unset = memory only |
+| `ACTIVATION_APPROVE` | `open` | `approve` = every new machine waits for the operator (see above) |
+| `ACTIVATION_ADMIN` | off | `1` turns the admin API on; needs `ACTIVATION_ADMIN_TOKEN` |
+| `ACTIVATION_ADMIN_TOKEN` | — | bearer token for the admin API, 16+ characters |
+| `ACTIVATION_ADMIN_HOST` | `127.0.0.1` | must be loopback; anything else is refused at startup |
+| `ACTIVATION_ADMIN_PORT` | `8081` | admin port |
+| `ACTIVATION_REVOKE_FILE` | — | one build fingerprint per line, watched once a second |
 | `ACTIVATION_SIGN_KEY` | — | Ed25519 issuer seed (32 raw bytes or 64 hex); when set, replies are 140-byte signed leases. Must match the `--activate-sign-key` the builds were made with, or they refuse every lease with −2 |
 
 ## What it does and does not do

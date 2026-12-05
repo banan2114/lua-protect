@@ -52,6 +52,18 @@ usage: luajit tools/activate.lua <command> [options]
 
   keygen            write a fresh Ed25519 signer seed (32 bytes hex, 0600)
                     --out PATH      where to write it (default signer.key)
+
+  admin             talk to the admin API of server/activate_server.py (it
+                    listens on loopback only, so this runs on that machine):
+                    --url URL       default http://127.0.0.1:8081
+                    --token T       bearer token (default $ACTIVATION_ADMIN_TOKEN)
+                    --curl PATH     curl binary (default "curl")
+                    subcommands, first positional after the flags:
+                      status | requests
+                      approve --hwid HEX [--force]
+                      deny    --hwid HEX
+                      revoke  --fp HEX | unrevoke --fp HEX
+                    `--json` prints the raw reply instead of a summary.
 ]])
 end
 
@@ -177,12 +189,135 @@ local function request_from_fields(argv)
     }
 end
 
+--- The admin API is loopback + token; this command is the operator's side of
+--- it. It shells out to curl for the same reason the artifact does: no extra
+--- dependency, and the tool then works on any machine that has one.
+local function admin(argv)
+    local url = "http://127.0.0.1:8081"
+    local token = os.getenv("ACTIVATION_ADMIN_TOKEN")
+    local curl = "curl"
+    local raw = false
+    local rest = {}
+    local i = 1
+    while i <= #argv do
+        local a = argv[i]
+        if a == "--url" then url = argv[i + 1]; i = i + 2
+        elseif a == "--token" then token = argv[i + 1]; i = i + 2
+        elseif a == "--curl" then curl = argv[i + 1]; i = i + 2
+        elseif a == "--json" then raw = true; i = i + 1
+        else rest[#rest + 1] = a; i = i + 1 end
+    end
+    local command = rest[1]
+    if not command then die("admin needs a subcommand (see --help)") end
+    if not token or token == "" then
+        die("no admin token: pass --token or set ACTIVATION_ADMIN_TOKEN")
+    end
+
+    -- Flags that are booleans: everything else takes the next argument as its
+    -- value. Written out rather than guessed, so `--force` and a value that
+    -- happens to start with `--` cannot be confused.
+    local BOOLEAN = { force = true }
+    local fields = {}
+    local j = 2
+    while j <= #rest do
+        local name = rest[j]
+        if name:sub(1, 2) ~= "--" then die("bad argument " .. name) end
+        local key = name:sub(3)
+        if BOOLEAN[key] then
+            fields[key] = true
+            j = j + 1
+        else
+            local value = rest[j + 1]
+            if value == nil then die(name .. " needs a value") end
+            fields[key] = value
+            j = j + 2
+        end
+    end
+
+    local path, body, method = nil, nil, "GET"
+    if command == "status" then
+        path = "/admin/status"
+    elseif command == "requests" then
+        path = "/admin/requests"
+    elseif command == "approve" or command == "deny" then
+        if not fields.hwid then die(command .. " needs --hwid") end
+        path = "/admin/" .. command
+        method = "POST"
+        local payload = { '"hwid": "' .. fields.hwid .. '"' }
+        if command == "approve" and fields.force then
+            payload[#payload + 1] = '"force": true'
+        end
+        body = "{" .. table.concat(payload, ", ") .. "}"
+    elseif command == "revoke" or command == "unrevoke" then
+        if not fields.fp then die(command .. " needs --fp") end
+        path = "/admin/" .. command
+        method = "POST"
+        body = '{"fp": "' .. fields.fp .. '"}'
+    else
+        die("unknown admin subcommand " .. command)
+    end
+
+    local tmp = os.tmpname()
+    local command_line
+    if method == "POST" then
+        local file = assert(io.open(tmp, "wb"))
+        file:write(body)
+        file:close()
+        command_line = string.format(
+            "%s -sS -m 10 -X POST -H %q -H 'Content-Type: application/json' --data-binary @%q %q",
+            curl, "Authorization: Bearer " .. token, tmp, url .. path)
+    else
+        command_line = string.format("%s -sS -m 10 -H %q %q",
+            curl, "Authorization: Bearer " .. token, url .. path)
+    end
+    local pipe = io.popen(command_line .. " 2>&1", "r")
+    local answer = pipe:read("*a")
+    pipe:close()
+    os.remove(tmp)
+    answer = answer:gsub("%s+$", "")
+
+    if raw then
+        io.write(answer, "\n")
+        -- A non-2xx body still prints; the exit code is what a script checks.
+        return answer:find("^%{") and 0 or 1
+    end
+
+    if command == "status" then
+        local function field(name)
+            return answer:match('"' .. name .. '":%s*([^,}]+)')
+        end
+        io.write(string.format("approval mode: %s\n", field("approve_mode") or "?"))
+        io.write(string.format("machines: %s, pending: %s, approved: %s, denied: %s\n",
+            field("machines") or "?", field("pending") or "?",
+            field("approved") or "?", field("denied") or "?"))
+        io.write(string.format("signing: %s, revoked builds: %s\n",
+            field("signing") or "?", field("revoked") or "?"))
+        local pending = answer:match('"pending":%s*%[([^%]]*)%]') or ""
+        if pending:match("%x") then io.write("waiting: ", pending, "\n") end
+        return 0
+    end
+    if command == "requests" then
+        io.write(answer, "\n")
+        return 0
+    end
+    io.write(answer, "\n")
+    return answer:find('"error"') and 1 or 0
+end
+
 local function main(argv)
     local command = argv[1]
     if not command or command == "-h" or command == "--help" then
         usage()
         return command and 0 or 2
     end
+    -- admin has its own subcommand grammar (status, approve --hwid …), so it
+    -- parses its own arguments instead of the flat --key value shape below.
+    if command == "admin" then
+        local rest = {}
+        for index = 2, #argv do rest[#rest + 1] = argv[index] end
+        return admin(rest)
+    end
+
     local opts = {}
     local i = 2
     while i <= #argv do

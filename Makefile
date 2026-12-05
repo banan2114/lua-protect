@@ -20,6 +20,26 @@ NATIVE_DIR ?= native
 # функций, из которых восстанавливается структура. Всё три убираются здесь,
 # чтобы дизассемблер начинался с кода, а не с имени компилятора.
 UNAME_S := $(shell uname -s 2>/dev/null)
+
+# How to delete a file. On Windows without MSYS/MinGW there is no `rm`, and a
+# recipe that starts with `rm -f ...` dies before the compiler is reached:
+#
+#   process_begin: CreateProcess(NULL, rm -f native/libox.so, ...) failed.
+#   make (e=2): The system cannot find the file specified.
+#
+# `del` is a cmd builtin and exists everywhere. MSYS/MinGW do have `rm`, and
+# `uname` is how they are told apart: there it answers MINGW*/MSYS*, which wins
+# over the OS variable (MSYS2 sets OS=Windows_NT too).
+#
+# The name is not RM on purpose: GNU make predefines RM = rm -f, and `?=` here
+# would silently keep that default. Tests override it with OX_RM.
+ifneq (,$(or $(findstring MINGW,$(UNAME_S)),$(findstring MSYS,$(UNAME_S))))
+OX_RM ?= rm -f
+else ifeq ($(OS),Windows_NT)
+OX_RM ?= del /q
+else
+OX_RM ?= rm -f
+endif
 ifeq ($(UNAME_S),Darwin)
 NATIVE_HARDEN ?= -fno-ident
 # clang on macOS links a proper dylib only with -dynamiclib; -shared there
@@ -90,8 +110,11 @@ native: $(NATIVE_LIB) ## Собрать нативный модуль (ключ 
 # которым каждая обычная сборка падает в "bad payload". Эта цель пересобирает
 # модуль принудительно, не трогая секрет (make -B пересоздал бы и его).
 native-force: ## Пересобрать модуль, даже если файлы выглядят свежими
-	rm -f $(NATIVE_LIB)
-	$(MAKE) native
+	@# -W marks ox.c as changed for this run instead of deleting the module:
+	@# deleting needs rm (absent in a cmd window) and, unlike make -B, this
+	@# leaves native/secret.key alone -- regenerating it would invalidate
+	@# every artifact built before (see the comment on native-force above).
+	$(MAKE) -W $(NATIVE_DIR)/ox.c native
 
 $(NATIVE_DIR)/secret.key:
 	$(LUAJIT) tools/native.lua gen $@
@@ -112,7 +135,7 @@ $(NATIVE_DIR)/ox_secret.h: $(NATIVE_DIR)/secret.key
 $(NATIVE_LIB): $(NATIVE_DIR)/ox.c $(NATIVE_DIR)/ox_secret.h $(wildcard $(NATIVE_DIR)/ox_rt.inc) $(wildcard $(NATIVE_DIR)/ox_build.inc) $(wildcard $(NATIVE_DIR)/ox_payload.inc) $(wildcard $(NATIVE_DIR)/ox_num.inc)
 	@# a seal describes exactly one linked file: left behind, it would make the next
 	@# plain build fail its own guard ("bad payload" with no visible reason)
-	rm -f $(NATIVE_DIR)/ox_text.h
+	-$(OX_RM) $(NATIVE_DIR)/ox_text.h
 	$(CC) $(OPT) -fPIC $(NATIVE_SHARED) -fvisibility=hidden -s $(NATIVE_HARDEN) -DOX_BUILD_EXPIRES=$(EXPIRES) -o $@ $(NATIVE_DIR)/ox.c
 	@command -v objcopy >/dev/null 2>&1 && objcopy --remove-section=.comment $@ 2>/dev/null || true
 
@@ -129,7 +152,7 @@ native-named: ## Пересобрать модуль с картой имён и
 	@test -f $(NATIVE_DIR)/ox_names.h || { \
 		echo "native-named: $(NATIVE_DIR)/ox_names.h is missing -- it is drawn per build by --native-names"; \
 		exit 1; }
-	rm -f $(NATIVE_DIR)/ox_text.h
+	-$(OX_RM) $(NATIVE_DIR)/ox_text.h
 	$(CC) $(OPT) -fPIC $(NATIVE_SHARED) -fvisibility=hidden -s $(NATIVE_HARDEN) -DOX_HAS_NAMES -DOX_BUILD_EXPIRES=$(EXPIRES) -o $(NATIVE_LIB) $(NATIVE_DIR)/ox.c
 	@command -v objcopy >/dev/null 2>&1 && objcopy --remove-section=.comment $(NATIVE_LIB) 2>/dev/null || true
 

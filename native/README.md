@@ -48,6 +48,21 @@ luajit tools/luaprotect.lua app.lua -o dist/app.lua --preset max \
 ```sh
 make native-secret            # native/secret.key — 32 случайных байта (не в git)
 make native                   # native/libox.so (Linux/macOS)
+```
+
+На Windows `make` для этого не годится: модуль там `native\ox.dll`, и
+собирает его `native\build-windows.bat` (MSVC или MinGW, плюс `advapi32`).
+`make` в окне cmd падает раньше компилятора, `process_begin: CreateProcess(NULL,
+rm -f native/libox.so, ...) failed` — в Makefile удаления уже идут через `del`,
+но DLL всё равно собирает батник:
+
+```bat
+native\build-windows.bat
+```
+
+`make native-force` нужен, когда модуль мог остаться от прошлой сборки:
+`-W native/ox.c` заставляет его пересобраться, не удаляя файл (удаление —
+это `rm`, которого в cmd нет) и не трогая `native/secret.key`.
 
 # Модуль собран с -fvisibility=hidden -s: символов в файле нет; чтобы не
 # осталось и имён экспортов, сборка артефакта берёт --native-names (пишет

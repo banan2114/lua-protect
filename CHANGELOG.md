@@ -6,6 +6,23 @@
 
 ## Не выпущено
 
+### `make native-force` в окне Windows
+
+- **`make native-force` больше не начинается с `rm -f`.** В cmd.exe нет `rm`,
+  поэтому первая же строка падала до компилятора: `process_begin:
+  CreateProcess(NULL, rm -f native/libox.so, ...) failed. make (e=2)`.
+  Теперь цель вызывает `$(MAKE) -W native/ox.c native`: файл не удаляется, а
+  помечается изменённым на один запуск. `native/secret.key` при этом не
+  трогается (в отличие от `make -B`), так что ранее собранные артефакты
+  остаются рабочими.
+- **Остальные удаления в Makefile идут через `OX_RM`** (`del /q` на Windows,
+  `rm -f` на POSIX и в MSYS/MinGW, где `rm` есть). Переменная названа не `RM`,
+  потому что GNU make её предопределяет, и `?=` тихо оставил бы `rm -f`.
+- **Windows-модуль всё равно собирает `native\build-windows.bat`**, а не
+  `make`: только он знает про `cl.exe`/`gcc`, `advapi32` и `.dll`. Это
+  добавлено в `docs/kak-zapustit.md` (врезка в начале, шаги 4 и 6, таблица
+  «симптом → причина») и в `native/README.md`.
+
 ### Инструкция «как запустить» с нуля
 
 - **`docs/kak-zapustit.md`** — для случая «не понимаю, что мне делать».

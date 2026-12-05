@@ -10,6 +10,21 @@
 
 Если что-то пошло не так — в конце есть таблица «симптом → причина».
 
+> **Если вы на Windows — сразу прочтите это.** В инструкции почти везде
+> команды для Linux. На Windows три отличия, и первое ломает сборку сразу:
+>
+> | Linux | Windows |
+> |---|---|
+> | `make native-force` | `native\build-windows.bat` |
+> | `--native-lib native/libox.so` | `--native-lib native/ox.dll` |
+> | `--native-cc "make native-force"` | `--native-cc native\build-windows.bat` |
+>
+> `make` в Windows падает на `rm -f` ещё до компилятора
+> (`CreateProcess(NULL, rm -f ...) failed`, `Ошибка 2`) — это не поломка
+> вашего дерева, а отсутствие `rm`. Вместо `make` везде используйте
+> `native\build-windows.bat`, а для сборки артефакта — `build-win.bat`
+> (он делает всё сам, см. шаг 6).
+
 ---
 
 ## Часть 1. Попробовать на одной машине (15 минут)
@@ -67,23 +82,52 @@ native: native/secret.key already exists; pass --force to rotate it
 
 ### Шаг 4. Собрать нативный модуль
 
+**На Linux/macOS:**
+
 ```sh
 make native-force
 ```
 
-Ожидаемо: строка с `cc -O3 … -o native/libox.so native/ox.c` и больше ничего
-тревожного.
+**На Windows — не `make`.** Там другой модуль (`ox.dll`) и другой скрипт:
+
+```bat
+native\build-windows.bat
+```
+
+Это важно: `make` в Windows обычно ставится вместе с MinGW, но `rm` в нём
+нет, и `make native-force` падает ещё до компилятора:
+
+```
+process_begin: CreateProcess(NULL, rm -f native/libox.so, ...) failed.
+make (e=2): Не удается найти указанный файл.
+make: *** [native-force] Ошибка 2
+```
+
+Модуль после такого сообщения **не собран**, и дальше идти нельзя. В свежей
+версии `Makefile` это уже не падает (на Windows он использует `del`), но
+собирать Windows-модуль всё равно надо `native\build-windows.bat`: только он
+знает про `cl.exe`/`gcc`, `advapi32.lib` и расширение `.dll`.
+
+Ожидаемо на Linux: строка с `cc -O3 … -o native/libox.so native/ox.c`.
+Ожидаемо на Windows: `built native\ox.dll with MSVC` (или `with MinGW`).
 
 Зачем `native-force`, а не `native`: обычный `make native` смотрит на время
 изменения файлов. Если сборка и модуль сделаны в одну секунду (а на быстрой
 машине это норма), `make` скажет «Nothing to be done» и оставит модуль
 **без** активации. Артефакт тогда соберётся, но гейта внутри не будет.
 `native-force` пересобирает всегда — это на секунду дольше и снимает вопрос.
+`native\build-windows.bat` пересобирает DLL всегда по той же причине.
 
-Проверка, что гейт на месте:
+Проверка, что гейт на месте — **Linux/macOS**:
 
 ```sh
 luajit -e 'local f=require("ffi") f.cdef[[int ox_require_activation(void);]] print("gate:", f.load("native/libox.so").ox_require_activation())'
+```
+
+**Windows:**
+
+```bat
+luajit -e "local f=require('ffi') f.cdef[[int ox_require_activation(void);]] print('gate:', f.load('native/ox.dll').ox_require_activation())"
 ```
 
 Ожидаемо: `gate: 0` — сейчас ещё ноль, потому что флаг активации появится
@@ -132,7 +176,9 @@ curl -s http://127.0.0.1:8080/health     # ok
 
 ### Шаг 6. Собрать артефакт
 
-Вернитесь в **первый** терминал (там, где репозиторий):
+Вернитесь в **первый** терминал (там, где репозиторий).
+
+**Linux/macOS:**
 
 ```sh
 mkdir -p out
@@ -148,6 +194,21 @@ luajit tools/luaprotect.lua examples/protected-app/app.lua \
     --native-cc "make native-force"
 ```
 
+**Windows** — одной командой, без ручного набора флагов:
+
+```bat
+set ACTIVATION_URL=http://127.0.0.1:8080/activate
+set ACTIVATION_OFFLINE=2
+build-win.bat examples\protected-app\app.lua out\app.win.lua
+```
+
+`build-win.bat` сам подставит `--native-lib native/ox.dll`,
+`--native-cc native\build-windows.bat`, `--native-secret native/secret.key`,
+`--activate-transport curl` и `--activate-grace 0`, и сам создаст `out`.
+Если хочется вручную — замените в блоке выше `native/libox.so` на
+`native/ox.dll`, а `--native-cc "make native-force"` на
+`--native-cc native\build-windows.bat`.
+
 Ожидаемо: несколько строк `luaprotect: …` и `out/app.lua` примерно на
 120 КБ.
 
@@ -157,16 +218,22 @@ luajit tools/luaprotect.lua examples/protected-app/app.lua \
 |---|---|
 | `--native-embed` | модуль внутри артефакта: получателю не надо носить `.so`/`.dll` рядом |
 | `--native-secret native/secret.key` | **явно** тот же ключ, что у сервера. Без него `max` сделает новый ключ на каждую сборку, и сервер не сможет её обслужить |
-| `--native-cc "make native-force"` | пересобрать модуль с гейтом; без пересборки активации не будет вовсе |
+| `--native-cc "make native-force"` (Linux) / `native\build-windows.bat` (Windows) | пересобрать модуль с гейтом; без пересборки активации не будет вовсе |
 | `--activate-url http://127.0.0.1:8080/activate` | сюда артефакт ходит за разрешением. `http://` разрешён **только** для `127.0.0.1`; для любого другого хоста — только `https://` |
 | `--activate-transport curl` | по умолчанию артефакт ждёт, что программа сама предоставит функцию `_G.__lp_activate`. Без неё он молча уйдёт в кэш. `curl` — чтобы «просто запустилось» |
 | `--activate-offline 2` | сколько раз артефакт может стартовать из кэша, когда сервер сказал «нет». Это и есть механизм отзыва (см. часть 3) |
 | `--activate-sign-key` | **необязательно.** Если сервер собран с ключом подписи, флаг нужен на обеих сторонах. Для первого прогона без него проще |
 
-Проверка, что гейт теперь есть:
+Проверка, что гейт теперь есть — **Linux/macOS**:
 
 ```sh
 luajit -e 'local f=require("ffi") f.cdef[[int ox_require_activation(void); int ox_offline_limit(void);]] local l=f.load("native/libox.so") print("gate:", l.ox_require_activation(), "offline:", l.ox_offline_limit())'
+```
+
+**Windows:**
+
+```bat
+luajit -e "local f=require('ffi') f.cdef[[int ox_require_activation(void); int ox_offline_limit(void);]] local l=f.load('native/ox.dll') print('gate:', l.ox_require_activation(), 'offline:', l.ox_offline_limit())"
 ```
 
 Ожидаемо: `gate: 1 offline: 2`. Если `gate: 0` — модуль не пересобрался,
@@ -508,6 +575,7 @@ luajit app.win.lua
 
 | что видите | что это значит | что делать |
 |---|---|---|
+| `CreateProcess(NULL, rm -f …) failed` / `make (e=2)` / `Ошибка 2` | вы на Windows, а `make` здесь без `rm` | `native\build-windows.bat` вместо `make`. В свежем `Makefile` это уже не падает, но DLL всё равно собирает батник |
 | `damaged payload` при первом запуске | заявка ещё не одобрена. Это норма | `admin status`, `admin approve` |
 | `damaged payload`, а в логе сервера **нет** `POST /activate` | запрос не ушёл | проверьте `--activate-transport curl`, наличие `curl`, правильный `--activate-url` |
 | сервер отвечает **200**, а артефакт всё равно `damaged payload` | ключи не сходятся: `secret.key` в сборке ≠ на сервере, либо подпись включена с одной стороны | сверьте `md5sum`/`fc /b` файлов, проверьте `admin status` → `signing:` |

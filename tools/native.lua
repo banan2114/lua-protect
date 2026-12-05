@@ -823,6 +823,9 @@ end
 --- The lease MAC key is derived from the module secret and the build tag, so
 --- only the holder of the secret can mint one, and only for that product.
 M.LEASE_LEN = 76
+-- The lease plus the Ed25519ph signature over it. Builds with an issuer
+-- public key compiled in accept only this form.
+M.SIGNED_LEASE_LEN = M.LEASE_LEN + 64
 M.ACTIVATION_PREFIX = "LPACT1"
 
 --- MAC key for leases, byte-identical to activation_key() in native/ox.c.
@@ -855,14 +858,70 @@ function M.issue_lease(secret, options)
     local not_before = tonumber(options.not_before) or 0
     local body = "LA1" .. "\0" .. le32(expires) .. le32(not_before) .. fp .. hwid .. nonce
     assert(#body == 44, "lease body must be 44 bytes")
-    return body .. sha256.hmac_sha256(M.activation_key(secret, tag), body)
+    local lease = body .. sha256.hmac_sha256(M.activation_key(secret, tag), body)
+    if options.signer then
+        -- A build that carries an issuer public key refuses a lease without a
+        -- signature, so minting one is this function's job when a signer is
+        -- configured: the caller that forgets gets 76 bytes the artifact will
+        -- reject, and that failure is silent until activation is tried.
+        lease = M.sign_lease(options.signer, lease)
+    end
+    return lease
+end
+
+--- An unsealed 32-byte Ed25519 seed. The file is the key: it must never ship.
+---@param path string
+---@return string|nil seed, string|nil reason
+function M.read_signer(path)
+    local file = io.open(path, "rb")
+    if not file then return nil, "cannot read " .. tostring(path) end
+    local data = file:read("*a")
+    file:close()
+    data = data:gsub("%s+$", "")
+    if #data == 64 and data:match("^%x+$") then data = M.unhex(data) end
+    if #data ~= 32 then
+        return nil, "signer key must be 32 bytes (or 64 hex digits), got " .. #data
+    end
+    return data
+end
+
+--- Write a fresh signer seed, 32 random bytes as hex, mode 0600 where the
+--- platform has modes.
+---@param path string
+---@return string|nil seed, string|nil reason
+function M.write_signer(path)
+    local seed = assert(chacha.random_bytes(32), "cannot read randomness")
+    local file, err = io.open(path, "wb")
+    if not file then return nil, err end
+    file:write(M.hex(seed) .. "\n")
+    file:close()
+    os.execute("chmod 600 '" .. path .. "' 2>/dev/null")
+    return seed
+end
+
+--- The public half a build has to carry to demand signatures.
+---@param seed string 32 bytes
+---@return string 32 bytes
+function M.signer_public(seed)
+    if type(seed) ~= "string" or #seed ~= 32 then error("signer seed must be 32 bytes", 2) end
+    return require("tools.ed25519").public_key(seed)
+end
+
+--- Append the 64-byte Ed25519ph signature over the 76-byte lease.
+---@param seed string 32 bytes
+---@param lease string 76 bytes
+---@return string 140 bytes
+function M.sign_lease(seed, lease)
+    assert(#lease == M.LEASE_LEN, "lease must be 76 bytes")
+    local ed = require("tools.ed25519")
+    return lease .. ed.sign(seed, lease)
 end
 
 ---@param lease string 76 bytes
 ---@return table|nil layout, string|nil reason
 function M.inspect_lease(lease)
-    if type(lease) ~= "string" or #lease ~= M.LEASE_LEN then
-        return nil, "lease must be 76 bytes, got " .. tostring(type(lease) == "string" and #lease or type(lease))
+    if type(lease) ~= "string" or (#lease ~= M.LEASE_LEN and #lease ~= M.SIGNED_LEASE_LEN) then
+        return nil, "lease must be 76 or 140 bytes, got " .. tostring(type(lease) == "string" and #lease or type(lease))
     end
     if lease:sub(1, 3) ~= "LA1" then return nil, "bad lease magic" end
     return {
@@ -873,6 +932,7 @@ function M.inspect_lease(lease)
         hwid = lease:sub(21, 36),
         nonce = lease:sub(37, 44),
         mac = lease:sub(45, 76),
+        signature = #lease == M.SIGNED_LEASE_LEN and lease:sub(77, 140) or nil,
     }
 end
 
@@ -882,6 +942,13 @@ function M.verify_lease(secret, lease, options)
     options = options or {}
     local layout, err = M.inspect_lease(lease)
     if not layout then return false, err end
+    if options.signer_public then
+        if not layout.signature then return false, "lease carries no signature" end
+        local ed = require("tools.ed25519")
+        if not ed.verify(options.signer_public, lease:sub(1, M.LEASE_LEN), layout.signature) then
+            return false, "lease signature mismatch"
+        end
+    end
     local tag = options.tag
     local mac = sha256.hmac_sha256(M.activation_key(secret, tag), lease:sub(1, 44))
     if mac ~= layout.mac then return false, "lease signature mismatch" end
@@ -954,7 +1021,10 @@ function M.parse_activation_reply(text)
     if type(text) ~= "string" then return nil, "reply must be a string" end
     local prefix, hex = text:match("^(%S+)%s+lease=(%S+)%s*$")
     if prefix ~= M.ACTIVATION_PREFIX then return nil, "bad reply prefix" end
-    if #hex ~= M.LEASE_LEN * 2 or not hex:match("^%x+$") then return nil, "reply lease is malformed" end
+    if (#hex ~= M.LEASE_LEN * 2 and #hex ~= M.SIGNED_LEASE_LEN * 2)
+        or not hex:match("^%x+$") then
+        return nil, "reply lease is malformed"
+    end
     return M.unhex(hex)
 end
 

@@ -57,6 +57,41 @@ class LeaseFormat(unittest.TestCase):
         self.assertNotEqual(a[44:], b[44:])
 
 
+class SignedLease(unittest.TestCase):
+    """Ed25519ph, RFC 8032 7.3: the one vector both implementations agree on."""
+
+    SEED = bytes.fromhex(
+        "833fe62409237b9d62ec77587520911e9a759cec1d19755b7da901b96dca3d42")
+    PUBLIC = bytes.fromhex(
+        "ec172b93ad5e563bf4932c70e1245034c35467ef2efd4d64ebf819683467e2bf")
+    SIGNATURE = bytes.fromhex(
+        "98a70222f0b8121aa9d30f813d683f809e462b469c7ff87639499bb94e6dae41"
+        "31f85042463c2a355a2003d062adf5aaa10b8c61e636062aaad11c2a26083406")
+
+    def test_public_key_matches_the_vector(self):
+        self.assertEqual(server.signer_public(self.SEED), self.PUBLIC)
+
+    def test_signature_matches_the_vector(self):
+        # sign_lease appends to the lease it was given, so strip "abc" first.
+        self.assertEqual(server.sign_lease(self.SEED, b"abc")[3:], self.SIGNATURE)
+
+    def test_a_signed_lease_is_76_plus_64_bytes(self):
+        lease = server.issue_lease(SECRET, TAG, FP, HWID, NONCE, 1796421376)
+        signed = server.sign_lease(self.SEED, lease)
+        self.assertEqual(len(signed), server.SIGNED_LEASE_LEN)
+        self.assertEqual(signed[:server.LEASE_LEN], lease)
+        # The signature is over the 76 bytes, not over the body: the module
+        # verifies exactly that prefix. Checked by verifying it back.
+        self.assertEqual(len(signed[server.LEASE_LEN:]), 64)
+        self.assertTrue(server.verify_signature(self.PUBLIC, lease,
+                                                signed[server.LEASE_LEN:]))
+
+    def test_another_key_signs_differently(self):
+        lease = server.issue_lease(SECRET, TAG, FP, HWID, NONCE, 1)
+        other = server.sign_lease(bytes([7]) * 32, lease)
+        self.assertNotEqual(other, server.sign_lease(self.SEED, lease))
+
+
 class RequestParsing(unittest.TestCase):
     def test_round_trip(self):
         got = server.parse_request(request_line())

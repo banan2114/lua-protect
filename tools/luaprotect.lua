@@ -104,7 +104,7 @@ for _, key in ipairs({
     "native_cc", "native_secret_file", "entropy_keys",
     "license",
     "license_tag", "activate_url", "activate_grace", "activate_cache", "activate_offline",
-    "activate_transport", "activate_bind", "activate_inc",
+    "activate_transport", "activate_bind", "activate_inc", "activate_sign_key",
     "name", "source_name", "validate", "stego", "cover", "allow_fallback",
     "mark_key",
 }) do
@@ -596,6 +596,22 @@ local function resolve_options(options)
             and (type(resolved.activate_cache) ~= "string" or resolved.activate_cache == "") then
             error("activate_cache must be a path", 2)
         end
+    end
+    -- The signer's public half is compiled into the module, so a build that
+    -- names a key accepts only leases signed by it. The key is read now, not at
+    -- compile time, so a missing or malformed file fails here instead of
+    -- producing a build that silently trusts every HMAC-only lease.
+    if resolved.activate_sign_key ~= nil then
+        if resolved.activate_url == nil then
+            error("activate_sign_key only applies with activate_url", 2)
+        end
+        if resolved.native_lib == nil then
+            error("activate_sign_key needs native_lib: the signature is verified in the module", 2)
+        end
+        local native_mod = require("tools.native")
+        local seed, why = native_mod.read_signer(resolved.activate_sign_key)
+        if not seed then error("activate_sign_key: " .. tostring(why), 2) end
+        resolved.activate_sign_public = native_mod.signer_public(seed)
     end
     -- The same rule as activate_grace/activate_bind: a flag that only exists for
     -- the exchange must not be silently ignored when the exchange is not there --
@@ -1502,6 +1518,9 @@ local function activation_inc(native)
         "#define OX_OFFLINE_LIMIT ", tostring(native.offline or 0), "u\n",
         "#define OX_BUILD_TAG ", bytes(native.tag), "\n",
         "#define OX_BUILD_FP ", bytes(native.fingerprint), "\n",
+        -- 32 zero bytes is the module's default too: a build without a key asks
+        -- for the HMAC only. A build with one refuses every unsigned lease.
+        "#define OX_BUILD_ED_PUB ", bytes(native.sign_public or ("\0"):rep(32)), "\n",
     })
 end
 
@@ -2034,6 +2053,7 @@ local function protect_impl(source, options)
                 bind = bind,
                 tag = tag,
                 fingerprint = fingerprint,
+                sign_public = resolved.activate_sign_public,
             }
         end
         -- Before anything compiles: the header has to match the artifact that
@@ -2653,7 +2673,7 @@ function M.protect(source, options)
     return output, info
 end
 
--- A flat list of 96 flags is a wall. `--help` prints the group a first build
+-- A flat list of 97 flags is a wall. `--help` prints the group a first build
 -- needs plus an index, `--help GROUP` prints one group, `--help all` prints
 -- everything. The flags themselves never depend on the grouping.
 local USAGE_HEADER = [[
@@ -2933,6 +2953,12 @@ local USAGE_GROUPS = {
                              to the product tag (tag: leases survive rebuilds)
   --activate-inc PATH        header the module is compiled with (default:
                              native/ox_build.inc, next to ox.c)
+  --activate-sign-key PATH   Ed25519 seed (32 bytes, or 64 hex digits) whose
+                             public half is compiled into the module: leases
+                             then also need a signature from it, not just the
+                             HMAC, so knowing one build's secret is not enough
+                             to mint a lease (make keys with
+                             `luajit tools/activate.lua keygen`)
 ]],
     },
     {
@@ -3182,6 +3208,8 @@ local function cli_main()
             opts.activate_bind = need_value(i, a); i = i + 1
         elseif a == "--activate-inc" then
             opts.activate_inc = need_value(i, a); i = i + 1
+        elseif a == "--activate-sign-key" then
+            opts.activate_sign_key = need_value(i, a); i = i + 1
         elseif a == "--string-cipher" then
             opts.string_cipher = need_value(i, a); i = i + 1
         elseif a == "--string-literal" then

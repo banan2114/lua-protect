@@ -33,6 +33,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PREFIX = b"LPACT1"
 LEASE_LEN = 76
+SIGNED_LEASE_LEN = LEASE_LEN + 64
 ACTIVATION_LABEL = b"LP1-activate"
 
 # Errors the artifact understands. The string is for your logs; the artifact only
@@ -60,6 +61,143 @@ def issue_lease(secret: bytes, tag: bytes, fingerprint: bytes, hwid: bytes,
             + fingerprint + hwid + nonce)
     assert len(body) == 44, len(body)
     return body + hmac.new(activation_key(secret, tag), body, hashlib.sha256).digest()
+
+
+# --------------------------------------------------------------- Ed25519ph
+# A build made with --activate-sign-key refuses a lease that carries only the
+# HMAC: it checks 64 more bytes with the issuer's public key, so the backend has
+# to mint them. This is Ed25519ph (RFC 8032 5.1) over the 76-byte lease, in
+# plain Python because the server is standard library only on purpose.
+#
+# It is not constant-time, and it does not need to be: signing happens here,
+# where the only secret is the issuer key and the messages are the leases this
+# process just built -- there is no attacker-chosen input to time.
+
+_P = 2 ** 255 - 19
+_L = 2 ** 252 + 27742317777372353535851937790883648493
+_D = (-121665 * pow(121666, _P - 2, _P)) % _P
+_SQRTM1 = pow(2, (_P - 1) // 4, _P)
+
+
+def _inv(x: int) -> int:
+    return pow(x, _P - 2, _P)
+
+
+def _recover_x(y: int, sign: int):
+    """The x that goes with y, or None when y is not on the curve."""
+    if y >= _P:
+        return None
+    x2 = (y * y - 1) * _inv(_D * y * y + 1) % _P
+    if x2 == 0:
+        return None if sign else 0
+    x = pow(x2, (_P + 3) // 8, _P)
+    if (x * x - x2) % _P != 0:
+        x = x * _SQRTM1 % _P
+    if (x * x - x2) % _P != 0:
+        return None
+    if (x & 1) != sign:
+        x = _P - x
+    return x
+
+
+_BY = 4 * _inv(5) % _P
+_BX = _recover_x(_BY, 0)
+_BASE = (_BX, _BY, 1, _BX * _BY % _P)
+
+
+def _point_add(p, q):
+    """Extended coordinates, the same formula the module uses."""
+    a = (p[1] - p[0]) * (q[1] - q[0]) % _P
+    b = (p[1] + p[0]) * (q[1] + q[0]) % _P
+    c = p[3] * q[3] * 2 * _D % _P
+    d = p[2] * q[2] * 2 % _P
+    e, f, g, h = b - a, d - c, d + c, b + a
+    return (e * f % _P, g * h % _P, g * f % _P, e * h % _P)
+
+
+def _scalarmult(point, scalar: int):
+    result = (0, 1, 1, 0)
+    for bit in reversed(range(scalar.bit_length())):
+        result = _point_add(result, result)
+        if (scalar >> bit) & 1:
+            result = _point_add(result, point)
+    return result
+
+
+def _encode(point) -> bytes:
+    x, y, z, _ = point
+    zi = _inv(z)
+    x, y = x * zi % _P, y * zi % _P
+    return (y | ((x & 1) << 255)).to_bytes(32, "little")
+
+
+def _expand(seed: bytes):
+    digest = hashlib.sha512(seed).digest()
+    a = bytearray(digest[:32])
+    a[0] &= 248
+    a[31] &= 127
+    a[31] |= 64
+    return int.from_bytes(a, "little"), digest[32:]
+
+
+def signer_public(seed: bytes) -> bytes:
+    """The 32 bytes a build compiles in (OX_BUILD_ED_PUB)."""
+    if len(seed) != 32:
+        raise ValueError("signer seed must be 32 bytes")
+    scalar, _ = _expand(seed)
+    return _encode(_scalarmult(_BASE, scalar))
+
+
+DOM2 = b"SigEd25519 no Ed25519 collisions" + bytes([1, 0])   # phflag=1, len(ctx)=0
+
+
+def sign_lease(seed: bytes, lease: bytes) -> bytes:
+    """Return the 140-byte signed lease: the 76 bytes plus the signature."""
+    scalar, prefix = _expand(seed)
+    public = _encode(_scalarmult(_BASE, scalar))
+    prehash = hashlib.sha512(lease).digest()
+    r = int.from_bytes(hashlib.sha512(DOM2 + prefix + prehash).digest(), "little") % _L
+    encoded_r = _encode(_scalarmult(_BASE, r))
+    k = int.from_bytes(hashlib.sha512(DOM2 + encoded_r + public + prehash).digest(),
+                       "little") % _L
+    s = (k * scalar + r) % _L
+    return lease + encoded_r + s.to_bytes(32, "little")
+
+
+def _decode_point(encoded: bytes):
+    if len(encoded) != 32:
+        return None
+    value = int.from_bytes(encoded, "little")
+    sign = value >> 255
+    y = value & ((1 << 255) - 1)
+    x = _recover_x(y, sign)
+    if x is None:
+        return None
+    return (x, y, 1, x * y % _P)
+
+
+def _encode_point(p) -> bytes:
+    return _encode(p)
+
+
+def verify_signature(public: bytes, message: bytes, signature: bytes) -> bool:
+    """Check one signed lease. Here so the server's own tests can round trip
+    what it mints; the module does the same check in C at run time."""
+    if len(public) != 32 or len(signature) != 64:
+        return False
+    a = _decode_point(public)
+    if a is None:
+        return False
+    r_bytes, s_bytes = signature[:32], signature[32:]
+    s_int = int.from_bytes(s_bytes, "little")
+    if s_int >= _L:
+        return False
+    prehash = hashlib.sha512(message).digest()
+    k = int.from_bytes(hashlib.sha512(DOM2 + r_bytes + public + prehash).digest(),
+                       "little") % _L
+    lhs = _scalarmult(_BASE, s_int)
+    rhs = _point_add(_scalarmult(a, k), _decode_point(r_bytes) or (0, 1, 1, 0))
+    return _encode_point(lhs) == _encode_point(rhs)
 
 
 def parse_request(line: bytes):
@@ -251,6 +389,31 @@ class Config:
             window = lease_seconds
         self.store = Store(store_path, window)
         self.limiter = Limiter(self.rate, self.burst)
+        # The issuer key, when the builds were made with --activate-sign-key.
+        # Without it a signed build gets a 76-byte lease and refuses it (-2),
+        # which reads at the user's end as "damaged payload"; so the key is
+        # read at startup and a bad one stops the process here.
+        self.signer = None
+        signer_path = os.environ.get("ACTIVATION_SIGN_KEY")
+        if signer_path:
+            try:
+                with open(signer_path, "rb") as handle:
+                    seed = handle.read()
+            except OSError as bad:
+                raise SystemExit("activate: cannot read ACTIVATION_SIGN_KEY %s: %s"
+                                 % (signer_path, bad.strerror or bad))
+            seed = seed.strip()
+            if len(seed) == 64:
+                try:
+                    seed = bytes.fromhex(seed.decode("ascii"))
+                except (ValueError, UnicodeDecodeError):
+                    raise SystemExit("activate: ACTIVATION_SIGN_KEY is neither "
+                                     "32 raw bytes nor 64 hex digits")
+            if len(seed) != 32:
+                raise SystemExit("activate: the signer key must be 32 bytes")
+            self.signer = seed
+            print("activate: signing leases with key %s"
+                  % signer_public(seed).hex()[:16], file=sys.stderr)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -320,6 +483,10 @@ class Handler(BaseHTTPRequestHandler):
         expires = now + int(cfg.days * 86400)
         lease = issue_lease(cfg.secret, request["tag"], request["fingerprint"],
                             request["hwid"], request["nonce"], expires)
+        # 140 bytes when a signer key is configured, 76 otherwise: a build
+        # without the public key ignores the tail, a build with one demands it.
+        if cfg.signer:
+            lease = sign_lease(cfg.signer, lease)
         self._reply(200, PREFIX.decode() + " lease=" + lease.hex())
 
 

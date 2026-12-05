@@ -244,6 +244,7 @@ program before the artifact loads.
 | `ACTIVATION_BURST` | `20` | how many may arrive at once |
 | `ACTIVATION_DENY_FP` | — | revoked build fingerprints, comma separated 16-hex; their requests get `error=revoked` |
 | `ACTIVATION_STORE` | — | JSON file for nonces and machines; unset = memory only |
+| `ACTIVATION_SIGN_KEY` | — | Ed25519 issuer seed (32 raw bytes or 64 hex); when set, replies are 140-byte signed leases. Must match the `--activate-sign-key` the builds were made with, or they refuse every lease with −2 |
 
 ## What it does and does not do
 

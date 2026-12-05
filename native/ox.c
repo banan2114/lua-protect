@@ -672,6 +672,14 @@ static const uint32_t g_sha_k[64] = {
 #define OX_BUILD_FP {0, 0, 0, 0, 0, 0, 0, 0}
 #endif
 
+/* Ed25519 public key of the lease issuer for this build; all zero means
+ * "signatures are not required" and the HMAC alone decides.  The builder
+ * writes it when --activate-sign-key is given. */
+#ifndef OX_BUILD_ED_PUB
+#define OX_BUILD_ED_PUB {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, \
+                         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
+#endif
+
 #if defined(_WIN32)
 #define OX_API __declspec(dllexport)
 #else
@@ -953,6 +961,443 @@ static void hmac_sha256(const unsigned char *key, size_t key_len,
     memset(block, 0, sizeof(block));
     memset(inner, 0, sizeof(inner));
 }
+
+typedef long long ox_ed_i64;
+typedef ox_ed_i64 ox_ed_gf[16];
+
+static const ox_ed_gf ox_ed_d = {30883, 4953, 19914, 30187, 55467, 16705, 2637, 112, 59544, 30585, 16505, 36039, 65139, 11119, 27886, 20995};
+static const ox_ed_gf ox_ed_d2 = {61785, 9906, 39828, 60374, 45398, 33411, 5274, 224, 53552, 61171, 33010, 6542, 64743, 22239, 55772, 9222};
+static const ox_ed_gf ox_ed_x = {54554, 36645, 11616, 51542, 42930, 38181, 51040, 26924, 56412, 64982, 57905, 49316, 21502, 52590, 14035, 8553};
+static const ox_ed_gf ox_ed_y = {26200, 26214, 26214, 26214, 26214, 26214, 26214, 26214, 26214, 26214, 26214, 26214, 26214, 26214, 26214, 26214};
+static const ox_ed_gf ox_ed_sqrtm1 = {41136, 18958, 6951, 50414, 58488, 44335, 6150, 12099, 55207, 15867, 153, 11085, 57099, 20417, 9344, 11139};
+static const unsigned char ox_ed_L[32] = {0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10};
+
+static void ox_ed_car25519(ox_ed_gf o)
+{
+    int i;
+    long long c;
+    for (i = 0; i < 16; ++i) {
+        o[i] += (1LL << 16);
+        c = o[i] >> 16;
+        o[(i + 1) * (i < 15)] += c - 1 + 37 * (c - 1) * (i == 15);
+        o[i] -= c << 16;
+    }
+}
+
+static void ox_ed_sel25519(ox_ed_gf p, ox_ed_gf q, int b)
+{
+    long long t, i, c = ~(b - 1);
+    for (i = 0; i < 16; ++i) {
+        t = c & (p[i] ^ q[i]);
+        p[i] ^= t;
+        q[i] ^= t;
+    }
+}
+
+static void ox_ed_pack25519(unsigned char *o, const ox_ed_gf n)
+{
+    int i, j, b;
+    ox_ed_gf m, t;
+    for (i = 0; i < 16; ++i) t[i] = n[i];
+    ox_ed_car25519(t);
+    ox_ed_car25519(t);
+    ox_ed_car25519(t);
+    for (j = 0; j < 2; ++j) {
+        m[0] = t[0] - 0xffed;
+        for (i = 1; i < 15; ++i) {
+            m[i] = t[i] - 0xffff - ((m[i - 1] >> 16) & 1);
+            m[i - 1] &= 0xffff;
+        }
+        m[15] = t[15] - 0x7fff - ((m[14] >> 16) & 1);
+        b = (int)((m[15] >> 16) & 1);
+        m[14] &= 0xffff;
+        ox_ed_sel25519(t, m, 1 - b);
+    }
+    for (i = 0; i < 16; ++i) {
+        o[2 * i] = (unsigned char)(t[i] & 0xff);
+        o[2 * i + 1] = (unsigned char)(t[i] >> 8);
+    }
+}
+
+static int ox_ed_neq25519(const ox_ed_gf a, const ox_ed_gf b)
+{
+    unsigned char c[32], d[32];
+    int i;
+    ox_ed_pack25519(c, a);
+    ox_ed_pack25519(d, b);
+    for (i = 0; i < 32; ++i) c[i] ^= d[i];
+    { unsigned char v = 0; for (i = 0; i < 32; ++i) v = (unsigned char)(v | c[i]); return v; }
+}
+
+static void ox_ed_par25519(ox_ed_gf a, int *r)
+{
+    unsigned char d[32];
+    ox_ed_pack25519(d, a);
+    *r = d[0] & 1;
+}
+
+static void ox_ed_unpack25519(ox_ed_gf o, const unsigned char *n)
+{
+    int i;
+    for (i = 0; i < 16; ++i) o[i] = n[2 * i] + ((long long)n[2 * i + 1] << 8);
+    o[15] &= 0x7fff;
+}
+
+static void ox_ed_A(ox_ed_gf o, const ox_ed_gf a, const ox_ed_gf b) { int i; for (i = 0; i < 16; ++i) o[i] = a[i] + b[i]; }
+static void ox_ed_Z(ox_ed_gf o, const ox_ed_gf a, const ox_ed_gf b) { int i; for (i = 0; i < 16; ++i) o[i] = a[i] - b[i]; }
+
+static void ox_ed_M(ox_ed_gf o, const ox_ed_gf a, const ox_ed_gf b)
+{
+    long long t[31];
+    int i, j;
+    for (i = 0; i < 31; ++i) t[i] = 0;
+    for (i = 0; i < 16; ++i) for (j = 0; j < 16; ++j) t[i + j] += a[i] * b[j];
+    for (i = 0; i < 15; ++i) t[i] += 38 * t[i + 16];
+    for (i = 0; i < 16; ++i) o[i] = t[i];
+    ox_ed_car25519(o);
+    ox_ed_car25519(o);
+}
+
+static void ox_ed_S(ox_ed_gf o, const ox_ed_gf a) { ox_ed_M(o, a, a); }
+static void ox_ed_inv25519(ox_ed_gf o, const ox_ed_gf i)
+{
+    ox_ed_gf c;
+    int a;
+    for (a = 0; a < 16; ++a) c[a] = i[a];
+    for (a = 253; a >= 0; --a) {
+        ox_ed_S(c, c);
+        if (a != 2 && a != 4) ox_ed_M(c, c, i);
+    }
+    for (a = 0; a < 16; ++a) o[a] = c[a];
+}
+
+static void ox_ed_pow2523(ox_ed_gf o, const ox_ed_gf i)
+{
+    ox_ed_gf c;
+    int a;
+    for (a = 0; a < 16; ++a) c[a] = i[a];
+    for (a = 250; a >= 0; --a) {
+        ox_ed_S(c, c);
+        if (a != 1) ox_ed_M(c, c, i);
+    }
+    for (a = 0; a < 16; ++a) o[a] = c[a];
+}
+
+static const ox_ed_gf ox_ed_zero;
+
+static void ox_ed_add(ox_ed_gf p[4], ox_ed_gf q[4])
+{
+    ox_ed_gf a, b, c, d, t, e, f, g, h;
+    ox_ed_Z(a, p[1], p[0]); ox_ed_Z(t, q[1], q[0]); ox_ed_M(a, a, t);
+    ox_ed_A(b, p[0], p[1]); ox_ed_A(t, q[0], q[1]); ox_ed_M(b, b, t);
+    ox_ed_M(c, p[3], q[3]); ox_ed_M(c, c, ox_ed_d2);
+    ox_ed_M(d, p[2], q[2]); ox_ed_A(d, d, d);
+    ox_ed_Z(e, b, a); ox_ed_Z(f, d, c); ox_ed_A(g, d, c); ox_ed_A(h, b, a);
+    ox_ed_M(p[0], e, f); ox_ed_M(p[1], h, g); ox_ed_M(p[2], g, f); ox_ed_M(p[3], e, h);
+}
+
+static void ox_ed_cswap(ox_ed_gf p[4], ox_ed_gf q[4], unsigned char b)
+{
+    int i;
+    for (i = 0; i < 4; ++i) ox_ed_sel25519(p[i], q[i], b);
+}
+
+static void ox_ed_pack(unsigned char *r, ox_ed_gf p[4])
+{
+    ox_ed_gf tx, ty, zi;
+    ox_ed_inv25519(zi, p[2]);
+    ox_ed_M(tx, p[0], zi);
+    ox_ed_M(ty, p[1], zi);
+    ox_ed_pack25519(r, ty);
+    { unsigned char v[32]; ox_ed_pack25519(v, tx); r[31] ^= v[0] << 7; }
+}
+
+static void ox_ed_scalarmult(ox_ed_gf p[4], ox_ed_gf q[4], const unsigned char *s)
+{
+    int i;
+    /* Identity in extended coordinates is (0, 1, 1, 0): every limb has to be
+     * written, not just the first four, or the rest is stack garbage. */
+    for (i = 0; i < 16; ++i) {
+        p[0][i] = 0;
+        p[1][i] = (i == 0) ? 1 : 0;
+        p[2][i] = (i == 0) ? 1 : 0;
+        p[3][i] = 0;
+    }
+    for (i = 255; i >= 0; --i) {
+        unsigned char b = (unsigned char)((s[i / 8] >> (i & 7)) & 1);
+        ox_ed_cswap(p, q, b);
+        ox_ed_add(q, p);
+        ox_ed_add(p, p);
+        ox_ed_cswap(p, q, b);
+    }
+}
+
+static void ox_ed_scalarbase(ox_ed_gf p[4], const unsigned char *s)
+{
+    ox_ed_gf q[4];
+    int i;
+    for (i = 0; i < 4; ++i) { q[0][i] = 0; q[1][i] = 0; q[2][i] = 0; q[3][i] = 0; }
+    for (i = 0; i < 16; ++i) { q[0][i] = ox_ed_x[i]; q[1][i] = ox_ed_y[i]; q[2][i] = (i == 0 ? 1 : 0); }
+    /* Extended coordinates: T = X*Y*d, not zero. */
+    { ox_ed_gf t; ox_ed_M(q[3], q[0], q[1]); ox_ed_M(t, q[3], ox_ed_d); for (i = 0; i < 16; ++i) q[3][i] = t[i]; }
+    ox_ed_scalarmult(p, q, s);
+}
+
+static int ox_ed_parity(ox_ed_gf a) { int r; ox_ed_par25519(a, &r); return r; }
+
+/* Point decompression: returns 0 on success, -1 when no square root exists.
+ * Same arithmetic as ox_ed_unpackneg() but keeps the sign the encoding carries. */
+static int ox_ed_unpack(ox_ed_gf r[4], const unsigned char p[32])
+{
+    ox_ed_gf t, chk, num, den, den2, den4, den6;
+    int k;
+    for (k = 0; k < 16; ++k) r[2][k] = (k == 0) ? 1 : 0;
+    ox_ed_unpack25519(r[1], p);
+    ox_ed_S(num, r[1]);
+    ox_ed_M(den, num, ox_ed_d);
+    ox_ed_Z(num, num, r[2]);
+    ox_ed_A(den, r[2], den);
+    ox_ed_S(den2, den);
+    ox_ed_S(den4, den2);
+    ox_ed_M(den6, den4, den2);
+    ox_ed_M(t, den6, num);
+    ox_ed_M(t, t, den);
+    ox_ed_pow2523(t, t);
+    ox_ed_M(t, t, num);
+    ox_ed_M(t, t, den);
+    ox_ed_M(t, t, den);
+    ox_ed_M(r[0], t, den);
+    ox_ed_S(chk, r[0]);
+    ox_ed_M(chk, chk, den);
+    if (ox_ed_neq25519(chk, num)) ox_ed_M(r[0], r[0], ox_ed_sqrtm1);
+    ox_ed_S(chk, r[0]);
+    ox_ed_M(chk, chk, den);
+    if (ox_ed_neq25519(chk, num)) return -1;
+    if (ox_ed_parity(r[0]) != (p[31] >> 7)) ox_ed_Z(r[0], ox_ed_zero, r[0]);
+    ox_ed_M(r[3], r[0], r[1]);
+    return 0;
+}
+
+/* SHA-512: the prehash of the lease body and the two hashes of the verify
+ * equation.  Written here rather than linked: the module has no dependencies,
+ * and the artifact carries what it checks. */
+typedef struct { unsigned long long h[8]; unsigned long long length; unsigned char buffer[128]; size_t used; } ox_sha512_ctx;
+#define OX_ROR64(x, n) (((x) >> (n)) | ((x) << (64 - (n))))
+
+static const unsigned long long ox_sha512_k[80] = {
+    0x428a2f98d728ae22ULL, 0x7137449123ef65cdULL, 0xb5c0fbcfec4d3b2fULL, 0xe9b5dba58189dbbcULL,
+    0x3956c25bf348b538ULL, 0x59f111f1b605d019ULL, 0x923f82a4af194f9bULL, 0xab1c5ed5da6d8118ULL,
+    0xd807aa98a3030242ULL, 0x12835b0145706fbeULL, 0x243185be4ee4b28cULL, 0x550c7dc3d5ffb4e2ULL,
+    0x72be5d74f27b896fULL, 0x80deb1fe3b1696b1ULL, 0x9bdc06a725c71235ULL, 0xc19bf174cf692694ULL,
+    0xe49b69c19ef14ad2ULL, 0xefbe4786384f25e3ULL, 0x0fc19dc68b8cd5b5ULL, 0x240ca1cc77ac9c65ULL,
+    0x2de92c6f592b0275ULL, 0x4a7484aa6ea6e483ULL, 0x5cb0a9dcbd41fbd4ULL, 0x76f988da831153b5ULL,
+    0x983e5152ee66dfabULL, 0xa831c66d2db43210ULL, 0xb00327c898fb213fULL, 0xbf597fc7beef0ee4ULL,
+    0xc6e00bf33da88fc2ULL, 0xd5a79147930aa725ULL, 0x06ca6351e003826fULL, 0x142929670a0e6e70ULL,
+    0x27b70a8546d22ffcULL, 0x2e1b21385c26c926ULL, 0x4d2c6dfc5ac42aedULL, 0x53380d139d95b3dfULL,
+    0x650a73548baf63deULL, 0x766a0abb3c77b2a8ULL, 0x81c2c92e47edaee6ULL, 0x92722c851482353bULL,
+    0xa2bfe8a14cf10364ULL, 0xa81a664bbc423001ULL, 0xc24b8b70d0f89791ULL, 0xc76c51a30654be30ULL,
+    0xd192e819d6ef5218ULL, 0xd69906245565a910ULL, 0xf40e35855771202aULL, 0x106aa07032bbd1b8ULL,
+    0x19a4c116b8d2d0c8ULL, 0x1e376c085141ab53ULL, 0x2748774cdf8eeb99ULL, 0x34b0bcb5e19b48a8ULL,
+    0x391c0cb3c5c95a63ULL, 0x4ed8aa4ae3418acbULL, 0x5b9cca4f7763e373ULL, 0x682e6ff3d6b2b8a3ULL,
+    0x748f82ee5defb2fcULL, 0x78a5636f43172f60ULL, 0x84c87814a1f0ab72ULL, 0x8cc702081a6439ecULL,
+    0x90befffa23631e28ULL, 0xa4506cebde82bde9ULL, 0xbef9a3f7b2c67915ULL, 0xc67178f2e372532bULL,
+    0xca273eceea26619cULL, 0xd186b8c721c0c207ULL, 0xeada7dd6cde0eb1eULL, 0xf57d4f7fee6ed178ULL,
+    0x06f067aa72176fbaULL, 0x0a637dc5a2c898a6ULL, 0x113f9804bef90daeULL, 0x1b710b35131c471bULL,
+    0x28db77f523047d84ULL, 0x32caab7b40c72493ULL, 0x3c9ebe0a15c9bebcULL, 0x431d67c49c100d4cULL,
+    0x4cc5d4becb3e42b6ULL, 0x597f299cfc657e2aULL, 0x5fcb6fab3ad6faecULL, 0x6c44198c4a475817ULL
+};
+
+static void ox_sha512_block(ox_sha512_ctx *ctx, const unsigned char *block)
+{
+    unsigned long long w[80], a, b, c, d, e, f, g, h;
+    int i;
+    for (i = 0; i < 16; ++i) {
+        w[i] = 0;
+        { int j; for (j = 0; j < 8; ++j) w[i] = (w[i] << 8) | block[8 * i + j]; }
+    }
+    for (i = 16; i < 80; ++i) {
+        unsigned long long s0 = OX_ROR64(w[i - 15], 1) ^ OX_ROR64(w[i - 15], 8) ^ (w[i - 15] >> 7);
+        unsigned long long s1 = OX_ROR64(w[i - 2], 19) ^ OX_ROR64(w[i - 2], 61) ^ (w[i - 2] >> 6);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    a = ctx->h[0]; b = ctx->h[1]; c = ctx->h[2]; d = ctx->h[3];
+    e = ctx->h[4]; f = ctx->h[5]; g = ctx->h[6]; h = ctx->h[7];
+    for (i = 0; i < 80; ++i) {
+        unsigned long long S1 = OX_ROR64(e, 14) ^ OX_ROR64(e, 18) ^ OX_ROR64(e, 41);
+        unsigned long long ch = (e & f) ^ (~e & g);
+        unsigned long long t1 = h + S1 + ch + ox_sha512_k[i] + w[i];
+        unsigned long long S0 = OX_ROR64(a, 28) ^ OX_ROR64(a, 34) ^ OX_ROR64(a, 39);
+        unsigned long long maj = (a & b) ^ (a & c) ^ (b & c);
+        unsigned long long t2 = S0 + maj;
+        h = g; g = f; f = e; e = d + t1;
+        d = c; c = b; b = a; a = t1 + t2;
+    }
+    ctx->h[0] += a; ctx->h[1] += b; ctx->h[2] += c; ctx->h[3] += d;
+    ctx->h[4] += e; ctx->h[5] += f; ctx->h[6] += g; ctx->h[7] += h;
+}
+
+static void ox_sha512_init(ox_sha512_ctx *ctx)
+{
+    static const unsigned long long iv[8] = {
+        0x6a09e667f3bcc908ULL, 0xbb67ae8584caa73bULL, 0x3c6ef372fe94f82bULL, 0xa54ff53a5f1d36f1ULL,
+        0x510e527fade682d1ULL, 0x9b05688c2b3e6c1fULL, 0x1f83d9abfb41bd6bULL, 0x5be0cd19137e2179ULL
+    };
+    int i;
+    for (i = 0; i < 8; ++i) ctx->h[i] = iv[i];
+    ctx->length = 0;
+    ctx->used = 0;
+}
+
+static void ox_sha512_update(ox_sha512_ctx *ctx, const unsigned char *data, size_t n)
+{
+    size_t i;
+    ctx->length += n;
+    for (i = 0; i < n; ++i) {
+        ctx->buffer[ctx->used++] = data[i];
+        if (ctx->used == 128) { ox_sha512_block(ctx, ctx->buffer); ctx->used = 0; }
+    }
+}
+
+static void ox_sha512_final(ox_sha512_ctx *ctx, unsigned char out[64])
+{
+    /* `length` counts the padding ox_sha512_update() would add: the bit count
+     * must not include it, so capture it first (it is already before padding
+     * because update() has not been called with the padding yet). */
+    unsigned long long bits = ctx->length * 8;
+    int i;
+    /* Padding fills the block: 0x80, zeros, then the bit count big endian in
+     * the last 8 bytes. The length was captured above, before padding is
+     * added, or the encoded count would include the padding itself. */
+    ctx->buffer[ctx->used++] = 0x80;
+    if (ctx->used > 120) {
+        while (ctx->used < 128) ctx->buffer[ctx->used++] = 0;
+        ox_sha512_block(ctx, ctx->buffer);
+        ctx->used = 0;
+    }
+    while (ctx->used < 120) ctx->buffer[ctx->used++] = 0;
+    for (i = 0; i < 8; ++i) ctx->buffer[120 + i] = (unsigned char)(bits >> (56 - 8 * i));
+    ox_sha512_block(ctx, ctx->buffer);
+    for (i = 0; i < 8; ++i) {
+        int j;
+        for (j = 0; j < 8; ++j) out[8 * i + j] = (unsigned char)(ctx->h[i] >> (56 - 8 * j));
+    }
+}
+
+static void ox_sha512(const unsigned char *data, size_t n, unsigned char out[64])
+{
+    ox_sha512_ctx ctx;
+    ox_sha512_init(&ctx);
+    ox_sha512_update(&ctx, data, n);
+    ox_sha512_final(&ctx, out);
+}
+
+/* --------------------------------------------------------------- verify -- */
+/* Ed25519ph (RFC 8032 5.1): the message is SHA-512(message) before signing, so
+ * a lease body is hashed once and the 64-byte digest is what gets signed. The
+ * scheme is deliberately not plain Ed25519: with the prehash in place the
+ * signature cannot be presented as a signature over some other message. */
+
+/* x is a 64-byte little-endian integer; the result goes to r (32 bytes). */
+/* r = x mod L. x holds 64 byte values as long long limbs: the intermediate
+ * expressions go negative, so the limbs cannot be unsigned char (that truncates every
+ * borrow and yields a wrong residue). */
+/* RFC 8032 5.1 domain separation for Ed25519ph: "SigEd25519 no Ed25519
+ * collisions", then the flags byte 1 (prehashed) and the context length 0. */
+static const unsigned char ox_ed_dom2[34] = {
+    0x53, 0x69, 0x67, 0x45, 0x64, 0x32, 0x35, 0x35, 0x31, 0x39, 0x20, 0x6e,
+    0x6f, 0x20, 0x45, 0x64, 0x32, 0x35, 0x35, 0x31, 0x39, 0x20, 0x63, 0x6f,
+    0x6c, 0x6c, 0x69, 0x73, 0x69, 0x6f, 0x6e, 0x73, 0x01, 0x00
+};
+
+static void ox_ed_modL(unsigned char *r, long long x[64])
+{
+    long long carry, i, j;
+    for (i = 63; i >= 32; --i) {
+        carry = 0;
+        for (j = i - 32; j < i - 12; ++j) {
+            x[j] += carry - 16 * x[i] * ox_ed_L[j - (i - 32)];
+            carry = (x[j] + 128) >> 8;
+            x[j] -= carry << 8;
+        }
+        x[j] += carry;
+        x[i] = 0;
+    }
+    carry = 0;
+    for (j = 0; j < 32; ++j) {
+        x[j] += carry - (x[31] >> 4) * ox_ed_L[j];
+        carry = x[j] >> 8;
+        x[j] &= 255;
+    }
+    for (j = 0; j < 32; ++j) x[j] -= carry * ox_ed_L[j];
+    for (i = 0; i < 32; ++i) {
+        x[i + 1] += x[i] >> 8;
+        r[i] = (unsigned char)(x[i] & 255);
+    }
+}
+
+static void ox_ed_reduce(unsigned char *r)
+{
+    long long x[64], i;
+    for (i = 0; i < 64; ++i) x[i] = (long long)r[i];
+    for (i = 0; i < 64; ++i) r[i] = 0;
+    ox_ed_modL(r, x);
+}
+
+/* Hook: add the base point to itself with the real ox_ed_add, return packed. */
+
+/* RFC 8032 5.1 Ed25519ph verification: check S < L, then [S]B == R + [h]A
+ * with h = SHA-512(dom2 || R || A || SHA-512(M)).  The point A is unpacked as
+ * given (not negated): negation is an implementation trick for the sum form
+ * that is harder to audit than packing both sides and comparing bytes. */
+static int ox_ed_verify_ph_core(const unsigned char sig64[64], const unsigned char *msg, size_t msglen, const unsigned char pk32[32])
+{
+    unsigned char prehash[64], h[64], t[32], lhs[32], rhs[32];
+    ox_sha512_ctx ctx;
+    ox_ed_gf A[4], R[4], hA[4];
+    int i;
+
+    /* S must be canonical: S < L, i.e. reducing it changes nothing. */
+    {
+        long long x[64];
+        for (i = 0; i < 64; ++i) x[i] = 0;
+        for (i = 0; i < 32; ++i) x[i] = (long long)sig64[32 + i];
+        ox_ed_modL(t, x);
+    }
+    for (i = 0; i < 32; ++i) if (t[i] != sig64[32 + i]) return -1;
+
+    ox_sha512(msg, msglen, prehash);
+
+    ox_sha512_init(&ctx);
+    ox_sha512_update(&ctx, ox_ed_dom2, sizeof(ox_ed_dom2));
+    ox_sha512_update(&ctx, sig64, 32);
+    ox_sha512_update(&ctx, pk32, 32);
+    ox_sha512_update(&ctx, prehash, 64);
+    ox_sha512_final(&ctx, h);
+    ox_ed_reduce(h);
+
+    if (ox_ed_unpack(R, sig64) != 0) return -1;
+    if (ox_ed_unpack(A, pk32) != 0) return -1;
+    {
+        ox_ed_gf SB[4];
+        ox_ed_scalarbase(SB, sig64 + 32);   /* point, not the packed form */
+        ox_ed_pack(lhs, SB);
+    }
+    ox_ed_scalarmult(hA, A, h);
+    ox_ed_add(hA, R);              /* hA := [h]A + R */
+    ox_ed_pack(rhs, hA);
+    for (i = 0; i < 32; ++i) if (lhs[i] != rhs[i]) return -1;
+    return 0;
+}
+
+/* Public face of the check: 0 when the signature verifies over the message,
+ * negative otherwise.  No secret is involved, so nothing here needs to be
+ * constant time beyond the comparison itself. */
+static int ox_ed25519_verify_ph(const unsigned char *sig64, const unsigned char *msg,
+                                unsigned long long msglen, const unsigned char *pk32)
+{
+    return ox_ed_verify_ph_core(sig64, msg, (size_t)msglen, pk32);
+}
+
 
 /* ------------------------------------------------------------ marks ---
  *
@@ -1978,6 +2423,27 @@ OX_API int ox_beat(uint32_t now)
  * that skips the exchange ends up with a wrong key instead of a working one.
  */
 #define OX_LEASE_LEN 76
+/* An Ed25519 signature over the 76-byte lease, carried after it.  A build
+ * that carries a public key (OX_BUILD_ED_PUB) refuses a lease without it:
+ * the HMAC says "somebody with the shared secret made this", the signature
+ * says "the issuer's private key made this". */
+#define OX_LEASE_SIG_LEN 64
+#define OX_SIGNED_LEASE_LEN (OX_LEASE_LEN + OX_LEASE_SIG_LEN)
+
+static const unsigned char ox_build_pub[32] = OX_BUILD_ED_PUB;
+
+static int ox_has_ed_pub(void)
+{
+    unsigned char acc = 0;
+    int i;
+    for (i = 0; i < 32; ++i) acc |= ox_build_pub[i];
+    return acc != 0;
+}
+
+static void ox_build_ed_pub(unsigned char out[32])
+{
+    memcpy(out, ox_build_pub, 32);
+}
 
 static int g_lease_ok = 0;
 static uint32_t g_lease_expiry = 0;
@@ -2009,7 +2475,11 @@ static int lease_verify(const unsigned char *lease, size_t n, uint32_t now,
     static const unsigned char fp[8] = OX_BUILD_FP;
     uint32_t not_before;
 
-    if (!lease || n != OX_LEASE_LEN) return -2;
+    /* Both wire forms arrive here: 76 bytes (HMAC only) and 140 bytes (HMAC
+     * plus the issuer's signature). Which one is acceptable is the caller's
+     * policy, not this function's: a build with an embedded public key refuses
+     * the short form in ox_activate()/ox_activate_cached*(), before this runs. */
+    if (!lease || (n != OX_LEASE_LEN && n != OX_SIGNED_LEASE_LEN)) return -2;
     if (lease[0] != 'L' || lease[1] != 'A' || lease[2] != '1') return -3;
     /* Byte 3 is reserved: it is signed, so a lease that carries a flag this
      * version does not know was minted for a newer format. Refusing beats
@@ -2020,6 +2490,31 @@ static int lease_verify(const unsigned char *lease, size_t n, uint32_t now,
     hmac_sha256(key, 32, lease, 44, mac);
     memset(key, 0, sizeof(key));
     if (!constant_time_equal(mac, lease + 44, 32)) return -4;
+
+    /* A signature is required only when the build carries a public key.  It
+     * covers the whole forged-able body plus the MAC, so a lease cannot be
+     * moved to another build/machine/clock by anyone who knows the HMAC key
+     * (an operator who has one build) but not the issuer's private key. */
+    if (ox_has_ed_pub()) {
+        unsigned char pk[32];
+        /* Only the long form carries a signature; the short form never reaches
+         * here in such a build (the caller refuses it first), but a caller that
+         * slips through gets -11 rather than a walk past the buffer. */
+        if (n != OX_SIGNED_LEASE_LEN) return -11;
+        ox_build_ed_pub(pk);
+        /* Signature over the signed length (lease + HMAC), verified with the
+         * key compiled into this build.  The message is the lease itself. */
+        if (ox_ed25519_verify_ph(lease + OX_LEASE_LEN, lease,
+                                 (unsigned long long)OX_LEASE_LEN, pk) != 0) {
+            memset(pk, 0, sizeof(pk));
+            return -11;
+        }
+        memset(pk, 0, sizeof(pk));
+    } else if (n == OX_SIGNED_LEASE_LEN) {
+        /* A build without a key does not look at the tail. It cannot tell a
+         * signature from random bytes, so the tail is not a reason to refuse:
+         * no-key builds keep accepting either shape, as they always have. */
+    }
 
     /* The lease names the artifact it was issued for; the fingerprint comes
      * from this binary, not from the caller, so passing someone else's lease
@@ -2079,7 +2574,11 @@ OX_API int ox_activate(const unsigned char *lease, size_t n, uint32_t now,
     int rc;
     if (expiry) *expiry = 0;
     if (g_guard < 0) return -1;
-    if (!lease || n != OX_LEASE_LEN) return -2;
+    if (!lease || (n != OX_LEASE_LEN && n != OX_SIGNED_LEASE_LEN)) return -2;
+    /* A build that demands signatures does not accept the short form: the
+     * length is the first thing an attacker would strip. The verified length
+     * is always the signed one; lease_verify() reads exactly that. */
+    if (ox_has_ed_pub() && n != OX_SIGNED_LEASE_LEN) return -2;
     exp = load32_le(lease + 4);
     rc = lease_verify(lease, n, now, exp, nonce);
     if (rc != 0) return rc;
@@ -2102,7 +2601,8 @@ OX_API int ox_activate_cached(const unsigned char *lease, size_t n, uint32_t now
     int rc;
     if (expiry) *expiry = 0;
     if (g_guard < 0) return -1;
-    if (!lease || n != OX_LEASE_LEN) return -2;
+    if (!lease || (n != OX_LEASE_LEN && n != OX_SIGNED_LEASE_LEN)) return -2;
+    if (ox_has_ed_pub() && n != OX_SIGNED_LEASE_LEN) return -2;
     exp = load32_le(lease + 4);
     limit = exp;
     if (last_seen != 0 && now != 0 && now + 5u < last_seen) return -9;
@@ -2154,7 +2654,10 @@ OX_API int ox_cache_seal(const unsigned char *lease, size_t n, uint32_t runs,
                          uint32_t epoch, unsigned char *out)
 {
     if (g_guard < 0) return -1;
-    if (!lease || n != OX_LEASE_LEN || !out) return -2;
+    /* Both wire forms are sealed: a build that demands a signature keeps the
+     * 140-byte lease in its cache, and sealing only the short one would mean
+     * the signed build could never write a cache at all. */
+    if (!lease || (n != OX_LEASE_LEN && n != OX_SIGNED_LEASE_LEN) || !out) return -2;
     cache_state_mac(lease, n, runs, epoch, out);
     return 0;
 }
@@ -2186,10 +2689,13 @@ OX_API int ox_activate_cached2(const unsigned char *lease, size_t n, uint32_t no
 
     if (expiry) *expiry = 0;
     if (g_guard < 0) return -1;
-    if (!lease || n != OX_LEASE_LEN) return -2;
+    if (!lease || (n != OX_LEASE_LEN && n != OX_SIGNED_LEASE_LEN)) return -2;
+    if (ox_has_ed_pub() && n != OX_SIGNED_LEASE_LEN) return -2;
     if (OX_OFFLINE_LIMIT != 0) {
+        /* The seal covers the signed form, so a short lease cannot dodge it
+         * by being the thing that is hashed. */
         if (!seal) return -12;
-        cache_state_mac(lease, n, runs, last_seen, mac);
+        cache_state_mac(lease, OX_SIGNED_LEASE_LEN, runs, last_seen, mac);
         if (!constant_time_equal(mac, seal, 16)) return -12;
         if (runs >= OX_OFFLINE_LIMIT) return -13;
     }

@@ -2711,6 +2711,92 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
     end
 end
 
+-- ------------------------------------------------------------ Ed25519ph
+-- The issuer signs leases with Ed25519ph; the module verifies them with the
+-- same routine (native/ox.c, checked against RFC 8032 7.3 by tests/activation).
+-- These are the vectors from that section: the one place a wrong field
+-- operation shows up as 64 wrong bytes instead of a wrong verdict.
+local ed = require("tools.ed25519")
+
+local function unhex(text)
+    return (text:gsub("%x%x", function(h) return string.char(tonumber(h, 16)) end))
+end
+
+local function hex(bytes)
+    return (bytes:gsub(".", function(c) return string.format("%02x", c:byte()) end))
+end
+
+test("Ed25519ph matches RFC 8032 7.3 (TEST abc)", function()
+    local seed = unhex("833fe62409237b9d62ec77587520911e9a759cec1d19755b7da901b96dca3d42")
+    assert(hex(ed.public_key(seed)) ==
+        "ec172b93ad5e563bf4932c70e1245034c35467ef2efd4d64ebf819683467e2bf",
+        "public key: " .. hex(ed.public_key(seed)))
+    local signature = ed.sign(seed, "abc")
+    assert(hex(signature) ==
+        "98a70222f0b8121aa9d30f813d683f809e462b469c7ff87639499bb94e6dae41" ..
+        "31f85042463c2a355a2003d062adf5aaa10b8c61e636062aaad11c2a26083406",
+        "signature: " .. hex(signature))
+    assert(ed.verify(ed.public_key(seed), "abc", signature), "the vector did not verify")
+    assert(not ed.verify(ed.public_key(seed), "abd", signature), "another message verified")
+end)
+
+test("the field is a field: every inverse inverts, and one is one", function()
+    local f = ed.field
+    for _, n in ipairs({ 1, 2, 3, 5, 7, 19, 65537 }) do
+        local a = f.limbs(n)
+        local product = f.mul(a, f.inv(a))
+        assert(f.eq(product, f.limbs(1)), "n = " .. n .. " has no inverse, or inv is wrong")
+    end
+    -- p-1 is -1, so it squares to 1; a non-canonical zero does too.
+    local p_limbs = { 0xffed }
+    for i = 2, 15 do p_limbs[i] = 0xffff end
+    p_limbs[16] = 0x7fff
+    assert(f.eq(p_limbs, f.limbs(0)), "p is not zero in the field")
+    local pm1 = { unpack(p_limbs) }
+    pm1[1] = 0xffec
+    assert(f.eq(f.mul(pm1, pm1), f.limbs(1)), "(-1)^2 is not 1")
+end)
+
+test("a signature verifies for every message length around a block edge", function()
+    -- A prehash crosses the 128-byte block boundary at 112 bytes; the length
+    -- field that SHA-512 appends is where those bugs live.
+    local seed = ("\3"):rep(32)
+    local public = ed.public_key(seed)
+    for _, length in ipairs({ 0, 1, 44, 55, 56, 76, 111, 112, 113, 128, 140, 200 }) do
+        local message = string.rep("m", length)
+        local signature = ed.sign(seed, message)
+        assert(ed.verify(public, message, signature), "length " .. length .. " did not verify")
+        assert(not ed.verify(public, message .. "x", signature),
+            "length " .. length .. " verified for another message")
+    end
+end)
+
+test("a lease signed by the issuer carries its 64 bytes and is checked", function()
+    local seed = ("\5"):rep(32)
+    local public = native.signer_public(seed)
+    local options = {
+        tag = "TAGTAGTA", fingerprint = "FPFPFPFP", hwid = ("H"):rep(16),
+        nonce = ("N"):rep(8), expires = 1000, signer = seed,
+    }
+    local signed_lease = native.issue_lease(("k"):rep(32), options)
+    assert(#signed_lease == native.SIGNED_LEASE_LEN, "signed lease length: " .. #signed_lease)
+    local layout = assert(native.inspect_lease(signed_lease))
+    assert(layout.signature and #layout.signature == 64, "the signature is not in the layout")
+    local ok, reason = native.verify_lease(("k"):rep(32), signed_lease, {
+        tag = options.tag, fingerprint = options.fingerprint, hwid = options.hwid,
+        nonce = options.nonce, now = 500, signer_public = public,
+    })
+    assert(ok, reason)
+    -- The same lease with the signature removed is a different, shorter thing.
+    local short = signed_lease:sub(1, native.LEASE_LEN)
+    local ok2, reason2 = native.verify_lease(("k"):rep(32), short, { tag = options.tag, now = 500 })
+    assert(ok2, "the HMAC part stopped verifying: " .. tostring(reason2))
+    local ok3, reason3 = native.verify_lease(("k"):rep(32), short,
+        { tag = options.tag, signer_public = public })
+    assert(not ok3, "a lease without a signature passed a check that demands one")
+    assert(tostring(reason3):find("signature", 1, true), "wrong reason: " .. tostring(reason3))
+end)
+
 os.execute("rm -rf '" .. DIR .. "'")
 
 print(string.format("\n%d/%d native tests passed, %d skipped", total - failed, total, skipped))

@@ -48,6 +48,10 @@ usage: luajit tools/activate.lua <command> [options]
                     --reply FILE     file with the reply line
                     --lease HEX      or the lease itself
                     --hwid HEX --fp HEX --nonce HEX --tag HEX --grace N
+                    --sign-key PATH  also check the Ed25519 signature
+
+  keygen            write a fresh Ed25519 signer seed (32 bytes hex, 0600)
+                    --out PATH      where to write it (default signer.key)
 ]])
 end
 
@@ -76,6 +80,15 @@ local function secret_from(argv)
     local secret, err = native.read_secret(path)
     if not secret then die(err) end
     return secret
+end
+
+--- The Ed25519 signer, when --sign-key is given: builds that carry its public
+--- half refuse leases without a signature, so the reply has to be sealed here.
+local function signer_from(argv)
+    if not argv["sign-key"] then return nil end
+    local seed, err = native.read_signer(argv["sign-key"])
+    if not seed then die(err) end
+    return seed
 end
 
 --- Replay window for `handle`: the request line carries a nonce the module
@@ -133,6 +146,7 @@ local function reply_for(secret, request, argv)
         nonce = request.nonce,
         expires = expires,
         not_before = not_before,
+        signer = signer_from(argv),
     })
     return native.activation_reply(lease), lease
 end
@@ -181,6 +195,21 @@ local function main(argv)
         end
         opts[name] = value
         i = i + 2
+    end
+
+    if command == "keygen" then
+        local out = opts.out or "signer.key"
+        local fh = io.open(out, "rb")
+        if fh then
+            fh:close()
+            die(out .. " exists; refusing to overwrite a signing key")
+        end
+        local seed, err = native.write_signer(out)
+        if not seed then die(err) end
+        io.write("signer key written to ", out, "\n",
+            "public half (put it in the build with --activate-sign-key ",
+            out, "):\n  ", native.hex(native.signer_public(seed)), "\n")
+        return 0
     end
 
     local secret = secret_from(opts)
@@ -246,12 +275,14 @@ local function main(argv)
             if not value or #value ~= len then die("--" .. name .. " expects hex") end
             return value
         end
+        local signer = signer_from(opts)
         local ok, reason = native.verify_lease(secret, lease, {
             tag = tag,
             fingerprint = bytes("fp", 8),
             hwid = bytes("hwid", 16),
             nonce = bytes("nonce", 8),
             grace = tonumber(opts.grace),
+            signer_public = signer and native.signer_public(signer) or nil,
         })
         io.write(string.format("lease %s: expires %s, machine %s, nonce %s\n",
             ok and "ok" or "rejected",

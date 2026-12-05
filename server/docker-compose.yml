@@ -28,6 +28,11 @@ services:
       ACTIVATION_MAX_MACHINES: "0"
       ACTIVATION_SKEW: "900"
       ACTIVATION_STORE: /data/store.json
+      # ACTIVATION_SIGN_KEY: /run/secrets/signer.key
+    # Signing is opt-in: uncomment the key line and the environment entry
+    # together, or leave both out. A signed build refuses an unsigned lease.
+    # volumes:
+    #   - ./signer.key:/run/secrets/signer.key:ro
     volumes:
       - ./secret.key:/run/secrets/secret.key:ro
       - activate-data:/data

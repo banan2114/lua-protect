@@ -57,6 +57,229 @@ class LeaseFormat(unittest.TestCase):
         self.assertNotEqual(a[44:], b[44:])
 
 
+class SignedLease(unittest.TestCase):
+    """Ed25519ph, RFC 8032 7.3: the one vector both implementations agree on."""
+
+    SEED = bytes.fromhex(
+        "833fe62409237b9d62ec77587520911e9a759cec1d19755b7da901b96dca3d42")
+    PUBLIC = bytes.fromhex(
+        "ec172b93ad5e563bf4932c70e1245034c35467ef2efd4d64ebf819683467e2bf")
+    SIGNATURE = bytes.fromhex(
+        "98a70222f0b8121aa9d30f813d683f809e462b469c7ff87639499bb94e6dae41"
+        "31f85042463c2a355a2003d062adf5aaa10b8c61e636062aaad11c2a26083406")
+
+    def test_public_key_matches_the_vector(self):
+        self.assertEqual(server.signer_public(self.SEED), self.PUBLIC)
+
+    def test_signature_matches_the_vector(self):
+        # sign_lease appends to the lease it was given, so strip "abc" first.
+        self.assertEqual(server.sign_lease(self.SEED, b"abc")[3:], self.SIGNATURE)
+
+    def test_a_signed_lease_is_76_plus_64_bytes(self):
+        lease = server.issue_lease(SECRET, TAG, FP, HWID, NONCE, 1796421376)
+        signed = server.sign_lease(self.SEED, lease)
+        self.assertEqual(len(signed), server.SIGNED_LEASE_LEN)
+        self.assertEqual(signed[:server.LEASE_LEN], lease)
+        # The signature is over the 76 bytes, not over the body: the module
+        # verifies exactly that prefix. Checked by verifying it back.
+        self.assertEqual(len(signed[server.LEASE_LEN:]), 64)
+        self.assertTrue(server.verify_signature(self.PUBLIC, lease,
+                                                signed[server.LEASE_LEN:]))
+
+    def test_another_key_signs_differently(self):
+        lease = server.issue_lease(SECRET, TAG, FP, HWID, NONCE, 1)
+        other = server.sign_lease(bytes([7]) * 32, lease)
+        self.assertNotEqual(other, server.sign_lease(self.SEED, lease))
+
+
+class StoreDecisions(unittest.TestCase):
+    """The approval flow, without a socket: the decisions the handler asks for."""
+
+    def make(self):
+        import tempfile
+        path = os.path.join(tempfile.mkdtemp(), "store.json")
+        return server.Store(path, 600)
+
+    def test_a_new_machine_is_pending_until_approved(self):
+        store = self.make()
+        store.note_request(HWID, FP, TAG, 1000)
+        self.assertEqual(store.decision(HWID, FP), server.E_PENDING)
+        self.assertTrue(store.approve(HWID.hex()))
+        self.assertIsNone(store.decision(HWID, FP))
+
+    def test_denying_removes_an_approval_and_survives_a_reload(self):
+        store = self.make()
+        store.note_request(HWID, FP, TAG, 1000)
+        store.approve(HWID.hex())
+        store.deny(HWID.hex())
+        self.assertEqual(store.decision(HWID, FP), server.E_DENIED)
+        again = server.Store(store.path, 600)
+        self.assertEqual(again.decision(HWID, FP), server.E_DENIED)
+        self.assertNotIn(HWID.hex(), again.approvals)
+
+    def test_approving_clears_a_previous_denial(self):
+        store = self.make()
+        store.note_request(HWID, FP, TAG, 1000)
+        store.deny(HWID.hex())
+        store.approve(HWID.hex())
+        self.assertIsNone(store.decision(HWID, FP))
+
+    def test_a_revoked_build_outranks_an_approved_machine(self):
+        store = self.make()
+        store.note_request(HWID, FP, TAG, 1000)
+        store.approve(HWID.hex())
+        store.revoke(FP.hex())
+        self.assertEqual(store.decision(HWID, FP), server.E_REVOKED)
+        store.unrevoke(FP.hex())
+        self.assertIsNone(store.decision(HWID, FP))
+
+    def test_approving_a_machine_that_never_asked_is_an_error(self):
+        store = self.make()
+        self.assertFalse(store.approve("00" * 16))
+
+    def test_the_request_log_keeps_the_first_and_counts_the_rest(self):
+        store = self.make()
+        store.note_request(HWID, FP, TAG, 1000)
+        store.note_request(HWID, FP, TAG, 2000)
+        entry = store.snapshot()["requests"][HWID.hex()]
+        self.assertEqual(entry["first"], 1000)
+        self.assertEqual(entry["last"], 2000)
+        self.assertEqual(entry["count"], 2)
+        # No lease and no nonce are stored: the log is ids, not autorisation.
+        self.assertEqual(set(entry), {"first", "last", "count", "fp", "tag"})
+
+    def test_pending_is_the_set_not_yet_decided(self):
+        store = self.make()
+        other = bytes.fromhex("cd" * 16)
+        store.note_request(HWID, FP, TAG, 1)
+        store.note_request(other, FP, TAG, 1)
+        store.approve(HWID.hex())
+        self.assertEqual(store.snapshot()["pending"], [other.hex()])
+
+
+class RevocationFile(unittest.TestCase):
+    def test_parses_comments_blanks_and_refuses_junk(self):
+        import tempfile
+        path = os.path.join(tempfile.mkdtemp(), "revoke.txt")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("# pulled 2026-12-04\n"
+                         "1122334455667788\n"
+                         "\n"
+                         "not-a-fingerprint\n"
+                         "AABBCCDDEEFF0011  # trailing note\n")
+        found = server._read_revocations(path)
+        self.assertEqual(found, {"1122334455667788", "aabbccddeeff0011"})
+
+    def test_a_missing_file_is_an_empty_list(self):
+        self.assertEqual(server._read_revocations("/nonexistent/revoke.txt"), set())
+
+
+class AdminAccess(unittest.TestCase):
+    """The three locks on the admin API, tested as the pieces they are.
+
+    Config() reads the secret first, so each case needs a real one on disk;
+    the rest of the environment is set explicitly so the test does not depend
+    on the machine it runs on.
+    """
+
+    def config(self, **extra):
+        import contextlib
+        import io
+        import tempfile
+        folder = tempfile.mkdtemp()
+        secret = os.path.join(folder, "secret.key")
+        with open(secret, "wb") as handle:
+            handle.write(bytes(range(32)))
+        saved = dict(os.environ)
+        try:
+            os.environ.clear()
+            os.environ.update({"ACTIVATION_SECRET": secret})
+            os.environ.update(extra)
+            with contextlib.redirect_stderr(io.StringIO()):
+                return server.Config()
+        finally:
+            os.environ.clear()
+            os.environ.update(saved)
+
+    def test_admin_mode_requires_a_token(self):
+        with self.assertRaises(SystemExit) as caught:
+            self.config(ACTIVATION_ADMIN="1")
+        self.assertIn("ACTIVATION_ADMIN_TOKEN", str(caught.exception))
+
+    def test_a_short_token_is_refused(self):
+        with self.assertRaises(SystemExit) as caught:
+            self.config(ACTIVATION_ADMIN="1", ACTIVATION_ADMIN_TOKEN="short")
+        self.assertIn("too short", str(caught.exception))
+
+    def test_a_public_admin_bind_is_refused(self):
+        with self.assertRaises(SystemExit) as caught:
+            self.config(ACTIVATION_ADMIN="1", ACTIVATION_ADMIN_TOKEN="x" * 32,
+                        ACTIVATION_ADMIN_HOST="0.0.0.0")
+        self.assertIn("loopback", str(caught.exception))
+
+    def test_the_admin_port_is_off_unless_asked_for(self):
+        self.assertFalse(self.config().admin_enabled)
+
+    def test_approve_mode_is_parsed_and_unknown_values_mean_open(self):
+        self.assertTrue(self.config(ACTIVATION_APPROVE="approve").approve)
+        self.assertFalse(self.config(ACTIVATION_APPROVE="open").approve)
+        self.assertFalse(self.config(ACTIVATION_APPROVE="nonsense").approve)
+
+
+class AdminHandlerGuards(unittest.TestCase):
+    """The per-request checks inside the handler, without binding a socket.
+
+    _guard() is where the loopback-only rule is enforced a second time and
+    where the Host header is checked; both are plain attributes of the request,
+    so they can be exercised directly.
+    """
+
+    class Fake:
+        pass
+
+    def guard(self, peer, host, token="x" * 32):
+        handler = self.Fake()
+        handler.client_address = (peer, 1234)
+        handler.headers = {"Host": host}
+        handler.config = self.Fake()
+        handler.config.admin_token = token.encode()
+        replies = []
+        handler._json = lambda code, payload: replies.append((code, payload))
+        allowed = server.AdminHandler._guard(handler)
+        return allowed, replies
+
+    def test_a_non_loopback_peer_is_refused(self):
+        allowed, replies = self.guard("203.0.113.9", "127.0.0.1")
+        self.assertFalse(allowed)
+        self.assertEqual(replies[0][0], 403)
+
+    def test_a_forwarded_host_header_is_refused(self):
+        allowed, replies = self.guard("127.0.0.1", "lic.example.com")
+        self.assertFalse(allowed)
+        self.assertEqual(replies[0], (403, {"error": "loopback host only"}))
+
+    def test_a_missing_token_is_refused(self):
+        handler = self.Fake()
+        handler.client_address = ("127.0.0.1", 1)
+        handler.headers = {"Host": "127.0.0.1"}
+        handler.config = self.Fake()
+        handler.config.admin_token = b"secret-token-value"
+        replies = []
+        handler._json = lambda code, payload: replies.append((code, payload))
+        self.assertFalse(server.AdminHandler._guard(handler))
+        self.assertEqual(replies[0][0], 401)
+
+    def test_loopback_with_the_right_token_passes(self):
+        handler = self.Fake()
+        handler.client_address = ("127.0.0.1", 1)
+        handler.headers = {"Host": "localhost:8081",
+                           "Authorization": "Bearer " + "x" * 32}
+        handler.config = self.Fake()
+        handler.config.admin_token = ("x" * 32).encode()
+        handler._json = lambda code, payload: self.fail("refused: %r" % (payload,))
+        self.assertTrue(server.AdminHandler._guard(handler))
+
+
 class RequestParsing(unittest.TestCase):
     def test_round_trip(self):
         got = server.parse_request(request_line())
@@ -365,6 +588,127 @@ class AgainstTheModule(unittest.TestCase):
         lease[20] ^= 0xFF          # the hwid field, inside the MAC'd body
         out = self._verify(bytes(lease), hwid=bytes(lease[20:36]))
         self.assertNotEqual(out.returncode, 0)
+
+
+class LiveFlow(unittest.TestCase):
+    """A real server on a real loopback port, driven over HTTP.
+
+    The unit tests above check the pieces; this one checks that the pieces are
+    wired in the order the operator relies on: ask -> pending -> approve ->
+    lease, then revoke -> refused.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        import contextlib
+        import io
+        import tempfile
+        import threading
+        from http.server import ThreadingHTTPServer
+        folder = tempfile.mkdtemp()
+        secret = os.path.join(folder, "secret.key")
+        with open(secret, "wb") as handle:
+            handle.write(bytes(range(32)))
+        saved = dict(os.environ)
+        os.environ.clear()
+        os.environ.update({
+            "ACTIVATION_SECRET": secret,
+            "ACTIVATION_APPROVE": "approve",
+            "ACTIVATION_ADMIN": "1",
+            "ACTIVATION_ADMIN_TOKEN": "t" * 32,
+            "ACTIVATION_STORE": os.path.join(folder, "store.json"),
+        })
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                cls.config = server.Config()
+        finally:
+            os.environ.clear()
+            os.environ.update(saved)
+        server.Handler.config = cls.config
+        server.AdminHandler.config = cls.config
+        cls.public = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+        cls.admin = server.LoopbackServer(("127.0.0.1", 0), server.AdminHandler)
+        for srv in (cls.public, cls.admin):
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        for srv in (cls.public, cls.admin):
+            srv.shutdown()
+            srv.server_close()
+
+    def call(self, method, path, body=None, port=None, headers=None):
+        import http.client
+        target = port or self.public.server_address[1]
+        conn = http.client.HTTPConnection("127.0.0.1", target, timeout=5)
+        head = dict(headers or {})
+        payload = body
+        if isinstance(payload, str):
+            payload = payload.encode()
+        if payload is not None:
+            head.setdefault("Content-Type", "application/json")
+        conn.request(method, path, body=payload, headers=head)
+        reply = conn.getresponse()
+        data = reply.read().decode()
+        conn.close()
+        return reply.status, data
+
+    def admin_headers(self):
+        return {"Authorization": "Bearer " + "t" * 32}
+
+    def test_the_whole_approval_flow(self):
+        hwid = bytes.fromhex("aa" * 16)
+        line = request_line(hwid=hwid, nonce=bytes.fromhex("01" * 8))
+
+        status, body = self.call("POST", "/activate", line)
+        self.assertEqual(status, 403)
+        self.assertIn("error=pending", body)
+
+        port = self.admin.server_address[1]
+        status, body = self.call("GET", "/admin/status",
+                                 port=port, headers=self.admin_headers())
+        self.assertEqual(status, 200)
+        self.assertIn(hwid.hex(), body)
+
+        status, body = self.call("POST", "/admin/approve",
+                                 '{"hwid": "%s"}' % hwid.hex(),
+                                 port=port, headers=self.admin_headers())
+        self.assertEqual(status, 200, body)
+
+        status, body = self.call("POST", "/activate",
+                                 request_line(hwid=hwid,
+                                              nonce=bytes.fromhex("02" * 8)))
+        self.assertEqual(status, 200, body)
+        self.assertIn("lease=", body)
+
+        status, body = self.call("POST", "/admin/revoke", '{"fp": "%s"}' % FP.hex(),
+                                 port=port, headers=self.admin_headers())
+        self.assertEqual(status, 200, body)
+        status, body = self.call("POST", "/activate",
+                                 request_line(hwid=hwid,
+                                              nonce=bytes.fromhex("03" * 8)))
+        self.assertEqual(status, 403)
+        self.assertIn("error=revoked", body)
+
+    def test_the_admin_port_wants_the_token(self):
+        port = self.admin.server_address[1]
+        status, body = self.call("GET", "/admin/status", port=port)
+        self.assertEqual(status, 401)
+        status, body = self.call("GET", "/admin/status", port=port,
+                                 headers={"Authorization": "Bearer nope"})
+        self.assertEqual(status, 401)
+
+    def test_a_forwarded_host_header_is_refused_over_the_wire(self):
+        port = self.admin.server_address[1]
+        status, body = self.call("GET", "/admin/status", port=port,
+                                 headers={"Host": "lic.example.com",
+                                          "Authorization": "Bearer " + "t" * 32})
+        self.assertEqual(status, 403)
+        self.assertIn("loopback host", body)
+
+    def test_the_public_port_has_no_admin_routes(self):
+        status, body = self.call("GET", "/admin/status")
+        self.assertEqual(status, 404)
 
 
 if __name__ == "__main__":

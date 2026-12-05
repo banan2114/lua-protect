@@ -91,7 +91,7 @@ luajit tools/luaprotect.lua game/script.lua -o dist/script.lua --preset max \
 luajit tools/luaprotect.lua - --preset balanced < game/script.lua > dist/script.lua
 luajit tools/luaprotect.lua --help          # группа, нужная первой сборке, и индекс
 luajit tools/luaprotect.lua --help native   # одна группа
-luajit tools/luaprotect.lua --help all      # все 96 флагов
+luajit tools/luaprotect.lua --help all      # все 97 флагов
 ```
 
 Коды выхода: 0 — собрано, 1 — сборка не состоялась, 2 — неверная командная
@@ -210,7 +210,9 @@ luajit tools/luaprotect.lua game.lua -o dist/game.lua --vm selective --vm-fns li
   лежавший в файле до запуска. Нужен `--native-cc` с командой компилятора, а не
   `make native`.
 - `--license @token.hex`, `--activate-url URL` — подписанный токен со сроком и
-  HWID, либо лиз с вашего сервера.
+  HWID, либо лиз с вашего сервера. `--activate-sign-key FILE` добавляет к лизу
+  подпись издателя (Ed25519): сборка принимает только подписанный лиз, а
+  `luajit tools/activate.lua keygen` создаёт ключ.
 - `--cover off|light|full` — перед загрузчиком печатается обычный клиентский
   модуль (настройки и несколько функций), а литералы подаются как упакованные
   ассеты. Локальные имена, нарисовано на сборку, ничего не скрывает — только
@@ -325,6 +327,8 @@ README. Примеры — часть CI: `examples/protected-app/check.lua` п�
   правила границы, цена, замеры.
 - [`docs/native-module.md`](docs/native-module.md) — что даёт нативный модуль.
 - [`docs/cover.md`](docs/cover.md) — накрытие артефакта обычным кодом.
+- [`docs/kak-zapustit.md`](docs/kak-zapustit.md) — пошагово с нуля: сервер,
+  сборка, заявка, одобрение; сначала на одной машине, потом в интернете.
 - [`docs/activation.md`](docs/activation.md) — протокол активации.
 - [`docs/api.md`](docs/api.md) — программный интерфейс сборщика и поля `info`.
 - [`docs/troubleshooting.md`](docs/troubleshooting.md) — что делать с каждым

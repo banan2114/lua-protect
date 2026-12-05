@@ -33,6 +33,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PREFIX = b"LPACT1"
 LEASE_LEN = 76
+SIGNED_LEASE_LEN = LEASE_LEN + 64
 ACTIVATION_LABEL = b"LP1-activate"
 
 # Errors the artifact understands. The string is for your logs; the artifact only
@@ -44,6 +45,10 @@ E_MALFORMED = "malformed"
 E_REVOKED = "revoked"
 E_RATE = "rate"
 E_SECRET = "secret"
+# New in the approval flow: the machine is waiting for an operator, was refused
+# on purpose, or its grant was taken away after it had one.
+E_PENDING = "pending"
+E_DENIED = "denied"
 
 
 def activation_key(secret: bytes, tag: bytes) -> bytes:
@@ -60,6 +65,143 @@ def issue_lease(secret: bytes, tag: bytes, fingerprint: bytes, hwid: bytes,
             + fingerprint + hwid + nonce)
     assert len(body) == 44, len(body)
     return body + hmac.new(activation_key(secret, tag), body, hashlib.sha256).digest()
+
+
+# --------------------------------------------------------------- Ed25519ph
+# A build made with --activate-sign-key refuses a lease that carries only the
+# HMAC: it checks 64 more bytes with the issuer's public key, so the backend has
+# to mint them. This is Ed25519ph (RFC 8032 5.1) over the 76-byte lease, in
+# plain Python because the server is standard library only on purpose.
+#
+# It is not constant-time, and it does not need to be: signing happens here,
+# where the only secret is the issuer key and the messages are the leases this
+# process just built -- there is no attacker-chosen input to time.
+
+_P = 2 ** 255 - 19
+_L = 2 ** 252 + 27742317777372353535851937790883648493
+_D = (-121665 * pow(121666, _P - 2, _P)) % _P
+_SQRTM1 = pow(2, (_P - 1) // 4, _P)
+
+
+def _inv(x: int) -> int:
+    return pow(x, _P - 2, _P)
+
+
+def _recover_x(y: int, sign: int):
+    """The x that goes with y, or None when y is not on the curve."""
+    if y >= _P:
+        return None
+    x2 = (y * y - 1) * _inv(_D * y * y + 1) % _P
+    if x2 == 0:
+        return None if sign else 0
+    x = pow(x2, (_P + 3) // 8, _P)
+    if (x * x - x2) % _P != 0:
+        x = x * _SQRTM1 % _P
+    if (x * x - x2) % _P != 0:
+        return None
+    if (x & 1) != sign:
+        x = _P - x
+    return x
+
+
+_BY = 4 * _inv(5) % _P
+_BX = _recover_x(_BY, 0)
+_BASE = (_BX, _BY, 1, _BX * _BY % _P)
+
+
+def _point_add(p, q):
+    """Extended coordinates, the same formula the module uses."""
+    a = (p[1] - p[0]) * (q[1] - q[0]) % _P
+    b = (p[1] + p[0]) * (q[1] + q[0]) % _P
+    c = p[3] * q[3] * 2 * _D % _P
+    d = p[2] * q[2] * 2 % _P
+    e, f, g, h = b - a, d - c, d + c, b + a
+    return (e * f % _P, g * h % _P, g * f % _P, e * h % _P)
+
+
+def _scalarmult(point, scalar: int):
+    result = (0, 1, 1, 0)
+    for bit in reversed(range(scalar.bit_length())):
+        result = _point_add(result, result)
+        if (scalar >> bit) & 1:
+            result = _point_add(result, point)
+    return result
+
+
+def _encode(point) -> bytes:
+    x, y, z, _ = point
+    zi = _inv(z)
+    x, y = x * zi % _P, y * zi % _P
+    return (y | ((x & 1) << 255)).to_bytes(32, "little")
+
+
+def _expand(seed: bytes):
+    digest = hashlib.sha512(seed).digest()
+    a = bytearray(digest[:32])
+    a[0] &= 248
+    a[31] &= 127
+    a[31] |= 64
+    return int.from_bytes(a, "little"), digest[32:]
+
+
+def signer_public(seed: bytes) -> bytes:
+    """The 32 bytes a build compiles in (OX_BUILD_ED_PUB)."""
+    if len(seed) != 32:
+        raise ValueError("signer seed must be 32 bytes")
+    scalar, _ = _expand(seed)
+    return _encode(_scalarmult(_BASE, scalar))
+
+
+DOM2 = b"SigEd25519 no Ed25519 collisions" + bytes([1, 0])   # phflag=1, len(ctx)=0
+
+
+def sign_lease(seed: bytes, lease: bytes) -> bytes:
+    """Return the 140-byte signed lease: the 76 bytes plus the signature."""
+    scalar, prefix = _expand(seed)
+    public = _encode(_scalarmult(_BASE, scalar))
+    prehash = hashlib.sha512(lease).digest()
+    r = int.from_bytes(hashlib.sha512(DOM2 + prefix + prehash).digest(), "little") % _L
+    encoded_r = _encode(_scalarmult(_BASE, r))
+    k = int.from_bytes(hashlib.sha512(DOM2 + encoded_r + public + prehash).digest(),
+                       "little") % _L
+    s = (k * scalar + r) % _L
+    return lease + encoded_r + s.to_bytes(32, "little")
+
+
+def _decode_point(encoded: bytes):
+    if len(encoded) != 32:
+        return None
+    value = int.from_bytes(encoded, "little")
+    sign = value >> 255
+    y = value & ((1 << 255) - 1)
+    x = _recover_x(y, sign)
+    if x is None:
+        return None
+    return (x, y, 1, x * y % _P)
+
+
+def _encode_point(p) -> bytes:
+    return _encode(p)
+
+
+def verify_signature(public: bytes, message: bytes, signature: bytes) -> bool:
+    """Check one signed lease. Here so the server's own tests can round trip
+    what it mints; the module does the same check in C at run time."""
+    if len(public) != 32 or len(signature) != 64:
+        return False
+    a = _decode_point(public)
+    if a is None:
+        return False
+    r_bytes, s_bytes = signature[:32], signature[32:]
+    s_int = int.from_bytes(s_bytes, "little")
+    if s_int >= _L:
+        return False
+    prehash = hashlib.sha512(message).digest()
+    k = int.from_bytes(hashlib.sha512(DOM2 + r_bytes + public + prehash).digest(),
+                       "little") % _L
+    lhs = _scalarmult(_BASE, s_int)
+    rhs = _point_add(_scalarmult(a, k), _decode_point(r_bytes) or (0, 1, 1, 0))
+    return _encode_point(lhs) == _encode_point(rhs)
 
 
 def parse_request(line: bytes):
@@ -114,6 +256,18 @@ class Store:
         self.lock = threading.Lock()
         self.nonces: dict[str, int] = {}
         self.machines: dict[str, int] = {}
+        # The approval flow (ACTIVATION_APPROVE). Three sets and one log:
+        #   approvals -- machine ids an operator has let in
+        #   denied    -- machine ids an operator has refused (a grant withdrawn
+        #                after the fact moves the id here, so the next start
+        #                gets `denied` instead of silently queueing again)
+        #   revoked   -- build fingerprints taken away after they worked
+        #   requests  -- one entry per machine that ever asked, newest first;
+        #                this is the operator's queue
+        self.approvals: set[str] = set()
+        self.denied: set[str] = set()
+        self.revoked: set[str] = set()
+        self.requests: dict[str, dict] = {}
         self._load()
 
     def _load(self):
@@ -124,7 +278,11 @@ class Store:
                 data = json.load(handle)
             self.nonces = {k: int(v) for k, v in data.get("nonces", {}).items()}
             self.machines = {k: int(v) for k, v in data.get("machines", {}).items()}
-        except (OSError, ValueError):
+            self.approvals = set(data.get("approvals", []))
+            self.denied = set(data.get("denied", []))
+            self.revoked = set(data.get("revoked", []))
+            self.requests = dict(data.get("requests", {}))
+        except (OSError, ValueError, TypeError):
             # A corrupt store is not a reason to hand out leases. Start empty and
             # say so: the operator can see it in the log.
             print("activate: ignoring an unreadable store", file=sys.stderr)
@@ -134,8 +292,100 @@ class Store:
             return
         tmp = self.path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as handle:
-            json.dump({"nonces": self.nonces, "machines": self.machines}, handle)
+            json.dump({
+                "nonces": self.nonces,
+                "machines": self.machines,
+                "approvals": sorted(self.approvals),
+                "denied": sorted(self.denied),
+                "revoked": sorted(self.revoked),
+                "requests": self.requests,
+            }, handle)
         os.replace(tmp, self.path)
+
+    # ------------------------------------------------------------- approvals --
+    def note_request(self, hwid: bytes, fingerprint: bytes, tag: bytes,
+                     now: int) -> None:
+        """Remember that this machine asked, and when it first/last did.
+
+        Kept forever on purpose: "this machine asked three weeks ago and was
+        approved" is exactly what an operator needs when a customer writes in.
+        The log holds no lease and no secret, only the ids the request already
+        carried.
+        """
+        key = hwid.hex()
+        with self.lock:
+            entry = self.requests.get(key) or {"first": now, "count": 0}
+            entry["last"] = now
+            entry["count"] = int(entry.get("count", 0)) + 1
+            entry["fp"] = fingerprint.hex()
+            entry["tag"] = tag.hex()
+            self.requests[key] = entry
+            self._save()
+
+    def decision(self, hwid: bytes, fingerprint: bytes) -> str | None:
+        """What the approval flow says about this machine, if anything."""
+        machine, build = hwid.hex(), fingerprint.hex()
+        with self.lock:
+            if build in self.revoked:
+                return E_REVOKED
+            if machine in self.denied:
+                return E_DENIED
+            if machine in self.approvals:
+                return None            # let in
+        return E_PENDING                 # nobody has decided yet
+
+    def approve(self, hwid: str, known_only: bool = True) -> bool:
+        """Let this machine in. Returns False when it never asked.
+
+        `known_only` is the queue workflow ("approve the request I just read");
+        an operator who has the id from a support ticket can pre-approve
+        instead (`known_only=False`), and the request log then fills in when
+        the customer actually runs the build.
+        """
+        if len(hwid) != 32 or hwid.strip("0123456789abcdef"):
+            return False
+        with self.lock:
+            if known_only and hwid not in self.requests:
+                return False
+            self.approvals.add(hwid)
+            self.denied.discard(hwid)
+            self._save()
+            return True
+
+    def deny(self, hwid: str) -> bool:
+        with self.lock:
+            if hwid not in self.requests:
+                return False
+            self.denied.add(hwid)
+            self.approvals.discard(hwid)
+            self.machines.pop(hwid, None)
+            self._save()
+            return True
+
+    def revoke(self, fingerprint: str) -> bool:
+        with self.lock:
+            self.revoked.add(fingerprint)
+            self._save()
+            return True
+
+    def unrevoke(self, fingerprint: str) -> bool:
+        with self.lock:
+            gone = fingerprint in self.revoked
+            self.revoked.discard(fingerprint)
+            self._save()
+            return gone
+
+    def snapshot(self) -> dict:
+        with self.lock:
+            return {
+                "machines": len(self.machines),
+                "nonces": len(self.nonces),
+                "approved": len(self.approvals),
+                "denied": len(self.denied),
+                "revoked": sorted(self.revoked),
+                "pending": sorted(set(self.requests) - self.approvals - self.denied),
+                "requests": {k: dict(v) for k, v in self.requests.items()},
+            }
 
     def accept(self, nonce: bytes, hwid: bytes, limit: int, now: int) -> str | None:
         """Record an accepted nonce. Returns an error string or None."""
@@ -251,6 +501,137 @@ class Config:
             window = lease_seconds
         self.store = Store(store_path, window)
         self.limiter = Limiter(self.rate, self.burst)
+        # ------------------------------------------------------- approvals --
+        # "approve" turns every new machine into a request an operator has to
+        # answer; "open" is the old behaviour (the HMAC, quota and deny list
+        # decide). Named `open` rather than `off` so the log line reads as what
+        # it is.
+        self.approve = os.environ.get("ACTIVATION_APPROVE", "open").lower() in (
+            "1", "true", "yes", "on", "approve")
+        self._start_revocation_watch()
+        # The admin API listens on its own socket, and that socket may only be
+        # loopback: the contract for it is the same plain HTTP as the public
+        # one, so "reachable from the internet" would mean "admin token over
+        # cleartext". The check is on the address, not on a header, because a
+        # header is what a proxy on another host would set for you.
+        self.admin_enabled = os.environ.get("ACTIVATION_ADMIN", "").lower() in (
+            "1", "true", "yes", "on")
+        self.admin_token = None
+        self.admin_host = os.environ.get("ACTIVATION_ADMIN_HOST", "127.0.0.1")
+        self.admin_port = int(os.environ.get("ACTIVATION_ADMIN_PORT", "8081"))
+        if self.admin_enabled:
+            token = os.environ.get("ACTIVATION_ADMIN_TOKEN", "")
+            if not token:
+                raise SystemExit(
+                    "activate: ACTIVATION_ADMIN=1 needs ACTIVATION_ADMIN_TOKEN "
+                    "(use a long random string, e.g. `head -c 32 /dev/urandom | "
+                    "base64`)")
+            if len(token) < 16:
+                raise SystemExit("activate: ACTIVATION_ADMIN_TOKEN is too short; "
+                                 "16 characters is the floor, 32+ is the point")
+            self.admin_token = token.encode("utf-8")
+            if self.admin_host not in ("127.0.0.1", "::1", "localhost"):
+                raise SystemExit(
+                    "activate: ACTIVATION_ADMIN_HOST must be a loopback address "
+                    "(127.0.0.1 or ::1), not %r: the admin token is a bearer "
+                    "token and this endpoint speaks plain HTTP" % self.admin_host)
+
+        # The issuer key, when the builds were made with --activate-sign-key.
+        # Without it a signed build gets a 76-byte lease and refuses it (-2),
+        # which reads at the user's end as "damaged payload"; so the key is
+        # read at startup and a bad one stops the process here.
+        self.signer = None
+        signer_path = os.environ.get("ACTIVATION_SIGN_KEY")
+        if signer_path:
+            try:
+                with open(signer_path, "rb") as handle:
+                    seed = handle.read()
+            except OSError as bad:
+                raise SystemExit("activate: cannot read ACTIVATION_SIGN_KEY %s: %s"
+                                 % (signer_path, bad.strerror or bad))
+            seed = seed.strip()
+            if len(seed) == 64:
+                try:
+                    seed = bytes.fromhex(seed.decode("ascii"))
+                except (ValueError, UnicodeDecodeError):
+                    raise SystemExit("activate: ACTIVATION_SIGN_KEY is neither "
+                                     "32 raw bytes nor 64 hex digits")
+            if len(seed) != 32:
+                raise SystemExit("activate: the signer key must be 32 bytes")
+            self.signer = seed
+            print("activate: signing leases with key %s"
+                  % signer_public(seed).hex()[:16], file=sys.stderr)
+
+
+    # The revocation file exists so that the one thing an operator has to be
+    # able to do *right now* -- pull a build -- does not require the admin port,
+    # a token in an environment, or a restart. Touch the file, the watcher picks
+    # it up within a second, and the next request is refused.
+    #
+    # It is a *second* source, not the only one: revocations made through the
+    # admin API live in the store. The effective list is the union, so a build
+    # can be pulled either way and neither source can quietly undo the other.
+    def _start_revocation_watch(self) -> None:
+        path = os.environ.get("ACTIVATION_REVOKE_FILE")
+        self.revoke_file = path
+        self.file_revoked: set[str] = set()
+        self._revoke_stamp = None
+        if not path:
+            return
+        self.file_revoked = _read_revocations(path)
+        try:
+            self._revoke_stamp = os.stat(path).st_mtime_ns
+        except OSError:
+            self._revoke_stamp = None
+
+        def loop():
+            while True:
+                time.sleep(1.0)
+                try:
+                    stamp = os.stat(path).st_mtime_ns
+                except OSError:
+                    # The file may be being rewritten (rename is atomic, but an
+                    # editor may truncate first). Keep the last good set.
+                    continue
+                if stamp == self._revoke_stamp:
+                    continue
+                self._revoke_stamp = stamp
+                found = _read_revocations(path)
+                if found != self.file_revoked:
+                    self.file_revoked = found
+                    print("activate: revocation file: %d build(s) revoked"
+                          % len(found), file=sys.stderr)
+
+        threading.Thread(target=loop, name="revocations", daemon=True).start()
+
+    def is_revoked(self, fingerprint_hex: str) -> bool:
+        return (fingerprint_hex in self.file_revoked
+                or fingerprint_hex in self.store.revoked)
+
+
+
+def _read_revocations(path: str) -> set[str]:
+    """One fingerprint per line, `#` comments. Empty or missing is no revocations."""
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            lines = handle.readlines()
+    except FileNotFoundError:
+        return set()
+    except OSError as bad:
+        print("activate: cannot read %s: %s" % (path, bad.strerror or bad),
+              file=sys.stderr)
+        return set()
+    out = set()
+    for line in lines:
+        item = line.split("#", 1)[0].strip().lower()
+        if not item:
+            continue
+        if len(item) != 16 or item.strip("0123456789abcdef"):
+            print("activate: %s: ignoring %r (16 hex digits expected)"
+                  % (path, item), file=sys.stderr)
+            continue
+        out.add(item)
+    return out
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -305,11 +686,31 @@ class Handler(BaseHTTPRequestHandler):
             self._reply(403, PREFIX.decode() + " error=" + E_CLOCK)
             return
 
-        if request["fingerprint"].hex() in cfg.deny:
-            # Revoked build. Checked before the store so a revoked build cannot
-            # burn a nonce or a machine slot.
+        build = request["fingerprint"].hex()
+        # Revoked builds: the env list, the file, and the admin API all answer
+        # the same question. Checked before the store so a revoked build cannot
+        # burn a nonce or a machine slot.
+        if build in cfg.deny or cfg.is_revoked(build):
             self._reply(403, PREFIX.decode() + " error=" + E_REVOKED)
             return
+
+        # The approval flow: every machine an operator has not let in is a
+        # request, not a lease. Logged whether or not it is approved, so the
+        # operator can see who is waiting; the log holds ids, never a lease.
+        cfg.store.note_request(request["hwid"], request["fingerprint"],
+                               request["tag"], now)
+        if cfg.approve:
+            verdict = cfg.store.decision(request["hwid"], request["fingerprint"])
+            if verdict:
+                self._reply(403, PREFIX.decode() + " error=" + verdict)
+                return
+        else:
+            # Open mode still honours a per-machine refusal made through the
+            # admin API: an operator who denied one machine meant it.
+            verdict = cfg.store.decision(request["hwid"], request["fingerprint"])
+            if verdict in (E_DENIED, E_REVOKED):
+                self._reply(403, PREFIX.decode() + " error=" + verdict)
+                return
 
         error = cfg.store.accept(request["nonce"], request["hwid"],
                                  cfg.max_machines, now)
@@ -320,7 +721,170 @@ class Handler(BaseHTTPRequestHandler):
         expires = now + int(cfg.days * 86400)
         lease = issue_lease(cfg.secret, request["tag"], request["fingerprint"],
                             request["hwid"], request["nonce"], expires)
+        # 140 bytes when a signer key is configured, 76 otherwise: a build
+        # without the public key ignores the tail, a build with one demands it.
+        if cfg.signer:
+            lease = sign_lease(cfg.signer, lease)
         self._reply(200, PREFIX.decode() + " lease=" + lease.hex())
+
+
+class AdminHandler(BaseHTTPRequestHandler):
+    """The operator's API, on its own listener.
+
+    Three locks, and they are independent on purpose:
+
+      1. the socket binds a loopback address, so a packet from another host has
+         no route to it at all;
+      2. the peer address is checked again per request, so a proxy or an SSH
+         forward that does reach the socket still has to look like loopback --
+         and a forward from another host does not;
+      3. a bearer token, compared in constant time, because loopback is shared
+         by every account on the box.
+
+    Token without loopback, or loopback without token, is a deployment mistake;
+    the process refuses to start rather than be half-guarded.
+    """
+
+    config: Config = None            # set by main()
+
+    def log_message(self, fmt, *args):      # noqa: N802 - http.server spells it this way
+        # Never log the token, and never the body: the body carries machine ids.
+        sys.stderr.write("activate-admin: %s %s\n" % (self.address_string(), fmt % args))
+
+    def _json(self, code: int, payload) -> None:
+        body = (json.dumps(payload, sort_keys=True) + "\n").encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _guard(self) -> bool:
+        """True when the caller may proceed; otherwise the reply is already out."""
+        peer = self.client_address[0]
+        if peer not in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
+            # Reachable only through a forward someone set up. Refuse without a
+            # hint: an attacker learns nothing, an operator sees it in the log.
+            self._json(403, {"error": "loopback only"})
+            return False
+        # The peer address is what the kernel says, and the socket is bound to
+        # loopback; the Host header is what the caller *claims*. They agree only
+        # when the request was addressed to this machine. A proxy that terminates
+        # outside and forwards in keeps its own Host, and that is exactly the
+        # shape that must not reach an admin token.
+        host = (self.headers.get("Host") or "").rsplit(":", 1)[0].strip("[]").lower()
+        if host not in ("127.0.0.1", "localhost", "::1"):
+            self._json(403, {"error": "loopback host only"})
+            return False
+        header = self.headers.get("Authorization", "")
+        given = header[7:] if header.startswith("Bearer ") else ""
+        if not given or not hmac.compare_digest(given.encode("utf-8", "replace"),
+                                                self.config.admin_token):
+            self._json(401, {"error": "bad or missing token"})
+            return False
+        return True
+
+    def _body(self) -> dict:
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            length = 0
+        if length <= 0 or length > 65536:
+            return {}
+        try:
+            data = json.loads(self.rfile.read(length))
+        except (ValueError, UnicodeDecodeError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def do_GET(self):                        # noqa: N802 - http.server API
+        if not self._guard():
+            return
+        store = self.config.store
+        path = self.path.split("?")[0]
+        if path == "/admin/status":
+            snap = store.snapshot()
+            snap["approve_mode"] = self.config.approve
+            snap["signing"] = bool(self.config.signer)
+            snap["lease_days"] = self.config.days
+            snap["max_machines"] = self.config.max_machines
+            snap["revoke_file"] = self.config.revoke_file
+            self._json(200, snap)
+            return
+        if path == "/admin/requests":
+            self._json(200, {"requests": store.snapshot()["requests"]})
+            return
+        self._json(404, {"error": "not found"})
+
+    def do_POST(self):                       # noqa: N802 - http.server API
+        if not self._guard():
+            return
+        store = self.config.store
+        path = self.path.split("?")[0]
+        body = self._body()
+        if path == "/admin/approve":
+            machine = str(body.get("hwid", "")).lower()
+            # "force" pre-approves an id the operator has out of band (a
+            # ticket), so the customer does not have to fail once first.
+            known_only = not bool(body.get("force"))
+            if not store.approve(machine, known_only=known_only):
+                self._json(404, {"error": "no such machine id in the request log "
+                                          "(send \"force\": true to pre-approve)"})
+                return
+            print("activate: approved %s" % machine[:16], file=sys.stderr)
+            self._json(200, {"approved": machine})
+            return
+        if path == "/admin/deny":
+            machine = str(body.get("hwid", "")).lower()
+            if not store.deny(machine):
+                self._json(404, {"error": "no such machine id in the request log"})
+                return
+            print("activate: denied %s" % machine[:16], file=sys.stderr)
+            self._json(200, {"denied": machine})
+            return
+        if path == "/admin/revoke":
+            build = str(body.get("fp", "")).lower()
+            if len(build) != 16 or build.strip("0123456789abcdef"):
+                self._json(400, {"error": "fp wants 16 hex digits"})
+                return
+            store.revoke(build)
+            print("activate: revoked build %s" % build, file=sys.stderr)
+            self._json(200, {"revoked": build})
+            return
+        if path == "/admin/unrevoke":
+            build = str(body.get("fp", "")).lower()
+            if len(build) != 16 or build.strip("0123456789abcdef"):
+                self._json(400, {"error": "fp wants 16 hex digits"})
+                return
+            was = store.unrevoke(build)
+            print("activate: unrevoked build %s" % build, file=sys.stderr)
+            self._json(200, {"unrevoked": build, "was_revoked": was})
+            return
+        self._json(404, {"error": "not found"})
+
+
+class LoopbackServer(ThreadingHTTPServer):
+    """A server bound to one loopback address, not to every interface.
+
+    ``HTTPServer`` calls ``bind()`` with ``('', 8081)`` for an IPv4 host, which
+    listens on 0.0.0.0 -- the admin port would be reachable from the network
+    even though the address in the environment says 127.0.0.1. Rebinding to the
+    exact address is the difference between "configured loopback" and "actually
+    loopback"; the peer check below covers the case where something forwards to
+    the socket anyway.
+    """
+
+    def server_bind(self):                   # noqa: N802 - http.server API
+        import socket as _socket
+        self.socket.setsockopt(_socket.SOL_SOCKET, _socket.SO_REUSEADDR, 1)
+        self.socket.bind(self.server_address)
+        self.server_address = self.socket.getsockname()
+        self.server_name = "activate-admin"
+        self.server_port = self.server_address[1]
+
+    def verify_request(self, request, client_address):   # noqa: N802
+        return client_address[0] in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
 
 
 def main():
@@ -336,8 +900,26 @@ def main():
             "activate: pick another port, e.g. ACTIVATION_PORT=18080, and let "
             "nginx proxy to it"
             % (config.host, config.port, busy.strerror or busy))
-    print("activate: listening on %s:%d, leases %s day(s), %s machine limit"
-          % (config.host, config.port, config.days, config.max_machines or "no"),
+    admin = None
+    if config.admin_enabled:
+        AdminHandler.config = config
+        try:
+            admin = LoopbackServer((config.admin_host, config.admin_port),
+                                   AdminHandler)
+        except OSError as busy:
+            raise SystemExit("activate: cannot listen on admin %s:%d: %s"
+                             % (config.admin_host, config.admin_port,
+                                busy.strerror or busy))
+        threading.Thread(target=admin.serve_forever, name="admin",
+                         daemon=True).start()
+        print("activate: admin API on http://%s:%d (loopback + token only)"
+              % (config.admin_host, config.admin_port), file=sys.stderr)
+
+    print("activate: listening on %s:%d, leases %s day(s), %s machine limit, "
+          "approval %s"
+          % (config.host, config.port, config.days,
+             config.max_machines or "no",
+             "required" if config.approve else "open"),
           file=sys.stderr)
     if config.host not in ("127.0.0.1", "localhost", "::1"):
         print("activate: reachable from other hosts -- terminate TLS in front",

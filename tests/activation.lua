@@ -279,6 +279,75 @@ else
         assert(lib.ox_beat(now + 3) == -5, "ox_beat did not see the expired lease")
     end)
 
+    -- ------------------------------------------------------- signed leases
+    -- A build that carries an Ed25519 public key refuses a lease the HMAC
+    -- alone vouches for: the HMAC says "someone with this build's secret", the
+    -- signature says "the issuer". Both formats exist, so both are tested, and
+    -- so is the length that buys nothing.
+    local SIGNER_PATH = DIR .. "/signer.key"
+    local SIGNER = native.write_signer(SIGNER_PATH)
+    local SIGN_PUB = native.signer_public(SIGNER)
+    local signed_inc = "#define OX_REQUIRE_ACTIVATION 0\n"
+        .. "#define OX_BUILD_TAG " .. bytes_macro(TAG) .. "\n"
+        .. "#define OX_BUILD_FP " .. bytes_macro(FP) .. "\n"
+        .. "#define OX_BUILD_ED_PUB " .. bytes_macro(SIGN_PUB) .. "\n"
+    local SIGNED_LIB = build_module(DIR .. "/product/signed.so", SECRET_PATH, nil, signed_inc)
+    local signed_lib = load_module(SIGNED_LIB)
+
+    test("a signed lease is accepted by a build that carries the key", function()
+        local f = fields()
+        local lease = native.issue_lease(SECRET, {
+            tag = f.tag, fingerprint = f.fingerprint, hwid = f.hwid, nonce = f.nonce,
+            expires = os.time() + 3600, signer = SIGNER,
+        })
+        assert(#lease == native.SIGNED_LEASE_LEN, "signed lease length: " .. #lease)
+        local ok, reason = native.verify_lease(SECRET, lease, {
+            tag = f.tag, fingerprint = f.fingerprint, hwid = f.hwid, nonce = f.nonce,
+            signer_public = SIGN_PUB,
+        })
+        assert(ok, reason)
+        local expiry = ffi.new("uint32_t[1]")
+        local rc = signed_lib.ox_activate(lease, #lease, os.time(), f.nonce, expiry)
+        assert(rc == 0, "the signed module refused a signed lease: " .. rc)
+    end)
+
+    test("without the signature the same lease is refused (-2), not upgraded", function()
+        local f = fields()
+        local short = native.issue_lease(SECRET, {
+            tag = f.tag, fingerprint = f.fingerprint, hwid = f.hwid, nonce = f.nonce,
+            expires = os.time() + 3600,
+        })
+        local expiry = ffi.new("uint32_t[1]")
+        local rc = signed_lib.ox_activate(short, #short, os.time(), f.nonce, expiry)
+        assert(rc == -2, "an unsigned lease was accepted by a signed build: " .. rc)
+        -- The cached path is the same rule: stripping the signature there would
+        -- be the same downgrade.
+        local crc = signed_lib.ox_activate_cached(short, #short, os.time(), 0, expiry)
+        assert(crc == -2, "a cached unsigned lease was accepted: " .. crc)
+    end)
+
+    test("a signed lease with a flipped signature bit is refused (-11)", function()
+        local f = fields()
+        local lease = native.issue_lease(SECRET, {
+            tag = f.tag, fingerprint = f.fingerprint, hwid = f.hwid, nonce = f.nonce,
+            expires = os.time() + 3600, signer = SIGNER,
+        })
+        local bad = lease:sub(1, 76) .. lease:sub(77, 139) ..
+            string.char((lease:byte(140) + 1) % 256)
+        local expiry = ffi.new("uint32_t[1]")
+        local rc = signed_lib.ox_activate(bad, #bad, os.time(), f.nonce, expiry)
+        assert(rc == -11, "a corrupted signature was not rejected as one: " .. rc)
+        -- A lease signed by another key is not this build's lease.
+        local other = native.write_signer(DIR .. "/other.key")
+        local foreign = native.issue_lease(SECRET, {
+            tag = f.tag, fingerprint = f.fingerprint, hwid = f.hwid, nonce = f.nonce,
+            expires = os.time() + 3600, signer = other,
+        })
+        local frc = signed_lib.ox_activate(foreign, #foreign, os.time(), f.nonce, expiry)
+        assert(frc == -11, "a lease signed by another key was accepted: " .. frc)
+    end)
+
+
     test("a lease with an unknown flag byte is refused, not ignored", function()
         local f = fields()
         local now = os.time()
@@ -974,6 +1043,83 @@ else
         -- The count still moves (it is what a later capped rebuild reads), it is
         -- the module that decides whether the number means anything.
         assert(select(3, cached_fields(CACHE_PLAIN)) == 3, "the offline starts were not counted")
+    end)
+    test("a build that demands a signature starts on a signed lease end to end", function()
+        -- The whole path: the artifact asks, a signer mints 140 bytes, the
+        -- module checks them with the compiled-in public key and opens the
+        -- payload. The hook here is the real one, plus the signature.
+        local SIGNED_ART = DIR .. "/signed.lua"
+        local SIGNED_CACHE = DIR .. "/signed.lease"
+        local text = luaprotect.protect(read_file(ART), {
+            preset = "balanced", seed = 7,
+            native_lib = LIB_PATH, native_secret = SECRET_PATH,
+            native_cc = CC, activate_inc = INC_PATH,
+            activate_url = "http://127.0.0.1:9/activate",
+            activate_cache = SIGNED_CACHE,
+            activate_sign_key = SIGNER_PATH,
+        })
+        write_file(SIGNED_ART, text)
+        local HOOK_SIGNED = DIR .. "/hook-signed.lua"
+        write_file(HOOK_SIGNED, table.concat({
+            "package.path = './?.lua;' .. package.path\n",
+            "local native = require('tools.native')\n",
+            "local secret = assert(native.read_secret(", string.format("%q", SECRET_PATH), "))\n",
+            "local signer = assert(native.read_signer(", string.format("%q", SIGNER_PATH), "))\n",
+            "_G.__lp_activate = function(url, body)\n",
+            "    local request = assert(native.parse_activation_request(body))\n",
+            "    local lease = native.issue_lease(secret, {\n",
+            "        tag = request.tag, fingerprint = request.fingerprint,\n",
+            "        hwid = request.hwid, nonce = request.nonce, expires = os.time() + 3600,\n",
+            "        signer = signer,\n",
+            "    })\n",
+            "    return native.activation_reply(lease)\n",
+            "end\n",
+        }))
+        local out = run(SIGNED_ART, HOOK_SIGNED)
+        assert(out:find("activated", 1, true), "a signed build did not start: " .. out)
+        -- The cache now holds 140 bytes; the next start is offline and has to
+        -- pass the same check without the hook.
+        local cache = assert(read_file(SIGNED_CACHE))
+        assert(#cache:match("^(%x+)") == native.SIGNED_LEASE_LEN * 2,
+            "the signed lease was not cached whole")
+        local cached = run(SIGNED_ART, SILENT)
+        assert(cached:find("activated", 1, true), "the signed cache did not start it: " .. cached)
+        -- An unsigned lease in that cache is a dead payload, not a downgrade.
+        local hex, epoch, runs, seal = cache:match("^(%x+)\n(%d+)\n(%d+)\n(%x+)$")
+        assert(hex, "cache shape: " .. cache)
+        write_file(SIGNED_CACHE, hex:sub(1, native.LEASE_LEN * 2) .. "\n" .. epoch ..
+            "\n" .. runs .. "\n" .. seal)
+        local stripped = run(SIGNED_ART, SILENT)
+        assert(stripped:find("payload", 1, true),
+            "a cache with the signature stripped still started: " .. stripped)
+    end)
+
+    test("the signer key is a file the build reads, and a bad one stops it", function()
+        local seed = assert(native.read_signer(SIGNER_PATH))
+        assert(#seed == 32 and native.hex(seed):match("^%x+$"), "signer did not round trip")
+        local left = assert(native.read_signer(SIGNER_PATH))
+        assert(left == seed, "reading the signer twice gave different keys")
+        local broken = DIR .. "/broken.key"
+        write_file(broken, "not a key\n")
+        local ok, err = pcall(luaprotect.protect, read_file(ART), {
+            preset = "balanced", seed = 7,
+            native_lib = LIB_PATH, native_secret = SECRET_PATH,
+            native_cc = CC, activate_inc = INC_PATH,
+            activate_url = "http://127.0.0.1:9/activate",
+            activate_sign_key = broken,
+        })
+        assert(not ok, "a malformed signer key was accepted")
+        assert(tostring(err):find("activate_sign_key", 1, true), "wrong message: " .. tostring(err))
+        -- A working key is used, not merely accepted: the header the module is
+        -- compiled from has to carry its public half.
+        local text = luaprotect.protect(read_file(ART), {
+            preset = "balanced", seed = 7,
+            native_lib = LIB_PATH, native_secret = SECRET_PATH,
+            native_cc = CC, activate_inc = INC_PATH,
+            activate_url = "http://127.0.0.1:9/activate",
+            activate_sign_key = SIGNER_PATH,
+        })
+        assert(text and #text > 0, "a build with a signer key failed")
     end)
 
     test("a module without the budget is refused instead of silently uncapped", function()

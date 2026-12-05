@@ -3276,7 +3276,10 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
                 }),
                 "  if __reply then",
                 "   local __p,__h=__reply:match('^(%S+)%s+lease=(%S+)%s*$')",
-                "   if __p=='LPACT1' and __h and #__h==152 then",
+                -- 152 hex digits is a 76-byte lease, 280 a 140-byte signed one:
+                -- a build that carries the issuer key refuses the short form, so
+                -- the loader must not filter it out before the module sees it.
+                "   if __p=='LPACT1' and __h and (#__h==152 or #__h==280) then",
                 "    local __lease=(__h:gsub('%x%x',function(h) return string.char(tonumber(h,16)) end))",
                 "    if __nx.ox_activate(__lease,#__lease,__now0,__nn,__le)==0 then __gran=1",
                 -- Written beside the cache and renamed over it: a process
@@ -3288,7 +3291,7 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
                 "  if __gran==0 then",
                 "   local __f=io.open(__cp,'rb') if __f then local __t=__f:read('*a') __f:close()",
                 "    local __h,__ls,__nr,__ms=__t:match('^(%x+)%s*(%d+)%s*(%d*)%s*(%x*)')",
-                "    if __h and #__h==152 then",
+                "    if __h and (#__h==152 or #__h==280) then",
                 "     local __lease=(__h:gsub('%x%x',function(h) return string.char(tonumber(h,16)) end))",
                 "     local __mk=nil",
                 "     if __ms and #__ms==32 then __mk=__ff.new('uint8_t[16]') local __i=0",

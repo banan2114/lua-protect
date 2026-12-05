@@ -327,6 +327,8 @@ README. Примеры — часть CI: `examples/protected-app/check.lua` п�
   правила границы, цена, замеры.
 - [`docs/native-module.md`](docs/native-module.md) — что даёт нативный модуль.
 - [`docs/cover.md`](docs/cover.md) — накрытие артефакта обычным кодом.
+- [`docs/kak-zapustit.md`](docs/kak-zapustit.md) — пошагово с нуля: сервер,
+  сборка, заявка, одобрение; сначала на одной машине, потом в интернете.
 - [`docs/activation.md`](docs/activation.md) — протокол активации.
 - [`docs/api.md`](docs/api.md) — программный интерфейс сборщика и поля `info`.
 - [`docs/troubleshooting.md`](docs/troubleshooting.md) — что делать с каждым

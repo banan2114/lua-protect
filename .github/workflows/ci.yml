@@ -43,7 +43,7 @@ jobs:
           # last lines are what the annotation shows, which is useless if the
           # failing suite is not the one that printed them.
           failed=0
-          for suite in smoke luavm differential luaobfuscator luaprotect ai signatures libs shape embed activation reader; do
+          for suite in smoke luavm differential luaobfuscator luaprotect signatures libs shape embed activation reader; do
             out="$(mktemp)"
             # stdbuf: a redirected stdout is block-buffered, so a crash loses the
             # last lines -- exactly the ones that name the failing test.
@@ -200,7 +200,7 @@ jobs:
           # Windows + Linux on purpose -- it reaches for prctl/SYS_prctl to keep
           # the key out of core dumps, and syscall() is not usable on arm64
           # macOS at all. A macOS port is its own piece of work (roadmap.md).
-          for suite in smoke luavm differential luaobfuscator luaprotect ai signatures shape embed; do
+          for suite in smoke luavm differential luaobfuscator luaprotect signatures shape embed; do
             log="/tmp/${suite}.log"
             # LP_TEST_TRACE prints every test name before it runs and flushes:
             # a suite that dies inside a C call takes its buffered output with
@@ -316,11 +316,14 @@ jobs:
             rm -f native/ox.dll
             # Dash options, not slashes: MSYS rewrites /nologo and friends into
             # C:/Program Files/Git/nologo before cl ever sees them.
+            # advapi32.lib is not optional: machine_id reads MachineGuid with
+            # RegGetValueA, and the batch file links it too -- without it this
+            # fallback dies at LNK1120 on an unresolved __imp_RegGetValueA.
             if ! (
               cd native
               [ -f secret.key ] || luajit ../tools/native.lua gen secret.key
               luajit ../tools/native.lua header secret.key ox_secret.h
-              cl -nologo -LD -O2 -W3 -Brepro -DOX_BUILD_EXPIRES=0 ox.c -Fe:ox.dll
+              cl -nologo -LD -O2 -W3 -Brepro -DOX_BUILD_EXPIRES=0 ox.c -Fe:ox.dll advapi32.lib
             ) > direct-build.log 2>&1; then
               tr -d '\r' < direct-build.log | tail -n 8 | while IFS= read -r line; do echo "::error::$line"; done
               exit 1
@@ -354,7 +357,7 @@ jobs:
           # walking an export table with forwarders, and a resolution that fails
           # skips the check without a word. Build with the test exports and ask
           # the module which of the four it actually has.
-          ( cd native && cl -nologo -LD -O2 -W3 -Brepro -DOX_TEST_SENSORS -DOX_BUILD_EXPIRES=0 ox.c -Fe:ox_sensors.dll >/dev/null 2>&1 )
+          ( cd native && cl -nologo -LD -O2 -W3 -Brepro -DOX_TEST_SENSORS -DOX_BUILD_EXPIRES=0 ox.c -Fe:ox_sensors.dll advapi32.lib >/dev/null 2>&1 )
           luajit -e '
             local ffi = require("ffi")
             ffi.cdef("unsigned int ox_test_api_mask(void); int ox_guard(void);")

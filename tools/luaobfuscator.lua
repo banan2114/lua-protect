@@ -754,6 +754,9 @@ function M.obfuscate(source, options)
 
     local native_key = options.native_key
     if native_key then
+        if type(native_key) ~= "table" then
+            error("native_key must be a table ({ lib = ..., salt = ..., words = ... })", 2)
+        end
         if type(native_key.lib) ~= "string" or native_key.lib == "" then
             error("native_key.lib must be a module name", 2)
         end

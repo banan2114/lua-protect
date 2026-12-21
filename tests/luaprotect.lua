@@ -502,6 +502,19 @@ test("option typos are rejected instead of silently ignored", function()
         { "string_mode", "nope", "string_mode must be" },
         { "vm", "maybe", "vm must be" },
         { "proto_chian", true, "unknown option" },
+        -- name/source_name used to reach the VM compiler unchecked (a table
+        -- answered from inside luavm.lua; vm = "off" ignored it outright) and
+        -- native_key=true indexed a boolean in the obfuscator. Each must name
+        -- the option instead (docs/assessment-2026-12-04.md, §6).
+        { "name", {}, "name must be a string" },
+        { "name", true, "name must be a string" },
+        { "name", 123, "name must be a string" },
+        { "source_name", {}, "source_name must be a string" },
+        { "source_name", true, "source_name must be a string" },
+        { "native_key", true, "native_key must be a table" },
+        { "native_key", 123, "native_key must be a table" },
+        { "native_key", "zzz", "native_key must be a table" },
+        { "native_key", {}, "native_key.lib must be a module name" },
     }
     for _, case in ipairs(cases) do
         local ok, err = pcall(protect.protect, "return 1", { [case[1]] = case[2], seed = 113 })
@@ -513,6 +526,13 @@ test("option typos are rejected instead of silently ignored", function()
     end
     for _, good in ipairs({ "exact", "proto", "none" }) do
         assert(protect.protect("return 1", { line_numbers = good, seed = 115 }), "valid line_numbers rejected")
+    end
+    for _, good in ipairs({
+        { name = "mine.lua" }, { name = "" }, { source_name = "@mine.lua" },
+        { name = false, source_name = "mine.lua" },
+    }) do
+        good.seed = 115
+        assert(protect.protect("return 1", good), "valid name/source_name rejected: " .. tostring(good.name))
     end
 end)
 

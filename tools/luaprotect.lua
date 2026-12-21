@@ -145,6 +145,14 @@ local function require_integer(option, value, low, high)
     end
 end
 
+-- nil and false both mean "unset" (the name chain below falls through on
+-- either); anything else that is not a string is a mistake worth naming.
+local function require_string(option, value)
+    if value ~= nil and value ~= false and type(value) ~= "string" then
+        error(option .. " must be a string", 2)
+    end
+end
+
 local function resolve_options(options)
     options = options or {}
     local resolved = M.preset(options.preset or "balanced")
@@ -708,6 +716,12 @@ local function resolve_options(options)
     if resolved.encrypt_strings == nil then resolved.encrypt_strings = true end
     if resolved.rename_locals == nil then resolved.rename_locals = true end
     resolved.vm = resolved.vm or "auto"
+    -- Last on purpose: the name used to reach the VM compiler unchecked, so a
+    -- table/number there answered from inside luavm.lua (or, with vm = "off",
+    -- was silently ignored). Checking it here, after every other rule, keeps
+    -- the complaint order every other invalid option already had.
+    require_string("name", resolved.name)
+    require_string("source_name", resolved.source_name)
     resolved.name = resolved.name or resolved.source_name or "=(protected)"
     return resolved
 end

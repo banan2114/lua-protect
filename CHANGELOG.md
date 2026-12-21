@@ -6,6 +6,34 @@
 
 ## Не выпущено
 
+### ИИ-слой убран, CI починен на трёх джобах
+
+- **Слой против автоматического читателя удалён целиком** (`tools/ai.lua`,
+  `--ai-decoys`/`--ai-plain`/`--ai-mark`/`--mark-key`/`--read-mark`, опции
+  `ai_decoys`/`ai_plain`/`ai_mark`/`mark_key`, поля `info.ai_*`/`mark_tag`,
+  `M.build_mark(s)`, документы `docs/anti-ai.md` и `docs/attribution.md`,
+  `tests/ai.lua`). В артефактах больше нет фейковых build manifest,
+  release notes, мёртвых `_verify_signature_*` и LP_BUILD_MARK-штампа:
+  демо `balanced` 49 768 → 47 923 B, `max` 56 293 → 53 236 B. Флагов
+  было 97, стало 91. Соль для `--cover` теперь локальный FNV по
+  seed+source, сама фича `--cover` не тронута; `junk_protos`/
+  `live_decoys` (декойные прототипы VM) — отдельный механизм, не слой.
+  Датированные аудиты и выпущенные разделы CHANGELOG оставлены как
+  история (ссылки на удалённые документы из них сняты). Подробности и
+  замеры — [`docs/audit-2026-12-21.md`](docs/audit-2026-12-21.md).
+- **Linux CI: `examples` падал на несвежем `dist/`.** Две пересборки
+  локально дают одинаковые файлы, но не коммитнутые: `examples/`
+  пересобран текущим кодом. Байт-сравнение в CI не ослаблено;
+  остаточный риск привязки к версии LuaJIT записан в аудите.
+- **Windows CI: fallback-сборка не линковала advapi32.** Батник линkuje,
+  но в CI работает прямой `cl` из workflow, и `RegGetValueA` из
+  `machine_id()` оставался unresolved (LNK1120). `advapi32.lib`
+  добавлен в обе cl-строки.
+- **macOS CI: smoke-тест зависел от ASLR.** Disp32 в тесте
+  `is_hooked` указывал на «буфер + 2 ГБ», что на macOS иногда попадает
+  в образ dyld cache; теперь слот — внутри собственной аллокации теста,
+  детерминированно вне образов на всех платформах.
+
 ### Опции `name`/`source_name`/`native_key` называют себя, а не внутренности VM
 
 - **`name` и `source_name` проверяются как строки в `resolve_options`.**

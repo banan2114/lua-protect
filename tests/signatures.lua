@@ -10,7 +10,6 @@ local protect = require("tools.luaprotect")
 local signatures = require("tools.signatures")
 
 local measure = signatures.measure
-local ai = require("tools.ai")
 local total, failed = 0, 0
 
 local function test(name, fn)
@@ -172,30 +171,17 @@ test("the report measures a release", function()
     assert(#literals > 0, "no literals found in a release")
     local hits = measure.signature_hits(first)
     assert(#hits > 0, "no signature fires at all, the detector is broken")
-    -- The payload is escaped with %q, so the release stays printable text. The
-    -- only other bytes allowed are the decoy layer's own: the lookalike letters
-    -- and the zero width build mark, both of which live in comments.
-    local allowed = { [ai.ZERO] = true, [ai.NON_JOINER] = true }
-    for _, glyph in pairs(ai.CONFUSABLE) do allowed[glyph] = true end
-    local foreign, marks, position = 0, 0, 1
-    while position <= #first do
+    -- The payload is escaped with %q, so the release stays printable text:
+    -- every byte outside tab/newline/printable ASCII is a leak, with no
+    -- decoy alphabet left to excuse it.
+    local foreign = 0
+    for position = 1, #first do
         local byte = first:byte(position)
-        if byte == 9 or byte == 10 or (byte >= 32 and byte < 127) then
-            position = position + 1
-        else
-            local matched = false
-            for glyph in pairs(allowed) do
-                if first:sub(position, position + #glyph - 1) == glyph then
-                    position, marks, matched = position + #glyph, marks + 1, true
-                    break
-                end
-            end
-            if not matched then foreign = foreign + 1; position = position + 1 end
+        if not (byte == 9 or byte == 10 or (byte >= 32 and byte < 127)) then
+            foreign = foreign + 1
         end
     end
-    assert(foreign == 0, "the release carries " .. foreign .. " bytes outside the decoy alphabet")
-    assert(marks > 0, "no decoy bytes in the release, the manifest is missing")
-    assert(marks < #first / 50, "the decoy bytes are dense enough to look binary: " .. marks)
+    assert(foreign == 0, "the release carries " .. foreign .. " bytes outside printable ASCII")
 end)
 
 print(string.format("\n%d/%d signature tests passed", total - failed, total))

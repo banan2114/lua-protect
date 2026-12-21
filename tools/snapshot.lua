@@ -56,8 +56,8 @@ local VALUE_KEYS = {
     "proto_chain", "payload_frames", "payload_frame_bytes", "layers", "junk_protos",
     "junk_count", "live_decoys", "vm_strings", "string_cache", "code_cache",
     "mangle_numbers", "shuffle_blocks", "encrypt_strings", "rename_locals",
-    "superops", "hide_runtime", "string_cipher", "string_literal", "ai_decoys",
-    "ai_plain", "ai_mark", "obfuscate_loader", "debug_symbols", "anti_debug",
+    "superops", "hide_runtime", "string_cipher", "string_literal",
+    "obfuscate_loader", "debug_symbols", "anti_debug",
     "anti_emulator", "anti_tamper", "split_strings", "opaque_predicates", "cff",
     "proxify", "flow", "strings", "seed", "max_steps", "dynamic_compiler",
     "bind_probe", "bind_expect", "bind_auto", "bind_roots", "bind_tolerate",
@@ -70,7 +70,7 @@ local VALUE_KEYS = {
     "native_sealed_header", "native_cc", "native_secret_file", "entropy_keys",
     "license", "license_tag", "activate_url", "activate_grace", "activate_cache",
     "activate_offline", "activate_transport", "activate_bind", "activate_inc",
-    "name", "source_name", "validate", "stego", "cover", "allow_fallback", "mark_key",
+    "name", "source_name", "validate", "stego", "cover", "allow_fallback",
 }
 local BAD_VALUES = {
     { "false", false }, { "true", true }, { "zero", 0 }, { "neg", -1 },
@@ -179,7 +179,6 @@ local BUILDS = {
     { "plain-loader",    { preset = "balanced", seed = 44, obfuscate_loader = false } },
     { "hide-runtime",    { preset = "balanced", seed = 45, hide_runtime = true } },
     { "stego",           { preset = "balanced", seed = 46, stego = "shape" } },
-    { "ai-decoys",       { preset = "balanced", seed = 48, ai_decoys = 2 } },
     { "vm-strings-const",{ preset = "balanced", seed = 49, vm_strings = "const" } },
     { "code-cache-0",    { preset = "balanced", seed = 50, code_cache = 0 } },
     { "string-cache-0",  { preset = "balanced", seed = 51, string_cache = 0 } },

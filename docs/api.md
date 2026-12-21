@@ -68,7 +68,6 @@ assert(loadstring(artifact))
 | `bind_roots`, `bind_tolerate` | к каким глобалам привязан payload |
 | `native` | `{ lib, embedded, guard, runtime, names, marks, junk, cff, license, expires, strings }` — что сделал нативный модуль |
 | `native_key` | если ключ выводит модуль, а не сборка |
-| `ai_mark`, `mark_tag`, `ai_marks`, `ai_decoys` | метка сборки и подпись (см. [`anti-ai.md`](anti-ai.md)) |
 | `shape`, `cover` | что сделали `--stego` и `--cover` |
 | `anti_emulator` | какие проверки эмулятора включены |
 

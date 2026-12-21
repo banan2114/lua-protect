@@ -99,7 +99,6 @@ print("embedded", table.concat(out, ","))
 local function build(extra)
     local options = {
         preset = "balanced", seed = 4242, native_lib = MODULE, native_secret = SECRET,
-        ai_decoys = 0,
     }
     for key, value in pairs(extra or {}) do options[key] = value end
     return protect.protect(SOURCE, options)

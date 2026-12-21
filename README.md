@@ -91,7 +91,7 @@ luajit tools/luaprotect.lua game/script.lua -o dist/script.lua --preset max \
 luajit tools/luaprotect.lua - --preset balanced < game/script.lua > dist/script.lua
 luajit tools/luaprotect.lua --help          # группа, нужная первой сборке, и индекс
 luajit tools/luaprotect.lua --help native   # одна группа
-luajit tools/luaprotect.lua --help all      # все 97 флагов
+luajit tools/luaprotect.lua --help all      # все 91 флаг
 ```
 
 Коды выхода: 0 — собрано, 1 — сборка не состоялась, 2 — неверная командная
@@ -334,14 +334,11 @@ README. Примеры — часть CI: `examples/protected-app/check.lua` п�
 - [`docs/troubleshooting.md`](docs/troubleshooting.md) — что делать с каждым
   сообщением об ошибке, включая `bad payload`.
 - [`docs/host-binding.md`](docs/host-binding.md) — привязка к хосту.
-- [`docs/attribution.md`](docs/attribution.md) — подписанная метка сборки: чей
-  это файл, если он утёк.
 - [`docs/sensors.md`](docs/sensors.md) — сенсоры, которые меняют ключи, а не
   отказывают (почему это не «ещё один флаг»).
-- [`docs/anti-reader.md`](docs/anti-reader.md), [`docs/anti-ai.md`](docs/anti-ai.md),
+- [`docs/anti-reader.md`](docs/anti-reader.md),
   [`docs/shape.md`](docs/shape.md), [`docs/signatures.md`](docs/signatures.md) —
-  детект читателя, слой против автоматического разбора, форма файла, статические
-  сигнатуры.
+  детект читателя, форма файла, статические сигнатуры.
 - [`tools/luavm/README.md`](tools/luavm/README.md) — поддерживаемое VM подмножество
   Lua 5.1.
 - [`examples/protected-app/`](examples/protected-app/README.md) — готовый набор:

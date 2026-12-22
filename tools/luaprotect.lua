@@ -1,17 +1,6 @@
--- lua-protect release builder.
--- One entry point for protecting a Lua script: optional VM virtualization with
--- an automatic fallback to source-level obfuscation, encrypted strings,
--- renamed locals, constant mangling and junk blocks.
---
--- API:
---   local protect = require("tools.luaprotect")
---   local output, info = protect.protect(source, options)
---
--- CLI:
---   luajit tools/luaprotect.lua input.lua -o output.lua --preset balanced
--- Run from any directory: resolve `tools.*` against the repository root
--- instead of the current working directory. native\build-windows.bat starts
--- inside native\, and `cd` elsewhere broke every require.
+-- lua-protect release builder: protect(source, options) -> output, info.
+-- API:  local protect = require("tools.luaprotect"); protect.protect(source, options)
+-- CLI:  luajit tools/luaprotect.lua in.lua -o out.lua --preset balanced
 do
     local info = debug and debug.getinfo and debug.getinfo(1, "S")
     local source = info and info.source or ""
@@ -91,7 +80,7 @@ for _, key in ipairs({
     "proto_chain", "payload_frames", "payload_frame_bytes", "layers", "junk_protos", "junk_count", "live_decoys",
     "vm_strings", "string_cache", "code_cache", "mangle_numbers", "shuffle_blocks",
     "encrypt_strings", "rename_locals", "superops", "hide_runtime", "string_cipher",
-    "string_literal",
+    "string_literal", "ai_decoys", "ai_plain", "ai_mark",
     "obfuscate_loader", "debug_symbols", "anti_debug", "anti_emulator", "anti_tamper", "split_strings", "opaque_predicates", "cff", "proxify",
     "seed", "max_steps", "dynamic_compiler", "bind_probe", "bind_expect",
     "bind_auto", "bind_roots", "bind_tolerate", "native_lib", "native_secret",
@@ -106,6 +95,7 @@ for _, key in ipairs({
     "license_tag", "activate_url", "activate_grace", "activate_cache", "activate_offline",
     "activate_transport", "activate_bind", "activate_inc", "activate_sign_key",
     "name", "source_name", "validate", "stego", "cover", "allow_fallback",
+    "mark_key",
 }) do
     OPTION_KEYS[key] = true
 end
@@ -207,14 +197,9 @@ local function resolve_options(options)
             end
         end
     end
-    -- These four rewrite the plain source before the VM compiler sees it, and a
-    -- VM build never starts from that source: it compiles the program directly
-    -- and obfuscates the loader only. So the flags were a silent no-op in every
-    -- `vm = "auto"` / `vm = "on"` build -- which is both of the presets people
-    -- actually use -- and the artifact came out byte-identical to a build
-    -- without them. Same class as a misspelt key: configured on paper, absent
-    -- in the file. Refuse when the mode is explicit, warn when `auto` still
-    -- gets to choose.
+    -- These flags rewrite plain source, which a VM build never sees (it compiles
+    -- the program directly): as silent no-ops they are the misspelt-key class.
+    -- Refuse when explicit, warn when auto chose VM.
     if resolved.vm == "on" then
         for _, key in ipairs(SOURCE_ONLY) do
             if resolved[key] then
@@ -673,6 +658,12 @@ local function resolve_options(options)
             error("string_cipher must be 'auto', 'chacha' or 'xtea'", 2)
         end
     end
+    if resolved.ai_decoys ~= nil then
+        local count = tonumber(resolved.ai_decoys)
+        if not count or count < 0 or count > 32 or count % 1 ~= 0 then
+            error("ai_decoys must be an integer between 0 and 32", 2)
+        end
+    end
     if resolved.cover ~= nil then
         if resolved.cover == true then resolved.cover = "light" end
         if resolved.cover == false then resolved.cover = "off" end
@@ -687,6 +678,14 @@ local function resolve_options(options)
             error("stego must be 'shape' or 'off'", 2)
         end
         if resolved.stego == "off" then resolved.stego = nil end
+    end
+    if resolved.mark_key ~= nil and type(resolved.mark_key) ~= "string" then
+        error("mark_key must be a path to the signing key", 2)
+    end
+    if resolved.ai_mark ~= nil then
+        if type(resolved.ai_mark) ~= "string" or not resolved.ai_mark:match("^%x%x%x%x%x%x%x%x%x%x%x%x$") then
+            error("ai_mark must be twelve hex digits", 2)
+        end
     end
     if resolved.string_literal ~= nil then
         local allowed = { auto = true, esc = true, raw = true, split = true, mixed = true }
@@ -735,17 +734,9 @@ local function mentions_dynamic_loading(source)
     return false
 end
 
--- ---------------------------------------------------------------------------
--- Host binding without naming any host function.
---
--- A hard-coded probe such as `engine.get_version()` only works for one build of
--- one game: if the host lacks that function the payload never opens. So the
--- portable form of the same idea is derived from the input itself: the script
--- can only work where the globals it dereferences exist. We extract those roots
--- and gate the payload on their presence (with a type check), which is true in
--- every deployment that could run the script at all and false in a bare Lua
--- interpreter used for static analysis.
--- ---------------------------------------------------------------------------
+    -- Host binding without naming host functions: gate the payload on the
+    -- presence (and type) of the globals the script itself dereferences --
+    -- true wherever the script could run, false in a bare interpreter.
 local KEYWORDS = {}
 for word in ([[and break do else elseif end false for function goto if in local nil
     not or repeat return then true until while]]):gmatch("%S+") do
@@ -1040,14 +1031,8 @@ local function key_tag(secret)
     return ((a * 256 + b) * 256 + c) * 256 + d
 end
 
--- Ask a module about itself, in a child process.
---
--- Loading it here would hand back the handle the builder already holds for a file
--- that was rebuilt on disk since (--native-cc, --native-secret auto): the answer
--- would describe the old bytes, and in one flow loading it again simply died.
--- tests/native.lua probes the payload the same way, for the same reason. A child
--- that cannot be started, or a module that does not answer, gives nil -- and nil
--- means "cannot tell", never "fine".
+    -- Ask the module in a child process: ffi.load here would answer for the
+    -- bytes loaded before a rebuild on disk, not the current file. nil = cannot tell.
 local function probe_interpreter()
     local forced = os.getenv("LP_INTERP")
     if forced and forced ~= "" then return forced end
@@ -1267,18 +1252,147 @@ local function module_activation_numbers(path, names)
     return grace, limit
 end
 
--- Per-build salt for the cover block: a small FNV over the seed and the
--- source, so the same seed on two programs still draws two different covers.
-local function cover_salt(seed, source)
-    local h = 2166136261
+-- Build mark: twelve hex digits that identify this build, derived from the
+-- source, the seed and the mode. Reproducible from the same inputs, distinct
+-- between releases. It travels in the decoy manifest (see tools/ai.lua) and in
+-- the zero width mark, so a leaked paste says which build it came from.
+local function build_marks(seed, source, mode)
+    local a, b = 2166136261, 2654435761
     local function mix(byte)
-        h = (h * 16777619) % 4294967296
-        h = (h + byte) % 4294967296
+        a = (a * 16777619) % 4294967296
+        a = (a + byte) % 4294967296
+        b = (b * 16777619 + byte * 7) % 4294967296
     end
-    mix((seed or 0) % 251)
     mix(#source % 251)
     for i = 1, #source do mix(source:byte(i)) end
-    return h % 1048576
+    mix((seed or 0) % 251)
+    for i = 1, #mode do mix(mode:byte(i)) end
+    -- The source fingerprint leaves the seed out on purpose: two releases built
+    -- from the same file share it, so a leaked line can be tied to the source
+    -- even after a few rebuilds.
+    local h = 2166136261
+    for i = 1, #source do h = (h * 16777619 + source:byte(i)) % 4294967296 end
+    h = (h + #source) % 4294967296
+    return {
+        build = string.format("%08x%04x", a, math.floor(b / 65536)),
+        batch = string.format("%06x", (b * 48271) % 16777216),
+        source = string.format("%08x", h),
+    }
+end
+
+local function build_mark(seed, source, mode)
+    return build_marks(seed, source, mode).build
+end
+M.build_mark = build_mark
+M.build_marks = build_marks
+
+local function decoy_count(resolved, mode)
+    -- VM builds get two manifests unless told otherwise: a release is what an
+    -- automated reader is pointed at, and the block is cheap there. Source
+    -- builds stay clean by default because they are the debugging form.
+    local asked = resolved.ai_decoys
+    if asked == nil then return mode == "vm" and 2 or 0 end
+    return tonumber(asked) or 0
+end
+
+-- --mark-key: the vendor's signing key for the build mark (П7 in
+-- docs/audit-2026-12-02.md). Any file of 16+ bytes; read as raw bytes, so a
+-- hex-text key and a binary key both work.
+local function mark_signing_key(resolved)
+    if not resolved.mark_key then return nil end
+    local file, err = io.open(resolved.mark_key, "rb")
+    if not file then
+        error("mark_key: cannot read " .. resolved.mark_key .. ": " .. tostring(err), 2)
+    end
+    local key = file:read("*a")
+    file:close()
+    if #key < 16 then
+        error("mark_key: " .. resolved.mark_key .. " is shorter than 16 bytes", 2)
+    end
+    return key
+end
+
+-- Every mark one build carries: the ids from build_marks, the forced build id,
+-- and -- with --mark-key -- the tag that makes the mark a claim instead of a
+-- string. One table for the whole build, so the comment run and the stamp the
+-- artifact prints always agree.
+local function marks_for(resolved, source, mode)
+    local marks = build_marks(resolved.seed, source, mode)
+    if resolved.ai_mark then marks.build = resolved.ai_mark end
+    local key = mark_signing_key(resolved)
+    if key then require("tools.ai").sign_marks(marks, key) end
+    return marks
+end
+
+-- Decoy manifest for automated readers: comments only, so nothing in the
+-- artifact's behaviour changes. `--ai-decoys N` prints N plausible build
+-- manifests next to each other; the contradictions between them are the point
+-- (see tools/ai.lua for what this does and does not do).
+-- What the decoy layer reports: how many documents went in and which marks the
+-- build carries (nil when the layer is off).
+local function decoys_info(resolved, source, mode, marks)
+    local count = decoy_count(resolved, mode)
+    if count <= 0 then return 0, nil end
+    return count, marks or marks_for(resolved, source, mode)
+end
+
+    -- LP_BUILD_MARK=1: the artifact prints its marks and exits (attribution that
+    -- survives comment stripping). Escape style is per-build, so two builds
+    -- share no long literal here.
+local function stamp_prefix(resolved, marks)
+    if not marks then return end
+    local payload = string.format("LP7 %s %s %s %s\n", marks.build,
+        marks.batch or "-", marks.source or "-", marks.tag or "-")
+    local name = "LP_BUILD_MARK"
+    local state = 2166136261
+    for i = 1, #payload do state = (state * 16777619 + payload:byte(i)) % 4294967296 end
+    for i = 1, #name do state = (state * 16777619 + name:byte(i)) % 4294967296 end
+    local function escaped(text)
+        local out = {}
+        for i = 1, #text do
+            state = (state * 1103515245 + 12345) % 2147483648
+            local byte = text:byte(i)
+            -- A high bit, not the low one: the low bit of an LCG alternates
+            -- the same way for every seed, which would make this block the one
+            -- thing two builds spell identically.
+            if math.floor(state / 4194304) % 2 == 0 then
+                out[i] = string.format("\\%03d", byte)
+            else
+                out[i] = string.format("\\%d", byte)
+            end
+        end
+        return table.concat(out)
+    end
+    local encoded_name, encoded_payload = escaped(name), escaped(payload)
+    -- No comment above the block: a fixed line of prose would be the longest
+    -- run two builds share, and the signature tests draw that line at 100 bytes.
+    -- The behaviour is documented in docs/attribution.md instead.
+    return table.concat({
+        "if os and os.getenv and os.getenv(\"" .. encoded_name .. "\")==\"1\" then",
+        "io.stderr:write(\"" .. encoded_payload .. "\")os.exit(0)end",
+        "", "",
+    }, "\n")
+end
+
+local function decoy_prefix(output, resolved, source, mode, marks)
+    local count = decoy_count(resolved, mode)
+    if count <= 0 then return output end
+    local ai = require("tools.ai")
+    local _, given = decoys_info(resolved, source, mode, marks)
+    marks = given
+    -- Everything below is salted with the build id, so two programs built with
+    -- the same seed do not share a decoy: the text a reader sees is per build,
+    -- not per seed.
+    local salt = tonumber(marks.build:sub(1, 8), 16) % 1048576
+    local blocks = ai.documents({
+        id = marks.build,
+        marks = marks,
+        seed = (resolved.seed or 0) + salt,
+        count = count,
+        unicode = resolved.ai_plain ~= true,
+    })
+    local dead = ai.dead_code({ seed = (resolved.seed or 0) + 104729 + salt, count = count })
+    return blocks .. "\n" .. dead .. "\n" .. output
 end
 
 -- --cover: ordinary module code above the artifact (tools/cover.lua). Comments
@@ -1294,7 +1408,10 @@ local function cover_prefix(output, resolved, source, mode)
     local size = cover_size(resolved, mode)
     if size == "off" then return output, nil end
     local cover = require("tools.cover")
-    local salt = cover_salt(resolved.seed, source)
+    local marks = build_marks(resolved.seed, source, mode)
+    -- Salted with the build id, so the same seed on two programs still draws two
+    -- different blocks: the cover is per build, not per seed.
+    local salt = tonumber(marks.build:sub(1, 8), 16) % 1048576
     local text = cover.block({
         seed = (resolved.seed or 0) + salt + 7919,
         size = size,
@@ -1317,7 +1434,8 @@ end
 -- --stego shape: print the artifact the way ordinary Lua is printed
 -- (tools/shape.lua). Layout only -- the artifact underneath is the same one, so
 -- a build either runs both ways or it is a bug, and that is checked here rather
--- than discovered by a customer.
+-- than discovered by a customer. Runs before decoy_prefix, so the manifests
+-- stay comments at the top of the file.
 local function apply_stego(output, resolved)
     if resolved.stego ~= "shape" then return output, nil end
     local shape = require("tools.shape")
@@ -1439,16 +1557,9 @@ local function write_native_header(path, content, what)
     file:close()
 end
 
--- `verify` returns nil when the module carries this build, or the error to
--- report. It runs after every attempt, so a check that only reads the module is
--- enough -- the helper does not guess what "rebuilt" means.
--- The command that builds the module, with -DOX_HAS_NAMES added when this build
--- drew an export map. --native-names renames the exports and ox.c only honours
--- the header when the compile is told to; a plain `make native` does not, so the
--- old code compiled the module without the map the builder had just written and
--- shipped all 32 real names while reporting success. Make targets get the named
--- variant, a raw compiler line gets the macro, and anything else is an error
--- instead of a module the artifact cannot call.
+    -- `verify` runs after every rebuild attempt: nil = this module is mine,
+    -- otherwise the error. The build command gains -DOX_HAS_NAMES when this build
+    -- drew an export map; anything else is an error, not an uncallable module.
 local function native_cc_for(resolved)
     local cc = resolved.native_cc
     if not cc or not resolved.native_names then return cc end
@@ -2209,6 +2320,12 @@ local function protect_impl(source, options)
                         "the flag changed nothing. Use --vm off to get it"
                 end
             end
+            -- One marks table per build: the zero width run in the comments and
+            -- the stamp the artifact prints have to say the same thing.
+            local marks = marks_for(resolved, source, "vm")
+            output = decoy_prefix(output, resolved, source, "vm", marks)
+            output = stamp_prefix(resolved, marks) .. output
+            local decoys = decoys_info(resolved, source, "vm", marks)
             return output, {
                 mode = "vm",
                 string_mode = info.string_mode,
@@ -2229,6 +2346,10 @@ local function protect_impl(source, options)
                 num_regions = info.num_regions and #info.num_regions or 0,
                 num_hidden = info.num_hidden or 0,
                 fallback = nil,
+                ai_decoys = decoys,
+                ai_mark = marks and marks.build or nil,
+                mark_tag = marks and marks.tag or nil,
+                ai_marks = marks,
                 stego = resolved.stego,
                 shape = shape_info,
                 cover = cover_info,
@@ -2316,6 +2437,10 @@ local function protect_impl(source, options)
     end
     output, shape_info = apply_stego(output, resolved)
     output, cover_info = cover_prefix(output, resolved, source, "source")
+    local marks = marks_for(resolved, source, "source")
+    output = decoy_prefix(output, resolved, source, "source", marks)
+    output = stamp_prefix(resolved, marks) .. output
+    local decoys = decoys_info(resolved, source, "source", marks)
     return output, {
         mode = "source",
         string_mode = info.string_mode,
@@ -2329,6 +2454,10 @@ local function protect_impl(source, options)
         literal_codes = info.literal_codes,
         fallback = fallback,
         native_key = resolved.native_key and resolved.native_key.lib or nil,
+        ai_decoys = decoys,
+        ai_mark = marks and marks.build or nil,
+        mark_tag = marks and marks.tag or nil,
+        ai_marks = marks,
         stego = resolved.stego,
         shape = shape_info,
         cover = cover_info,
@@ -2336,14 +2465,9 @@ local function protect_impl(source, options)
     }
 end
 
--- --native-names ends with a rebuild of the module, not with the header. The
--- artifact is built first (--native-runtime and --native-payload write their own
--- headers on the way, and ox.c picks up every header that sits next to it), so
--- the module is compiled once, at the end, with the names and the rest of the
--- build in it. Rebuilding at the top instead left the module without the
--- interpreter it had just been given.
--- The public entry point: the same build, plus the one step that has to run
--- after it (see below).
+    -- --native-names rebuilds the module at the end, after the artifact and
+    -- its headers exist, so one compile carries names + runtime + payload.
+    -- The public entry point: the same build, plus the post-build step below.
 ---@param options table|nil
 ---@return string output
 ---@return table info  { mode, string_mode, seed, strings, bytes, fallback }
@@ -2424,14 +2548,8 @@ function M.protect(source, options)
                 end
             end
         end
-        -- The lease question was skipped before the build on purpose when the
-        -- module still had the old export table; ask it now, of the module this
-        -- build actually produced. module_expires() reports a plain zero as
-        -- "cannot tell", which is right where a lease is expected and wrong
-        -- here: EXPIRES=0 means "no lease" and is the default, so every ordinary
-        -- --native-names build used to warn that its module was compiled without
-        -- -DOX_BUILD_EXPIRES. Ask the symbol itself instead, and only complain
-        -- when it really is missing.
+    -- Ask ox_build_expires itself: module_expires reports a plain 0 both for
+    -- "no lease" (the default) and "cannot tell"; only a missing symbol is an error.
         local _, why = module_expires(lib, names_map)
         if why == "abi" and not module_symbol(lib, names_map, "uint32_t", "ox_build_expires") then
             warn("native_names: " .. tostring(lib) .. " does not answer ox_build_expires " ..
@@ -2514,7 +2632,7 @@ function M.protect(source, options)
     return output, info
 end
 
--- A flat list of 91 flags is a wall. `--help` prints the group a first build
+-- A flat list of 97 flags is a wall. `--help` prints the group a first build
 -- needs plus an index, `--help GROUP` prints one group, `--help all` prints
 -- everything. The flags themselves never depend on the grouping.
 local USAGE_HEADER = [[
@@ -2625,6 +2743,17 @@ local USAGE_GROUPS = {
                              into `..`-joined rows, body framed as a module with
                              one entry point. Layout only; costs about 5% size
                              (docs/shape.md)
+  --ai-decoys N               prepend N decoy build manifests (comments) and a
+                             per-build mark; default 2 in VM mode, 0 for
+                             source builds (docs/anti-ai.md)
+  --ai-mark HEX              force the twelve hex digit build id (default: from
+                             the build inputs)
+  --no-ai-decoys              same as --ai-decoys 0
+  --ai-plain                  keep those manifests pure ASCII (no lookalikes)
+  --mark-key PATH             sign the build mark with this key (16+ bytes); the
+                             tag proves a leaked build is yours, --read-mark checks it
+  --read-mark FILE            print the build mark of FILE and stop: reads the
+                             comment run, else asks the artifact (LP_BUILD_MARK=1)
 ]],
     },
     {
@@ -2861,10 +2990,79 @@ local function usage_hint()
         "  --help for the groups, --help all for every flag\n")
 end
 
+-- --read-mark: what build is this file, and is its tag ours.
+--
+-- The zero width mark lives in the comment block, so a stripper takes it away;
+-- then the artifact itself is asked (LP_BUILD_MARK=1, stamp_prefix). The
+-- artifact runs in a child process and exits before its own code, so a file of
+-- unknown origin is still just a child process here.
+local function stamp_from_artifact(path)
+    local interp = probe_interpreter()
+    local command = string.format("LP_BUILD_MARK=1 %q %q 2>&1", interp, path)
+    local pipe = io.popen(command, "r")
+    if not pipe then return nil end
+    local text = pipe:read("*a") or ""
+    pipe:close()
+    local id, batch, source, tag = text:match("LP7 (%x+) (%S+) (%S+) (%S+)")
+    if not id then return nil end
+    local marks = { build = id }
+    if batch ~= "-" then marks.batch = batch end
+    if source ~= "-" then marks.source = source end
+    if tag ~= "-" then marks.tag = tag end
+    return marks
+end
+
+local function print_marks(path, key_path)
+    local file, err = io.open(path, "rb")
+    if not file then io.stderr:write(tostring(err) .. "\n"); os.exit(1) end
+    local text = file:read("*a")
+    file:close()
+    local ai = require("tools.ai")
+    local marks = ai.read_marks(text)
+    local where = "comment run"
+    if not marks then
+        marks, where = stamp_from_artifact(path), "artifact stamp"
+    end
+    if not marks then
+        io.stderr:write("luaprotect: no build mark in " .. path ..
+            " (no zero width run, and LP_BUILD_MARK=1 printed nothing)\n")
+        os.exit(2)
+    end
+    io.stdout:write(string.format("build %s\n", marks.build))
+    if marks.batch then io.stdout:write(string.format("batch %s\n", marks.batch)) end
+    if marks.source then io.stdout:write(string.format("source %s\n", marks.source)) end
+    if marks.tag then io.stdout:write(string.format("tag %s\n", marks.tag)) end
+    io.stdout:write("mark in " .. where .. "\n")
+    if not key_path then
+        io.stdout:write(marks.tag and "signature not checked (pass --mark-key)\n"
+            or "unsigned\n")
+        os.exit(0)
+    end
+    local key_file, key_err = io.open(key_path, "rb")
+    if not key_file then
+        io.stderr:write("luaprotect: " .. tostring(key_err) .. "\n")
+        os.exit(1)
+    end
+    local key = key_file:read("*a")
+    key_file:close()
+    local verdict = ai.verify_marks(marks, key)
+    if verdict == nil then
+        io.stdout:write("unsigned, so nothing to check against " .. key_path .. "\n")
+        os.exit(1)
+    end
+    if verdict then
+        io.stdout:write("signature ok\n")
+        os.exit(0)
+    end
+    io.stdout:write("signature does not match " .. key_path .. "\n")
+    os.exit(1)
+end
+
 local function cli_main()
     local input, output
     local opts = { validate = true }
     local quiet = false
+    local mark_key, read_mark
 
     local function need_value(i, flag)
         local value = arg[i + 1]
@@ -2975,12 +3173,22 @@ local function cli_main()
             opts.string_cipher = need_value(i, a); i = i + 1
         elseif a == "--string-literal" then
             opts.string_literal = need_value(i, a); i = i + 1
+        elseif a == "--ai-decoys" then
+            opts.ai_decoys = tonumber(need_value(i, a)); i = i + 1
+        elseif a == "--ai-mark" then
+            opts.ai_mark = need_value(i, a); i = i + 1
+        elseif a == "--mark-key" then
+            mark_key = need_value(i, a); i = i + 1
+        elseif a == "--read-mark" then
+            read_mark = need_value(i, a); i = i + 1
+        elseif a == "--no-ai-decoys" then opts.ai_decoys = 0
         elseif a == "--stego" then
             opts.stego = need_value(i, a); i = i + 1
         elseif a == "--no-stego" then opts.stego = "off"
         elseif a == "--cover" then
             opts.cover = need_value(i, a); i = i + 1
         elseif a == "--no-cover" then opts.cover = "off"
+        elseif a == "--ai-plain" then opts.ai_plain = true
         elseif a == "--no-encrypt-strings" then opts.encrypt_strings = false
         elseif a == "--no-rename-locals" then opts.rename_locals = false
         elseif a == "--no-mangle-numbers" then opts.mangle_numbers = false
@@ -3105,6 +3313,7 @@ local function cli_main()
         i = i + 1
     end
 
+    if read_mark then print_marks(read_mark, mark_key) end
     if not input then
         io.stderr:write("luaprotect: no input file\n")
         usage_hint()
@@ -3114,6 +3323,7 @@ local function cli_main()
     -- placeholder: the protected file is a drop-in replacement for it. Only the
     -- base name is embedded, so the build machine's directory layout stays out
     -- of the release.
+    if mark_key then opts.mark_key = mark_key end
     if opts.junk_count and (opts.junk_count < 0 or opts.junk_count > 100) then
         io.stderr:write("luaprotect: --junk must be between 0 and 100\n"); os.exit(2)
     end
@@ -3201,6 +3411,11 @@ local function cli_main()
                     os.date("%Y-%m-%d %H:%M", info.native.expires))
             end
         end
+        if info.ai_decoys and info.ai_decoys > 0 and info.ai_marks then
+            summary = summary .. string.format(
+                "\nluaprotect: %d decoy document(s), build %s batch %s source %s (see docs/anti-ai.md)",
+                info.ai_decoys, info.ai_marks.build, info.ai_marks.batch, info.ai_marks.source)
+        end
         if info.shape then
             summary = summary .. string.format(
                 "\nluaprotect: --stego shape: %d lines of code (was %d), longest code line %d bytes, " ..
@@ -3216,6 +3431,12 @@ local function cli_main()
             summary = summary .. "\nluaprotect: --vm-strings const is a debug layout: " ..
                 "literals travel in the payload as plain constants, so anyone who " ..
                 "unpacks it reads them; ship the pool (default) instead"
+        end
+        if info.ai_mark then
+            summary = summary .. string.format(
+                "\nluaprotect: build mark %s%s, printed by LP_BUILD_MARK=1", info.ai_mark,
+                info.mark_tag and (" signed (tag " .. info.mark_tag .. ")")
+                    or " unsigned (--mark-key signs it)")
         end
         if info.native_key then
             summary = summary .. string.format(

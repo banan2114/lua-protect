@@ -58,6 +58,7 @@ build = {
         ["tools.luavm.polish"] = "tools/luavm/polish.lua",
         ["tools.luavm.superops"] = "tools/luavm/superops.lua",
         ["tools.activate"] = "tools/activate.lua",
+        ["tools.ai"] = "tools/ai.lua",
         ["tools.chacha"] = "tools/chacha.lua",
         ["tools.cover"] = "tools/cover.lua",
         ["tools.ed25519"] = "tools/ed25519.lua",

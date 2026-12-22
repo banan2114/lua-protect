@@ -351,21 +351,11 @@ local function parse(source)
     return body
 end
 
--- ---------------------------------------------------------------------------
--- Cell identity inside loops.
---
--- Locals and upvalues live in heap cells, so a closure that captures a
--- variable sees every later write to it. That is what Lua does for an ordinary
--- local, but a loop makes a new variable on every iteration: in plain Lua
---   for i = 1, 3 do fs[i] = function() return i end end
--- gives 1, 2, 3, and writing to `i` inside the body does not steer the loop.
--- The VM used one cell per slot for the whole frame, so the same program
--- returned 4, 4, 4 and `i = i + 10` collapsed the loop. Both are fixed by
--- giving the variable a fresh cell at the top of the iteration (NEWCELL) and
--- keeping the loop counter in a hidden slot -- but only for loops where the
--- body can tell the difference: capturing the name in a closure or assigning
--- to it. Every other loop keeps the three-instruction fast path.
--- ---------------------------------------------------------------------------
+-- Cell identity in loops: locals/upvalues live in heap cells; a loop variable
+-- needs a FRESH cell per iteration (NEWCELL) and a hidden counter slot, but only
+-- when the body can tell (captures it in a closure or assigns to it) -- else
+-- `for i=1,3 do fs[i]=function() return i end end` yields 4,4,4. Other loops
+-- keep the three-instruction fast path.
 
 -- Walk every AST table below `node`; stops as soon as `visit` returns true.
 local function walk(node, visit)

@@ -1,17 +1,5 @@
--- Performance gate.
---
--- The functional suites cannot see a dispatcher that got twice as slow, an
--- artifact that doubled, or a startup path that started decoding twice: every
--- check still passes, the product is just worse. This measures the two numbers
--- a release is judged by against a budget, and fails the build when one of them
--- leaves it.
---
--- The budget is a *ratio*, not a wall-clock number: the plain loop is timed in
--- the same process on the same machine with the JIT off, so a slow CI runner
--- moves both numbers and only a code change moves the ratio.
---
---   luajit tools/perf.lua            -- report and enforce the budget
---   luajit tools/perf.lua --report   -- report only, always exit 0
+-- Performance gate: VM-vs-interpreter ratio + artifact size against budgets.
+-- Ratio, not wall clock, so a slow runner moves both sides. --report = no fail.
 local protect = require("tools.luaprotect")
 
 local ITERATIONS = 20000

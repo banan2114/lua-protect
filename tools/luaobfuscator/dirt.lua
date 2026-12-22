@@ -1,26 +1,6 @@
--- Source-level dirt: decoy helpers and entangled constants injected into the
--- program *before* it is virtualized.
---
--- Why here and not next to `junk_blocks`: junk appended to the artifact sits
--- outside the payload, so anybody who unpacks the runtime throws it away
--- without reading it. Dirt injected into the source becomes part of the
--- compiled program, travels through the VM, and is still there in whatever a
--- lift produces -- the reader has to decide, function by function, whether it
--- is real code or filler, and cannot just delete the block that looks unused.
---
--- Two things are injected:
---
---   * helpers: small numeric routines, chained to each other so none of them
---     sits unreferenced, which is what filler usually looks like;
---   * entanglement: a share of the integer literals becomes `(L + __zN)`,
---     where `__zN` is `a(k) - b(k)` for two helpers that compute the same
---     value by deliberately different routes. `__zN` is zero, so behaviour is
---     untouched, but the reader has to run (or prove) both helpers before
---     knowing that, and deleting either one turns a number into a call to nil.
---
--- The pair equality is checked at build time by executing both helpers: if the
--- check ever fails, that pair is dropped rather than emitting code that
--- changes behaviour.
+-- Source-level dirt, injected before virtualization: chained decoy helpers plus
+-- entangled constants `(L + __zN)` with __zN == 0 by construction (verified by
+-- executing both helpers at build time; a failing pair is dropped).
 
 local lexer = require("tools.lexer")
 

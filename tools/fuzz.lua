@@ -1,24 +1,9 @@
 #!/usr/bin/env luajit
--- Build-matrix fuzzer.
+-- Build-matrix fuzzer: every option combination is built, run, and compared with
+-- the plain run (catches "built, but not what was asked for" bugs per-layer tests
+-- miss). Needs a C compiler and native/secret.key (generated in a temp copy).
 --
--- The tests check layers one at a time; this walks the *options* instead: every
--- combination is built, the artifact is run, and its output has to equal the
--- plain run. It exists because of two bugs that no per-layer test could see:
---
---   * --activate-transport curl emitted an unbalanced loader, the chunk did not
---     compile, and `vm auto` fell back to a 6 KB source artifact with no
---     activation gate at all -- the build said "done";
---   * a module left from an older checkout (another OX_ABI) packaged fine and
---     died on the target with "native module mismatch".
---
--- Both are "built, but not what was asked for", and both fail here in seconds.
---
---   luajit tools/fuzz.lua            # the matrix, one seed per row
---   luajit tools/fuzz.lua 3          # three seeds per row
---   make fuzz                        # the same through make
---
--- Needs a C compiler (native/cc rows build a module) and native/secret.key; it
--- generates the secret if the tree has none, in its own temporary copy.
+--   luajit tools/fuzz.lua [seeds-per-row]     make fuzz
 
 package.path = "./?.lua;" .. package.path
 

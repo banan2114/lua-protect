@@ -35,6 +35,12 @@ luajit check.lua
 
 Код возврата — 0, если всё сошлось.
 
+VM-сборки (`balanced`, `max`) начинаются с блоков фейковой документации
+(build manifest и release notes) и несут невидимые метки сборки — build, batch и
+отпечаток исходника (см. [`../../docs/anti-ai.md`](../../docs/anti-ai.md)): это
+комментарии и мёртвый код, поведение `app.lua` не меняется, поэтому `check.lua`
+для них тот же. Прочитать метку из своей копии:
+`luajit -e 'package.path="../../?.lua;"..package.path; local m=require("tools.ai").read_marks(io.read("*a")); print(m and m.build, m and m.batch, m and m.source)' < dist/app.max.lua`.
 
 ## Что именно проверяется (19 проверок)
 

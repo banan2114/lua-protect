@@ -289,6 +289,62 @@ test("--vm-strings const declares itself a debug layout", function()
         "the warning does not say what leaks: " .. table.concat(tried, " | "))
 end)
 
+test("--mark-key signs the build and --read-mark proves it", function()
+    -- П7: метка перестаёт быть надписью и становится подписью. Подпись живёт в
+    -- комментарии (нулевая ширина) и в штампе, который печатает сам артефакт,
+    -- поэтому срезанный комментарий метку не прячет.
+    local ai = require("tools.ai")
+    local key_path = os.tmpname() .. ".mark.key"
+    local key = string.rep("mark-key-", 4)
+    local key_file = assert(io.open(key_path, "wb")); key_file:write(key); key_file:close()
+
+    local input = os.tmpname() .. ".lua"
+    local output = os.tmpname() .. ".out.lua"
+    local file = assert(io.open(input, "wb"))
+    file:write("return 2 + 2\n")
+    file:close()
+
+    local built = cli('"' .. input .. '" --preset fast --ai-decoys 2 --ai-mark 3f1c9a2e7b41 ' ..
+        '--mark-key "' .. key_path .. '" -o "' .. output .. '"')
+    if built == cli_unavailable then
+        print("skip - signing needs a second process (see cli)")
+        return
+    end
+
+    local text = assert(io.open(output, "rb")):read("*a")
+    local marks = assert(ai.read_marks(text), "the signed build lost its zero width mark")
+    assert(marks.build == "3f1c9a2e7b41", "wrong build id: " .. tostring(marks.build))
+    assert(marks.tag, "the mark carries no tag")
+    assert(ai.verify_marks(marks, key) == true, "the tag does not verify with its own key")
+
+    local said = cli('--read-mark "' .. output .. '" --mark-key "' .. key_path .. '"')
+    assert(said:find("signature ok", 1, true), "the CLI did not confirm the mark: " .. tostring(said))
+
+    -- Чужой ключ — не подтверждение: подпись проверяема, а не декоративна.
+    local wrong = os.tmpname() .. ".other.key"
+    local wrong_file = assert(io.open(wrong, "wb")); wrong_file:write(string.rep("x", 32)); wrong_file:close()
+    local denied = cli('--read-mark "' .. output .. '" --mark-key "' .. wrong .. '"')
+    assert(denied:find("signature does not match", 1, true),
+        "a wrong key was accepted: " .. tostring(denied))
+
+    -- Комментарии срезаны: остаётся штамп, который артефакт печатает сам.
+    local stripped_path = os.tmpname() .. ".stripped.lua"
+    local stripped = text:gsub(ai.ZERO, ""):gsub(ai.NON_JOINER, "")
+    local stripped_file = assert(io.open(stripped_path, "wb")); stripped_file:write(stripped); stripped_file:close()
+    assert(ai.read_marks(stripped) == nil, "the test did not actually strip the mark")
+    local stamped = cli('--read-mark "' .. stripped_path .. '" --mark-key "' .. key_path .. '"')
+    assert(stamped:find("mark in artifact stamp", 1, true),
+        "the stripped build did not answer its own stamp: " .. tostring(stamped))
+    assert(stamped:find("signature ok", 1, true), "the stamp does not verify: " .. tostring(stamped))
+
+    -- И сам артефакт не должен вести себя иначе: штамп — это ветка по env,
+    -- а не изменение поведения. Срезанный вариант тоже работает.
+    assert(assert(loadstring(stripped))() == 4, "the stripped artifact stopped working")
+    assert(assert(loadstring(text))() == 4, "the artifact stopped working")
+
+    for _, path in ipairs({ input, output, key_path, wrong, stripped_path }) do os.remove(path) end
+end)
+
 test("VM string pool options are validated and honoured", function()
     local pooled_out = assert(protect.protect(VM_SOURCE, { seed = 108 }))
     local const_out = assert(protect.protect(VM_SOURCE, { seed = 108, vm_strings = "const" }))

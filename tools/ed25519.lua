@@ -1,19 +1,6 @@
--- Ed25519 for the licensing toolchain: signing on the issuer's side.
---
--- The artifact never signs: `native/ox.c` carries verification only, so a
--- stolen build cannot mint a lease. This file is the other half, and it runs
--- where the private key lives -- `tools/activate.lua issue` and the vendor's
--- server -- never inside a shipped artifact.
---
--- Numbers are 16 limbs of 16 bits (radix 2^16), the same layout the C side
--- uses, so the two implementations can be compared limb by limb. Every
--- intermediate product fits in a double exactly: a limb product is < 2^32 and
--- at most 16 of them are summed (< 2^36) before the 38-fold fold-down, which
--- stays under 2^44.
---
--- Scheme is Ed25519ph (RFC 8032 5.1): the message is SHA-512 hashed and the
--- domain separator dom2(1, "") is prefixed to both hashes, which is what the
--- C verifier expects.
+-- Ed25519ph signing, issuer side (tools/activate.lua, server). The module verifies
+-- only; no private key ships. 16x16-bit limbs, same layout as ox.c; intermediates
+-- stay exact in doubles.
 
 local bit = require("bit")
 local sha512 = require("tools.sha512")

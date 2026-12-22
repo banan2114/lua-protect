@@ -1,12 +1,5 @@
--- XTEA-CTR helper: the second stream the source obfuscator can pick for its
--- string decoder. Tool-side twin of the decoder text that `tools/luaobfuscator`
--- emits, so both sides must stay in lockstep (tests build and run each variant).
---
--- XTEA has a 128-bit key and a 64-bit block: a 64-byte keystream block is eight
--- encryptions. The per-literal nonce is folded into the key and into the second
--- plaintext word, so two literals never share a keystream even though the build
--- key is common to them. This is obfuscation, not a vetted construction: what it
--- buys is that a canned ChaCha decryptor no longer opens the artifact.
+-- XTEA-CTR tool-side twin of the obfuscator's decoder (must stay in lockstep).
+-- Nonce folded into key and plaintext word: no two literals share a keystream.
 local M = {}
 
 M.DELTA = 2654435761   -- 0x9E3779B9

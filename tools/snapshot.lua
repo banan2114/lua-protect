@@ -1,25 +1,11 @@
 #!/usr/bin/env luajit
--- Behaviour snapshot for the release builder.
+-- Behaviour snapshot: records error messages (incl. validation order), preset
+-- tables, and artifact hashes for ~40 option combos over 3 scripts. Diff before/
+-- after a refactor -- any difference is a behaviour change. Builds are seed-fixed;
+-- the VM's hash-order-dependent message is normalised.
 --
--- Records everything a refactor of tools/luaprotect.lua must not change:
---
---   * the exact error message for every option, in every bad-value shape
---     (wrong type, out of range, half a pair, a flag without its prerequisite);
---   * which message wins when several options are invalid at once (validation
---     order is user-visible -- the first complaint names one option);
---   * a byte hash of the artifact for ~40 option combinations over three
---     scripts, which is what catches "the build still works but changed";
---   * the resolved table of every preset.
---
--- Run it before and after a change and diff the two outputs:
---
---   luajit tools/snapshot.lua > /tmp/before.txt
---   ...edit...
+--   luajit tools/snapshot.lua > /tmp/before.txt   ...edit...
 --   luajit tools/snapshot.lua > /tmp/after.txt && diff /tmp/before.txt /tmp/after.txt
---
--- Both files differ only if behaviour differs. Two known sources of noise are
--- pinned here: builds are seed-fixed, and the VM's "invalid value (table) at
--- index N" message (N follows LuaJIT's per-process hash order) is normalised.
 
 package.path = "./?.lua;" .. package.path
 
@@ -56,8 +42,8 @@ local VALUE_KEYS = {
     "proto_chain", "payload_frames", "payload_frame_bytes", "layers", "junk_protos",
     "junk_count", "live_decoys", "vm_strings", "string_cache", "code_cache",
     "mangle_numbers", "shuffle_blocks", "encrypt_strings", "rename_locals",
-    "superops", "hide_runtime", "string_cipher", "string_literal",
-    "obfuscate_loader", "debug_symbols", "anti_debug",
+    "superops", "hide_runtime", "string_cipher", "string_literal", "ai_decoys",
+    "ai_plain", "ai_mark", "obfuscate_loader", "debug_symbols", "anti_debug",
     "anti_emulator", "anti_tamper", "split_strings", "opaque_predicates", "cff",
     "proxify", "flow", "strings", "seed", "max_steps", "dynamic_compiler",
     "bind_probe", "bind_expect", "bind_auto", "bind_roots", "bind_tolerate",
@@ -70,7 +56,7 @@ local VALUE_KEYS = {
     "native_sealed_header", "native_cc", "native_secret_file", "entropy_keys",
     "license", "license_tag", "activate_url", "activate_grace", "activate_cache",
     "activate_offline", "activate_transport", "activate_bind", "activate_inc",
-    "name", "source_name", "validate", "stego", "cover", "allow_fallback",
+    "name", "source_name", "validate", "stego", "cover", "allow_fallback", "mark_key",
 }
 local BAD_VALUES = {
     { "false", false }, { "true", true }, { "zero", 0 }, { "neg", -1 },
@@ -179,6 +165,7 @@ local BUILDS = {
     { "plain-loader",    { preset = "balanced", seed = 44, obfuscate_loader = false } },
     { "hide-runtime",    { preset = "balanced", seed = 45, hide_runtime = true } },
     { "stego",           { preset = "balanced", seed = 46, stego = "shape" } },
+    { "ai-decoys",       { preset = "balanced", seed = 48, ai_decoys = 2 } },
     { "vm-strings-const",{ preset = "balanced", seed = 49, vm_strings = "const" } },
     { "code-cache-0",    { preset = "balanced", seed = 50, code_cache = 0 } },
     { "string-cache-0",  { preset = "balanced", seed = 51, string_cache = 0 } },

@@ -184,8 +184,8 @@ end)
 
 test("the artifact is framed as a module with one entry point", function()
     local skinned = protect.protect(SCRIPT, { preset = "balanced", seed = 8, stego = "shape" })
-    -- Cover scaffolding may sit above it, so the frame is not the first line
-    -- of the file: it is the first statement of the code.
+    -- The decoy manifests sit above it, so the frame is not the first line of
+    -- the file: it is the first statement of the code.
     assert(skinned:find("\nlocal M = {}", 1) ~= nil, "no module table")
     assert(skinned:find("\nfunction M%.open%(%.%.%.%)\n", 1) ~= nil, "no entry function")
     assert(skinned:find("return M%.open%(%.%.%.%)%s*$"), "the entry point is not called at the end")
@@ -202,6 +202,15 @@ test("cost stays in single digits and is reported", function()
     assert(growth < 15, string.format("shape costs %.1f%% of the artifact", growth))
     assert(info.shape and info.shape.lines > 100, "the build info does not report the shape")
     assert(info_plain.shape == nil, "a build without the flag reported a shape")
+end)
+
+test("decoys and the copy mark survive the pass", function()
+    local skinned = protect.protect(SCRIPT, { preset = "balanced", seed = 4711, ai_decoys = 2, stego = "shape" })
+    local ai = require("tools.ai")
+    local marks = ai.decode_marks and ai.decode_marks(skinned) or ai.read_marks(skinned)
+    assert(marks and marks.build and #marks.build == 12, "the build mark was lost")
+    assert(skinned:find("build manifest", 1, true) ~= nil, "the decoy manifest was lost")
+    assert(loadstring(skinned), "the skinned artifact does not compile")
 end)
 
 test("the pass is deterministic", function()

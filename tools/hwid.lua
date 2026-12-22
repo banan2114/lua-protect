@@ -1,14 +1,6 @@
--- Print the machine id the native key holder sees.
---
---   luajit tools/hwid.lua --lib ox.dll
---   luajit tools/hwid.lua --lib native/libox.so
---
--- Give the 32 hex characters to whoever issues the license:
---   luajit tools/native.lua issue --days 30 --hwid <hex> --tag <label>
---
--- The id is a hash of the machine's volume serial and computer name (Windows)
--- or of /etc/machine-id (elsewhere), truncated to 16 bytes. It changes when the
--- system disk is re-serialised or the machine is renamed.
+-- Print the machine id the native module sees; give the hex to the licensor.
+-- Hash of machine identifiers (MachineGuid/SMBIOS on Windows with fallback fields,
+-- /etc/machine-id elsewhere), truncated to 16 bytes.
 local path = "native/libox.so"
 for i = 1, #(arg or {}) do
     if arg[i] == "--lib" and arg[i + 1] then path = arg[i + 1] end

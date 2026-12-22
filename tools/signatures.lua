@@ -1,21 +1,6 @@
--- Static signature report for release artifacts.
---
--- The question this answers is not "is the payload encrypted" but "what does a
--- defender see without running anything". A release is a text file, so
--- everything below is computed from the bytes on disk:
---
---   * template vs payload: which literals and numbers survive into every build,
---     i.e. what a YARA rule or a grep would key on;
---   * how much two builds share: the longest common substring and the number of
---     shared 32-byte windows (a release that is 90% template cannot be
---     "unique" no matter how good the payload encryption is);
---   * what `luajit -bl` recovers from the outer chunk, since every analyst
---     starts there.
---
--- Usage: luajit tools/signatures.lua [--bytecode] [--json]
---   --bytecode  also run `luajit -bl` on the largest artifact (needs the jit
---               modules next to the interpreter, i.e. a normal LuaJIT install)
---   --json      machine-readable output instead of the report
+-- Static signature report: what a defender sees without running the artifact --
+-- template literals/numbers shared by every build, LCS + shared 32-byte windows
+-- between builds, and what `luajit -bl` recovers. Usage: [--bytecode] [--json].
 
 local protect = require("tools.luaprotect")
 local lexer = require("tools.lexer")

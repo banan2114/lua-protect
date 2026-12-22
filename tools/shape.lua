@@ -1,34 +1,7 @@
--- Shape camouflage: print the artifact the way ordinary Lua is printed.
---
--- What this is for: the artifact is a text file, and everything a scanner or a
--- person decides about it before running it comes from its shape. The emitter
--- is a code generator -- the polisher re-lexes the loader and writes it back
--- without whitespace, so a release used to be one 44 KB line of `local
--- __r,__a,__k,...`. One enormous line is a fingerprint on its own: no human
--- writes that, and "this file is one line" is enough for a reader to stop
--- reading it as software and start reading it as a payload.
---
--- So this pass does three things, none of which changes behaviour:
---
---   * line breaks and indentation at block keywords, wrapped to a normal width;
---   * a long string literal is split into `..`-joined pieces, one per line --
---     the payload stops being one 22 KB token and reads as a table of data;
---   * the body is framed as a module with one entry point, so the top of the
---     file reads as a library rather than as a script that starts with
---     `local __r,__a,__k,`.
---
--- What it does *not* do, because saying otherwise would be a lie: it does not
--- stop anyone. The bytecode under it is the same bytecode, `luajit -bl` prints
--- the same thing, and the reader who gets past the first screen sees exactly
--- what they saw before. It raises the cost of the *automated* first pass --
--- shape heuristics, "is this a generated blob" rules, a reviewer's five-second
--- judgement -- and that is all it claims.
---
--- The frame is the only part with a semantic edge: `debug.getinfo(1,'f')`
--- inside the body now answers the entry function instead of the chunk, and the
--- chunk's own `...` becomes the entry function's `...` (passed straight
--- through, so arguments survive). Everything else is whitespace and `..`
--- between two halves of the same string.
+-- Shape camouflage (--stego shape): reprint the artifact as ordinary Lua -- indented
+-- lines, long literals split, body framed as a module. Layout only; stops no one,
+-- raises the cost of automated first-pass heuristics. Semantic edge: debug.getinfo(1,'f')
+-- inside the body now answers the entry function.
 
 local lexer = require("tools.lexer")
 

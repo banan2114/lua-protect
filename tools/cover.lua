@@ -1,29 +1,6 @@
--- Ordinary-looking module code for the top of an artifact.
---
--- A release build is a comment block, about 1.5 KB of loader and two literals of
--- tens of kilobytes. The first impression is "packed blob", and that impression
--- costs a reader nothing: it is made in a second, before any analysis. A screen
--- of plain Lua in front of the blob does not stop anyone, but it moves the
--- question from "what is this blob" to "is there anything here worth reading",
--- which is the question we want asked later rather than sooner.
---
--- Rules this generator follows, each for a reason:
---
---  * locals only, wrapped in `do ... end`: the cover cannot touch the artifact,
---    so a build with it and a build without it behave the same, and scoping
---    keeps its names from shadowing anything the loader uses;
---  * nothing is drawn from the protected source: no identifier, no literal, no
---    size -- otherwise the cover leaks what it is supposed to cover;
---  * every name, number, key set and function choice is drawn per build. A cover
---    that is byte-identical between two releases is a signature in the same
---    class as the blob it hides, and tests/signatures.lua measures exactly that
---    (no 100-byte run shared with another build, under 1% of 32-byte windows).
---    Keep lines short and put a drawn token in each one.
---
--- The text is plain ASCII on purpose: homoglyphs belong in the decoy manifests,
--- where the trick is that a human proofreads them; code that is meant to look
--- ordinary should not carry characters that a compiler and an editor disagree
--- about.
+-- Ordinary-looking module code printed above the artifact: locals in do..end,
+-- nothing drawn from the protected source, every token per-build (a byte-identical
+-- cover would itself be a signature; tests/signatures.lua measures that). Plain ASCII.
 
 local M = {}
 

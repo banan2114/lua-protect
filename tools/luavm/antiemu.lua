@@ -1,21 +1,7 @@
--- Runtime self-checks that tell a real LuaJIT host apart from the environments
--- automated unpackers run in.
---
--- These are not secrets and they do not add key material: anyone sitting in a
--- real LuaJIT passes every one of them, so they do not stop a human reverser.
--- What they stop is the cheap, scriptable route:
---   * PUC Lua 5.3/5.4 sandboxes (no jit/bit/ffi/newproxy, different number and
---     coroutine semantics) used to "just run the file" and dump strings;
---   * Python/Fengari-style Lua ports that fake the standard library;
---   * harnesses that replaced the primitives the decoder needs with Lua
---     wrappers in order to record their arguments.
---
--- Every check is a single Lua expression that must evaluate to exactly `true`
--- on the target. The results are hashed into the payload key, so a failing
--- check does not print a helpful message: the payload simply never decodes.
---
--- Run `luajit tools/hostcheck.lua` inside the real host before shipping a build
--- with `--anti-emulator`: it prints each check with its verdict.
+-- Runtime self-checks separating a real LuaJIT host from sandboxes/ports/harnesses:
+-- not secrets (any real LuaJIT passes), but results are hashed into the payload key,
+-- so a failure reads as "damaged payload". Check ids are a CLI/test contract -- keep
+-- the list stable. Verify in the real host with tools/hostcheck.lua.
 local M = {}
 
 -- Keep the list stable: ids are part of the CLI (`--anti-emulator-lite` uses

@@ -1,19 +1,6 @@
--- Минимальный стенд для сравнения сборок: одна и та же программа в plain
--- LuaJIT, в `fast` и в VM (`balanced`/`max`). Нужен, чтобы «стало быстрее»
--- после правок интерпретатора было числом, а не ощущением, и чтобы у нативного
--- диспетчера (docs/audit-2026-12-02.md, П2) была база для сравнения.
---
---   luajit tools/bench.lua               # все случаи, по 3 прогона
---   luajit tools/bench.lua --runs 5
---   luajit tools/bench.lua --only loop
---   luajit tools/bench.lua --native-num  # те же VM-сборки с --native-num
---
--- --native-num собирает модуль под каждый пресет (native/ox_num.inc и
--- `make native`), поэтому такой замер идёт отдельным процессом: модуль, с
--- которым артефакт парный, на диске один, и в одном процессе его не заменить.
---
--- Время — os.clock() вокруг одного вызова, берётся лучший прогон: стенд меряет
--- скорость кода, а не планировщик.
+-- Bench: same program in plain LuaJIT / fast / balanced / max, best-of-N by os.clock.
+--   luajit tools/bench.lua [--runs N] [--only loop] [--native-num]
+-- (--native-num builds a module per preset, hence a separate process.)
 local protect = require("tools.luaprotect")
 
 local CASES = {

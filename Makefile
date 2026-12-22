@@ -1,11 +1,11 @@
-# lua-protect — сборка и проверки
-# Все тесты кросс-платформенные (Windows не требуется).
-# Боевая проверка Windows-специфичных путей — только в VM/на реальном хосте.
+# lua-protect — build and checks
+# All tests are cross-platform (Windows is not required).
+# Live testing of Windows-specific paths requires a Windows VM/host.
 
 LUAJIT ?= luajit
 LUACHECK ?= luacheck
 CC ?= cc
-# Срок жизни сборки модуля (unix time, 0 = бессрочно): make native EXPIRES=1893456000
+# Module build expiration (unix time, 0 = never): make native EXPIRES=1893456000
 EXPIRES ?= 0
 # Optimization level for the module. -O3 is the default on purpose: it inflates
 # .text by ~46% over -O2 and roughly doubles the branch count, which is the part
@@ -14,11 +14,10 @@ EXPIRES ?= 0
 OPT ?= -O3
 NATIVE_DIR ?= native
 
-# Что остаётся в модуле, кроме кода: GCC дописывает в .comment свою версию (это
-# переживает -s: полоса остаётся секцией, а не отладочной информацией), ld --
-# заметку .note.gnu.build-id, а таблицы раскрутки стека -- адреса и границы
-# функций, из которых восстанавливается структура. Всё три убираются здесь,
-# чтобы дизассемблер начинался с кода, а не с имени компилятора.
+# What stays in the module besides code: GCC writes its version into .comment
+# (survives -s), ld emits .note.gnu.build-id, and unwind tables expose function
+# addresses and boundaries. All three are stripped here so disassembly starts
+# with code rather than the compiler name.
 UNAME_S := $(shell uname -s 2>/dev/null)
 
 # How to delete a file. On Windows without MSYS/MinGW there is no `rm`, and a
@@ -55,7 +54,7 @@ endif
 
 .PHONY: test lint docs secrets check fuzz bench examples native native-force native-named native-secret native-test
 
-test: ## Прогнать smoke-, VM-, обфускатор-, release-builder-, decoy-, сигнатурные, embed- и нативные тесты
+test: ## Run smoke, VM, obfuscator, release-builder, decoy, signature, embed, and native tests
 	$(LUAJIT) tests/smoke.lua
 	$(LUAJIT) tests/luavm.lua
 	$(LUAJIT) tests/differential.lua
@@ -78,56 +77,55 @@ test: ## Прогнать smoke-, VM-, обфускатор-, release-builder-, 
 	$(LUAJIT) tests/luau.lua
 	$(LUAJIT) tests/cfxlua.lua
 
-server-init: ## Создать server-data/: ключи и config.env сервера активации
+server-init: ## Create server-data/: keys and config.env for the activation server
 	$(LUAJIT) tools/server.lua init
 
-server-doctor: ## Проверить настройку сервера активации и назвать исправления
+server-doctor: ## Verify activation server configuration and suggest fixes
 	$(LUAJIT) tools/server.lua doctor
 
-server-run: ## Запустить сервер активации из server-data/config.env
+server-run: ## Run the activation server from server-data/config.env
 	$(LUAJIT) tools/server.lua run
 
-server-status: ## Спросить живой сервер: health и сводка админки
+server-status: ## Query a live server: health and admin summary
 	$(LUAJIT) tools/server.lua status
 
-native-test: ## Только тесты нативного модуля
+native-test: ## Run native module tests only
 	$(LUAJIT) tests/native.lua
 
-fuzz: ## Перебрать комбинации флагов: каждая сборка обязана быть тем, что заказали
+fuzz: ## Fuzz flag combinations and verify each build matches its options
 	$(LUAJIT) tools/fuzz.lua $(SEEDS)
 
-bench: ## Сравнить plain LuaJIT и сборки по времени исполнения
+bench: ## Compare execution time of plain LuaJIT vs protected builds
 	$(LUAJIT) tools/bench.lua $(BENCH_ARGS)
 
-perf: ## Гейт: скорость VM и размер артефакта против бюджета (гоняется в CI)
+perf: ## Gate: VM speed and artifact size against budgets (run in CI)
 	$(LUAJIT) tools/perf.lua
 
-examples: ## Пересобрать dist/ демо и проверить его (то же, что делает CI)
+examples: ## Rebuild and verify demo dist/ artifacts (same as CI)
 	$(LUAJIT) examples/protected-app/build.lua
 	$(LUAJIT) examples/protected-app/check.lua
 	@git diff --quiet -- examples/protected-app/dist || { \
 		echo "examples/protected-app/dist does not match a rebuild (same seeds, different bytes)"; \
 		exit 1; }
 
-docs: ## Проверить, что относительные ссылки между документами живые
+docs: ## Verify relative links between documentation files
 	python3 tools/check_docs.py
 
-lint: ## Статический анализ (требуется luacheck)
+lint: ## Static analysis (requires luacheck)
 	$(LUACHECK) --codes --no-color libs tools tests bin
 
-secrets: ## Проверить, что в дереве нет ключа, который не должен попасть в коммит
+secrets: ## Verify no secret keys are tracked in the repo
 	python3 tools/check_secrets.py
 
-check: test lint docs perf ## test + lint + ссылки в доках + бюджеты
+check: test lint docs perf ## test + lint + doc links + perf budgets
 
-native: $(NATIVE_LIB) ## Собрать нативный модуль (ключ внутри .so/.dll)
+native: $(NATIVE_LIB) ## Build the native module (secret embedded in .so/.dll)
 
-# После сборки с --activate-url модуль остаётся гейтованным (OX_REQUIRE_ACTIVATION
-# в native/ox_build.inc). Если заголовок потом убрать руками, make этого не
-# заметит -- файл исчез, а не изменился, -- и оставит гейтованный модуль, с
-# которым каждая обычная сборка падает в "bad payload". Эта цель пересобирает
-# модуль принудительно, не трогая секрет (make -B пересоздал бы и его).
-native-force: ## Пересобрать модуль, даже если файлы выглядят свежими
+# After building with --activate-url the module stays gated (OX_REQUIRE_ACTIVATION
+# in native/ox_build.inc). Removing that header manually won't trigger a rebuild
+# under make, leaving a gated module that breaks normal builds with "bad payload".
+# This target forces a rebuild without regenerating the secret.
+native-force: ## Force-rebuild the native module even if files look up to date
 	@# -W marks ox.c as changed for this run instead of deleting the module:
 	@# deleting needs rm (absent in a cmd window) and, unlike make -B, this
 	@# leaves native/secret.key alone -- regenerating it would invalidate
@@ -140,8 +138,8 @@ $(NATIVE_DIR)/secret.key:
 $(NATIVE_DIR)/ox_secret.h: $(NATIVE_DIR)/secret.key
 	$(LUAJIT) tools/native.lua header $< $@
 
-# ox_rt.inc появляется только у сборок с --native-runtime (интерпретатор внутри
-# модуля): если файл есть, модуль обязан пересобраться после его обновления.
+# ox_rt.inc only exists for --native-runtime builds (interpreter inside the
+# module): if present, the module must rebuild when it changes.
 # ox_build.inc turns the module into an activation gate (--activate-url); a stale
 # one silently changes what the artifact requires, so it is a prerequisite too.
 # ox_names.h (--native-names) is *not* removed here any more. The old recipe
@@ -166,7 +164,7 @@ $(NATIVE_LIB): $(NATIVE_DIR)/ox.c $(NATIVE_DIR)/ox_secret.h $(wildcard $(NATIVE_
 # file it never builds as intermediate and delete it on the way out. It is not
 # ours to remove: --native-names drew it for exactly this compile.
 .SECONDARY: $(NATIVE_DIR)/ox_names.h
-native-named: ## Пересобрать модуль с картой имён из native/ox_names.h (для --native-names)
+native-named: ## Rebuild the module with the export name map from native/ox_names.h
 	@test -f $(NATIVE_DIR)/ox_names.h || { \
 		echo "native-named: $(NATIVE_DIR)/ox_names.h is missing -- it is drawn per build by --native-names"; \
 		exit 1; }
@@ -174,4 +172,4 @@ native-named: ## Пересобрать модуль с картой имён и
 	$(CC) $(OPT) -fPIC $(NATIVE_SHARED) -fvisibility=hidden -s $(NATIVE_HARDEN) -DOX_HAS_NAMES -DOX_BUILD_EXPIRES=$(EXPIRES) -o $(NATIVE_LIB) $(NATIVE_DIR)/ox.c
 	@command -v objcopy >/dev/null 2>&1 && objcopy --remove-section=.comment $(NATIVE_LIB) 2>/dev/null || true
 
-native-secret: $(NATIVE_DIR)/secret.key ## Только сгенерировать секрет
+native-secret: $(NATIVE_DIR)/secret.key ## Generate the native secret only

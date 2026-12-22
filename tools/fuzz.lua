@@ -51,6 +51,9 @@ local function have_compiler()
 end
 local COMPILER = have_compiler() and (sh("cc --version >/dev/null 2>&1") and "cc" or "gcc") or nil
 
+-- Darwin links a bundle only with -dynamiclib.
+local SHARED = jit and jit.os == "OSX" and "-dynamiclib" or "-shared"
+
 -- The program has to print enough shapes that a mode change, a lost literal or
 -- a broken activation cannot hide behind identical output.
 local SOURCE = table.concat({
@@ -99,7 +102,7 @@ local function build_module(out_path, inc_text)
         os.remove(work .. "/ox_build.inc")
     end
     assert(COMPILER, "no C compiler")
-    assert(sh(COMPILER .. " -O2 -fPIC -shared -o '" .. out_path .. "' '" .. work .. "/ox.c'"),
+    assert(sh(COMPILER .. " -O2 -fPIC " .. SHARED .. " -o '" .. out_path .. "' '" .. work .. "/ox.c'"),
         "compiler failed for " .. out_path)
     return out_path
 end
@@ -286,7 +289,7 @@ else
             native_lib = dir .. "/libox.so", native_loader = true,
             native_payload = true, native_payload_inc = dir .. "/ox_payload.inc",
             native_embed = row.embed or nil,
-            native_cc = COMPILER .. " -O2 -fPIC -shared -o '" .. dir ..
+            native_cc = COMPILER .. " -O2 -fPIC " .. SHARED .. " -o '" .. dir ..
                 "/libox.so' '" .. dir .. "/ox.c'",
         }
         local label = row.name .. " seed 921"
@@ -327,7 +330,7 @@ else
     local built, output, info = pcall(protect.protect, SOURCE, {
         preset = "max", seed = 931, native_lib = dir .. "/libox.so",
         native_secret = "auto", native_secret_header = dir .. "/ox_secret.h",
-        native_cc = COMPILER .. " -O2 -fPIC -shared -o '" .. dir ..
+        native_cc = COMPILER .. " -O2 -fPIC " .. SHARED .. " -o '" .. dir ..
             "/libox.so' '" .. dir .. "/ox.c'",
     })
     if not built then
@@ -371,7 +374,7 @@ else
         preset = "max", seed = 937, native_lib = dir .. "/libox.so",
         native_secret = secret_path, native_names = true,
         native_names_header = dir .. "/ox_names.h",
-        native_cc = COMPILER .. " -O2 -fPIC -shared -o '" .. dir ..
+        native_cc = COMPILER .. " -O2 -fPIC " .. SHARED .. " -o '" .. dir ..
             "/libox.so' '" .. dir .. "/ox.c'",
     })
     if not built then
@@ -418,7 +421,7 @@ else
         preset = "max", seed = 941, native_lib = dir .. "/libox.so",
         native_secret = secret_path, native_marks = true,
         native_marks_header = dir .. "/ox_marks.h",
-        native_cc = COMPILER .. " -O2 -fPIC -shared -o '" .. dir ..
+        native_cc = COMPILER .. " -O2 -fPIC " .. SHARED .. " -o '" .. dir ..
             "/libox.so' '" .. dir .. "/ox.c'",
     })
     if not built then
@@ -462,7 +465,7 @@ else
         preset = "max", seed = 947, native_lib = dir .. "/libox.so",
         native_secret = secret_path, native_junk = true,
         native_junk_header = dir .. "/ox_junk.h",
-        native_cc = COMPILER .. " -O2 -fPIC -shared -o '" .. dir ..
+        native_cc = COMPILER .. " -O2 -fPIC " .. SHARED .. " -o '" .. dir ..
             "/libox.so' '" .. dir .. "/ox.c'",
     })
     if not built then
@@ -507,7 +510,7 @@ else
         preset = "max", seed = 953, native_lib = dir .. "/libox.so",
         native_secret = secret_path, native_cff = true,
         native_cff_header = dir .. "/ox_hard.h",
-        native_cc = COMPILER .. " -O2 -fPIC -shared -o '" .. dir ..
+        native_cc = COMPILER .. " -O2 -fPIC " .. SHARED .. " -o '" .. dir ..
             "/libox.so' '" .. dir .. "/ox.c'",
     })
     if not built then
@@ -584,7 +587,7 @@ else
     print("== activation rows")
     local inc = DIR .. "/build/ox_build.inc"
     local gated = DIR .. "/libox_gated.so"
-    local cc = COMPILER .. " -O2 -fPIC -shared -o '" .. gated .. "' '" .. DIR .. "/build/ox.c'"
+    local cc = COMPILER .. " -O2 -fPIC " .. SHARED .. " -o '" .. gated .. "' '" .. DIR .. "/build/ox.c'"
     local rows_act = {
         { name = "activate/host", transport = "host" },
         { name = "activate/host+cache", transport = "host", cache = DIR .. "/cache.lease" },

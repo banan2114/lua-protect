@@ -67,6 +67,12 @@ end
 
 local COMPILER = have_compiler() and (sh("cc --version >/dev/null 2>&1") and "cc" or "gcc") or nil
 
+-- Darwin links a bundle only with -dynamiclib; -shared there produces a
+-- file ffi.load cannot open (same note as tests/activation.lua).
+local SHARED = jit and jit.os == "OSX" and "-dynamiclib" or "-shared"
+-- GNU ld accepts --build-id; clang's linker rejects the flag outright.
+local GNU_LD = jit and jit.os == "OSX" and "" or " -Wl,--build-id=none"
+
 local function build_module(out_path, secret_path, define, inc, payload_inc, names)
     -- The headers must sit next to the .c file: both are quoted includes.
     local work = DIR .. "/build"
@@ -83,7 +89,7 @@ local function build_module(out_path, secret_path, define, inc, payload_inc, nam
     if names then write_file(work .. "/ox_names.h", names) end
     if inc then write_file(work .. "/ox_rt.inc", inc) end
     if payload_inc then write_file(work .. "/ox_payload.inc", payload_inc) end
-    assert(sh(COMPILER .. " -O2 -fPIC -shared " .. (define or "") .. " -o '" .. out_path ..
+    assert(sh(COMPILER .. " -O2 -fPIC " .. SHARED .. " " .. (define or "") .. " -o '" .. out_path ..
         "' '" .. work .. "/ox.c'"),
         "compiler failed for " .. out_path)
     return out_path
@@ -105,7 +111,7 @@ local function build_module_with_abi(out_path, abi)
     write_file(work .. "/ox.c", text)
     os.remove(work .. "/ox_rt.inc")
     os.remove(work .. "/ox_build.inc")
-    assert(sh(COMPILER .. " -O2 -fPIC -shared -o '" .. out_path .. "' '" .. work .. "/ox.c'"),
+    assert(sh(COMPILER .. " -O2 -fPIC " .. SHARED .. " -o '" .. out_path .. "' '" .. work .. "/ox.c'"),
         "compiler failed for " .. out_path)
     return out_path
 end
@@ -925,7 +931,7 @@ os.exit(ok and 0 or 1)
         write_file(dir .. "/ox_secret.h", native.header(secret))
         write_file(dir .. "/ox.c", assert(read_file("native/ox.c")))
         local lib = dir .. "/libox.so"
-        assert(sh(COMPILER .. " -O2 -fPIC -shared -o '" .. lib .. "' '" .. dir .. "/ox.c'"),
+        assert(sh(COMPILER .. " -O2 -fPIC " .. SHARED .. " -o '" .. lib .. "' '" .. dir .. "/ox.c'"),
             "compiler failed")
         local bytes = assert(read_file(lib))
         assert(not bytes:find(secret, 1, true), "the 32-byte key is in the module verbatim")
@@ -942,7 +948,7 @@ os.exit(ok and 0 or 1)
             native.header(assert(native.read_secret(SECRET))))
         write_file(dir .. "/ox.c", assert(read_file("native/ox.c")))
         local lib = dir .. "/libox.so"
-        assert(sh(COMPILER .. " -O2 -fPIC -shared -o '" .. lib .. "' '" .. dir .. "/ox.c'"),
+        assert(sh(COMPILER .. " -O2 -fPIC " .. SHARED .. " -o '" .. lib .. "' '" .. dir .. "/ox.c'"),
             "compiler failed")
         pcall(ffi.cdef, "int ox_secret_state(void); void ox_taint(uint32_t);")
         local module = ffi.load(lib)
@@ -1031,7 +1037,7 @@ os.exit(ok and 0 or 1)
                 preset = "max", seed = 71, anti_debug = false, native_secret = "auto",
                 native_lib = where .. "/libox.so",
                 native_secret_header = where .. "/ox_secret.h",
-                native_cc = COMPILER .. " -O2 -fPIC -shared -o '" .. where ..
+                native_cc = COMPILER .. " -O2 -fPIC " .. SHARED .. " -o '" .. where ..
                     "/libox.so' '" .. where .. "/ox.c'",
             })
             write_file(artifact, output)
@@ -1098,9 +1104,9 @@ os.exit(ok and 0 or 1)
                 native_mut_header = where .. "/ox_mut.h",
                 native_inc = where .. "/ox_rt.inc",
                 native_payload_inc = where .. "/ox_payload.inc",
-                native_cc = COMPILER .. " -DOX_HAS_NAMES -O2 -fPIC -shared -s" ..
+                native_cc = COMPILER .. " -DOX_HAS_NAMES -O2 -fPIC " .. SHARED .. " -s" ..
                     " -fno-ident -fno-asynchronous-unwind-tables -fno-unwind-tables" ..
-                    " -Wl,--build-id=none -o '" .. where .. "/libox.so' '" ..
+                    " " .. GNU_LD .. " -o '" .. where .. "/libox.so' '" ..
                     where .. "/ox.c'",
             }
             for key, value in pairs(extra or {}) do options[key] = value end
@@ -1154,7 +1160,7 @@ os.exit(ok and 0 or 1)
                 native_lib = where .. "/libox.so", native_secret = "auto",
                 native_secret_header = where .. "/ox_secret.h",
                 native_mut = true, native_mut_header = where .. "/ox_mut.h",
-                native_cc = COMPILER .. " -O2 -fPIC -shared -o '" .. where ..
+                native_cc = COMPILER .. " -O2 -fPIC " .. SHARED .. " -o '" .. where ..
                     "/libox.so' '" .. where .. "/ox.c'",
             }))
             return artifact, where
@@ -1178,7 +1184,7 @@ os.exit(ok and 0 or 1)
         write_file(sdir .. "/ox.c", assert(read_file("native/ox.c")))
         write_file(sdir .. "/ox_mut.h", head1)
         write_file(sdir .. "/ox_secret.h", assert(read_file(where .. "/ox_secret.h")))
-        assert(sh(COMPILER .. " -O2 -fPIC -shared -DOX_TEST_SENSORS -o '" .. sdir ..
+        assert(sh(COMPILER .. " -O2 -fPIC " .. SHARED .. " -DOX_TEST_SENSORS -o '" .. sdir ..
             "/libox.so' '" .. sdir .. "/ox.c'"), "test module did not compile")
         local ffi = require("ffi")
         pcall(ffi.cdef, [[void ox_test_tamper(uint32_t bits); void ox_test_key(unsigned char *out);]])
@@ -1724,7 +1730,7 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
             sh("cp native/ox.c '" .. dir .. "/ox.c'")
             write_file(dir .. "/ox_secret.h",
                 native.header(assert(native.read_secret(SECRET))))
-            local cc = COMPILER .. " -O2 -fPIC -shared -o '" .. dir .. "/libox.so' '" ..
+            local cc = COMPILER .. " -O2 -fPIC " .. SHARED .. " -o '" .. dir .. "/libox.so' '" ..
                 dir .. "/ox.c'"
             local text = protect.protect('print("embedded", 6 * 7)', {
                 preset = "max", seed = 62, anti_debug = false, native_secret = SECRET,
@@ -1824,7 +1830,7 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
             sh("cp native/ox.c '" .. dir .. "/ox.c'")
             write_file(dir .. "/ox_secret.h",
                 native.header(assert(native.read_secret(OTHER_KEY))))
-            assert(sh(COMPILER .. " -O2 -fPIC -shared -o '" .. dir .. "/libox.so' '" ..
+            assert(sh(COMPILER .. " -O2 -fPIC " .. SHARED .. " -o '" .. dir .. "/libox.so' '" ..
                 dir .. "/ox.c'"), "compiler failed for the stale module")
 
             local options = {
@@ -1839,7 +1845,7 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
             assert(tostring(err):find("was built with key", 1, true),
                 "the wrong error: " .. tostring(err))
 
-            options.native_cc = COMPILER .. " -O2 -fPIC -shared -o '" .. dir ..
+            options.native_cc = COMPILER .. " -O2 -fPIC " .. SHARED .. " -o '" .. dir ..
                 "/libox.so' '" .. good .. "/ox.c'"
             local fresh = dir .. "/fresh.lua"
             write_file(fresh, protect.protect('print("embedded", 6 * 7)', options))
@@ -1863,7 +1869,7 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
             write_file(artifact, protect.protect('print("leased", 6 * 7)', {
                 preset = "max", seed = 73, anti_debug = false, native_secret = SECRET,
                 native_lib = lib, native_embed = true,
-                native_cc = COMPILER .. " -O2 -fPIC -shared -o '" .. lib .. "' '" ..
+                native_cc = COMPILER .. " -O2 -fPIC " .. SHARED .. " -o '" .. lib .. "' '" ..
                     dir .. "/ox.c'",
             }))
             local code, output = run(artifact)
@@ -1926,7 +1932,7 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
                 native_inc = where .. "/ox_rt.inc",
                 native_names = true,
                 native_names_header = where .. "/ox_names.h",
-                native_cc = COMPILER .. " -O2 -fPIC -shared -o '" .. where ..
+                native_cc = COMPILER .. " -O2 -fPIC " .. SHARED .. " -o '" .. where ..
                     "/libox.so' '" .. where .. "/ox.c'",
             }
             if adjust then adjust(options, where) end
@@ -2066,7 +2072,7 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
                 native_secret = SECRET,
                 native_marks = true,
                 native_marks_header = where .. "/ox_marks.h",
-                native_cc = COMPILER .. " -O2 -fPIC -shared -o '" .. where ..
+                native_cc = COMPILER .. " -O2 -fPIC " .. SHARED .. " -o '" .. where ..
                     "/libox.so' '" .. where .. "/ox.c'",
             }
             if adjust then adjust(options, where) end
@@ -2164,7 +2170,7 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
                 native_secret = SECRET,
                 native_junk = true,
                 native_junk_header = where .. "/ox_junk.h",
-                native_cc = COMPILER .. " -O2 -fPIC -shared -o '" .. where ..
+                native_cc = COMPILER .. " -O2 -fPIC " .. SHARED .. " -o '" .. where ..
                     "/libox.so' '" .. where .. "/ox.c'",
             }
             for key, value in pairs(extra or {}) do options[key] = value end
@@ -2255,7 +2261,7 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
                 native_secret = SECRET,
                 native_cff = true,
                 native_cff_header = where .. "/ox_hard.h",
-                native_cc = COMPILER .. " -O2 -fPIC -shared -o '" .. where ..
+                native_cc = COMPILER .. " -O2 -fPIC " .. SHARED .. " -o '" .. where ..
                     "/libox.so' '" .. where .. "/ox.c'",
             }
             if adjust then adjust(options, where) end
@@ -2378,7 +2384,7 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
         sh("mkdir -p '" .. dir .. "'")
         local SOURCE = 'print("consts", 6 * 7)'
         local HARDEN = " -fno-ident -fno-asynchronous-unwind-tables" ..
-            " -fno-unwind-tables -Wl,--build-id=none"
+            " -fno-unwind-tables " .. GNU_LD .. ""
 
         local function write_module(where, consts)
             sh("mkdir -p '" .. where .. "'")
@@ -2388,7 +2394,7 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
         end
 
         local function consts_cc(where)
-            return COMPILER .. " -O2 -fPIC -shared -s" .. HARDEN .. " -o '" .. where ..
+            return COMPILER .. " -O2 -fPIC " .. SHARED .. " -s" .. HARDEN .. " -o '" .. where ..
                 "/libox.so' '" .. where .. "/ox.c'"
         end
 
@@ -2483,7 +2489,7 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
             -- has to say so instead of writing a summary that claims otherwise.
             local where = dir .. "/stale"
             write_module(where, false)
-            assert(sh("cc -O2 -fPIC -shared -s -o '" .. where .. "/libox.so' '" ..
+            assert(sh("cc -O2 -fPIC " .. SHARED .. " -s -o '" .. where .. "/libox.so' '" ..
                 where .. "/ox.c'"), "compiler failed")
             local ok, err = pcall(protect.protect, SOURCE, {
                 preset = "max", seed = 90, anti_debug = false,
@@ -2536,7 +2542,7 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
                 native_lib = where .. "/libox.so", native_secret = SECRET,
                 native_loader = true, native_payload = true,
                 native_payload_inc = where .. "/ox_payload.inc",
-                native_cc = COMPILER .. " -O2 -fPIC -shared -o '" .. where ..
+                native_cc = COMPILER .. " -O2 -fPIC " .. SHARED .. " -o '" .. where ..
                     "/libox.so' '" .. where .. "/ox.c'",
             }
             for key, value in pairs(extra or {}) do options[key] = value end
@@ -2547,7 +2553,7 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
 
         local function compile_plain(where)
             sh("rm -f '" .. where .. "/ox_payload.inc'")
-            assert(sh(COMPILER .. " -O2 -fPIC -shared -o '" .. where .. "/libox.so' '" ..
+            assert(sh(COMPILER .. " -O2 -fPIC " .. SHARED .. " -o '" .. where .. "/libox.so' '" ..
                 where .. "/ox.c'"), "recompile failed")
         end
 
@@ -2711,7 +2717,7 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
                 native_secret = "auto",
                 native_secret_header = where .. "/ox_secret.h",
                 native_secret_file = where .. "/secret.key",
-                native_cc = COMPILER .. " -O2 -fPIC -shared -o '" .. where ..
+                native_cc = COMPILER .. " -O2 -fPIC " .. SHARED .. " -o '" .. where ..
                     "/libox.so' '" .. where .. "/ox.c'",
             }
             protect.protect("return 1", options)
@@ -2737,7 +2743,7 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
                 native_lib = where .. "/libox.so", native_loader = true,
                 native_payload = true, native_payload_inc = where .. "/ox_payload.inc",
                 native_embed = true,
-                native_cc = COMPILER .. " -O2 -fPIC -shared -o '" .. where ..
+                native_cc = COMPILER .. " -O2 -fPIC " .. SHARED .. " -o '" .. where ..
                     "/libox.so' '" .. where .. "/ox.c'",
             }))
             -- The module travels inside the .lua: the header and the binary are
@@ -2762,9 +2768,9 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
                 preset = "max", seed = 93, anti_debug = false,
                 native_lib = where .. "/libox.so", native_secret = SECRET,
                 native_sealed = true, native_sealed_header = where .. "/ox_text.h",
-                native_cc = COMPILER .. " -O2 -fPIC -shared -s -fno-ident" ..
+                native_cc = COMPILER .. " -O2 -fPIC " .. SHARED .. " -s -fno-ident" ..
                     " -fno-asynchronous-unwind-tables -fno-unwind-tables" ..
-                    " -Wl,--build-id=none -o '" .. where .. "/libox.so' '" ..
+                    " " .. GNU_LD .. " -o '" .. where .. "/libox.so' '" ..
                     where .. "/ox.c'",
             }
             for key, value in pairs(extra or {}) do options[key] = value end
@@ -2908,7 +2914,7 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
                 sh("mkdir -p '" .. where .. "'")
                 write_file(where .. "/ox.c", assert(read_file("native/ox.c")))
                 write_file(where .. "/ox_secret.h", native.header(assert(read_file(SECRET))))
-                assert(sh(COMPILER .. " -O2 -fPIC -shared -o '" .. where .. "/libox.so' '" ..
+                assert(sh(COMPILER .. " -O2 -fPIC " .. SHARED .. " -o '" .. where .. "/libox.so' '" ..
                     where .. "/ox.c'"), "compiler failed")
                 ffi.cdef("int mprotect(void *addr, size_t len, int prot);")
                 local module = ffi.load(where .. "/libox.so")

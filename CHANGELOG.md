@@ -6,6 +6,18 @@
 
 ## Не выпущено
 
+### Порт на macOS (`native/ox.c`, `--native-sealed`, machine-id)
+
+- **Нативный модуль и вся `--native-*` линейка работают на macOS.**
+  Linux-путь raw syscalls заменён на libc-вызовы, `prctl`-сброс дампа —
+  на `PT_DENY_ATTACH`, чтение `/proc` — на dyld/Mach-O обходы
+  (образы, `__TEXT`-сегмент, `P_TRACED` через sysctl); machine-id
+  берётся из `IOPlatformUUID`. Пломбы (`--native-sealed`) научились
+  Mach-O: у `LC_UUID` хэшируется линк, поэтому обе стороны зануляют
+  его при сверке — вторая линковка иначе не сойдётся никогда.
+  Нативные сьюты вошли в macOS-джобу CI; на macOS линковка идёт
+  `-dynamiclib` вместо `-shared`.
+
 ### Вложенные стадии payload (`--payload-stages`)
 
 - **`--payload-stages N` (1..8): стадия N несёт N+1 кадрами данных, а не

@@ -493,9 +493,58 @@ end
 M.PF_X = 1
 M.PT_LOAD = 1
 
+local function macho_exec_segment(bytes)
+    if #bytes < 32 then return nil end
+    -- Mach-O 64, little-endian: ncmds at 16, load commands follow the
+    -- 32-byte mach_header_64. LC_SEGMENT_64 = 0x19, LC_UUID = 0x1b.
+    local ncmds = u32(bytes, 17)
+    local at = 33
+    local found, uuid_off = nil, nil
+    for _ = 1, ncmds do
+        if at + 7 > #bytes then return nil end
+        local cmd = u32(bytes, at)
+        local cmdsize = u32(bytes, at + 4)
+        if cmdsize < 8 then return nil end
+        if cmd == 0x1b and not uuid_off then
+            uuid_off = at - 1 + 8        -- 0-based file offset of the uuid bytes
+        elseif cmd == 0x19 and cmdsize >= 72 and not found then
+            local segname = bytes:sub(at + 8, at + 23)
+            if segname:sub(1, 6) == "__TEXT" and segname:byte(7) == 0
+                    and bit.band(u32(bytes, at + 60), 4) ~= 0 then   -- VM_PROT_EXECUTE
+                found = {
+                    vmaddr = u64(bytes, at + 24),
+                    vmsize = u64(bytes, at + 32),
+                    fileoff = u64(bytes, at + 40),
+                    filesize = u64(bytes, at + 48),
+                }
+            end
+        end
+        at = at + cmdsize
+    end
+    if not found or found.vmsize == 0 then return nil end
+    local body = bytes:sub(found.fileoff + 1, found.fileoff + found.filesize)
+    if #body < found.filesize then
+        body = body .. string.rep("\0", found.filesize - #body)
+    end
+    if found.vmsize > found.filesize then
+        body = body .. string.rep("\0", found.vmsize - found.filesize)
+    end
+    body = body:sub(1, found.vmsize)
+    if uuid_off then
+        local rel = uuid_off - found.fileoff
+        if rel >= 0 and rel + 16 <= found.vmsize then
+            body = body:sub(1, rel) .. string.rep("\0", 16) .. body:sub(rel + 17)
+        end
+    end
+    return { start = found.vmaddr, length = found.vmsize, bytes = body }
+end
+
 --- The executable segment of a shared object, as the loader maps it.
 ---@return table|nil { start = mapped vaddr, length = mapped length, bytes = mapped bytes }
 function M.exec_segment(bytes)
+    if type(bytes) == "string" and bytes:sub(1, 4) == "\207\250\237\254" then
+        return macho_exec_segment(bytes)   -- Mach-O 64 (0xfeedfacf, little-endian)
+    end
     if type(bytes) ~= "string" or #bytes < 64 then return nil end
     if bytes:sub(1, 4) ~= "\127ELF" or bytes:byte(5) ~= 2 then return nil end   -- ELF64 only
     local phoff = u64(bytes, 0x21)
@@ -574,6 +623,29 @@ M.DATA_SEAL_DOMAIN = 0x4f585244   -- "OXRD"
 -- the file bytes are exactly what the builder linked.
 function M.data_segments(bytes)
     if type(bytes) ~= "string" or #bytes < 64 then return nil end
+    if bytes:sub(1, 4) == "\207\250\237\254" then
+        local ncmds = u32(bytes, 17)
+        local at = 33
+        local out = {}
+        for _ = 1, ncmds do
+            if at + 7 > #bytes then return nil end
+            local cmd = u32(bytes, at)
+            local cmdsize = u32(bytes, at + 4)
+            if cmdsize < 8 then return nil end
+            if cmd == 0x19 and cmdsize >= 72 then
+                local segname = bytes:sub(at + 8, at + 23)
+                local filesize = u64(bytes, at + 48)
+                local is_text = segname:sub(1, 6) == "__TEXT" and segname:byte(7) == 0
+                local is_linkedit = segname:sub(1, 10) == "__LINKEDIT"
+                    and segname:byte(11) == 0
+                if filesize > 0 and not is_text and not is_linkedit then
+                    out[#out + 1] = { offset = u64(bytes, at + 40), size = filesize }
+                end
+            end
+            at = at + cmdsize
+        end
+        return out
+    end
     if bytes:sub(1, 4) ~= "\127ELF" or bytes:byte(5) ~= 2 then return nil end   -- ELF64 only
     local phoff = u64(bytes, 0x21)
     local phentsize = u16(bytes, 0x37)
@@ -658,7 +730,7 @@ end
 function M.text_header(bytes, secret, mac, mac2)
     assert(#secret == M.SECRET_LEN, "secret must be 32 bytes")
     local digest = mac or M.text_digest(bytes, secret)
-    if not digest then error("not an ELF64 shared object, or no executable segment") end
+    if not digest then error("not an ELF64/Mach-O 64 shared object, or no executable segment") end
     -- Masked with a keystream from the same secret, so .rodata carries no plain
     -- digest to compare against -- and so the two links the builder runs differ
     -- in data only, which is what keeps both digests valid.
@@ -1157,7 +1229,23 @@ end
 --- for the current platform (Windows uses the module instead).
 function M.machine_hwid()
     local material
+    local ffi_ok, ffi = pcall(require, "ffi")
+    if ffi_ok and ffi.os == "OSX" then
+        local pipe = io.popen("ioreg -rd1 -c IOPlatformExpertDevice 2>/dev/null")
+        local text = pipe and pipe:read("*a") or ""
+        if pipe then pipe:close() end
+        local uuid = text:match('"IOPlatformUUID"%s*=%s*"([0-9A-Fa-f-]+)"')
+        if uuid then
+            local hex = uuid:gsub("-", "")
+            if #hex == 32 then
+                material = (hex:gsub("..", function(h)
+                    return string.char(tonumber(h, 16))
+                end))
+            end
+        end
+    end
     for _, path in ipairs({ "/etc/machine-id", "/var/lib/dbus/machine-id" }) do
+        if material then break end
         local file = io.open(path, "rb")
         if file then material = file:read("*a"); file:close(); break end
     end

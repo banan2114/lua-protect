@@ -43,6 +43,9 @@ local function write_file(path, data)
 end
 
 local COMPILER = sh("cc --version >/dev/null 2>&1") and "cc"
+
+-- Darwin links a bundle only with -dynamiclib.
+local SHARED = jit and jit.os == "OSX" and "-dynamiclib" or "-shared"
     or (sh("gcc --version >/dev/null 2>&1") and "gcc" or nil)
 
 local SOURCE = 'local n = 0 for i = 1, 10 do n = n + i end print("sum", n)'
@@ -107,7 +110,7 @@ local function native_build(work, extra)
         native_runtime = true,
         native_inc = work .. "/ox_rt.inc",
         native_loader = true,
-        native_cc = COMPILER .. " -O2 -fPIC -shared -o '" .. work
+        native_cc = COMPILER .. " -O2 -fPIC " .. SHARED .. " -o '" .. work
             .. "/libox.so' '" .. work .. "/ox.c'",
     }
     for k, v in pairs(extra) do opts[k] = v end

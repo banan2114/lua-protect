@@ -6,11 +6,6 @@
 
 ## Открыто
 
-- [ ] **Порт `native/ox.c` на macOS.** Файл сейчас Windows + Linux: ключ
-  держится вне дампа через `prctl`/`SYS_prctl`, а на arm64 macOS `syscall()` не
-  работает — нужен путь через `mach_vm`/`ptrace`. Пока macOS-джоба CI гоняет
-  сборщик, VM и примеры, а `--native-*` на macOS не поддерживается; Makefile
-  уже умеет `-dynamiclib`, чтобы порт начался с одного места.
 - [ ] **Windows-ветки под unit-тестами в VM.** PEB и `GetThreadContext` на
   реальном Windows покрыты `tests/libs.lua`, так что регрессию поймает CI, а не
   эта задача; эмуляция структур в VM дала бы ту же проверку на Linux.
@@ -58,6 +53,11 @@
 ### Прочее
 
 - Безопасная загрузка символов через `ffi.load` + `safe_get` (`libs/lua.lua`).
+- Порт `native/ox.c` на macOS: libc-примитивы вместо raw syscalls,
+  `PT_DENY_ATTACH` вместо `PR_SET_DUMPABLE`, sysctl `P_TRACED` вместо
+  `TracerPid`, dyld/Mach-O вместо `/proc` и ELF, `IOPlatformUUID` в
+  machine-id, LC_UUID зануляется в пломбах с обеих сторон; nativeсьюты
+  (`native activation online stages`) вошли в macOS-джобу CI.
 - CI на Linux, macOS и Windows; отдельная джоба собирает и запускает rock и
   примеры.
 - Онлайн-активация `--activate-url`: лиз на срок, привязка к машине и сборке,

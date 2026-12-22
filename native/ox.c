@@ -18,6 +18,24 @@
 
 #if defined(_WIN32)
 #include <windows.h>
+#elif defined(__APPLE__)
+/* macOS: no /proc, no prctl, and the raw-syscall numbers are BSD ones behind
+ * a class offset (the syscall instruction itself is not the Linux door on
+ * arm64). So the primitives below are plain libc calls and the /proc readers
+ * become dyld/sysctl/Mach-O walks. The import table says more on this
+ * platform -- the price of the port; -fvisibility=hidden still exposes
+ * nothing but the API. */
+#include <unistd.h>
+#include <sys/mman.h>
+#include <sys/utsname.h>
+#include <sys/sysctl.h>
+#include <sys/proc.h>
+#include <sys/ptrace.h>
+#include <mach/vm_prot.h>
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
+#include <fcntl.h>
+extern int gethostuuid(unsigned char *uuid);   /* declared in <unistd.h> too */
 #else
 #include <unistd.h>
 #include <sys/mman.h>
@@ -62,6 +80,7 @@ static size_t g_secret_page_len = 0;
  * else keeps the libc wrapper, because a wrong syscall ABI is worse than a
  * readable name in a symbol table.
  */
+#if !defined(__APPLE__)
 #if defined(__x86_64__)
 static long ox_sys6(long n, long a, long b, long c, long d, long e, long f)
 {
@@ -101,6 +120,7 @@ static long ox_sys6(long n, long a, long b, long c, long d, long e, long f)
 
 #define ox_sys(n, a, b, c, d, e, f) ox_sys6((long)(n), (long)(a), (long)(b), \
     (long)(c), (long)(d), (long)(e), (long)(f))
+#endif  /* !__APPLE__: raw syscalls are the Linux path; macOS calls libc */
 
 /* One file, read whole and NUL-terminated; 0 when it cannot be opened. */
 /* --native-marks: the /proc paths are stored under the build mask like every
@@ -114,6 +134,21 @@ static const char *ox_path_status(void);
 
 static size_t ox_read_file(const char *path, char *buf, size_t cap)
 {
+#if defined(__APPLE__)
+    FILE *file;
+    size_t used = 0;
+    if (!buf || cap < 2) return 0;
+    file = fopen(path, "rb");
+    if (!file) { buf[0] = 0; return 0; }
+    while (used + 1 < cap) {
+        size_t n = fread(buf + used, 1, cap - 1 - used, file);
+        if (n == 0) break;
+        used += n;
+    }
+    fclose(file);
+    buf[used] = 0;
+    return used;
+#else
     long fd;
     size_t used = 0;
     if (!buf || cap < 2) return 0;
@@ -127,6 +162,7 @@ static size_t ox_read_file(const char *path, char *buf, size_t cap)
     (void)ox_sys(SYS_close, fd, 0, 0, 0, 0, 0);
     buf[used] = 0;
     return used;
+#endif
 }
 
 /* Next line of a text read above, in place. CRLF included, because the files we
@@ -205,7 +241,11 @@ static long ox_status_number(const char *text, const char *key)
 
 static long ox_page_size(void)
 {
-#if defined(__LP64__) || defined(_LP64)
+#if defined(__APPLE__)
+    /* No auxv to read on macOS; the page size is a sysconf, not a file. */
+    long page = sysconf(_SC_PAGESIZE);
+    return page > 0 ? page : 4096;
+#elif defined(__LP64__) || defined(_LP64)
     unsigned char auxv[512];
     size_t n = ox_read_file(ox_path_auxv(), (char *)auxv, sizeof(auxv));
     size_t i;
@@ -223,16 +263,27 @@ static long ox_page_size(void)
 static uint32_t ox_now_seconds(void)
 {
     struct timespec ts;
+#if defined(__APPLE__)
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) return 0;
+#else
     if (ox_sys(SYS_clock_gettime, CLOCK_REALTIME, &ts, 0, 0, 0, 0) != 0) return 0;
+#endif
     return (uint32_t)ts.tv_sec;
 }
 
 static uint32_t ox_cpu_seconds(void)
 {
+#if defined(__APPLE__)
+    /* clock() is process CPU time, which is what the beat checks want;
+     * CLOCK_PROCESS_CPUTIME_ID via clock_gettime also exists on modern
+     * macOS, but clock() needs no feature test and no import beyond time. */
+    return (uint32_t)(clock() / CLOCKS_PER_SEC) + 1u;
+#else
     struct timespec ts;
     if (ox_sys(SYS_clock_gettime, CLOCK_PROCESS_CPUTIME_ID, &ts, 0, 0, 0, 0) != 0)
         return 0;
     return (uint32_t)ts.tv_sec + 1u;
+#endif
 }
 
 static int ox_hostname(char *out, size_t cap)
@@ -240,7 +291,11 @@ static int ox_hostname(char *out, size_t cap)
     struct utsname u;
     size_t i = 0;
     if (!out || cap == 0) return -1;
+#if defined(__APPLE__)
+    if (uname(&u) != 0) { out[0] = 0; return -1; }
+#else
     if (ox_sys(SYS_uname, &u, 0, 0, 0, 0, 0) != 0) { out[0] = 0; return -1; }
+#endif
     while (i + 1 < cap && u.nodename[i]) { out[i] = u.nodename[i]; ++i; }
     out[i] = 0;
     return 0;
@@ -248,12 +303,16 @@ static int ox_hostname(char *out, size_t cap)
 
 static int ox_mlock(const void *addr, size_t len)
 {
+#if defined(__APPLE__)
+    return mlock(addr, len) == 0 ? 0 : -1;
+#else
     return ox_sys(SYS_mlock, addr, len, 0, 0, 0, 0) == 0 ? 0 : -1;
+#endif
 }
 
 static int ox_madvise_dontdump(void *addr, size_t len)
 {
-#if defined(MADV_DONTDUMP)
+#if defined(MADV_DONTDUMP) && !defined(__APPLE__)  /* no MADV_DONTDUMP on macOS */
     return ox_sys(SYS_madvise, addr, len, MADV_DONTDUMP, 0, 0, 0) == 0 ? 0 : -1;
 #else
     (void)addr; (void)len;
@@ -263,7 +322,16 @@ static int ox_madvise_dontdump(void *addr, size_t len)
 
 static int ox_drop_dumpable(void)
 {
+#if defined(__APPLE__)
+    /* PR_SET_DUMPABLE has no macOS twin; PT_DENY_ATTACH is its door: after
+     * the first clean guard a debugger can no longer attach at all (and a
+     * crash report carries registers, not the heap). Stronger in one way,
+     * weaker in another (no protection before the first guard) -- the same
+     * shape as the Linux drop, which also lands at the first clean check. */
+    return ptrace(PT_DENY_ATTACH, 0, (char *)0, 0) == 0 ? 0 : -1;
+#else
     return ox_sys(SYS_prctl, PR_SET_DUMPABLE, 0, 0, 0, 0, 0) == 0 ? 0 : -1;
+#endif
 }
 #endif  /* !_WIN32 */
 
@@ -1665,9 +1733,20 @@ static void machine_id(unsigned char out[16])
     }
 #else
     {
+#if defined(__APPLE__)
+        /* IOPlatformUUID via gethostuuid(): written once per machine,
+         * survives reinstalls (kern.uuid is per-boot and is NOT this).
+         * The hostname fallback below stays for when it cannot be read. */
+        unsigned char uuid[16];
+        if (gethostuuid(uuid) == 0) {
+            memcpy(material, uuid, sizeof(uuid));
+            used = sizeof(uuid);
+            g_machine_id_strong = 1;
+        }
+#endif
         static const char *paths[] = { "/etc/machine-id", "/var/lib/dbus/machine-id" };
         size_t i;
-        for (i = 0; i < sizeof(paths) / sizeof(paths[0]); ++i) {
+        for (i = 0; used == 0 && i < sizeof(paths) / sizeof(paths[0]); ++i) {
             used = ox_read_file(paths[i], (char *)material, sizeof(material));
             if (used > 0) { g_machine_id_strong = 1; break; }
         }
@@ -1859,6 +1938,7 @@ static unsigned char g_text_baseline[OX_GUARD_SLOTS * OX_TEXT_WINDOW];
 static unsigned char g_text_mac[OX_TEXT_SLICES * 32];
 static uint32_t g_text_seed;        /* masks the table above */
 static const unsigned char *g_text_base;
+static long g_text_uuid_off = -1;   /* Mach-O: LC_UUID offset inside __TEXT, -1 elsewhere */
 static size_t g_text_len;
 static unsigned int g_text_count;   /* slices covered */
 static unsigned int g_text_stride;  /* slice step, 1 when they all fit */
@@ -1907,9 +1987,91 @@ static int ox_text_bounds(const unsigned char **base, size_t *len)
     return -1;
 }
 #else
+#if defined(__APPLE__)
+/* The dyld image that contains this function: there is no /proc/self/maps
+ * on macOS to ask, so walk the image list and match address ranges. */
+static int ox_dyld_own(const struct mach_header_64 **hdr_out, intptr_t *slide_out,
+                       uint32_t *index_out)
+{
+    uint32_t count = _dyld_image_count(), i;
+    for (i = 0; i < count; ++i) {
+        const struct mach_header_64 *hdr =
+            (const struct mach_header_64 *)_dyld_get_image_header(i);
+        const unsigned char *cmds;
+        uint32_t j;
+        intptr_t slide;
+        if (!hdr || hdr->magic != MH_MAGIC_64) continue;
+        slide = _dyld_get_image_vmaddr_slide(i);
+        cmds = (const unsigned char *)hdr + sizeof(struct mach_header_64);
+        for (j = 0; j < hdr->ncmds; ++j) {
+            const struct segment_command_64 *seg =
+                (const struct segment_command_64 *)cmds;
+            uint32_t size = seg->cmdsize;
+            const unsigned char *lo, *hi, *self;
+            if (size == 0) break;
+            if (seg->cmd == LC_SEGMENT_64 &&
+                size >= sizeof(struct segment_command_64)) {
+                lo = (const unsigned char *)(uintptr_t)(slide + (intptr_t)seg->vmaddr);
+                hi = lo + seg->vmsize;
+                self = (const unsigned char *)&ox_dyld_own;
+                if (self >= lo && self < hi) {
+                    if (hdr_out) *hdr_out = hdr;
+                    if (slide_out) *slide_out = slide;
+                    if (index_out) *index_out = i;
+                    return 0;
+                }
+            }
+            cmds += size;
+        }
+    }
+    return -1;
+}
+
+/* The __TEXT segment of our own image, as dyld mapped it, plus the LC_UUID
+ * offset the seal blanks out (see ox_text_seal_check). */
+static int ox_text_bounds(const unsigned char **base, size_t *len)
+{
+    const struct mach_header_64 *hdr;
+    intptr_t slide;
+    const unsigned char *cmds;
+    uint32_t j;
+    if (ox_dyld_own(&hdr, &slide, NULL) != 0) return -1;
+    cmds = (const unsigned char *)hdr + sizeof(struct mach_header_64);
+    *base = NULL;
+    *len = 0;
+    g_text_uuid_off = -1;
+    for (j = 0; j < hdr->ncmds; ++j) {
+        const struct segment_command_64 *seg =
+            (const struct segment_command_64 *)cmds;
+        uint32_t size = seg->cmdsize;
+        if (size == 0) break;
+        if (seg->cmd == LC_SEGMENT_64 && size >= sizeof(struct segment_command_64) &&
+            memcmp(seg->segname, "__TEXT", 7) == 0 &&
+            (seg->initprot & VM_PROT_EXECUTE)) {
+            *base = (const unsigned char *)(uintptr_t)(slide + (intptr_t)seg->vmaddr);
+            *len = (size_t)seg->vmsize;
+        }
+        cmds += size;
+    }
+    if (!*base) return -1;
+    cmds = (const unsigned char *)hdr + sizeof(struct mach_header_64);
+    for (j = 0; j < hdr->ncmds; ++j) {
+        const uint32_t *cmdp = (const uint32_t *)cmds;
+        uint32_t size = cmdp[1];
+        if (size == 0) break;
+        if (cmdp[0] == LC_UUID && size >= 24) {
+            const unsigned char *at = cmds + 8;
+            if (at >= *base && at + 16 <= *base + *len)
+                g_text_uuid_off = (long)(at - *base);
+            break;
+        }
+        cmds += size;
+    }
+    return 0;
+}
+#else
 /* The executable mapping that contains this function: /proc/self/maps already
- * feeds injected_libraries(), so the parse is the same one. Kernels without it
- * (macOS) leave the feature off instead of guessing bounds. */
+ * feeds injected_libraries(), so the parse is the same one. */
 static int ox_text_bounds(const unsigned char **base, size_t *len)
 {
     static char maps[OX_MAPS_BYTES];
@@ -1932,6 +2094,7 @@ static int ox_text_bounds(const unsigned char **base, size_t *len)
     }
     return -1;
 }
+#endif
 #endif
 
 #if defined(_MSC_VER)
@@ -2001,7 +2164,20 @@ static int ox_text_seal_check(const unsigned char *base, size_t len)
     sha256_init(&inner);
     sha256_update(&inner, ipad, sizeof(ipad));
     sha256_update(&inner, (const unsigned char *)"OXTEXT", 6);
-    sha256_update(&inner, base, len);
+    if (g_text_uuid_off >= 0 && (size_t)g_text_uuid_off + 16 <= len) {
+        /* Mach-O only: LC_UUID hashes the link, so the builder's two links
+         * differ there by construction -- hashing it verbatim could never
+         * match the second link. The builder zeroes the same 16 bytes
+         * (exec_segment in tools/native.lua), so both sides hash the
+         * segment with the UUID blanked. */
+        static const unsigned char zeros[16] = { 0 };
+        sha256_update(&inner, base, (size_t)g_text_uuid_off);
+        sha256_update(&inner, zeros, sizeof(zeros));
+        sha256_update(&inner, base + g_text_uuid_off + 16,
+                      len - (size_t)g_text_uuid_off - 16);
+    } else {
+        sha256_update(&inner, base, len);
+    }
     sha256_final(&inner, mac);
     sha256_init(&outer);
     sha256_update(&outer, opad, sizeof(opad));
@@ -2016,20 +2192,6 @@ static int ox_text_seal_check(const unsigned char *base, size_t len)
 #endif
 
 #if defined(OX_TEXT_SEAL) && defined(OX_SEAL_DATA)
-#  if defined(_WIN32)
-static int ox_data_seal_check(void)
-{
-    return 0;   /* the builder seals ELF64 modules only */
-}
-#  else
-static uint64_t ox_rd64_le(const unsigned char *p)
-{
-    uint64_t v = 0;
-    int i;
-    for (i = 7; i >= 0; --i) v = (v << 8) | p[i];
-    return v;
-}
-
 static uint32_t ox_seal_seed2(void)
 {
     uint32_t a = 2166136261u;
@@ -2044,6 +2206,158 @@ static uint32_t ox_seal_seed2(void)
 static unsigned char ox_seal_mask2(unsigned int i)
 {
     return (unsigned char)(ox_text_mix(ox_seal_seed2() + i * 0x9e3779b9u) >> 24);
+}
+
+#  if defined(_WIN32)
+static int ox_data_seal_check(void)
+{
+    return 0;   /* the builder seals ELF64 and Mach-O modules, not PE */
+}
+#  elif defined(__APPLE__)
+/* Mach-O twin of the ELF check below: same "OXDATA" label, same per-segment
+ * size prefixes, same order (load-command order), slots zeroed on the fly.
+ * Segments are the LC_SEGMENT_64s that carry file bytes except __TEXT
+ * (the text seal's territory) and __LINKEDIT (the code signature lives
+ * there and is computed over the finished file: hashing it could never
+ * match the second link, the same reason the slots are zeroed).
+ * tools/native.lua data_segments() selects identically. */
+static int ox_data_seal_check(void)
+{
+    static unsigned char lcbuf[8192];
+    static unsigned char chunk[8192];
+    const struct mach_header_64 *hdr;
+    intptr_t slide;
+    uint32_t image, ncmds, sizeofcmds, i;
+    const unsigned char *cmds;
+    const char *path;
+    FILE *file;
+    unsigned char ehdr[32];
+    uint64_t slot_off = 0, text_slot_off = 0;
+    int have_slot = 0, have_text_slot = 0, bad = 0;
+    uint64_t slot_link, text_link;
+    sha256_ctx inner, outer;
+    unsigned char key[32], pad[64], ipad[64], opad[64], mac[32], le8[8];
+
+    if (ox_dyld_own(&hdr, &slide, &image) != 0) return 0;
+    path = _dyld_get_image_name(image);
+    if (!path) return 0;
+    file = fopen(path, "rb");
+    if (!file) return 0;    /* deleted after an embed load: skip, as on ELF */
+    if (fread(ehdr, 1, sizeof(ehdr), file) != sizeof(ehdr) ||
+        load32_le(ehdr) != MH_MAGIC_64) {
+        fclose(file);
+        return 0;
+    }
+    ncmds = load32_le(ehdr + 16);
+    sizeofcmds = load32_le(ehdr + 20);
+    if (sizeofcmds == 0 || sizeofcmds > sizeof(lcbuf) || ncmds > 256) {
+        fclose(file);
+        return 0;
+    }
+    if (fseek(file, (long)sizeof(struct mach_header_64), SEEK_SET) != 0 ||
+        fread(lcbuf, 1, sizeofcmds, file) != sizeofcmds) {
+        fclose(file);
+        return 0;
+    }
+    /* Slot addresses are link-time vmaddrs (runtime minus slide); the file
+     * offset follows from the segment that holds them. */
+    slot_link = (uint64_t)((uintptr_t)OX_SEAL_MAC2 - (uintptr_t)slide);
+    text_link = (uint64_t)((uintptr_t)OX_TEXT_SEAL_MAC - (uintptr_t)slide);
+    cmds = lcbuf;
+    for (i = 0; i < ncmds; ++i) {
+        const struct segment_command_64 *seg =
+            (const struct segment_command_64 *)cmds;
+        uint32_t size = seg->cmdsize;
+        if (size < 8) break;
+        if (seg->cmd == LC_SEGMENT_64 && size >= sizeof(struct segment_command_64)) {
+            if (slot_link >= seg->vmaddr && slot_link < seg->vmaddr + seg->vmsize) {
+                slot_off = seg->fileoff + (slot_link - seg->vmaddr);
+                have_slot = 1;
+            }
+            if (text_link >= seg->vmaddr && text_link < seg->vmaddr + seg->vmsize) {
+                text_slot_off = seg->fileoff + (text_link - seg->vmaddr);
+                have_text_slot = 1;
+            }
+        }
+        cmds += size;
+    }
+    if (!have_slot || !have_text_slot) {
+        fclose(file);
+        return 0;
+    }
+    memcpy(key, ox_secret(), 32);
+    memset(pad, 0, sizeof(pad));
+    memcpy(pad, key, 32);
+    for (i = 0; i < 64; ++i) {
+        ipad[i] = (unsigned char)(pad[i] ^ 0x36);
+        opad[i] = (unsigned char)(pad[i] ^ 0x5c);
+    }
+    sha256_init(&inner);
+    sha256_update(&inner, ipad, sizeof(ipad));
+    sha256_update(&inner, (const unsigned char *)"OXDATA", 6);
+    cmds = lcbuf;
+    for (i = 0; i < ncmds; ++i) {
+        const struct segment_command_64 *seg =
+            (const struct segment_command_64 *)cmds;
+        uint32_t size = seg->cmdsize;
+        uint64_t off, filesz, done = 0;
+        int b;
+        if (size < 8) break;
+        if (seg->cmd == LC_SEGMENT_64 && size >= sizeof(struct segment_command_64) &&
+            seg->filesize > 0 &&
+            memcmp(seg->segname, "__TEXT", 7) != 0 &&
+            memcmp(seg->segname, "__LINKEDIT", 11) != 0) {
+            off = seg->fileoff;
+            filesz = seg->filesize;
+            memset(le8, 0, sizeof(le8));
+            for (b = 0; b < 8; ++b) {
+                le8[b] = (unsigned char)(filesz & 0xff);
+                filesz >>= 8;
+            }
+            sha256_update(&inner, le8, sizeof(le8));
+            filesz = seg->filesize;
+            if (fseek(file, (long)off, SEEK_SET) != 0) {
+                fclose(file);
+                return 0;
+            }
+            while (done < filesz) {
+                size_t want = sizeof(chunk), got, j;
+                if (filesz - done < want) want = (size_t)(filesz - done);
+                got = fread(chunk, 1, want, file);
+                if (got == 0) {
+                    fclose(file);
+                    return 0;
+                }
+                for (j = 0; j < got; ++j) {
+                    uint64_t at = off + done + j;
+                    if ((at >= slot_off && at < slot_off + 32) ||
+                        (at >= text_slot_off && at < text_slot_off + 32))
+                        chunk[j] = 0;
+                }
+                sha256_update(&inner, chunk, got);
+                done += got;
+            }
+        }
+        cmds += size;
+    }
+    sha256_final(&inner, mac);
+    sha256_init(&outer);
+    sha256_update(&outer, opad, sizeof(opad));
+    sha256_update(&outer, mac, 32);
+    sha256_final(&outer, mac);
+    fclose(file);
+    memset(key, 0, sizeof(key));
+    for (i = 0; i < 32; ++i)
+        bad |= (unsigned char)(OX_SEAL_MAC2[i] ^ ox_seal_mask2((unsigned int)i)) ^ mac[i];
+    return bad == 0 ? 0 : -1;
+}
+#  else
+static uint64_t ox_rd64_le(const unsigned char *p)
+{
+    uint64_t v = 0;
+    int i;
+    for (i = 7; i >= 0; --i) v = (v << 8) | p[i];
+    return v;
 }
 
 /* The non-executable segments (.rodata/.data), hashed from the module's own
@@ -2468,7 +2782,9 @@ static int debugger_present(void)
     return 0;
 }
 #else
+#if !defined(__APPLE__)
 #include <sys/prctl.h>
+#endif
 
 /* Libraries that only show up when someone attached an instrumentation
  * framework instead of a classic debugger. The plain TracerPid check misses
@@ -2481,9 +2797,24 @@ static int injected_libraries(void)
         OX_M_NEEDLE_5, OX_M_NEEDLE_6, OX_M_NEEDLE_7, OX_M_NEEDLE_8, OX_M_NEEDLE_9,
         OX_M_NEEDLE_10
     };
+    int i, n = (int)(sizeof(marks) / sizeof(marks[0]));
+
+#if defined(__APPLE__)
+    /* The dyld image list is the /proc/self/maps twin: every loaded
+     * library's path, one per image. */
+    uint32_t count = _dyld_image_count(), img;
+    for (img = 0; img < count; ++img) {
+        const char *name = _dyld_get_image_name(img);
+        if (!name) continue;
+        for (i = 0; i < n; ++i) {
+            if (ox_find(name, ox_mark(marks[i]))) return 1;
+        }
+    }
+    return 0;
+#else
     static char maps[OX_MAPS_BYTES];
     char *cursor = maps, *line;
-    int hit = 0, i, n = (int)(sizeof(marks) / sizeof(marks[0]));
+    int hit = 0;
 
     if (ox_read_file(ox_path_maps(), maps, sizeof(maps)) == 0) return 0;
     while (!hit && (line = ox_next_line(&cursor)) != NULL) {
@@ -2492,6 +2823,7 @@ static int injected_libraries(void)
         }
     }
     return hit;
+#endif
 }
 
 /* After the first clean check the process stops being dumpable: a same-uid
@@ -2504,11 +2836,23 @@ static int drop_dumpable(void)
 
 static int debugger_present(void)
 {
+#if defined(__APPLE__)
+    /* P_TRACED in the proc flags is the sysctl twin of TracerPid. After the
+     * first guard PT_DENY_ATTACH should make it unreachable; a tracer that
+     * was already attached at load still shows here. */
+    struct kinfo_proc info;
+    size_t len = sizeof(info);
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, (int)getpid() };
+    memset(&info, 0, sizeof(info));
+    if (sysctl(mib, 4, &info, &len, NULL, 0) != 0 || len < sizeof(info)) return 0;
+    return (info.kp_proc.p_flag & P_TRACED) != 0;
+#else
     static char status[4096];
     long pid;
     if (ox_read_file(ox_path_status(), status, sizeof(status)) == 0) return 0;
     pid = ox_status_number(status, ox_mark(OX_M_TRACER));
     return pid > 0;
+#endif
 }
 #endif
 

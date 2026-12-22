@@ -17,6 +17,28 @@ local function read_compiler_source()
 end
 local embedded_compiler_source = read_compiler_source()
 
+local function read_tool_source(rel)
+    local source = debug and debug.getinfo and debug.getinfo(1, "S").source or ""
+    local path = source:sub(1, 1) == "@" and source:sub(2) or "tools/luavm.lua"
+    local base = path:match("^(.*[/\\])") or "./"
+    for _, candidate in ipairs({ base .. "../" .. rel, "tools/" .. rel }) do
+        local file = io.open(candidate, "rb")
+        if file then
+            local text = file:read("*a")
+            file:close()
+            return text
+        end
+    end
+    return nil
+end
+
+-- --native-embed-sign: the verifier that ships inside the loader (sha256 for
+-- the digest, ed25519 for the signature, sha512 inside ed25519). Read once at
+-- builder load, the same way the dynamic compiler source travels.
+local embedded_sha512_source = read_tool_source("sha512.lua")
+local embedded_sha256_source = read_tool_source("sha256.lua")
+local embedded_ed25519_source = read_tool_source("ed25519.lua")
+
 local function quote(s) return string.format("%q", s) end
 
 -- A global whose name a text rule looks for is read from the environment by a
@@ -361,9 +383,10 @@ local EMBED_CDEF = {
     " int CloseHandle(void*); int DeleteFileA(const char*); int RemoveDirectoryA(const char*);",
 }
 
-local function embedded_load_source(name, abi, size)
+local function embedded_load_source(name, abi, size, check)
     return ([[
 __nb=__unblob(__b64(%s,__a):sub(1,%d))
+%s
 __nx=(function(__bd)
  local __C=__ff.C
  local __win=(__ff.os=='Windows')
@@ -422,7 +445,7 @@ __nx=(function(__bd)
  if __lib.ox_abi()~=%d then error('native module mismatch') end
  return __lib
 end)(__nb)
-]]):format("__BLOB__", size, name, name, abi)
+]]):format("__BLOB__", size, check or "", name, name, abi)
 end
 
 local DESC_SOURCE = [==[
@@ -878,6 +901,63 @@ local function emit(program, source_name, options)
         if form == 1 then return "repeat", " until false" end
         if form == 2 then return "while 1 do", " end" end
         return "for " .. varname .. "=1,9e999 do", " end"
+    end
+
+    -- Key-path arithmetic spellings (P0-3 remainder). The loader's modular
+    -- steps -- the slice-key chain, the bind/emulator accumulators and the
+    -- __rd/__d shifts -- used to be spelled identically in every build, so a
+    -- static patcher never had to read them. Each site now draws its spelling
+    -- per build: the *131 as a direct product, a difference, or a shift-add
+    -- network; the addend plain, doubled back, or wrapped around a drawn
+    -- constant; and the mod-M reduction plain or folded through 2^31 == 1
+    -- (mod M), M being the Mersenne prime 2147483647. Every form is exact in
+    -- double arithmetic at these ranges (operands below M, sums below 2^38),
+    -- and the builder's own plain arithmetic is unchanged -- the spellings
+    -- only have to agree with it. Honest limit: a symbolic simplifier can
+    -- verify any one form; what it cannot do is recognise one build's
+    -- spelling in the next, and the fold is not one of the linear forms the
+    -- off-the-shelf MBA passes eat.
+    local function mba_fold(sum)
+        return "((" .. sum .. "%2147483648+math.floor(" .. sum ..
+            "/2147483648))%2147483647)"
+    end
+    local function mba_step(acc, add)
+        local mul = rand(3)
+        local acc_e
+        if mul == 1 then
+            acc_e = "(" .. acc .. "*131)"
+        elseif mul == 2 then
+            acc_e = "(" .. acc .. "*132-" .. acc .. ")"
+        else
+            acc_e = "(" .. acc .. "*128+" .. acc .. "*2+" .. acc .. ")"
+        end
+        local add_e = add
+        local add_form = rand(4)
+        if add_form == 2 then
+            add_e = "(" .. add .. "*2-" .. add .. ")"
+        elseif add_form == 3 then
+            local c = rand(2147483646)
+            add_e = "(" .. add .. "+" .. c .. "-" .. c .. ")"
+        end
+        local sum = "(" .. acc_e .. "+" .. add_e .. ")"
+        if rand(2) == 1 then return acc .. "=" .. sum .. "%2147483647" end
+        -- Statement form with a temp: the folded spelling repeats its sum
+        -- twice, and at step sites the sum is the long part (shift-add
+        -- network plus a wrapped addend). A temp keeps the emitted line
+        -- short enough for the shape skinner and costs nothing measurable
+        -- on these cold paths.
+        return "local __mt=" .. sum .. " __mt=__mt%2147483648+" ..
+            "math.floor(__mt/2147483648) " .. acc .. "=__mt%2147483647"
+    end
+    local function mba_add(acc, add)
+        local form = rand(3)
+        if form == 1 then
+            return "(" .. acc .. "+" .. add .. ")%2147483647"
+        elseif form == 2 then
+            return mba_fold("(" .. acc .. "+" .. add .. ")")
+        end
+        local c = rand(2147483646)
+        return "(" .. acc .. "+(" .. add .. "+" .. c .. "-" .. c .. "))%2147483647"
     end
 
     -- Strings are virtualised unless the build asks for the plain constant
@@ -2555,6 +2635,17 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         -- dump plus one small digest.
         "local __self_every=", tostring(math.floor(self_hash_steps)), "\n",
         "local __self_key=", tostring(self_hash_key), "\n",
+        -- Randomised cadence: a fixed N-th-step check is a published appointment
+        -- (the interval sits in the dumped runtime, and a patcher only has to
+        -- land between appointments). The countdown is drawn from a keyed LCG
+        -- per build, in [E/2, 3E/2], and persists across __run calls, so the
+        -- checks land on total executed steps, not on one invocation's local
+        -- counter. First check stays at E so a short run still baselines early.
+        "local __self_cd=", tostring(math.floor(self_hash_steps)), "\n",
+        "local __self_state=", tostring(self_hash_key % 2147483646 + 1), "\n",
+        "local function __self_interval() if __self_every<=0 then return 1073741824 end "
+            .. "__self_state=(__self_state*48271)%2147483647 "
+            .. "return math.floor(__self_every/2)+1+(__self_state%(__self_every+1)) end\n",
         "local __self_slices,__self_len,__self_turn\n",
         "local function __self_check(__lp)\n",
         " if __self_every<=0 then return end\n",
@@ -2676,7 +2767,7 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         -- loop that never decodes anything still loses an expired lease.
         (options.native and options.native.activate and
             "; if __LAPSE and __steps%8192==0 then if __LAPSE() then error('damaged payload') end end" or ""),
-        (self_hash_steps > 0 and "; if __steps%__self_every==0 then __self_check(__loop) end" or ""),
+        (self_hash_steps > 0 and "; __self_cd=__self_cd-1 if __self_cd<=0 then __self_check(__loop); __self_cd=__self_interval() end" or ""),
         (options.native and options.native.reader and
             -- A taint found between two decodes has to stop the run quickly, and
             -- the loop is the hot path: a countdown (one subtraction, one compare)
@@ -3000,7 +3091,7 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         -- payload reads as damaged, with no message naming the reason.
         table.insert(loader_stmts, 4,
             "do local __wf=string[" .. name_expression("dump") .. "] if type(__wf)=='function' then"
-            .. " if __pc(__wf,__pc) or __pc(__wf,__er) then __d=(__d+1)%2147483647 end end end")
+            .. " if __pc(__wf,__pc) or __pc(__wf,__er) then __d=" .. mba_add("__d", "1") .. " end end end")
     end
 
     -- Everything the module needs is loaded here, before the digest is taken:
@@ -3120,7 +3211,24 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
             -- in the loader, the same way each payload frame carries its size.
             local packed = pack_blob(native.embedded)
             local blob_literal = (quote(blob):gsub("%%", "%%%%"))
-            local source = embedded_load_source(native.temp_name or "ox.tmp", NATIVE_ABI, #packed)
+            -- --native-embed-sign: verify before the bytes touch disk or the
+            -- dynamic loader. The signature is over the raw module bytes
+            -- (via their SHA-256), computed by the builder; the verifier is
+            -- the sha256/ed25519 sources above, inlined as one local, with
+            -- ed25519's require("tools.sha512") bound to the copy beside it.
+            local check = ""
+            if native.embed_sig and native.embed_pub
+                and embedded_ed25519_source and embedded_sha256_source
+                and embedded_sha512_source then
+                local ed_src = embedded_ed25519_source:gsub(
+                    'require%("tools%.sha512"%)', "__sha512")
+                check = "local __sha512=(function()" .. embedded_sha512_source .. " end)()\n" ..
+                    "local __sha256=(function()" .. embedded_sha256_source .. " end)()\n" ..
+                    "local __ed=(function()" .. ed_src .. " end)()\n" ..
+                    "if not __ed.verify(" .. quote(native.embed_pub) .. ",__sha256.sha256(__nb),"
+                        .. quote(native.embed_sig) .. ") then error('native module signature mismatch') end\n"
+            end
+            local source = embedded_load_source(native.temp_name or "ox.tmp", NATIVE_ABI, #packed, check)
             native_setup[#native_setup + 1] = (source:gsub("__BLOB__", blob_literal))
         else
             -- The module travels next to the artifact, so that is where it is
@@ -3199,7 +3307,8 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
             " b=__ff.new('uint8_t[?]',c) rc=g() end" ..
             " if rc~=0 then error('damaged payload') end" ..
             " if tonumber(d[0])~=__d then error('damaged payload') end" ..
-            " return __ld(__ff.string(b,tonumber(l[0]))," .. quote(runtime_chunk_name) .. ")() end" ..
+            " local __s=__ff.string(b,tonumber(l[0])) __ff.fill(b,tonumber(l[0]),0)" ..
+            " local __fn=__ld(__s," .. quote(runtime_chunk_name) .. ") __s=nil return __fn() end" ..
             " __rd=__d"
     elseif native_loader then
         for _, stmt in ipairs(native_setup) do
@@ -3223,7 +3332,8 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
             " if rc~=0 then error('damaged payload') end",
             " local m=__fmask or 0 local bt=2^i if m%(bt*2)<bt then m=m+bt end __fmask=m",
             " if m==" .. tostring(fetch_fullmask) .. " then __r=nil end",
-            " return __ld(__ff.string(b,tonumber(l[0]))," .. quote(runtime_chunk_name) .. ")() end",
+            " local __s=__ff.string(b,tonumber(l[0])) __ff.fill(b,tonumber(l[0]),0) bl=nil" ..
+            " local __fn=__ld(__s," .. quote(runtime_chunk_name) .. ") __s=nil return __fn() end",
             " __rd=__d",
         })
     else
@@ -3232,10 +3342,11 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
             " for __j=__so[i+1],__so[i+1]+__sc[i+1]-1 do" ..
             " local c=__desc(__b64(__r:sub(__bo[__j]+1,__bo[__j+1]),__a),k):sub(1,__n[__j])" ..
             " if __dig(c,__dk)~=__g[__j] then error('damaged payload') end" ..
-            " p[#p+1]=c k=(k*131+__g[__j])%2147483647 if k==0 then k=1 end end" ..
+            " p[#p+1]=c " .. mba_step("k", "__g[__j]") .. " if k==0 then k=1 end end" ..
             " local m=__fmask or 0 local bt=2^i if m%(bt*2)<bt then m=m+bt end __fmask=m" ..
             " if m==" .. tostring(fetch_fullmask) .. " then __r=nil end" ..
-            " return __ld(__unblob(table.concat(p))," .. quote(runtime_chunk_name) .. ")() end" ..
+            " local __s=__unblob(table.concat(p)) for __j=1,#p do p[__j]='' end" ..
+            " local __fn=__ld(__s," .. quote(runtime_chunk_name) .. ") __s=nil return __fn() end" ..
             " __rd=__d"
     end
     if bind_offset ~= 0 then
@@ -3247,9 +3358,9 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
             ") __bv=nil if __bf then local __ok,__v=pcall(__bf) if __ok then __bv=tostring(__v) end end",
             " if __bv==nil then error('damaged payload') end",
             " __bind=(2166136261+", tostring(bind_salt), ")%2147483647",
-            " for __i=1,#__bv do __bind=(__bind*131+__bv:byte(__i))%2147483647 end",
+            " for __i=1,#__bv do " .. mba_step("__bind", "__bv:byte(__i)") .. " end",
         })
-        loader_stmts[#loader_stmts + 1] = "__rd=(__rd+__bind)%2147483647"
+        loader_stmts[#loader_stmts + 1] = "__rd=" .. mba_add("__rd", "__bind")
     end
 
     for index, check in ipairs(emu_checks) do
@@ -3258,8 +3369,8 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
             ") __ab=nil if __af then local __ok,__v=pcall(__af) if __ok then __ab=tostring(__v) end end",
             " if __ab==nil then __ab='?' end",
             " __ae=(2166136261+", tostring(emu_salts[index]), ")%2147483647",
-            " for __i=1,#__ab do __ae=(__ae*131+__ab:byte(__i))%2147483647 end",
-            " __rd=(__rd+__ae)%2147483647",
+            " for __i=1,#__ab do " .. mba_step("__ae", "__ab:byte(__i)") .. " end",
+            " __rd=" .. mba_add("__rd", "__ae"),
         })
     end
 
@@ -3371,7 +3482,30 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         -- key unless the guard has passed (C side: g_guard != 1 poisons the
         -- key). Deleting this call therefore breaks the payload, and a tracer
         -- ends in the same "damaged payload" a corrupted build produces.
-        loader_stmts[#loader_stmts + 1] = " __nx.ox_guard()"
+        if options.native and options.native.telemetry then
+            local tel = options.native.telemetry
+            local send = tel.transport == "curl" and table.concat({
+                "local __tmp=select(2,pcall(os.tmpname)) if __tmp then do local __f=io.open(__tmp,'wb')",
+                " if __f then __f:write(__body) __f:close() local __p=io.popen(string.format('curl -sS -m 10 --data-binary @%q %q',__tmp,",
+                quote(tel.url), ")) if __p then __p:read('*a') __p:close() end end os.remove(__tmp) end end",
+            }) or table.concat({
+                "local __fn=rawget(_G,'__lp_activate') if type(__fn)=='function' then __fn(",
+                quote(tel.url), ",__body) end",
+            })
+            loader_stmts[#loader_stmts + 1] = table.concat({
+                " __REPORT=function(__sensor) local __r=pcall(function()",
+                "  local __hn=__ff.new('uint8_t[16]') local __hw='-'",
+                "  if __nx.ox_hwid(__hn)==0 then __hw=__ff.string(__hn,16):gsub('.',function(c) return string.format('%02x',c:byte()) end) end",
+                "  local __body='LPREP1 build='.." .. quote(tel.build) ..
+                    "..' customer='.." .. quote(tel.customer) ..
+                    "..' sensor='..__sensor..' hwid='..__hw..' now='..os.time()",
+                "  " .. send,
+                " end) end",
+                " local __grc=__nx.ox_guard() if __grc~=0 then __REPORT('guard'..__grc) end",
+            })
+        else
+            loader_stmts[#loader_stmts + 1] = " __nx.ox_guard()"
+        end
         -- The lease travels inside the module. Reading it before the key is
         -- derived makes an artifact stop working on the date it was leased to,
         -- not merely stop being produced: an expired module shifts the frame
@@ -3379,7 +3513,7 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         loader_stmts[#loader_stmts + 1] = table.concat({
             "__ex=0 do local __ok,__v=__pc(function() return __nx.ox_build_expires() end)",
             " if __ok then __ex=tonumber(__v) or 0 end end",
-            " if __ex~=0 and __ex<=os.time() then __d=(__d+1)%2147483647 end",
+            " if __ex~=0 and __ex<=os.time() then __d=" .. mba_add("__d", "1") .. " end",
         })
         if options.native and options.native.reader then
             -- The detection is Lua, the refusal is the module's: ox_taint() is
@@ -3388,7 +3522,10 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
             loader_stmts[#loader_stmts + 1] = table.concat({
                 " __poisoned=false",
                 " __taint=function(__why) if __poisoned then return end __poisoned=true",
-                "  if __nx and __nx.ox_taint then __pc(function() __nx.ox_taint(__why or 1) end) end end",
+                "  if __nx and __nx.ox_taint then __pc(function() __nx.ox_taint(__why or 1) end) end" ..
+                    ((options.native and options.native.telemetry)
+                        and " if __REPORT then __REPORT('reader'..tostring(__why or 1)) end" or "") ..
+                    " end",
                 -- Layer 1, before the key exists: the stock primitives are C
                 -- functions. A Lua closure in their place is a wrapper somebody
                 -- installed before the artifact started -- the usual way to record
@@ -3588,7 +3725,9 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         "__ff,__nx,__ns,__nk,__np,__nb,__nt,__ne,__tk,__tg,__beat,__st," ..
         "__nf,__pg,__plen,__ptl,__pt,__po,__pn" ..
         ((options.native and options.native.key_base) and ",__nq" or "") ..
-        ((native and native.payload) and ",__pl,__ps" or "") .. loader_locals .. "\n"
+        ((native and native.payload) and ",__pl,__ps" or "") ..
+        ((options.native and options.native.telemetry) and ",__REPORT" or "") ..
+        loader_locals .. "\n"
     if options.obfuscate_loader == false then
         loader = loader .. table.concat(loader_stmts, "\n") .. "\n" .. loader_tail
     else

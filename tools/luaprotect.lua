@@ -331,7 +331,7 @@ local function resolve_options(options)
         for _, key in ipairs({ "native", "native_lib", "native_runtime", "native_payload",
                 "native_loader", "native_embed", "native_strings", "online_payload",
                 "dynamic_compiler", "bind_probe", "bind_expect" }) do
-            if resolved[key] then
+            if resolved[key] and (key ~= "native_lib" or resolved.dialect == "luau") then
                 error("dialect '" .. resolved.dialect .. "' cannot use " .. key ..
                     ": unavailable on a dialect host (ffi/loadstring paths)", 2)
             end

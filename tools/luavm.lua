@@ -28,28 +28,14 @@ local function name_expression(name)
     return "string.char(" .. table.concat(numbers, ",") .. ")"
 end
 
--- Programs are shipped as a single opaque payload instead of readable Lua
--- tables: constants, prototypes, the embedded compiler and the opcode map are
--- packed into a byte string, then scrambled, base64-encoded with a per-build
--- alphabet and fingerprinted. The runtime reassembles everything on load, so a
--- release shows nothing but one long literal (the shape Luraph releases use).
---
--- Base64 rather than base32: 6 bits per symbol is 4 symbols per 3 bytes
--- (+33.3%) instead of 8 per 5 (+60%), and the artifact is one third of the
--- program. Case carries information in base64, so the case-mixing pass that the
--- old base32 encoder needed is gone; what still has to be broken is the run, and
--- that is the separator's job (see below).
+    -- Payload is one scrambled, per-build-alphabet base64 literal (+separator
+    -- every 8..12 symbols): runtime reassembles it on load. Base64 over base32
+    -- for size (+33% vs +60%); the separator breaks the long runs.
 local B64_POOL = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 
--- Base64 text is a run of characters a rule like "sixteen or more symbols of
--- [A-Za-z0-9+/] in a row" matches, so the encoder drops a punctuation character
--- into the stream every `gap` symbols (8..12, drawn per build) and both decoders
--- -- __b64 in B64_SOURCE and ox_unpack() in C -- skip it. No run is longer than
--- the gap, so a sixteen-symbol rule cannot fire whatever the alphabet is. The
--- separator travels as the 65th character of the alphabet literal, so the symbol
--- set and the punctuation stay together and the decoders need no extra argument.
--- The separator must not be one of the symbols: `+` and `/` are in the pool, so
--- the punctuation drawn here stays outside it.
+    -- Separator every `gap` symbols (8..12, per build), skipped by both decoders
+    -- (__b64, ox_unpack), so no 16-symbol run can fire. It travels as the 65th
+    -- alphabet char and is drawn outside the symbol pool.
 local B64_SEPS = { "-", "_", ".", "~", "=", "!" }
 
 -- ABI version exported by native/ox.c (ox_abi()). Bump both together when the
@@ -135,15 +121,8 @@ local function pack_payload(constants, prototypes, compiler_source, append_sourc
         local code = proto.code or {}
         put_u(out, #code)
         for k = 1, #code do put_str(out, code[k]) end
-        -- Line info is written only where it differs from the prototype's
-        -- own line, which the payload already carries as `linedefined`. The
-        -- runtime falls back to that number, so:
-        --   proto  - no entries at all (every instruction has the proto line),
-        --   exact  - one (gap, line) pair per token that has a real line,
-        --   none   - no entries and linedefined = 0.
-        -- A dense array here was the opposite: "none" spent 3.6 KB on zeros,
-        -- and "exact" paid 11% of the artifact because every zero between two
-        -- real lines became its own run.
+    -- Line info only where it differs from the proto line (`linedefined`):
+    -- proto = no entries, exact = (gap,line) pairs, none = no entries + line 0.
         local line_pairs = {}
         if exact_lines then
             local last_line_token = 0
@@ -297,17 +276,9 @@ local function payload_digest(s, key)
     return h
 end
 
--- Dynamic programs are appended by this factory. Its source lives inside the
--- packed payload, so the schema (prototype fields, operand encoding) never
--- appears in the release text. The factory receives the runtime tables it has
--- to extend, so the chunk itself needs no upvalues.
--- Decoder primitives shared by the visible loader and the packed VM. The
--- loader only needs them to unwrap the VM source; the VM itself unwraps the
--- program payload with the same code.
--- Per-prototype instruction encryption. The exact same text is emitted into the
--- runtime, so the builder and the loader cannot drift apart: the builder encrypts
--- every proto with step_mix(step_base, id) and the runtime asks the native module
--- for the same key through ox_step().
+    -- Dynamic-load factory lives inside the payload (schema never in release text)
+    -- and receives runtime tables as arguments (no upvalues). Decoder primitives and
+    -- per-proto encryption text are shared verbatim with the runtime (ox_step keys).
 local STEP_XOR_SOURCE = [==[
 local function __xor_stream(s,k)
   local bxor,lshift,rshift=bit.bxor,bit.lshift,bit.rshift
@@ -375,23 +346,10 @@ local function native_mod_hex(text)
     return (text:gsub(".", function(c) return string.format("%02x", c:byte()) end))
 end
 
--- --native-embed: how the bytes become a loadable library.
---
--- POSIX goes through memfd_create and dlopen("/proc/self/fd/N"), so nothing is
--- written to disk: /tmp may be mounted noexec, a shared /tmp is where symlink
--- games live, and a file left behind is exactly the "second file" the flag
--- exists to avoid. Where memfd is missing (old glibc, the BSDs, macOS) it falls
--- back to a private directory made with mkdtemp (0700, so no other user can
--- write into it) and a file opened with O_CREAT|O_EXCL.
---
--- Windows has no load-from-fd for a normal DLL, so a file is unavoidable: a
--- per-run directory under %TEMP% with a random name (CreateDirectoryA +
--- CREATE_NEW), deleted right after LoadLibrary. A loaded DLL usually refuses to
--- be deleted; that result is ignored, and the per-run name at least means
--- nothing can be planted at a stable path. The Windows branch is not exercised
--- on a real Windows box here -- docs/native-module.md says so.
--- Two groups, two pcalls: a host that already declared one of these names (a
--- different `write`, say) loses that group, not both platforms' entry points.
+    -- --native-embed loading: POSIX via memfd+dlopen("/proc/self/fd/N") (fallback:
+    -- mkdtemp 0700 + O_EXCL file, deleted after load); Windows via per-run %TEMP% dir
+    -- + LoadLibrary, delete right after load. Two pcalls: losing one platform's group
+    -- must not lose the other's.
 local EMBED_CDEF = {
     "int memfd_create(const char*,unsigned int);" ..
     " long write(int,const void*,unsigned long); int close(int);" ..
@@ -594,15 +552,9 @@ local STR_BODY_TRANSIENT = "local d=__vdesc[a] local sel=d%256 local q=(d-sel)/2
     "for j=1,ln do t[j]=string.char((s:byte(j)-sel-((off+j)*11)%256)%256) end " ..
     "push(table.concat(t))"
 
--- With the native module the same rebuild happens in C: the pool slice and the
--- selector go down, the bytes come back, and Lua only ever sees the finished
--- literal. string.char/string.byte/table.concat stay untouched, so the usual
--- dumper hooks find nothing to log. The mask is public; what changes is who
--- builds the string. One shared decode step keeps the text variants in step.
--- Every piece of generated code that talks to the module goes through here when
--- --native-names is on: the loader, and the interpreter that may be packed into
--- the module. A call left under the old name is not a crash to explain later --
--- ffi raises "missing declaration" the moment it runs.
+    -- Native decode: pool slice in, finished literal out -- string.char/concat stay
+    -- untouched, so dumper hooks log nothing. All module calls go through one helper
+    -- when --native-names renames exports (a stale name is an ffi error at runtime).
 local function rename_native_calls(text, names)
     if not names then return text end
     -- Any receiver, not just __nx: the interpreter hands the module to its own
@@ -1433,17 +1385,9 @@ local function emit(program, source_name, options)
         if chain_key == 0 then chain_key = 1 end
     end
 
-    -- Numeric regions (--native-num): find the runs the module can execute on
-    -- its own and put a NUM instruction in front of each. The run's own
-    -- instructions stay in the stream, because they are the fallback: a local
-    -- that is not a number, or a step budget about to run out, sends the region
-    -- back to the interpreter with the semantics it always had.
-    --
-    -- --native-num-hide takes the fallback away for the regions whose entry
-    -- reads are proven numbers (numeric.mark_exact): the instructions leave the
-    -- payload, the NUM runs the region and a region that cannot run means the
-    -- module is not this build's -- an error, not a wrong answer. This is the
-    -- part of П2 that hides semantics instead of only moving arithmetic.
+    -- Numeric regions: NUM instruction before each C-runnable run; the run's own
+    -- instructions stay as fallback. --native-num-hide removes the fallback only
+    -- for proven regions (numeric.mark_exact); failure then means wrong module.
     local num_regions = {}
     local num_hidden = 0
     if num_enabled then
@@ -1751,14 +1695,8 @@ local function emit(program, source_name, options)
     for pi,original_proto in ipairs(program.protos) do
         local proto = shuffled_proto(original_proto, fused_protos[pi], pi)
         local count = #proto.code
-        -- Control-flow flattening: instruction slots are permuted per proto, so
-        -- the stored order is not the execution order. Fallthrough follows an
-        -- explicit successor table, branch operands are tokens, and the entry
-        -- token stays 1. Linear disassembly of the stream yields a wrong program.
-        -- The permutation itself is not stored: a 31-bit seed reproduces it,
-        -- and the runtime runs the same LCG below. A full `next` table was
-        -- 2.8 bytes per instruction -- 280 KB of a 1.2 MB artifact on a 3 000
-        -- statement file, most of it pointing at the instruction after it.
+    -- CFF: instruction slots permuted per proto (31-bit seed reproduces it via the
+    -- same LCG in builder and runtime; entry token stays 1). No stored next-table.
         local perm_seed = rand(2147483646)
         local perm = {}
         for i = 1, count do perm[i] = i end
@@ -1948,15 +1886,8 @@ local function emit(program, source_name, options)
         }
     end
 
-    -- --live-decoys: the decoys above are copies of real prototypes, but a run
-    -- never decodes or executes them, so one trace separates the living code from
-    -- the dead: the earlier measurement was 3 executed ids out of 11 prototypes.
-    -- With this option the loader walks the decoy ids once, after the chunk has
-    -- returned, through the same decode path a real call takes, run in a sandbox
-    -- environment (reads see nil, writes go nowhere) and under an instruction cap
-    -- so a copied loop cannot hang the program. The trace then contains decoy
-    -- frames exactly like real ones and the reader has to correlate with inputs
-    -- instead of filtering by "never ran".
+    -- --live-decoys: decoy protos are decoded+executed once (sandbox env, instruction
+    -- cap) so a trace cannot separate living from dead by "never ran".
     local live_decoys = options.live_decoys and junk_protos > 0 and real_protos > 0
     local decoy_ids = {}
     if live_decoys then
@@ -2141,18 +2072,9 @@ local function emit(program, source_name, options)
     local runtime_key_base=(options.native and options.native.key_base) and 0 or payload_key_base
     local payload_digest_key=rand(2147483646)
 
-    -- Dispatch. The opcode numbers never reach the comparison chain: the loop
-    -- switches on a slot key ("__sp") that comes from a table built at load
-    -- time out of the packed opcode map, and the slot order (decoys included)
-    -- is shuffled.
-    --
-    -- The switch itself is a balanced comparison tree over *scattered* keys,
-    -- not a flat `== 1`, `== 2`, ... chain. A run of equality tests against
-    -- consecutive small integers is the most recognisable marker of a bytecode
-    -- dispatcher, both for a human and for a deobfuscator's pattern list; the
-    -- tree compares ~log2(nops) times against a key set that looks arbitrary,
-    -- and it walks fewer tests per instruction than the chain does. The old
-    -- shape is still reachable with --dispatch chain, for measurements.
+    -- Dispatch switches on a per-build slot key from a shuffled table, via a balanced
+    -- comparison tree over scattered keys (not 1,2,3... which pattern-matchers key on).
+    -- --dispatch chain keeps the flat form for measurements.
     for i=nops,2,-1 do local j=rand(i); slots[i],slots[j]=slots[j],slots[i] end
     local dispatch_mode = options.dispatch or "tree"
     if dispatch_mode ~= "chain" then dispatch_mode = "tree" end
@@ -2226,23 +2148,9 @@ local function emit(program, source_name, options)
         chain_walk = "local function __chain_to(id) if id>__NPROTOS then id=__NPROTOS end; while __ck_ready<id do local p=__protos[__ck_ready]; if p and not __code_cache[p] then __decode_core(p) end; __ck_ready=__ck_ready+1 end end "
         chain_hook = "if not proto.__F_dyn then __chain_to(proto.__F_id) end; "
     end
-    -- Reader detection (--anti-reader).
-    --
-    -- What a reader wants is the running program: the dispatch loop, the decoded
-    -- prototypes, the step function. Three ways in, three answers:
-    --   1. the environment was hooked before the artifact started (string.dump
-    --      or a debug primitive is a Lua wrapper, not the C function it is in a
-    --      stock host) -- taint immediately, the payload never opens;
-    --   2. the reader touches one of our closures (string.dump, debug.getupvalue,
-    --      debug.getinfo, jit.util.funcbc) -- return nothing useful and taint;
-    --   3. our wrapper was replaced to get it out of the way -- noticed on the
-    --      next prototype decode, which taints.
-    -- Tainting is sticky in the module (ox_taint): the key that would open the
-    -- payload is gone, so the run ends as "damaged payload" instead of
-    -- continuing under the reader. It cannot un-take a dump that already
-    -- happened -- docs/anti-reader.md says so plainly.
-    -- __ours is always there: __make_closure registers into it, and a build
-    -- without --anti-reader pays one empty table.
+    -- --anti-reader: hooked env at start, or touching our closures (dump/getupvalue/
+    -- getinfo/funcbc), or replacing our wrapper -- each taints via ox_taint() and the
+    -- payload never opens ("damaged payload"). Cannot un-take a dump already made.
     local reader_block = "local __ours=setmetatable({},{__mode='k'})\n"
     if options.native and options.native.reader then
         reader_block = reader_block .. table.concat({
@@ -2594,15 +2502,8 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
             -- build without them (the common case) runs the loop to its end in C.
             " if (__anti or __BEAT or __self_every>0) and lim>8192 then lim=8192-(__steps%8192) if lim<1 then lim=8192 end end",
             " return lim end\n",
-            -- One region, one call: the locals the region touches go into a
-            -- double array and come back. A local that is not a number means the
-            -- interpreter has to run the region (that is the fallback, and it is
-            -- why the instructions are still in the payload).
-            -- The module has to carry these regions: the same locals would be
-            -- fed to a different build's op table otherwise, and the result
-            -- would be a wrong number, not an error. A module that does not
-            -- match simply never gets a region -- the interpreter runs it, which
-            -- is the behaviour of every build without the flag.
+    -- One region, one call: touched locals go in as doubles and back. A non-number
+    -- local (or a mismatched module) falls back to interpreting the region.
             " local __numok local function __numcheck() if __numok==nil then local c=__ffi.new('uint32_t[1]') local d=__ffi.new('uint32_t[1]')",
             " __numok=(__nx.ox_num_info(c,d)==0 and tonumber(d[0])==__numdigest) end return __numok end\n",
             " local function __numrun(id) local r=__numregs[id] if not r then return false end",
@@ -2823,16 +2724,8 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
     local runtime_gap = 8 + rand(5)
     local runtime_alphabet = table.concat(runtime_alphabet_chars) .. runtime_sep
 
-    -- Chained layers. The packed runtime is split into `layers` parts, and the
-    -- key of part j+1 is derived from the plaintext digest of part j, so the
-    -- parts can only be decoded in order: no blob in the artifact holds the
-    -- whole payload, a partial memory dump decodes to nothing usable, and
-    -- editing one part breaks every part after it.
-    --
-    -- Real nested stages (stage k carries stage k+1 as text) were measured and
-    -- rejected: each level re-encodes the whole inner blob, which is 1.6x per
-    -- level — 47 KB -> 103 -> 147 -> 221 on the same input. Chained parts cost
-    -- nothing in size and give the same "decode in order, no random access".
+    -- Chained layers: part j+1's key derives from part j's plaintext digest, so
+    -- parts decode only in order. (Nested stages were measured at 1.6x/level and rejected.)
     local layers = tonumber(options.layers) or 3
     layers = math.floor(layers)
     if layers < 1 then layers = 1 elseif layers > 8 then layers = 8 end
@@ -2890,14 +2783,8 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
     local payload_blob = table.concat(payload_texts)
     local payload_sum = payload_digest(payload_blob, payload_digest_key)
 
-    -- The loader is the only hand-written-looking code left in the artifact, so
-    -- it goes through the same treatment as the rest: statements are flattened
-    -- into a randomised state machine (with unreachable states mixed in), local
-    -- names are renamed and every integer literal is rewritten into arithmetic.
-    -- Native loader: base64/xor/LZSS/digest move into ox.dll/libox.so, so the
-    -- artifact keeps no decoder to read. The module is loaded before the digest
-    -- is taken, because that digest comes back from the C call itself.
-    -- --native-runtime wins over it: there is no blob here to decode at all.
+    -- Loader gets the same treatment as the rest (CFF state machine, renames, mangled
+    -- literals); with --native-loader the decoder moves into the module instead.
     local native_loader = native and native.key_base and native.loader and not native_runtime
     if native_loader and options.hide_runtime == false then
         error("native loader needs the hidden runtime (drop --no-hide-runtime)", 3)

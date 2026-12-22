@@ -1,11 +1,5 @@
--- Build-side half of the native module (native/ox.c).
---
---   luajit tools/native.lua gen [path]            # write a fresh 32-byte secret
---   luajit tools/native.lua header <key> <out.h>  # compile-time header for ox.c
---   luajit tools/native.lua kdf <key> <salt-hex>  # derive one payload key
---
--- The KDF must stay bit-identical to ox_kdf() in native/ox.c: `tests/native.lua`
--- compares the two implementations on random inputs.
+-- Build-side half of the native module (native/ox.c): gen/header/kdf CLI.
+-- The KDF must stay bit-identical to ox_kdf() in ox.c (tests/native.lua compares).
 local M = {}
 
 -- Run from any directory: resolve `tools.*` against the repository root
@@ -103,15 +97,8 @@ function M.write_secret(path)
     return secret
 end
 
--- What the module compiles in is not the secret but three arrays that only make
--- sense together. A plain `static const unsigned char OX_SECRET[32]` put the
--- 32 bytes straight into .rodata: `grep`/`strings` on the .so handed over the
--- key to every artifact ever built with it, no reversing involved.
--- ox_secret_init() in native/ox.c rebuilds the key from these arrays once, wipes
--- them and keeps the result on a page that is mlock()ed and out of core dumps.
--- This is not obfuscation of the algorithm (the code that combines them is in
--- the open); it removes the ten-second break, and the module still has to be
--- read by a human to get anywhere.
+    -- Module compiles in three shares, not the raw secret (grep/strings on the .so
+    -- must not hand over the key). ox_secret_init rebuilds it once, wipes, mlocks.
 local function rol8(value, count)
     return bit.band(bit.bor(bit.lshift(value, count), bit.rshift(value, 8 - count)), 0xff)
 end
@@ -120,16 +107,8 @@ local function ror8(value, count)
     return bit.band(bit.bor(bit.rshift(value, count), bit.lshift(value, 8 - count)), 0xff)
 end
 
--- The layout, in the same order native/ox.c reads it:
---   a = A[i]  b = B[(i*MUL + 7) % 32]  c = C[(i*11 + 13) % 32]
---   secret[i] = rol8((a ^ b) + c, ROT)
--- MUL and 11 are odd, so both index maps are bijections: every array element is
--- used exactly once, and each share on its own is uniform noise.
---
--- `opts.consts` (--native-constants) also carries ChaCha's sigma, SHA-256's K and
--- its IV, masked with a keystream derived from the same secret. They belong in
--- this file and not in one of their own: a table that is useless without the
--- secret is useless in a header that a stale secret already breaks.
+    -- secret[i] = rol8((A[i] ^ B[(i*MUL+7)%32]) + C[(i*11+13)%32], ROT); odd multipliers
+    -- make both index maps bijections. --native-constants masks sigma/K/IV the same way.
 function M.header(secret, opts)
     assert(#secret == M.SECRET_LEN, "secret must be 32 bytes")
     local pad = assert(chacha.random_bytes(67), "cannot read randomness for the header")
@@ -364,17 +343,8 @@ function M.hard_header()
 ]], states[1], states[2], states[3], states[4], states[5])
 end
 
--- --native-constants: the tables that name the algorithm (ChaCha's sigma,
--- SHA-256's K and IV) stored masked with a keystream only the module's secret can
--- rebuild (ox_consts_init in ox.c). A stock .so answers "this is ChaCha20 +
--- SHA-256" to a byte scan; a masked one answers nothing until the secret has been
--- reconstructed. The masked words go into ox_secret.h, next to the secret they
--- need: a table that is useless without that secret is useless in a file of its
--- own, where a stale copy would outlive the key it was masked with.
---
--- The arithmetic below has to match ox_consts_init() in ox.c bit for bit, which
--- is why every 32-bit multiply goes through mul32(): a plain `a * b` in Lua
--- doubles loses the low bits above 2^53.
+    -- --native-constants: ChaCha sigma / SHA-256 K+IV masked with a secret-derived
+    -- keystream (must match ox_consts_init bit-for-bit; mul32 guards double precision).
 local function mul32(a, b)
     -- bit.bxor() hands back a signed int32, and `a % 65536` on a negative half
     -- word is not the unsigned one: normalise both operands first.

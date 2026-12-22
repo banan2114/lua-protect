@@ -1,14 +1,6 @@
--- SHA-512 (FIPS 180-4) for the licensing toolchain.
---
--- The module (native/ox.c) carries its own copy for lease signatures; this one
--- is the issuer's side: `tools/ed25519.lua` signs with it, and the tests
--- cross-check both against published vectors so the two cannot drift apart.
---
--- LuaJIT arithmetic is double based, so 64-bit words are held as two 32-bit
--- halves and every `bit` result is normalised back to an unsigned value before
--- it is added: bit.ror/lshift yield signed int32, and a negative half added to
--- a positive one silently wraps. One hash per issued lease makes the cost of
--- doing this the obvious way irrelevant.
+-- SHA-512 (FIPS 180-4), issuer side for lease signatures; ox.c carries its own copy
+-- and tests cross-check both. Words are two 32-bit halves; bit results are renormalised
+-- unsigned before adding (signed halves would wrap silently).
 
 local bit = require("bit")
 

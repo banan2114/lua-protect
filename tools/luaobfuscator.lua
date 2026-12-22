@@ -215,16 +215,8 @@ local function spell_constants(text, seed)
     return table.concat(out)
 end
 
--- The string decoder cannot ride in a blob -- it is what opens the blobs -- so
--- instead its *text* is generated fresh for every build: all local names, the
--- spacing, the order of the quarter-rounds, the loop shapes and the ChaCha
--- sigma words (written as arithmetic, never as `0x61707865`) come from the
--- build seed. Two releases share no readable decoder template, and the
--- algorithm's constants cannot be grepped for.
--- XTEA-CTR block generator, emitted instead of the ChaCha one when the build
--- draws that cipher (see tools/xtea.lua for the tool-side twin). 32 rounds,
--- 64-bit blocks, key folded with the per-literal nonce; the delta and every
--- other constant is spelled arithmetically by the caller-provided `const`.
+    -- Decoder text is generated fresh per build (names, spacing, round order, sigma
+    -- as arithmetic): no readable template, constants not greppable.
 local function xtea_block_lines(p)
     local n, out = p.names, {}
     local b, const, key = p.bit, p.const, p.key
@@ -754,6 +746,9 @@ function M.obfuscate(source, options)
 
     local native_key = options.native_key
     if native_key then
+        if type(native_key) ~= "table" then
+            error("native_key must be a table ({ lib = ..., salt = ..., words = ... })", 2)
+        end
         if type(native_key.lib) ~= "string" or native_key.lib == "" then
             error("native_key.lib must be a module name", 2)
         end
@@ -806,14 +801,8 @@ function M.obfuscate(source, options)
         end
         local new_name = name_factory(cosmetic_seed, used)
         local short_name = name_factory(cosmetic_seed + 17, used, 2, 3)
-        -- The decoder's own locals are used many times each, so they get short
-        -- names (still drawn per build); the rest of the wrapper keeps longer
-        -- ones. Both factories share `used`, so nothing can collide.
-        -- Cipher for the string decoder, drawn per build: a canned ChaCha20
-        -- script built from the extracted key must not open two releases, so
-        -- the primitive itself (and, inside ChaCha, the round count and the
-        -- state constants) changes with the seed. `string_cipher` pins it for
-        -- tests and measurements.
+        -- Decoder locals get short per-build names (shared `used` set, no collisions).
+        -- Cipher drawn per build (ChaCha rounds/constants or XTEA) unless pinned.
         local draw_state = cosmetic_seed
         local function draw(limit)
             draw_state = (draw_state * 48271) % 2147483647

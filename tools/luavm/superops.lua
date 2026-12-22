@@ -1,23 +1,6 @@
--- Superinstructions for the custom VM.
---
--- The compiler emits one instruction per primitive, so a recovered stream reads
--- like a stack machine: `GETL x; CONST "hp"; GETTABLE` is obviously "x.hp".
--- This pass replaces the runs that dominate real Lua code with single opcodes:
--- one instruction now performs what took two to five, and the operands of an
--- instruction no longer describe the work it does (a field read looks like a
--- bare `pop()` plus a constant).
---
--- Two families are emitted:
---
---   * fused reads -- `GTABL slot key` replaces the whole "local.field" run;
---   * carry reads -- the base object goes through a hidden register (`LDCR`),
---     the consumer (`GTABCR key`) never touches the stack, and the carrier can
---     be hoisted a few instructions away from its consumer. A stack simulator
---     sees a push out of nowhere; the value is neither an operand nor on the
---     stack, it is interpreter state.
---
--- Which superinstructions a build offers is decided by the build's RNG, so the
--- instruction set of one release does not decode another.
+-- Superinstructions: frequent primitive runs fused into single opcodes (fused reads
+-- GTABL; carry reads via the hidden LDCR register, invisible to a stack simulator).
+-- Which set a build offers is drawn per build, so releases do not decode each other.
 local M = {}
 
 -- Operand position (1-based, inside the instruction table) that holds a branch

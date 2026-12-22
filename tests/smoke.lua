@@ -347,11 +347,17 @@ test("lua.is_hooked does not follow an indirect jump into nowhere", function()
     local code = ffi.cast("uint8_t*", buf)
 
     -- FF 25 <disp32> -- the shape a PLT stub has. The displacement points the
-    -- slot far outside every module, and following it was a dereference of an
-    -- address taken from the bytes under test: a SIGSEGV in the host process,
-    -- which is the one thing this check promises never to do.
+    -- slot 8 bytes into this very allocation: anonymous heap, outside every
+    -- module image on every platform, so the guard must refuse to read it.
+    -- (The old form, disp32 = 0x7FFF0000, was address arithmetic against an
+    -- ASLR-dependent base: on macOS the +2GB target sometimes lands inside a
+    -- mapped image -- the dyld cache span -- the slot gets "followed", and
+    -- the test fails on layout, not on behaviour.)
+    -- Following a slot read from the bytes under test without that guard was
+    -- a dereference of an address nobody verified: a SIGSEGV in the host
+    -- process, which is the one thing this check promises never to do.
     code[0], code[1] = 0xFF, 0x25
-    ffi.cast("int32_t*", code + 2)[0] = 0x7FFF0000
+    ffi.cast("int32_t*", code + 2)[0] = 2
     local det, why = lua.is_hooked(ffi.cast("void*", buf))
     assert_true(type(det) == "boolean", "no verdict for an indirect prologue")
     assert_true(tostring(why):find("not followed", 1, true) ~= nil,

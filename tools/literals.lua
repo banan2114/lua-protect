@@ -1,27 +1,6 @@
--- Mixed codecs for the byte strings that end up as Lua literals.
---
--- Every ciphertext in the artifact is a Lua string literal, so the bytes have
--- to be written down in *some* form. Until now there was exactly one form:
--- every byte as `\ddd`. That is a gift to anyone writing a front-end: a regex
--- for three-digit escapes turns the artifact into the ciphertext table, and the
--- shape (one long escaped literal per entry, four characters per byte) is the
--- same in every release.
---
--- This module keeps the same bytes but varies the form, per build and per
--- literal:
---
---   esc    -- every byte as `\ddd` (the old form, still drawn sometimes)
---   raw    -- printable bytes as themselves, the rest as `\ddd`
---   split  -- `esc` cut into chunks joined with `..`
---   mixed  -- chunks of `esc` or `raw`, drawn per literal
---
--- Nothing here is a new cipher: the literal still evaluates to the same string,
--- the decoder does not change. What changes is that one extractor no longer
--- recovers the table, and that two builds do not share its shape.
---
--- All forms stay inside Lua 5.1 syntax on purpose (no `\xNN`): a host that is
--- not LuaJIT would read `\x41` as four literal characters, and a silent
--- corruption is worse than a form an analyst can spell out.
+-- Literal codecs for ciphertext in artifacts: esc (\ddd), raw, split (..-joined),
+-- mixed -- drawn per build/literal so one extractor regex no longer works.
+-- Lua 5.1 syntax only (no \xNN: silent corruption risk on PUC hosts).
 
 local M = {}
 

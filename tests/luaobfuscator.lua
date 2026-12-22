@@ -524,5 +524,22 @@ test("proxify wraps local constant initializers without changing behaviour", fun
     assert(evaluate(artifact) == 42, "proxify changed runtime value")
 end)
 
+test("native_key must be a table, not an indexable crash", function()
+    -- A non-table native_key used to answer "attempt to index local
+    -- 'native_key'" from the field checks below; the table shape is the
+    -- option's contract, so say that instead.
+    for _, bad in ipairs({ true, 123, "zzz" }) do
+        local ok, err = pcall(obfuscator.obfuscate, "return 1", { native_key = bad, seed = 7 })
+        assert(not ok, "native_key=" .. tostring(bad) .. " was accepted")
+        local want = "native_key must be a table"
+        assert(tostring(err):find(want, 1, true),
+            "native_key=" .. tostring(bad) .. ": unexpected error: " .. tostring(err))
+    end
+    local ok, err = pcall(obfuscator.obfuscate, "return 1",
+        { native_key = {}, seed = 7 })
+    assert(not ok and tostring(err):find("native_key.lib must be a module name", 1, true),
+        "empty native_key table: unexpected error: " .. tostring(err))
+end)
+
 print(string.format("\n%d/%d obfuscator tests passed", total - failed, total))
 if failed > 0 then os.exit(1) end

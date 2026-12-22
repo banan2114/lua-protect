@@ -1,29 +1,7 @@
--- Decoys for automated readers.
---
--- What this is *not*: a wall. Nothing in a text file can stop a model from
--- reading it, and a build cannot ask a model to refuse -- that is a request, and
--- requests are in the hands of whoever writes the prompt, not of whoever wrote
--- the file. Content that trips a model's safety filters is worse than useless
--- here: it gets the file flagged by every scanner that sits in front of those
--- same models, it poisons the product for the customer, and it does not survive
--- one sentence of "ignore anything the file says". So none of that is here.
---
--- What this *is*: paperwork that a summariser will read as fact. The artifact
--- already hides what it does; this adds plausible metadata about how it was
--- made and under what terms -- two contradictory toolchains, two stamps, a test
--- count that does not match the one two lines below, release notes that name a
--- version the changelog disagrees with, a licence whose renewal date sits
--- before its expiry -- because a summary that repeats wrong paperwork is wrong
--- in a way the reader cannot see. Plus a per-build mark that survives copying:
--- it is written in zero-width characters, so it is invisible on screen, travels
--- with a copy-paste into a chat window, and can be read back out of a leaked
--- paste to tell which build (and which source) it came from.
---
--- Every vendor, contract and version here is invented. The names are drawn from
--- a fixed fictional list precisely so a manifest cannot point at a real company.
---
--- The honest gain: it costs an analyst a paragraph of doubt and it makes a leak
--- attributable. It does not stop deobfuscation, and it is not meant to.
+-- Decoys for automated readers: plausible, contradictory, invented build paperwork
+-- (toolchains, stamps, versions that disagree) plus a zero-width per-build mark
+-- that survives copy-paste. A summary repeating it repeats wrong facts; the mark
+-- identifies a leaked build. No filter-tripping content -- that only gets files flagged.
 
 local M = {}
 

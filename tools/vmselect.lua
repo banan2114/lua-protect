@@ -1,18 +1,6 @@
--- Selective virtualization: only part of a chunk goes into the VM, and the
--- rest stays ordinary (still obfuscated) Lua, in one artifact.
---
--- Two directions, one artifact each:
---
---   --vm selective   only the functions marked `-- luaprotect: vm` are lifted
---                    into the VM program; everything else stays source-level.
---   --vm except      the whole chunk goes into the VM; the functions marked
---                    `-- luaprotect: plain` are lifted out and called from the
---                    VM as host functions.
---
--- Either way the lifted half must not read a local of the chunk it leaves: on
--- the other side of the boundary that name is a global lookup, and the value is
--- nil at run time. That is the silent semantic change this project must not
--- have, so it is refused with the function and the variable named.
+-- Selective virtualization: part of the chunk in the VM, the rest plain Lua, one
+-- artifact. A lifted half must not read the other side's locals (nil there) --
+-- refused by name. Markers: `-- luaprotect: vm` / `-- luaprotect: plain`.
 local lexer = require("tools.lexer")
 local rename = require("tools.luaobfuscator.rename")
 

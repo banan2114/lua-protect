@@ -1,17 +1,6 @@
--- lua-protect release builder.
--- One entry point for protecting a Lua script: optional VM virtualization with
--- an automatic fallback to source-level obfuscation, encrypted strings,
--- renamed locals, constant mangling and junk blocks.
---
--- API:
---   local protect = require("tools.luaprotect")
---   local output, info = protect.protect(source, options)
---
--- CLI:
---   luajit tools/luaprotect.lua input.lua -o output.lua --preset balanced
--- Run from any directory: resolve `tools.*` against the repository root
--- instead of the current working directory. native\build-windows.bat starts
--- inside native\, and `cd` elsewhere broke every require.
+-- lua-protect release builder: protect(source, options) -> output, info.
+-- API:  local protect = require("tools.luaprotect"); protect.protect(source, options)
+-- CLI:  luajit tools/luaprotect.lua in.lua -o out.lua --preset balanced
 do
     local info = debug and debug.getinfo and debug.getinfo(1, "S")
     local source = info and info.source or ""
@@ -145,6 +134,14 @@ local function require_integer(option, value, low, high)
     end
 end
 
+-- nil and false both mean "unset" (the name chain below falls through on
+-- either); anything else that is not a string is a mistake worth naming.
+local function require_string(option, value)
+    if value ~= nil and value ~= false and type(value) ~= "string" then
+        error(option .. " must be a string", 2)
+    end
+end
+
 local function resolve_options(options)
     options = options or {}
     local resolved = M.preset(options.preset or "balanced")
@@ -200,14 +197,9 @@ local function resolve_options(options)
             end
         end
     end
-    -- These four rewrite the plain source before the VM compiler sees it, and a
-    -- VM build never starts from that source: it compiles the program directly
-    -- and obfuscates the loader only. So the flags were a silent no-op in every
-    -- `vm = "auto"` / `vm = "on"` build -- which is both of the presets people
-    -- actually use -- and the artifact came out byte-identical to a build
-    -- without them. Same class as a misspelt key: configured on paper, absent
-    -- in the file. Refuse when the mode is explicit, warn when `auto` still
-    -- gets to choose.
+    -- These flags rewrite plain source, which a VM build never sees (it compiles
+    -- the program directly): as silent no-ops they are the misspelt-key class.
+    -- Refuse when explicit, warn when auto chose VM.
     if resolved.vm == "on" then
         for _, key in ipairs(SOURCE_ONLY) do
             if resolved[key] then
@@ -708,6 +700,12 @@ local function resolve_options(options)
     if resolved.encrypt_strings == nil then resolved.encrypt_strings = true end
     if resolved.rename_locals == nil then resolved.rename_locals = true end
     resolved.vm = resolved.vm or "auto"
+    -- Last on purpose: the name used to reach the VM compiler unchecked, so a
+    -- table/number there answered from inside luavm.lua (or, with vm = "off",
+    -- was silently ignored). Checking it here, after every other rule, keeps
+    -- the complaint order every other invalid option already had.
+    require_string("name", resolved.name)
+    require_string("source_name", resolved.source_name)
     resolved.name = resolved.name or resolved.source_name or "=(protected)"
     return resolved
 end
@@ -736,17 +734,9 @@ local function mentions_dynamic_loading(source)
     return false
 end
 
--- ---------------------------------------------------------------------------
--- Host binding without naming any host function.
---
--- A hard-coded probe such as `engine.get_version()` only works for one build of
--- one game: if the host lacks that function the payload never opens. So the
--- portable form of the same idea is derived from the input itself: the script
--- can only work where the globals it dereferences exist. We extract those roots
--- and gate the payload on their presence (with a type check), which is true in
--- every deployment that could run the script at all and false in a bare Lua
--- interpreter used for static analysis.
--- ---------------------------------------------------------------------------
+    -- Host binding without naming host functions: gate the payload on the
+    -- presence (and type) of the globals the script itself dereferences --
+    -- true wherever the script could run, false in a bare interpreter.
 local KEYWORDS = {}
 for word in ([[and break do else elseif end false for function goto if in local nil
     not or repeat return then true until while]]):gmatch("%S+") do
@@ -1041,14 +1031,8 @@ local function key_tag(secret)
     return ((a * 256 + b) * 256 + c) * 256 + d
 end
 
--- Ask a module about itself, in a child process.
---
--- Loading it here would hand back the handle the builder already holds for a file
--- that was rebuilt on disk since (--native-cc, --native-secret auto): the answer
--- would describe the old bytes, and in one flow loading it again simply died.
--- tests/native.lua probes the payload the same way, for the same reason. A child
--- that cannot be started, or a module that does not answer, gives nil -- and nil
--- means "cannot tell", never "fine".
+    -- Ask the module in a child process: ffi.load here would answer for the
+    -- bytes loaded before a rebuild on disk, not the current file. nil = cannot tell.
 local function probe_interpreter()
     local forced = os.getenv("LP_INTERP")
     if forced and forced ~= "" then return forced end
@@ -1352,16 +1336,9 @@ local function decoys_info(resolved, source, mode, marks)
     return count, marks or marks_for(resolved, source, mode)
 end
 
--- The build stamp: LP_BUILD_MARK=1 in the environment makes the artifact print
--- its own marks and exit before the program runs. The point is attribution of a
--- leaked build that went through a comment stripper -- the zero width mark is
--- gone by then, this one is in the code.
---
--- The bytes are escape sequences, and the style of every one of them is chosen
--- per build (two-digit or three-digit decimal, by a hash of the seed). Two
--- builds therefore share no long run of text here either: the signature tests
--- ("no literal survives both builds", runs <= 100 bytes) apply to this block
--- like to any other part of the artifact.
+    -- LP_BUILD_MARK=1: the artifact prints its marks and exits (attribution that
+    -- survives comment stripping). Escape style is per-build, so two builds
+    -- share no long literal here.
 local function stamp_prefix(resolved, marks)
     if not marks then return end
     local payload = string.format("LP7 %s %s %s %s\n", marks.build,
@@ -1580,16 +1557,9 @@ local function write_native_header(path, content, what)
     file:close()
 end
 
--- `verify` returns nil when the module carries this build, or the error to
--- report. It runs after every attempt, so a check that only reads the module is
--- enough -- the helper does not guess what "rebuilt" means.
--- The command that builds the module, with -DOX_HAS_NAMES added when this build
--- drew an export map. --native-names renames the exports and ox.c only honours
--- the header when the compile is told to; a plain `make native` does not, so the
--- old code compiled the module without the map the builder had just written and
--- shipped all 32 real names while reporting success. Make targets get the named
--- variant, a raw compiler line gets the macro, and anything else is an error
--- instead of a module the artifact cannot call.
+    -- `verify` runs after every rebuild attempt: nil = this module is mine,
+    -- otherwise the error. The build command gains -DOX_HAS_NAMES when this build
+    -- drew an export map; anything else is an error, not an uncallable module.
 local function native_cc_for(resolved)
     local cc = resolved.native_cc
     if not cc or not resolved.native_names then return cc end
@@ -2495,14 +2465,9 @@ local function protect_impl(source, options)
     }
 end
 
--- --native-names ends with a rebuild of the module, not with the header. The
--- artifact is built first (--native-runtime and --native-payload write their own
--- headers on the way, and ox.c picks up every header that sits next to it), so
--- the module is compiled once, at the end, with the names and the rest of the
--- build in it. Rebuilding at the top instead left the module without the
--- interpreter it had just been given.
--- The public entry point: the same build, plus the one step that has to run
--- after it (see below).
+    -- --native-names rebuilds the module at the end, after the artifact and
+    -- its headers exist, so one compile carries names + runtime + payload.
+    -- The public entry point: the same build, plus the post-build step below.
 ---@param options table|nil
 ---@return string output
 ---@return table info  { mode, string_mode, seed, strings, bytes, fallback }
@@ -2583,14 +2548,8 @@ function M.protect(source, options)
                 end
             end
         end
-        -- The lease question was skipped before the build on purpose when the
-        -- module still had the old export table; ask it now, of the module this
-        -- build actually produced. module_expires() reports a plain zero as
-        -- "cannot tell", which is right where a lease is expected and wrong
-        -- here: EXPIRES=0 means "no lease" and is the default, so every ordinary
-        -- --native-names build used to warn that its module was compiled without
-        -- -DOX_BUILD_EXPIRES. Ask the symbol itself instead, and only complain
-        -- when it really is missing.
+    -- Ask ox_build_expires itself: module_expires reports a plain 0 both for
+    -- "no lease" (the default) and "cannot tell"; only a missing symbol is an error.
         local _, why = module_expires(lib, names_map)
         if why == "abi" and not module_symbol(lib, names_map, "uint32_t", "ox_build_expires") then
             warn("native_names: " .. tostring(lib) .. " does not answer ox_build_expires " ..

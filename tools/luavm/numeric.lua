@@ -1,38 +1,9 @@
--- Numeric regions: the runs of a compiled program that a C dispatcher can run
--- on its own, without touching a table, a string or a call.
---
--- Why this exists (docs/audit-2026-12-02.md, П2): the VM is a Lua interpreter
--- and its ceiling was measured at ~2.6 million instructions/s, against 427
--- million for the same loop in C (dev/numrun). Moving the hot numeric runs into
--- the module is the first half of П2: the arithmetic of one region stops being
--- Lua source, and a numeric loop runs roughly ten times faster.
---
--- What a region may contain is decided here and nowhere else, and the rules are
--- strict on purpose -- a region that is even slightly wrong is a wrong program:
---
---   * only instructions whose whole effect is a number on the operand stack, a
---     number in a local or an upvalue, or a reference immediately consumed by
---     ASSIGN
---     (`x = ...` compiles to REFL/ASSIGN, not SETL, so a loop without them is
---     not a loop anyone writes). No calls, no tables, no strings, no globals,
---     no closures, no upvalues;
---   * every branch stays inside the region, except one conditional branch whose
---     target is the instruction right after it: that is the loop's exit;
---   * the operand stack is empty at the region's start, at its end and at every
---     branch target, and no instruction pops a value it did not push. That is
---     what lets C keep its own stack: the region never sees the interpreter's
---     stack, so it cannot corrupt it and cannot depend on it;
---   * a boolean (a comparison result) may only be consumed by a conditional
---     jump. A run that stored one into a local would hand `1` back where Lua had
---     `true`, so the type check refuses it;
---   * every local the region may read before writing it on *all* paths is an
---     "entry read": the runtime checks those are numbers before entering and
---     falls back to interpreting the region when one is not.
---
--- The fallback is not bolted on: the instructions stay in the payload, so a
--- region that bails is executed exactly as before. What a region buys is speed,
--- not secrecy -- and saying that out loud is cheaper than a document that
--- oversells it (see docs/native-num.md).
+-- Numeric regions (--native-num): runs a C dispatcher can execute alone -- only
+-- pure-number instructions, branches (except one loop exit) inside the region,
+-- operand stack empty at entry/exit/branch targets, booleans consumed only by jumps.
+-- Entry reads are type-checked before entering; bail-out falls back to the
+-- interpreter (instructions stay in the payload unless proven exact). Strict on
+-- purpose: a slightly wrong region is a wrong program.
 local M = {}
 
 -- A region walks the same instruction set the interpreter does, restricted to
@@ -381,22 +352,9 @@ function M.entry_reads(region)
     return entry
 end
 
--- ---------------------------------------------------------------------------
--- Proving the entry reads numbers
---
--- A region runs in C only when every slot it reads before writing holds a
--- number; otherwise the interpreter takes it back (that is the fallback, and it
--- is why the instructions stay in the payload). Hiding the instructions from
--- the payload removes that way out, so the builder has to know before the build
--- -- not the program, not the user -- that the check cannot fail.
---
--- The proof looks at the straight-line block that falls into the region: the
--- run of instructions from the last branch or jump target up to the region's
--- first instruction. Inside one such block nothing can be skipped and nothing
--- can arrive from the side, so a value watched being pushed is the value the
--- instruction pops. Anything the simulation does not recognise ends the block
--- and the region stays visible: a region that is not proven costs speed, a
--- region that is wrong costs the program.
+    -- Entry proof: simulate the straight-line block falling into the region; a slot
+    -- read before write must be a proven number, else the region stays visible
+    -- (fallback kept). Unrecognised instruction ends the block.
 local PROVEN = "num"
 
 -- Everything a block may contain, as { pops, pushes }. A missing opcode is not
@@ -567,33 +525,10 @@ function M.mark_exact(code, regions, seeds)
     return count
 end
 
--- ---------------------------------------------------------------------------
--- Boundary proof: parameters that every caller passes a number
---
--- `for i = 1, n do ... end` is the loop everyone writes, and `n` is a
--- parameter: the proof above stops at the edge of the function, because nothing
--- inside it says what the caller passed. This proof crosses that edge and no
--- further. A local function that is stored in a local, whose value is only ever
--- read in order to be called, and whose every call passes a number in one
--- position -- that position is a number in every run of the function, so a
--- region reading it can be hidden.
---
--- Why it has to be this careful. Hiding a region takes the fallback away, so
--- "the argument is a number" has to hold in every run, including the runs nobody
--- wrote: a call through a table, through a function that captured the local,
--- through an upvalue. The value is therefore followed from the moment the
--- closure is created until the moment it is called, and one use the walk cannot
--- name drops the prototype -- a function with an unknown caller is a function
--- with unknown arguments.
---
--- The walk is prove_block's straight-line walk with more kinds on the operand
--- stack: a closure of a known prototype, a reference to a local, the marker a
--- call leaves for its multiple results. Instructions that only move values are
--- modelled; anything else ends the block, and a block that cannot be walked is
--- evidence for nothing.
--- What the walk can find on its stack besides a number: a closure of a known
--- prototype, a reference to a local, and the marker a call leaves for its
--- multiple results.
+    -- Boundary proof: a parameter passed a number at every call site of a provably
+    -- local-only function counts as proven. The closure value is traced from creation
+    -- to each call; any unnamed use (table/upvalue/unknown caller) drops the proof.
+    -- Walk stack kinds: number, known closure, local ref, multi-result marker.
 local CLOSURE_TAG = "closure:"
 local MULTI_TAG = "multi"
 local REF_TAG = "ref:"
@@ -881,14 +816,8 @@ local function blocks(code, into, slots, ups)
     return runs, open
 end
 
--- Which parameters of which prototypes hold numbers in every call.
---
--- `protos[i]` carries `code`, `params` (the slot of every declared parameter)
--- and `upvalues` (what prototype i captures: a list of { kind = "local" |
--- "upvalue", index = ... }). The result is per prototype a set of local slots.
---
--- One round: what the call sites prove, given what earlier rounds already know
--- about the parameters of the prototypes those call sites live in.
+    -- Which parameters of which prototypes hold numbers in every call. One round:
+    -- what call sites prove given earlier rounds' parameter facts.
 local function boundary_round(protos, ctx, known)
     local count = #protos
     local into, captured = ctx.into, ctx.captured
@@ -1050,19 +979,8 @@ local function boundary_round(protos, ctx, known)
     return proof
 end
 
--- Which parameters of which prototypes hold numbers in every call.
---
--- A round proves what the call sites show. Seeding the next round with those
--- parameters is what carries the proof through a wrapper: `outer(m)` calling
--- `inner(m)` passes a number once `outer`'s own callers have proved `m`, and
--- nothing in a single round could say that. Facts only ever grow, and a
--- prototype's parameters can only stop being in doubt, so a handful of rounds
--- reaches the fixed point; the loop is capped rather than trusted.
--- The walk reads the stream the build will ship, and that stream has
--- superinstructions in it: a fused `t.x` is one instruction, and without its
--- stack effect the walk stops there and a caller that merely reads a field
--- proves nothing. The VM's own effects are not needed (the walk is not the VM),
--- only how much each superinstruction moves -- superops.STACK.
+    -- Iterate rounds to a fixed point (facts only grow; capped). The walk reads the
+    -- shipped stream incl. superinstructions -- only their stack effects are needed.
 function M.use_effects(extra)
     for op, effect in pairs(extra or {}) do
         if not CALL_OPS[op] then BOUNDARY[op] = effect end

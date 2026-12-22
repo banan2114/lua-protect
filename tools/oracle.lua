@@ -1,17 +1,6 @@
--- Две стороны оракула ox_open/ox_step (docs/oracle.md).
---
---   luajit tools/oracle.lua log    <artifact.lua> [log]
---   luajit tools/oracle.lua replay <libox.so>    [log]
---
--- `log` запускает настоящий артефакт, но модуль отдаёт через прокси: каждый
--- ox_open/ox_step записывается (соль, __rd, ключ, токены). `replay` — новый
--- процесс, артефакта в нём нет: только модуль и числа из лога. Если ключи
--- совпали, оффлайн-обход состоит из двух чисел и вызова модуля, а не из
--- исполнения VM.
---
--- Это инструмент для документа и для проверки своими глазами, а не часть
--- защиты: он ничего не ломает и ничего не обходит, он показывает, что ключи —
--- чистая функция от (секрет модуля, соль, __rd, номер шага).
+-- Oracle demo (docs/oracle.md): `log` runs an artifact through a logging module
+-- proxy; `replay` recreates every ox_step key from the log alone, in a fresh
+-- process with no artifact. Keys are a pure function of (secret, salt, __rd, step).
 local ffi = require("ffi")
 
 local DEFAULT_LOG = os.tmpname()

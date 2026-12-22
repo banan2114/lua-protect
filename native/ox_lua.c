@@ -15,6 +15,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+extern int ox_open(const unsigned char *salt, size_t n,
+                   uint32_t digest, uint32_t *out);
 extern uint32_t ox_abi(void);
 extern uint32_t ox_build_expires(void);
 extern int ox_hwid(unsigned char *out);
@@ -28,6 +30,21 @@ extern int ox_lease_lapsed(uint32_t now);
 extern int ox_require_activation(void);
 extern uint32_t ox_offline_limit(void);
 extern uint32_t ox_activation_grace(void);
+
+static int l_open(lua_State *L) {
+    size_t sn = 0;
+    const unsigned char *salt = (const unsigned char *)luaL_checklstring(L, 1, &sn);
+    uint32_t digest = (uint32_t)luaL_checkinteger(L, 2);
+    uint32_t out = 0;
+    int rc = ox_open(salt, sn, digest, &out);
+    if (rc != 0) {
+        lua_pushnil(L);
+        lua_pushinteger(L, rc);
+        return 2;
+    }
+    lua_pushinteger(L, (lua_Integer)out);
+    return 1;
+}
 
 static int l_abi(lua_State *L) {
     lua_pushinteger(L, (lua_Integer)ox_abi());
@@ -101,6 +118,7 @@ static int l_activation_grace(lua_State *L) {
 }
 
 static const luaL_Reg ox_funcs[] = {
+    { "open",               l_open },
     { "abi",                l_abi },
     { "build_expires",      l_build_expires },
     { "hwid",               l_hwid },

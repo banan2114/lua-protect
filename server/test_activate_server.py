@@ -711,5 +711,141 @@ class LiveFlow(unittest.TestCase):
         self.assertEqual(status, 404)
 
 
+
+class PayloadEndpoint(unittest.TestCase):
+    """Launcher mode (--online-payload): POST /payload hands the packed blob
+    to a machine the lease checks let through, and to nobody else."""
+
+    BLOB = b"LPP1" + bytes(range(256)) * 4
+
+    @classmethod
+    def setUpClass(cls):
+        import contextlib
+        import io
+        import tempfile
+        import threading
+        from http.server import ThreadingHTTPServer
+        folder = tempfile.mkdtemp()
+        cls.folder = folder
+        secret = os.path.join(folder, "secret.key")
+        with open(secret, "wb") as handle:
+            handle.write(bytes(range(32)))
+        payloads = os.path.join(folder, "payloads")
+        os.mkdir(payloads)
+        with open(os.path.join(payloads, FP.hex() + ".bin"), "wb") as handle:
+            handle.write(cls.BLOB)
+        saved = dict(os.environ)
+        os.environ.clear()
+        os.environ.update({
+            "ACTIVATION_SECRET": secret,
+            "ACTIVATION_PAYLOADS": payloads,
+            "ACTIVATION_STORE": os.path.join(folder, "store.json"),
+        })
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                cls.config = server.Config()
+        finally:
+            os.environ.clear()
+            os.environ.update(saved)
+        server.Handler.config = cls.config
+        cls.public = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+        threading.Thread(target=cls.public.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.public.shutdown()
+        cls.public.server_close()
+
+    def call_bytes(self, path, body):
+        import http.client
+        conn = http.client.HTTPConnection(
+            "127.0.0.1", self.public.server_address[1], timeout=5)
+        conn.request("POST", path, body=body)
+        reply = conn.getresponse()
+        data = reply.read()
+        conn.close()
+        return reply.status, data
+
+    def test_payload_follows_the_lease_line(self):
+        status, body = self.call_bytes("/payload", request_line(
+            nonce=bytes.fromhex("0a" * 8)))
+        self.assertEqual(status, 200)
+        line, blob = body.split(b"\n", 1)
+        self.assertTrue(line.startswith(b"LPACT1 lease="), line[:40])
+        self.assertEqual(blob, self.BLOB)
+
+    def test_unknown_build_gets_unavailable_not_a_lease(self):
+        other_fp = bytes.fromhex("99" * 8)
+        status, body = self.call_bytes("/payload", request_line(
+            fp=other_fp, nonce=bytes.fromhex("0b" * 8)))
+        self.assertEqual(status, 403)
+        self.assertIn(b"error=unavailable", body)
+        self.assertNotIn(b"lease=", body)
+        self.assertNotIn(self.BLOB, body)
+
+    def test_activate_still_answers_with_the_lease_only(self):
+        status, body = self.call_bytes("/activate", request_line(
+            nonce=bytes.fromhex("0c" * 8)))
+        self.assertEqual(status, 200)
+        self.assertNotIn(self.BLOB, body)
+        self.assertEqual(body.count(b"\n"), 1)
+
+
+class PayloadApproveGate(unittest.TestCase):
+    """In approve mode a waiting machine gets pending, never the blob."""
+
+    @classmethod
+    def setUpClass(cls):
+        import contextlib
+        import io
+        import tempfile
+        import threading
+        from http.server import ThreadingHTTPServer
+        folder = tempfile.mkdtemp()
+        secret = os.path.join(folder, "secret.key")
+        with open(secret, "wb") as handle:
+            handle.write(bytes(range(32)))
+        payloads = os.path.join(folder, "payloads")
+        os.mkdir(payloads)
+        with open(os.path.join(payloads, FP.hex() + ".bin"), "wb") as handle:
+            handle.write(PayloadEndpoint.BLOB)
+        saved = dict(os.environ)
+        os.environ.clear()
+        os.environ.update({
+            "ACTIVATION_SECRET": secret,
+            "ACTIVATION_PAYLOADS": payloads,
+            "ACTIVATION_APPROVE": "approve",
+            "ACTIVATION_STORE": os.path.join(folder, "store.json"),
+        })
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                cls.config = server.Config()
+        finally:
+            os.environ.clear()
+            os.environ.update(saved)
+        server.Handler.config = cls.config
+        cls.public = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+        threading.Thread(target=cls.public.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.public.shutdown()
+        cls.public.server_close()
+
+    def test_pending_machine_never_sees_the_blob(self):
+        import http.client
+        conn = http.client.HTTPConnection(
+            "127.0.0.1", self.public.server_address[1], timeout=5)
+        conn.request("POST", "/payload", body=request_line(
+            hwid=bytes.fromhex("bb" * 16), nonce=bytes.fromhex("0d" * 8)))
+        reply = conn.getresponse()
+        body = reply.read()
+        conn.close()
+        self.assertEqual(reply.status, 403)
+        self.assertIn(b"error=pending", body)
+        self.assertNotIn(PayloadEndpoint.BLOB, body)
+
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

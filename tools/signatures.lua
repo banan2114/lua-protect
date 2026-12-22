@@ -257,6 +257,9 @@ local SIGNATURES = {
       pattern = "[A-Za-z2-9][A-Za-z2-9][A-Za-z2-9][A-Za-z2-9][A-Za-z2-9][A-Za-z2-9]" ..
                 "[A-Za-z2-9][A-Za-z2-9][A-Za-z2-9][A-Za-z2-9][A-Za-z2-9][A-Za-z2-9]" ..
                 "[A-Za-z2-9][A-Za-z2-9][A-Za-z2-9][A-Za-z2-9]" },
+    -- Killed the same way as the base32 run above: the loop spelling is drawn
+    -- per site (repeat / while 1 / for over +inf), so the literal is gone from
+    -- every build. The entry stays so the report keeps proving it.
     { name = "state-machine loader 'while true do'", plain = "while true do" },
     { name = "getfenv", plain = "getfenv" },
     { name = "identifier 'loadstring'", plain = "loadstring" },

@@ -208,6 +208,38 @@ if module_bytes then
         local code, out = run(DIR .. "/damaged.lua")
         assert(code ~= 0, "a damaged blob still ran: " .. out)
     end)
+
+    test("a signed blob is authenticated before it is loaded", function()
+        -- --native-embed-sign: the loader verifies the module bytes against
+        -- the builder's signature before dlopen sees them. A blob that still
+        -- unpacks (valid LZSS, wrong bytes) is refused by signature, which is
+        -- the case a plain digest-free loader cannot tell from honest.
+        local embedded = build({ native_embed = true, native_embed_sign = true })
+        write_file(DIR .. "/signed.lua", embedded)
+        local code, out = run(DIR .. "/signed.lua")
+        assert(code == 0, "the signed embedded build failed: " .. out)
+        assert(out:find("embedded%s+1,4,9,16"), "signed printed: " .. out)
+
+        local head = embedded:find("__b64", 1, true)
+        assert(head, "the blob statement is gone")
+        local at = embedded:find("\"", head)
+        local close = embedded:find("\"", at + 1) or (#embedded + 1)
+        local pos = at + math.floor((close - at) / 2)
+        local damaged = embedded:sub(1, pos - 1) ..
+            ((embedded:sub(pos, pos) == "A") and "B" or "A") .. embedded:sub(pos + 1)
+        write_file(DIR .. "/signed-damaged.lua", damaged)
+        local code2, out2 = run(DIR .. "/signed-damaged.lua")
+        assert(code2 ~= 0, "a tampered signed blob still ran: " .. out2)
+        assert(out2:find("signature mismatch", 1, true),
+            "a tampered signed blob was not refused by signature: " .. out2)
+
+        -- And the flag refuses to mean anything without an embed.
+        local ok, err = pcall(protect.protect, SOURCE,
+            { preset = "balanced", native_lib = MODULE, native_secret = SECRET,
+              native_embed_sign = true })
+        assert(not ok and tostring(err):find("only applies with native_embed", 1, true),
+            "embed_sign without embed was accepted: " .. tostring(err))
+    end)
 end
 
 print(string.format("\n%d/%d embed tests passed, %d skipped", total - failed, total, skipped))

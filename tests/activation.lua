@@ -88,6 +88,8 @@ end
 
 local COMPILER = have_compiler() and (sh("cc --version >/dev/null 2>&1") and "cc" or "gcc") or nil
 
+local SHARED = jit and jit.os == "OSX" and "-dynamiclib" or "-shared"
+
 -- Both headers are quoted includes, so they have to sit next to ox.c.
 local function build_module(out_path, secret_path, define, activate_inc)
     local work = DIR .. "/build"
@@ -441,7 +443,7 @@ else
     -- a quoted include looks there first.
     local INC_PATH = DIR .. "/build/ox_build.inc"
     local CACHE = DIR .. "/cache.lease"
-    local CC = COMPILER .. " -O2 -fPIC -shared -o '" .. LIB_PATH .. "' '" ..
+    local CC = COMPILER .. " -O2 -fPIC " .. SHARED .. " -o '" .. LIB_PATH .. "' '" ..
         DIR .. "/build/ox.c'"
 
     local plain_ok, plain_err = pcall(function()

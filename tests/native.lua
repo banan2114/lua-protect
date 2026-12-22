@@ -67,6 +67,12 @@ end
 
 local COMPILER = have_compiler() and (sh("cc --version >/dev/null 2>&1") and "cc" or "gcc") or nil
 
+-- Darwin links a bundle only with -dynamiclib; -shared there produces a
+-- file ffi.load cannot open (same note as tests/activation.lua).
+local SHARED = jit and jit.os == "OSX" and "-dynamiclib" or "-shared"
+-- GNU ld accepts --build-id; clang's linker rejects the flag outright.
+local GNU_LD = jit and jit.os == "OSX" and "" or " -Wl,--build-id=none"
+
 local function build_module(out_path, secret_path, define, inc, payload_inc, names)
     -- The headers must sit next to the .c file: both are quoted includes.
     local work = DIR .. "/build"
@@ -83,7 +89,7 @@ local function build_module(out_path, secret_path, define, inc, payload_inc, nam
     if names then write_file(work .. "/ox_names.h", names) end
     if inc then write_file(work .. "/ox_rt.inc", inc) end
     if payload_inc then write_file(work .. "/ox_payload.inc", payload_inc) end
-    assert(sh(COMPILER .. " -O2 -fPIC -shared " .. (define or "") .. " -o '" .. out_path ..
+    assert(sh(COMPILER .. " -O2 -fPIC " .. SHARED .. " " .. (define or "") .. " -o '" .. out_path ..
         "' '" .. work .. "/ox.c'"),
         "compiler failed for " .. out_path)
     return out_path
@@ -105,7 +111,7 @@ local function build_module_with_abi(out_path, abi)
     write_file(work .. "/ox.c", text)
     os.remove(work .. "/ox_rt.inc")
     os.remove(work .. "/ox_build.inc")
-    assert(sh(COMPILER .. " -O2 -fPIC -shared -o '" .. out_path .. "' '" .. work .. "/ox.c'"),
+    assert(sh(COMPILER .. " -O2 -fPIC " .. SHARED .. " -o '" .. out_path .. "' '" .. work .. "/ox.c'"),
         "compiler failed for " .. out_path)
     return out_path
 end
@@ -218,7 +224,7 @@ else
         int ox_unpack(const uint8_t*, size_t, const uint32_t*, size_t, const uint32_t*,
                       const char*, size_t, uint32_t, uint32_t,
                       uint8_t*, size_t, size_t*, uint32_t*);
-        int ox_runtime(uint8_t*, size_t, size_t*, uint32_t*);
+        int ox_runtime_chunk(uint32_t, uint8_t*, size_t, size_t*, uint32_t*);
         int fork(void);
         long ptrace(int, int, void*, void*);
         int waitpid(int, int*, int);
@@ -868,7 +874,7 @@ os.exit(ok and 0 or 1)
         for _, name in ipairs({ "ox_check", "ox_beat", "ox_activate", "ox_activate_cached",
                                 "ox_activate_cached2", "ox_cache_seal", "ox_hwid",
                                 "ox_activation_nonce", "ox_lease_until", "ox_taint",
-                                "ox_unpack", "ox_runtime" }) do
+                                "ox_unpack", "ox_runtime_chunk" }) do
             assert(not plain[name], "a plain build declares " .. name .. " and never calls it")
         end
 
@@ -925,7 +931,7 @@ os.exit(ok and 0 or 1)
         write_file(dir .. "/ox_secret.h", native.header(secret))
         write_file(dir .. "/ox.c", assert(read_file("native/ox.c")))
         local lib = dir .. "/libox.so"
-        assert(sh(COMPILER .. " -O2 -fPIC -shared -o '" .. lib .. "' '" .. dir .. "/ox.c'"),
+        assert(sh(COMPILER .. " -O2 -fPIC " .. SHARED .. " -o '" .. lib .. "' '" .. dir .. "/ox.c'"),
             "compiler failed")
         local bytes = assert(read_file(lib))
         assert(not bytes:find(secret, 1, true), "the 32-byte key is in the module verbatim")
@@ -942,7 +948,7 @@ os.exit(ok and 0 or 1)
             native.header(assert(native.read_secret(SECRET))))
         write_file(dir .. "/ox.c", assert(read_file("native/ox.c")))
         local lib = dir .. "/libox.so"
-        assert(sh(COMPILER .. " -O2 -fPIC -shared -o '" .. lib .. "' '" .. dir .. "/ox.c'"),
+        assert(sh(COMPILER .. " -O2 -fPIC " .. SHARED .. " -o '" .. lib .. "' '" .. dir .. "/ox.c'"),
             "compiler failed")
         pcall(ffi.cdef, "int ox_secret_state(void); void ox_taint(uint32_t);")
         local module = ffi.load(lib)
@@ -1031,7 +1037,7 @@ os.exit(ok and 0 or 1)
                 preset = "max", seed = 71, anti_debug = false, native_secret = "auto",
                 native_lib = where .. "/libox.so",
                 native_secret_header = where .. "/ox_secret.h",
-                native_cc = COMPILER .. " -O2 -fPIC -shared -o '" .. where ..
+                native_cc = COMPILER .. " -O2 -fPIC " .. SHARED .. " -o '" .. where ..
                     "/libox.so' '" .. where .. "/ox.c'",
             })
             write_file(artifact, output)
@@ -1064,6 +1070,142 @@ os.exit(ok and 0 or 1)
         sh("cp '" .. second_dir .. "/libox.so' '" .. first_dir .. "/libox.so'")
         local code3, out3 = run(first)
         assert(code3 ~= 0, "an artifact opened with another build's key: " .. out3)
+    end)
+
+    test("native_bundle takes the whole native set in one switch", function()
+        local ok, err = pcall(protect.protect, "return 1",
+            { preset = "max", native_bundle = true })
+        assert(not ok and tostring(err):find("native_bundle needs --native-lib", 1, true),
+            "bundle without a module was accepted: " .. tostring(err))
+        local ok2, err2 = pcall(protect.protect, "return 1",
+            { preset = "max", native_bundle = true, native_lib = "libox.so" })
+        assert(not ok2 and tostring(err2):find("native_bundle needs --native-cc", 1, true),
+            "bundle without a rebuild command was accepted: " .. tostring(err2))
+        local ok3, err3 = pcall(protect.protect, "return 1",
+            { preset = "max", native_bundle = true, native_lib = "libox.so",
+              native_cc = "cc", native_embed = true })
+        assert(not ok3 and tostring(err3):find("does not combine with --native-embed", 1, true),
+            "bundle with embed was accepted: " .. tostring(err3))
+
+        local root = DIR .. "/bundle"
+        local function build(name, extra)
+            local where = root .. "/" .. name
+            sh("mkdir -p '" .. where .. "'")
+            write_file(where .. "/ox.c", assert(read_file("native/ox.c")))
+            local options = {
+                preset = "max", seed = 97, anti_debug = false, native_bundle = true,
+                native_lib = where .. "/libox.so",
+                native_secret_header = where .. "/ox_secret.h",
+                native_sealed_header = where .. "/ox_text.h",
+                native_cff_header = where .. "/ox_hard.h",
+                native_junk_header = where .. "/ox_junk.h",
+                native_marks_header = where .. "/ox_marks.h",
+                native_names_header = where .. "/ox_names.h",
+                native_mut_header = where .. "/ox_mut.h",
+                native_inc = where .. "/ox_rt.inc",
+                native_payload_inc = where .. "/ox_payload.inc",
+                native_cc = COMPILER .. " -DOX_HAS_NAMES -O2 -fPIC " .. SHARED .. " -s" ..
+                    " -fno-ident -fno-asynchronous-unwind-tables -fno-unwind-tables" ..
+                    " " .. GNU_LD .. " -o '" .. where .. "/libox.so' '" ..
+                    where .. "/ox.c'",
+            }
+            for key, value in pairs(extra or {}) do options[key] = value end
+            -- A header path without its feature is a validation error, so the
+            -- sealed-off build must drop the path, not just the flag.
+            if options.native_sealed == false then options.native_sealed_header = nil end
+            local artifact = where .. "/app.lua"
+            write_file(artifact, protect.protect('print("bundle", 6 * 7)', options))
+            return artifact, where
+        end
+
+        local artifact, where = build("one")
+        for _, header in ipairs({ "ox_text.h", "ox_hard.h", "ox_junk.h",
+                "ox_marks.h", "ox_names.h", "ox_mut.h", "ox_rt.inc", "ox_payload.inc",
+                "secret.key" }) do
+            assert(read_file(where .. "/" .. header), "bundle wrote no " .. header)
+        end
+        assert(assert(read_file(where .. "/ox_text.h")):find("#define OX_TEXT_SEAL 1", 1, true),
+            "the seal is not switched on in a bundle build")
+        local module = assert(read_file(where .. "/libox.so"))
+        assert(not module:find("ox_open", 1, true),
+            "the bundle module still exports ox_open (names lost in a rebuild?)")
+        assert(module:find("ox_abi", 1, true), "the bundle module lost ox_abi")
+        local code, output = run(artifact)
+        assert(code == 0, "the bundle artifact failed: " .. output)
+        assert(output:find("bundle%s+42"), "wrong output: " .. output)
+
+        -- Per build, not per product: a second bundle build shares neither the
+        -- secret nor the module bytes with the first.
+        local _, where2 = build("two")
+        assert(read_file(where2 .. "/secret.key") ~= read_file(where .. "/secret.key"),
+            "two bundle builds drew the same secret")
+        assert(read_file(where2 .. "/libox.so") ~= module,
+            "two bundle builds produced the same module")
+
+        -- Explicit options beat the bundle: sealed off stays off.
+        local _, where3 = build("three", { native_sealed = false })
+        assert(read_file(where3 .. "/ox_text.h") == nil,
+            "an explicit native_sealed=false was overridden by the bundle")
+    end)
+
+    test("native_mut draws the sensor fold per build and keeps the clean key", function()
+        local root = DIR .. "/mut"
+        local function build(name)
+            local where = root .. "/" .. name
+            sh("mkdir -p '" .. where .. "'")
+            write_file(where .. "/ox.c", assert(read_file("native/ox.c")))
+            local artifact = where .. "/app.lua"
+            write_file(artifact, protect.protect('print("mut", 6 * 7)', {
+                preset = "max", seed = 43, anti_debug = false,
+                native_lib = where .. "/libox.so", native_secret = "auto",
+                native_secret_header = where .. "/ox_secret.h",
+                native_mut = true, native_mut_header = where .. "/ox_mut.h",
+                native_cc = COMPILER .. " -O2 -fPIC " .. SHARED .. " -o '" .. where ..
+                    "/libox.so' '" .. where .. "/ox.c'",
+            }))
+            return artifact, where
+        end
+        local artifact, where = build("one")
+        local _, where2 = build("two")
+        local head1 = assert(read_file(where .. "/ox_mut.h"), "no mut header")
+        local head2 = assert(read_file(where2 .. "/ox_mut.h"), "no second mut header")
+        assert(head1:find("#define OX_MUT_PRESENT 1", 1, true), "the header does not switch mut on")
+        assert(head1:match("OX_MUT_C1 0x(%x+)") ~= head2:match("OX_MUT_C1 0x(%x+)"),
+            "two builds drew the same mut constants")
+        local code, output = run(artifact)
+        assert(code == 0, "the mut artifact failed: " .. output)
+        assert(output:find("mut%s+42"), "wrong output: " .. output)
+
+        -- The fold really is the drawn one: a test module compiled with this
+        -- build's header still derives the secret clean, and a verdict still
+        -- moves the key (and un-moves).
+        local sdir = where .. "/sensors"
+        sh("mkdir -p '" .. sdir .. "'")
+        write_file(sdir .. "/ox.c", assert(read_file("native/ox.c")))
+        write_file(sdir .. "/ox_mut.h", head1)
+        write_file(sdir .. "/ox_secret.h", assert(read_file(where .. "/ox_secret.h")))
+        assert(sh(COMPILER .. " -O2 -fPIC " .. SHARED .. " -DOX_TEST_SENSORS -o '" .. sdir ..
+            "/libox.so' '" .. sdir .. "/ox.c'"), "test module did not compile")
+        local ffi = require("ffi")
+        pcall(ffi.cdef, [[void ox_test_tamper(uint32_t bits); void ox_test_key(unsigned char *out);]])
+        local module = ffi.load(sdir .. "/libox.so")
+        local function key()
+            local out = ffi.new("unsigned char[32]")
+            module.ox_test_key(out)
+            return ffi.string(out, 32)
+        end
+        local secret = assert(read_file(where .. "/secret.key"), "no auto key file")
+        assert(#secret == 32, "the auto key file is not a 32-byte secret")
+        assert(key() == secret, "a mut module does not derive the secret clean")
+        for _, bits in ipairs({ 0x7f4a7c15, 0xc2b2ae35 }) do
+            module.ox_test_tamper(bits)
+            local moved = 0
+            local got = key()
+            for i = 1, 32 do if got:byte(i) ~= secret:byte(i) then moved = moved + 1 end end
+            assert(moved >= 24, "a verdict moved only " .. moved .. " of 32 bytes under mut")
+            module.ox_test_tamper(bits)
+            assert(key() == secret, "a verdict could not be taken back under mut")
+        end
     end)
 
     test("licensed builds open with a good token and refuse a foreign tag", function()
@@ -1522,7 +1664,7 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
             local text = assert(read_file(artifact))
             assert(not text:find("__desc", 1, true) and not text:find("__b64", 1, true),
                 "the artifact still carries the base64/LZSS decoder")
-            assert(text:find("ox_runtime", 1, true), "the artifact does not call ox_runtime")
+            assert(text:find("ox_runtime_chunk", 1, true), "the artifact does not call ox_runtime_chunk")
             -- Control: the same program with the interpreter in the artifact.
             -- Two things have to change: the file gets much smaller and the
             -- longest literal is no longer interpreter-sized.
@@ -1541,6 +1683,23 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
                 string.format("longest literal %d B is not smaller than %d B", here, there))
             assert(#text < #plain * 0.6,
                 string.format("artifact %d B is not much smaller than %d B", #text, #plain))
+        end)
+
+        test("the fetched slice buffer is wiped before the chunk is compiled", function()
+            -- P1-8: ox_runtime_chunk writes the plaintext slice into an ffi
+            -- buffer; the loader copies it to a string, zeroes the buffer and
+            -- drops the string reference before compiling, so the plaintext
+            -- does not sit in a heap buffer after first use. The wipe call is
+            -- visible in the artifact even though the locals are renamed.
+            local artifact, where = runtime_build("wipe", { obfuscate_loader = false })
+            local inc = assert(read_file(where .. "/ox_rt.inc"))
+            build_module(where .. "/libox.so", SECRET, "", inc)
+            local text = assert(read_file(artifact))
+            assert(text:find(".fill(", 1, true),
+                "the runtime fetch does not wipe its buffer after copying the slice")
+            local code, output = run(artifact)
+            assert(code == 0, "artifact failed: " .. output)
+            assert(output:find("sum%s+55"), "wrong output: " .. output)
         end)
 
         test("a module built without that header refuses the artifact", function()
@@ -1571,7 +1730,7 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
             sh("cp native/ox.c '" .. dir .. "/ox.c'")
             write_file(dir .. "/ox_secret.h",
                 native.header(assert(native.read_secret(SECRET))))
-            local cc = COMPILER .. " -O2 -fPIC -shared -o '" .. dir .. "/libox.so' '" ..
+            local cc = COMPILER .. " -O2 -fPIC " .. SHARED .. " -o '" .. dir .. "/libox.so' '" ..
                 dir .. "/ox.c'"
             local text = protect.protect('print("embedded", 6 * 7)', {
                 preset = "max", seed = 62, anti_debug = false, native_secret = SECRET,
@@ -1596,24 +1755,39 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
             local lib = ffi.load(where .. "/libox.so")
             assert(lib.ox_guard() == 0, "clean process failed the guard")
             local len, dg = ffi.new("size_t[1]"), ffi.new("uint32_t[1]")
-            assert(lib.ox_runtime(nil, 1 << 20, len, dg) == 2,
+            assert(lib.ox_runtime_chunk(0, nil, 1 << 20, len, dg) == 2,
                 "a null buffer with a generous cap was not treated as a query")
             assert(tonumber(len[0]) > 1024,
                 "implausible interpreter size: " .. tostring(len[0]))
-            assert(lib.ox_runtime(nil, 0, nil, dg) == -1 and lib.ox_runtime(nil, 0, len, nil) == -1,
+            assert(lib.ox_runtime_chunk(0, nil, 0, nil, dg) == -1 and lib.ox_runtime_chunk(0, nil, 0, len, nil) == -1,
                 "missing out parameters were accepted")
+            assert(lib.ox_runtime_chunk(99, nil, 0, len, dg) == -2,
+                "a slice the module does not carry was accepted")
             -- And the ordinary two-step still decodes, digest included.
-            local size = tonumber(len[0])
-            local buf = ffi.new("uint8_t[?]", size)
-            local rc = lib.ox_runtime(buf, size, len, dg)
-            if rc == 2 then
-                size = tonumber(len[0])
-                buf = ffi.new("uint8_t[?]", size)
-                rc = lib.ox_runtime(buf, size, len, dg)
+            local function fetch(i)
+                local size = tonumber(len[0])
+                local buf = ffi.new("uint8_t[?]", size)
+                local rc = lib.ox_runtime_chunk(i, buf, size, len, dg)
+                if rc == 2 then
+                    size = tonumber(len[0])
+                    buf = ffi.new("uint8_t[?]", size)
+                    rc = lib.ox_runtime_chunk(i, buf, size, len, dg)
+                end
+                assert(rc == 0, "decode failed with rc " .. tostring(rc))
+                return ffi.string(buf, tonumber(len[0]))
             end
-            assert(rc == 0, "decode failed with rc " .. tostring(rc))
-            assert(ffi.string(buf, tonumber(len[0])):find("^return function"),
-                "the interpreter text is not the expected chunk")
+            local whole = tonumber(dg[0])
+            assert(fetch(0):find("^return function"),
+                "the dispatcher slice is not the expected chunk")
+            -- Every slice answers with the same whole-region digest: that is
+            -- the value the artifact pairs this module with its own build.
+            assert(lib.ox_runtime_chunk(0, nil, 0, len, dg) == 2 and tonumber(dg[0]) == whole,
+                "the whole-region digest moved between calls")
+            local slice1 = fetch(1)
+            assert(tonumber(dg[0]) == whole, "slice 1 answered with a different digest")
+            assert(slice1:find("^return function%("),
+                "slice 1 is not an installer chunk")
+            assert(#slice1 > 1024, "slice 1 is implausibly small: " .. #slice1)
             local code = run(artifact)
             assert(code == 0, "artifact failed: " .. tostring(code))
         end)
@@ -1656,7 +1830,7 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
             sh("cp native/ox.c '" .. dir .. "/ox.c'")
             write_file(dir .. "/ox_secret.h",
                 native.header(assert(native.read_secret(OTHER_KEY))))
-            assert(sh(COMPILER .. " -O2 -fPIC -shared -o '" .. dir .. "/libox.so' '" ..
+            assert(sh(COMPILER .. " -O2 -fPIC " .. SHARED .. " -o '" .. dir .. "/libox.so' '" ..
                 dir .. "/ox.c'"), "compiler failed for the stale module")
 
             local options = {
@@ -1671,7 +1845,7 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
             assert(tostring(err):find("was built with key", 1, true),
                 "the wrong error: " .. tostring(err))
 
-            options.native_cc = COMPILER .. " -O2 -fPIC -shared -o '" .. dir ..
+            options.native_cc = COMPILER .. " -O2 -fPIC " .. SHARED .. " -o '" .. dir ..
                 "/libox.so' '" .. good .. "/ox.c'"
             local fresh = dir .. "/fresh.lua"
             write_file(fresh, protect.protect('print("embedded", 6 * 7)', options))
@@ -1695,7 +1869,7 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
             write_file(artifact, protect.protect('print("leased", 6 * 7)', {
                 preset = "max", seed = 73, anti_debug = false, native_secret = SECRET,
                 native_lib = lib, native_embed = true,
-                native_cc = COMPILER .. " -O2 -fPIC -shared -o '" .. lib .. "' '" ..
+                native_cc = COMPILER .. " -O2 -fPIC " .. SHARED .. " -o '" .. lib .. "' '" ..
                     dir .. "/ox.c'",
             }))
             local code, output = run(artifact)
@@ -1720,7 +1894,11 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
             local a = assert(read_file(first .. "/ox_rt.inc"))
             local b = assert(read_file(second .. "/ox_rt.inc"))
             assert(a ~= b, "two builds share an identical interpreter header")
-            assert(a:find("OX_RT_FRAMES 3") ~= nil, "the header lost its frame count")
+            local slices = tonumber(a:match("#define OX_RT_SLICES (%d+)"))
+            local frames = tonumber(a:match("#define OX_RT_FRAMES (%d+)"))
+            assert(slices and slices >= 2, "the header lost its slice count")
+            assert(frames and frames % slices == 0,
+                "the header lost its frame count")
             -- The usual real-world mistake: the artifact was rebuilt but the
             -- module was not. The build digest of the baked blob catches it.
             build_module(first .. "/libox.so", SECRET, "", a)
@@ -1754,7 +1932,7 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
                 native_inc = where .. "/ox_rt.inc",
                 native_names = true,
                 native_names_header = where .. "/ox_names.h",
-                native_cc = COMPILER .. " -O2 -fPIC -shared -o '" .. where ..
+                native_cc = COMPILER .. " -O2 -fPIC " .. SHARED .. " -o '" .. where ..
                     "/libox.so' '" .. where .. "/ox.c'",
             }
             if adjust then adjust(options, where) end
@@ -1894,7 +2072,7 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
                 native_secret = SECRET,
                 native_marks = true,
                 native_marks_header = where .. "/ox_marks.h",
-                native_cc = COMPILER .. " -O2 -fPIC -shared -o '" .. where ..
+                native_cc = COMPILER .. " -O2 -fPIC " .. SHARED .. " -o '" .. where ..
                     "/libox.so' '" .. where .. "/ox.c'",
             }
             if adjust then adjust(options, where) end
@@ -1992,7 +2170,7 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
                 native_secret = SECRET,
                 native_junk = true,
                 native_junk_header = where .. "/ox_junk.h",
-                native_cc = COMPILER .. " -O2 -fPIC -shared -o '" .. where ..
+                native_cc = COMPILER .. " -O2 -fPIC " .. SHARED .. " -o '" .. where ..
                     "/libox.so' '" .. where .. "/ox.c'",
             }
             for key, value in pairs(extra or {}) do options[key] = value end
@@ -2083,7 +2261,7 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
                 native_secret = SECRET,
                 native_cff = true,
                 native_cff_header = where .. "/ox_hard.h",
-                native_cc = COMPILER .. " -O2 -fPIC -shared -o '" .. where ..
+                native_cc = COMPILER .. " -O2 -fPIC " .. SHARED .. " -o '" .. where ..
                     "/libox.so' '" .. where .. "/ox.c'",
             }
             if adjust then adjust(options, where) end
@@ -2206,7 +2384,7 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
         sh("mkdir -p '" .. dir .. "'")
         local SOURCE = 'print("consts", 6 * 7)'
         local HARDEN = " -fno-ident -fno-asynchronous-unwind-tables" ..
-            " -fno-unwind-tables -Wl,--build-id=none"
+            " -fno-unwind-tables " .. GNU_LD .. ""
 
         local function write_module(where, consts)
             sh("mkdir -p '" .. where .. "'")
@@ -2216,7 +2394,7 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
         end
 
         local function consts_cc(where)
-            return COMPILER .. " -O2 -fPIC -shared -s" .. HARDEN .. " -o '" .. where ..
+            return COMPILER .. " -O2 -fPIC " .. SHARED .. " -s" .. HARDEN .. " -o '" .. where ..
                 "/libox.so' '" .. where .. "/ox.c'"
         end
 
@@ -2311,7 +2489,7 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
             -- has to say so instead of writing a summary that claims otherwise.
             local where = dir .. "/stale"
             write_module(where, false)
-            assert(sh("cc -O2 -fPIC -shared -s -o '" .. where .. "/libox.so' '" ..
+            assert(sh("cc -O2 -fPIC " .. SHARED .. " -s -o '" .. where .. "/libox.so' '" ..
                 where .. "/ox.c'"), "compiler failed")
             local ok, err = pcall(protect.protect, SOURCE, {
                 preset = "max", seed = 90, anti_debug = false,
@@ -2364,7 +2542,7 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
                 native_lib = where .. "/libox.so", native_secret = SECRET,
                 native_loader = true, native_payload = true,
                 native_payload_inc = where .. "/ox_payload.inc",
-                native_cc = COMPILER .. " -O2 -fPIC -shared -o '" .. where ..
+                native_cc = COMPILER .. " -O2 -fPIC " .. SHARED .. " -o '" .. where ..
                     "/libox.so' '" .. where .. "/ox.c'",
             }
             for key, value in pairs(extra or {}) do options[key] = value end
@@ -2375,7 +2553,7 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
 
         local function compile_plain(where)
             sh("rm -f '" .. where .. "/ox_payload.inc'")
-            assert(sh(COMPILER .. " -O2 -fPIC -shared -o '" .. where .. "/libox.so' '" ..
+            assert(sh(COMPILER .. " -O2 -fPIC " .. SHARED .. " -o '" .. where .. "/libox.so' '" ..
                 where .. "/ox.c'"), "recompile failed")
         end
 
@@ -2539,7 +2717,7 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
                 native_secret = "auto",
                 native_secret_header = where .. "/ox_secret.h",
                 native_secret_file = where .. "/secret.key",
-                native_cc = COMPILER .. " -O2 -fPIC -shared -o '" .. where ..
+                native_cc = COMPILER .. " -O2 -fPIC " .. SHARED .. " -o '" .. where ..
                     "/libox.so' '" .. where .. "/ox.c'",
             }
             protect.protect("return 1", options)
@@ -2565,7 +2743,7 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
                 native_lib = where .. "/libox.so", native_loader = true,
                 native_payload = true, native_payload_inc = where .. "/ox_payload.inc",
                 native_embed = true,
-                native_cc = COMPILER .. " -O2 -fPIC -shared -o '" .. where ..
+                native_cc = COMPILER .. " -O2 -fPIC " .. SHARED .. " -o '" .. where ..
                     "/libox.so' '" .. where .. "/ox.c'",
             }))
             -- The module travels inside the .lua: the header and the binary are
@@ -2590,9 +2768,9 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
                 preset = "max", seed = 93, anti_debug = false,
                 native_lib = where .. "/libox.so", native_secret = SECRET,
                 native_sealed = true, native_sealed_header = where .. "/ox_text.h",
-                native_cc = COMPILER .. " -O2 -fPIC -shared -s -fno-ident" ..
+                native_cc = COMPILER .. " -O2 -fPIC " .. SHARED .. " -s -fno-ident" ..
                     " -fno-asynchronous-unwind-tables -fno-unwind-tables" ..
-                    " -Wl,--build-id=none -o '" .. where .. "/libox.so' '" ..
+                    " " .. GNU_LD .. " -o '" .. where .. "/libox.so' '" ..
                     where .. "/ox.c'",
             }
             for key, value in pairs(extra or {}) do options[key] = value end
@@ -2652,6 +2830,67 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
             assert(rc == -5, "the guard answered " .. tostring(rc) .. " instead of -5")
         end)
 
+        test("a module patched in .rodata or .data on disk is refused", function()
+            -- The data seal hashes the non-executable segments from the file:
+            -- one flipped byte in either must fail the guard the same way a
+            -- code patch does (-5), while an unpatched copy still answers 0.
+            local artifact, where = sealed_build("datapatch")
+            local header = assert(read_file(where .. "/ox_text.h"), "no seal header")
+            assert(header:find("#define OX_SEAL_DATA 1", 1, true), "the data seal is not switched on")
+            local code, output = run(artifact)
+            assert(code == 0, "the sealed build did not run: " .. output)
+            local bytes = assert(read_file(where .. "/libox.so"))
+            local secret = assert(read_file(SECRET))
+            local segments = assert(native.data_segments(bytes), "no data segments parsed")
+            assert(native.data_digest(bytes, secret, {}), "no data digest computed")
+            -- Locate both slots from the header's masked bytes, so the patch
+            -- offsets below can stay clear of the 32-byte ranges the digest
+            -- deliberately zeroes.
+            local function slot_of(name)
+                local body = assert(header:match(name .. "%[32%] = {(.-)}"), "no " .. name .. " in header")
+                local seq = {}
+                for hex in body:gmatch("0x(%x%x)") do seq[#seq + 1] = string.char(tonumber(hex, 16)) end
+                assert(#seq == 32, name .. " is not 32 bytes")
+                return assert(bytes:find(table.concat(seq), 1, true), name .. " not found in module") - 1
+            end
+            local slots = { slot_of("OX_TEXT_SEAL_MAC"), slot_of("OX_SEAL_MAC2") }
+            local function guard(rcopy)
+                local probe = where .. "/probe_data.lua"
+                write_file(probe, "local ffi = require('ffi')\n" ..
+                    "ffi.cdef('int ox_guard(void);')\n" ..
+                    "local m = ffi.load('" .. rcopy .. "')\n" ..
+                    "print(m.ox_guard())\n")
+                local pcode, answer = run(probe)
+                assert(pcode == 0, "the probe crashed: " .. answer)
+                return tonumber(answer:match("-?%d+"))
+            end
+            for _, seg in ipairs(segments) do
+                -- The offset-0 segment is ELF headers + dynamic symbols: flip a
+                -- byte there and the loader itself dies before the guard is
+                -- asked anything, which proves nothing about the seal.
+                if seg.offset ~= 0 then
+                -- .rodata: well past the seal slots, inside the tables/strings.
+                -- RW (.data): near the end of the file range, past the GOT.
+                local off
+                if slots[2] >= seg.offset and slots[2] < seg.offset + seg.size then
+                    off = math.min(slots[2] + 4096, seg.offset + seg.size - 16)
+                else
+                    off = seg.offset + seg.size - 16
+                end
+                assert(off >= seg.offset and off < seg.offset + seg.size,
+                    "patch offset outside the segment")
+                local patched = bytes:sub(1, off) ..
+                    string.char((bytes:byte(off + 1) + 1) % 256) .. bytes:sub(off + 2)
+                assert(native.data_digest(patched, secret, slots) ~= native.data_digest(bytes, secret, slots),
+                    "the builder digest did not notice the patch either")
+                local copy = where .. "/lib_data_patched_" .. seg.offset .. ".so"
+                write_file(copy, patched)
+                local rc = guard(copy)
+                assert(rc == -5, "a data-segment patch passed its guard with " .. tostring(rc))
+                end
+            end
+        end)
+
         test("native_sealed refuses what cannot work", function()
             local function fails(options, pattern)
                 local ok, err = pcall(protect.protect, "return 1", options)
@@ -2675,7 +2914,7 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
                 sh("mkdir -p '" .. where .. "'")
                 write_file(where .. "/ox.c", assert(read_file("native/ox.c")))
                 write_file(where .. "/ox_secret.h", native.header(assert(read_file(SECRET))))
-                assert(sh(COMPILER .. " -O2 -fPIC -shared -o '" .. where .. "/libox.so' '" ..
+                assert(sh(COMPILER .. " -O2 -fPIC " .. SHARED .. " -o '" .. where .. "/libox.so' '" ..
                     where .. "/ox.c'"), "compiler failed")
                 ffi.cdef("int mprotect(void *addr, size_t len, int prot);")
                 local module = ffi.load(where .. "/libox.so")

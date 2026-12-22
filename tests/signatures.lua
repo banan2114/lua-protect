@@ -85,6 +85,22 @@ test("no tool name or error text reaches a release", function()
     end
 end)
 
+test("no loop spelling and no string.dump literal survive", function()
+    -- The loader state machine, the dispatcher and the reader wrappers used to
+    -- spell `while true do` and `string.dump` in every build: one regex each.
+    -- Loop forms are drawn per site now, and the dump slot is read through a
+    -- computed name, so neither literal may appear in any mode.
+    for _, out in ipairs({ first, second }) do
+        assert(not out:find("while true do", 1, true), "'while true do' is readable in the release")
+        assert(not out:find("string.dump", 1, true), "'string.dump' is readable in the release")
+    end
+    local source_build = assert(protect.protect(SOURCE, {
+        preset = "fast", seed = 7, name = "app.lua",
+    }))
+    assert(not source_build:find("string.dump", 1, true), "'string.dump' is readable in a source build")
+    assert(not source_build:find("while true do", 1, true), "'while true do' is readable in a source build")
+end)
+
 test("two seeds share almost nothing", function()
     fail_share(first, second, "the builds")
 end)

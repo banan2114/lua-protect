@@ -125,6 +125,29 @@ test("sign_marks tags the fields and survives the round trip", function()
     assert(ai.sign_marks(other, key) ~= tag, "two builds share a tag")
 end)
 
+test("customer field rides the mark and old marks still decode", function()
+    -- --customer: восьмизначный код покупателя между source и tag. Подпись
+    -- считается по нему же, поэтому чужой код под готовый тег не подставить,
+    -- а старая раскладка (без поля) читается как раньше.
+    local key = string.rep("k", 32)
+    local with = { build = ID, batch = "1a2b3c", source = "deadbeef",
+        customer = "76d4f649" }
+    ai.sign_marks(with, key)
+    local back = assert(ai.read_marks(ai.encode_marks(with)), "a customer mark does not decode")
+    assert(back.customer == "76d4f649" and back.tag == with.tag,
+        "the customer field did not survive encode/read")
+    assert(ai.verify_marks(back, key) == true, "a customer mark does not verify")
+    back.customer = "39db716e"
+    assert(ai.verify_marks(back, key) == false, "a swapped customer still verified")
+
+    local old = { build = ID, batch = "1a2b3c", source = "deadbeef" }
+    ai.sign_marks(old, key)
+    local back_old = assert(ai.read_marks(ai.encode_marks(old)))
+    assert(back_old.customer == nil and back_old.tag == old.tag,
+        "a mark without a customer changed shape")
+    assert(ai.verify_marks(back_old, key) == true, "an old-layout mark stopped verifying")
+end)
+
 test("verify_marks answers nil when it has nothing to check", function()
     local key = string.rep("k", 32)
     local unsigned = { build = ID }

@@ -14,11 +14,17 @@ Lua-файл; `loadfile`/`require`/`dofile` и аргументы не меня�
 ## Требования
 
 - LuaJIT 2.1+ (нужны `ffi`, `jit.util`) — для инструментов. Артефакт —
-  обычный Lua 5.1, проверен на LuaJIT 2.1 в CI (три ОС).
+  обычный Lua 5.1, проверен на LuaJIT 2.1 в CI (три ОС). Исходник на
+  Luau собирается с `--dialect luau` (типы стираются, интерполяция и
+  составные присваивания понижаются в VM); артефакт при этом — тот же
+  чистый Lua без ffi/`loadstring` и запускается на Luau-хосте.
+  Исходник для FXServer собирается с `--dialect cfxlua`: синтаксис
+  Lua 5.4 (битовые операторы, `//`, `<const>`, хэш-строки `` `name` ``
+  → joaat при сборке) понижается в VM, артефакт запускается на
+  CfxLua-хосте.
 - Windows x64 — только для `libs.*`; на других ОС проверки отвечают
   `unsupported platform`.
-- `cc` или MSVC — для нативного модуля `native/ox.c` (Linux и Windows;
-  на arm64 macOS модуль не собирается, порт — roadmap).
+`cc` или MSVC — для нативного модуля `native/ox.c` (Linux, macOS, Windows).
 
 ## Установка
 
@@ -52,7 +58,7 @@ luajit tools/luaprotect.lua game/script.lua -o dist/script.lua --preset max \
 ```
 
 Справка по группам флагов: `--help`, `--help native`, `--help all`
-(все 97 флагов). Коды выхода CLI: 0 — собрано, 1 — сборка не состоялась,
+(все 107 флагов). Коды выхода CLI: 0 — собрано, 1 — сборка не состоялась,
 2 — неверная командная строка.
 
 ## Пресеты
@@ -159,6 +165,7 @@ CI гоняет наборы на Linux, macOS и Windows (LuaJIT 2.1). Тег `
 - [`docs/api.md`](docs/api.md) — интерфейс сборщика и поля `info`.
 - [`docs/native-module.md`](docs/native-module.md), [`native/README.md`](native/README.md) — нативный модуль.
 - [`docs/activation.md`](docs/activation.md) — протокол активации и лизы.
+- [`docs/server.md`](docs/server.md) — сервер активации за пять минут: `server.lua init` → `doctor` → `run`.
 - [`docs/host-binding.md`](docs/host-binding.md) — привязка к хосту.
 - [`docs/vm-select.md`](docs/vm-select.md) — selective/except: граница, цена, замеры.
 - [`docs/anti-reader.md`](docs/anti-reader.md), [`docs/anti-ai.md`](docs/anti-ai.md),

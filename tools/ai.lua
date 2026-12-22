@@ -149,6 +149,19 @@ local MARK_FIELDS = {
 }
 M.MARK_FIELDS = MARK_FIELDS
 
+-- Customer fingerprint (see --customer in tools/luaprotect.lua): eight more
+-- hex digits, written between source and tag. The layout is told apart by
+-- length alone -- 34 hex digits is a mark without a customer (every build
+-- before it, and every build that does not pass one), 42 is a mark with --
+-- so an old reader still decodes the first three fields of a new mark and a
+-- new reader still decodes an old mark exactly as it was written.
+local MARK_FIELDS_WITH_CUSTOMER = {
+    MARK_FIELDS[1], MARK_FIELDS[2], MARK_FIELDS[3],
+    { key = "customer", digits = 8 },
+    MARK_FIELDS[4],
+}
+M.MARK_FIELDS_WITH_CUSTOMER = MARK_FIELDS_WITH_CUSTOMER
+
 -- The source fingerprint is written whitened with a pad derived from the build
 -- id: the pad is recoverable from the text (the build id is read first), so the
 -- same source still decodes to the same fingerprint, while two builds of that
@@ -177,7 +190,8 @@ end
 function M.encode_marks(marks)
     local text = { ZERO }
     local pad = marks.build and pad_bits(marks.build) or nil
-    for _, field in ipairs(MARK_FIELDS) do
+    local fields = marks.customer and MARK_FIELDS_WITH_CUSTOMER or MARK_FIELDS
+    for _, field in ipairs(fields) do
         local value = marks[field.key]
         if value == nil then break end
         assert(type(value) == "string" and #value == field.digits,
@@ -237,7 +251,9 @@ function M.read_marks(text)
     end
     local marks, at = {}, 1
     local pad = nil
-    for _, field in ipairs(MARK_FIELDS) do
+    -- 42 digits: the customer field is in; 34: an older mark, read as written.
+    local fields = #digits >= 42 and MARK_FIELDS_WITH_CUSTOMER or MARK_FIELDS
+    for _, field in ipairs(fields) do
         if at + field.digits - 1 > #digits then break end
         local value = {}
         for i = 0, field.digits - 1 do value[i + 1] = digits[at + i] end
@@ -262,7 +278,7 @@ end
 -- The part of the mark the tag signs: the fields a build cannot invent.
 function M.mark_payload(marks)
     return "LPMK" .. tostring(marks.build) .. tostring(marks.batch or "") ..
-        tostring(marks.source or "")
+        tostring(marks.source or "") .. tostring(marks.customer or "")
 end
 
 -- Sign the mark with the vendor's key: four bytes of HMAC-SHA256 over
@@ -287,7 +303,8 @@ end
 -- true / false / nil (no tag, or no key to check it with).
 function M.verify_marks(marks, key)
     if not (marks and marks.tag and key) then return nil end
-    local copy = { build = marks.build, batch = marks.batch, source = marks.source }
+    local copy = { build = marks.build, batch = marks.batch,
+        source = marks.source, customer = marks.customer }
     local tag = require("tools.sha256").hmac_sha256(key, M.mark_payload(copy))
     local hex = {}
     for i = 1, 4 do hex[i] = string.format("%02x", tag:byte(i)) end

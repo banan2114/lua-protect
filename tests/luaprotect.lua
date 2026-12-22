@@ -289,6 +289,44 @@ test("--vm-strings const declares itself a debug layout", function()
         "the warning does not say what leaks: " .. table.concat(tried, " | "))
 end)
 
+test("--customer fingerprints the buyer into the seed and the signed mark", function()
+    local ai = require("tools.ai")
+    local key_path = os.tmpname() .. ".cust.key"
+    local key = string.rep("cust-key-", 4)
+    local key_file = assert(io.open(key_path, "wb")); key_file:write(key); key_file:close()
+
+    local function build(customer)
+        return protect.protect("return 6 * 7", { preset = "balanced", seed = 7,
+            anti_debug = false, customer = customer, mark_key = key_path })
+    end
+    local alice, bob, alice_again = build("alice"), build("bob"), build("alice")
+    assert(alice == alice_again, "the same customer and seed did not reproduce the build")
+    assert(alice ~= bob, "two customers got the same artifact from one seed")
+    assert(not alice:find("alice", 1, true), "the buyer label itself is embedded")
+    assert(assert(loadstring(alice))() == 42, "the fingerprinted artifact stopped working")
+
+    local ma = assert(ai.read_marks(alice), "no mark in the customer build")
+    local mb = assert(ai.read_marks(bob), "no mark in the second customer build")
+    assert(ma.customer and #ma.customer == 8 and ma.customer:match("^%x+$"),
+        "the customer code is not eight hex digits: " .. tostring(ma.customer))
+    assert(ma.customer ~= mb.customer, "two buyers share a fingerprint code")
+    assert(ai.verify_marks(ma, key) == true, "the customer mark does not verify")
+    local forged = { build = ma.build, batch = ma.batch, source = ma.source,
+        tag = ma.tag, customer = mb.customer }
+    assert(ai.verify_marks(forged, key) == false,
+        "another buyer's code verifies under this build's tag")
+
+    local plain = protect.protect("return 1", { preset = "balanced", seed = 7,
+        anti_debug = false, mark_key = key_path })
+    local mp = assert(ai.read_marks(plain), "no mark in the plain build")
+    assert(mp.customer == nil, "a build without --customer grew a customer field")
+
+    local ok, err = pcall(protect.protect, "return 1", { customer = "" })
+    assert(not ok and tostring(err):find("customer must be", 1, true),
+        "an empty customer label was accepted: " .. tostring(err))
+    os.remove(key_path)
+end)
+
 test("--mark-key signs the build and --read-mark proves it", function()
     -- П7: метка перестаёт быть надписью и становится подписью. Подпись живёт в
     -- комментарии (нулевая ширина) и в штампе, который печатает сам артефакт,
@@ -578,6 +616,24 @@ test("host binding keeps the payload sealed outside the expected host", function
     local ok2 = pcall(assert(loadstring(output)))
     _G.__luaprotect_host = "build-7f3"
     assert(not ok2, "a missing host value must not decode the payload")
+end)
+
+test("bind, emulator and anti-debug key paths run under every drawn spelling", function()
+    -- The modular steps of the loader (__bind/__ae accumulators, the __rd
+    -- folds, the __d shifts) are spelled per build (P0-3): multiply forms,
+    -- addend forms and the Mersenne fold all have to agree with the builder's
+    -- plain arithmetic, so a wrong equivalence shows up here as a damaged
+    -- payload on some seed. Twelve seeds sample the draw space.
+    _G.__luaprotect_host = "build-7f3"
+    for seed = 11, 22 do
+        local output = protect.protect("return 21 * 2", {
+            preset = "max", seed = seed, anti_emulator = true,
+            bind_probe = "_G.__luaprotect_host", bind_expect = "build-7f3",
+        })
+        assert(evaluate(output) == 42,
+            "seed " .. seed .. " did not decode under its drawn key-path spellings")
+    end
+    _G.__luaprotect_host = nil
 end)
 
 test("host binding options are validated", function()

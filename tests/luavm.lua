@@ -124,8 +124,10 @@ test("chained layers decode in order and cost almost nothing", function()
         sizes[#sizes + 1] = #output
     end
     -- Each part is the same bytes, just cut up: the growth must stay in the
-    -- hundreds of bytes, not the 1.6x that nesting inner text would cost.
-    assert(sizes[3] - sizes[1] < 1024,
+    -- low kilobytes, not the 1.6x that nesting inner text would cost. The
+    -- interpreter is three slices now and each is framed separately, so the
+    -- per-part overhead (a literal plus two table entries) is paid per slice.
+    assert(sizes[3] - sizes[1] < 2048,
         "layers inflate the artifact by " .. (sizes[3] - sizes[1]) .. " bytes")
 
     -- The loader must carry a list of parts, not one blob.
@@ -497,7 +499,11 @@ test("loader ships as a shuffled state machine with mangled constants", function
     local plain = vm.emit(program, "test.lua", { seed = 12, obfuscate_loader = false, rename_runtime = false })
     local raw = vm.emit(program, "test.lua", { seed = 12, rename_runtime = false })
     assert(not plain:find("while true do", 1, true), "plain loader should stay linear")
-    assert(raw:find("while true do", 1, true), "loader was not flattened")
+    -- The state machine's loop spelling is drawn per build (repeat / while 1 /
+    -- for over +inf); the literal `while true do` is a signature and ships never.
+    assert(not raw:find("while true do", 1, true), "flattened loader kept the while-true spelling")
+    assert(raw:find("until __s==", 1, true) or raw:find("while 1 do", 1, true) or
+           raw:find("for __li=", 1, true), "loader was not flattened")
     local branches, junk = 0, 0
     for _ in raw:gmatch("elseif __s==") do branches = branches + 1 end
     for _ in raw:gmatch("then __t=nil") do junk = junk + 1 end
@@ -532,18 +538,22 @@ test("program tables travel as one opaque payload literal", function()
     assert(not output:find("local __protos", 1, true), "readable proto table in release")
     assert(not output:find("__compiler_source", 1, true), "embedded compiler source in release")
     assert(not output:find("__constants", 1, true), "readable constant pool in release")
+    -- The payload literal is identified by its shape, not by length: the
+    -- runtime blobs travel joined as one literal too, and an alphanumeric
+    -- run can span the seam between two parts there without meaning
+    -- anything. The payload is one stream whose separator punctures runs
+    -- every few symbols, so it is the large literal with no such run.
     local literal
     for candidate in output:gmatch('"([^"]*)"') do
-        if not literal or #candidate > #literal then literal = candidate end
+        -- 64 symbols plus the punctuation the builder draws as its separator
+        -- (B64_SEPS), and nothing else: no escapes, no whitespace, one token.
+        if #candidate > 64 and not candidate:find("\\", 1, true)
+            and candidate:find("^[%w%+%/%-_%.~!=]+$")
+            and not candidate:find("%w%w%w%w%w%w%w%w%w%w%w%w%w%w%w%w") then
+            literal = candidate
+        end
     end
-    assert(literal and #literal > 64, "packed payload literal is missing")
-    local body = literal
-    assert(not body:find("\\", 1, true), "payload literal needs quoting escapes")
-    -- 64 symbols plus the punctuation the builder draws as its separator
-    -- (B64_SEPS), and nothing else: no escapes, no whitespace, one token.
-    assert(body:find("^[%w%+%/%-_%.~!=]+$"), "payload literal is not a single opaque token")
-    assert(not body:find("%w%w%w%w%w%w%w%w%w%w%w%w%w%w%w%w"),
-        "payload literal still carries a sixteen character alphanumeric run")
+    assert(literal, "packed payload literal is missing or readable")
     assert(assert(loadstring(output))() == "s1123", "packed payload changed execution")
 end)
 
@@ -1032,8 +1042,11 @@ test("payload ships as chained frames", function()
     assert(visible:find("local function __win(fetch)", 1, true), "runtime lost the frame window")
     -- The key of frame i is built from the plaintext digest of frame i-1: a
     -- frame on its own does not open, and the next one needs the one before.
-    assert(visible:find("local key = (__blob_key + prev) % 2147483647", 1, true),
-        "frames are not chained")
+    -- The frame-chain key is spelled per build now (MBA forms), so the
+    -- plain shape must be gone; the execution check below is the proof
+    -- the key still chains.
+    assert(not visible:find("local key = (__blob_key + prev) % 2147483647", 1, true),
+        "the frame-chain key kept its plain spelling")
     assert(visible:find("if __dig(plain, __dig_key + index) ~= __G[index]", 1, true),
         "a frame is not authenticated")
     assert(assert(loadstring(visible))() == 40000, "framed payload changed execution")
@@ -1449,7 +1462,6 @@ return f6(9)
     local ok, err = pcall(assert(loadstring(skipped)))
     assert(not ok, "skipping the chain walk still ran the program")
     assert(tostring(err):find("damaged payload", 1, true), "wrong failure: " .. tostring(err))
-
     -- A wrong starting key must break the first prototype as well.
     local base = chain:match("__ck={%[1%]=(%d+)%}")
     assert(base, "no chain base in the runtime")
@@ -1457,6 +1469,32 @@ return f6(9)
     assert(wrong ~= chain, "the chain base was not patched")
     local ok2 = pcall(assert(loadstring(wrong)))
     assert(not ok2, "a wrong chain base still decoded the program")
+end)
+
+test("mod-M arithmetic is spelled per build, never plain (MBA)", function()
+    -- Every emitted (x op y) % 2147483647 shape on the key paths -- both
+    -- chain Knuth keys, both *31 accumulations, __dig's loop and the
+    -- decode core's record key -- is drawn per build from the MBA forms.
+    -- The plain spellings must not survive any seed, and the spelled
+    -- builds must still execute identically (the forms are exact).
+    local source = "local t = {} for i = 1, 60 do t[i] = i * i - i end return t[60]"
+    local plain = {
+        "(ck+k*2654435761)%2147483647",
+        "(ck*31+h)%2147483647",
+        "h=(h*31+s:byte(i)+key)%2147483647",
+        "(key+k*2654435761)%2147483647",
+    }
+    for _, seed in ipairs({ 77, 78, 79 }) do
+        local chain = assert(vm.emit(vm.compile(source), "chain.lua",
+            { seed = seed, hide_runtime = false, rename_runtime = false, proto_chain = true }))
+        for _, shape in ipairs(plain) do
+            assert(not chain:find(shape, 1, true),
+                "plain spelling survived seed " .. seed .. ": " .. shape)
+        end
+        -- And the machine still works: spelled keys open the same payload.
+        assert(assert(loadstring(chain))() == 3540,
+            "spelled chain build changed the result (seed " .. seed .. ")")
+    end
 end)
 
 test("long string literals survive the pool boundary", function()
@@ -1712,6 +1750,70 @@ test("int64 literals survive the VM as the host's own cdata", function()
     local ok, err = pcall(chunk)
     package.loaded.ffi = real
     assert(ok or tostring(err):find("ffi", 1, true), "unclear error without ffi: " .. tostring(err))
+end)
+
+
+test("sliced runtime: cold paths agree with the unsliced build", function()
+    -- The compatibility layer (env/debug shims, load shims) lives in slices
+    -- fetched on first use; these programs only work if the thunks, the
+    -- shared-state table and the positional returns line up.
+    local cases = {
+        { source = [[
+            local t = debug.traceback("boom")
+            return t:find("stack traceback") ~= nil and t:find("boom", 1, true) ~= nil
+        ]] },
+        { source = [[
+            local function f() return debug.getinfo(1, "n").name end
+            return f() == "f"
+        ]] },
+        { source = [[
+            local env = { marker = 7 }
+            local function probe() return marker end
+            setfenv(probe, env)
+            return probe()
+        ]] },
+        { source = [[
+            local ok, err = pcall(function() error("kaput", 2) end)
+            return tostring(err):find("kaput", 1, true) ~= nil
+        ]] },
+        { source = [[
+            local parts = { "return ", "40", "+", "2" }
+            local i = 0
+            local f = load(function() i = i + 1 return parts[i] end)
+            return f()
+        ]] },
+    }
+    for i, case in ipairs(cases) do
+        local sliced = run(case.source, { seed = 400 + i })
+        local whole = run(case.source, { seed = 400 + i, hide_runtime = false })
+        assert(sliced == whole, "case " .. i .. ": sliced " .. tostring(sliced) ..
+            " != unsliced " .. tostring(whole))
+    end
+end)
+
+test("sliced runtime: cold slices compile only when reached", function()
+    -- Count host compilations while the artifact runs: slice 0 at startup,
+    -- slice 1 at the first global read, slice 2 at the first loadstring.
+    local real_loadstring = loadstring
+    local function counted(source, options)
+        local chunk = assert(real_loadstring(vm.emit(vm.compile(source), "lazy.lua", options)))
+        local count = 0
+        _G.loadstring = function(s, name) count = count + 1 return real_loadstring(s, name) end
+        local ok, result = pcall(chunk)
+        _G.loadstring = real_loadstring
+        assert(ok, tostring(result))
+        return result, count
+    end
+    local _, plain = counted("return 6 * 7", { seed = 501, dynamic_compiler = false })
+    assert(plain == 1, "a program with no globals compiled " .. plain .. " chunks, want 1")
+    local _, glob = counted("return math.floor(3.7)", { seed = 502, dynamic_compiler = false })
+    assert(glob == 2, "one global read compiled " .. glob .. " chunks, want 2")
+    local _, dyn_plain = counted("return 6 * 7", { seed = 503 })
+    local dyn_used, dyn_count = counted(
+        [[ local f = loadstring("return 20 + 22") return f() ]], { seed = 504 })
+    assert(dyn_used == 42, "dynamic loadstring broke: " .. tostring(dyn_used))
+    assert(dyn_count > dyn_plain,
+        "loadstring in the payload compiled no extra slices (" .. dyn_count .. " <= " .. dyn_plain .. ")")
 end)
 
 print(string.format("\n%d/%d VM tests passed", total - failed, total))

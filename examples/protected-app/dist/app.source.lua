@@ -1,5 +1,5 @@
-if os and os.getenv and os.getenv("\76\080\95\66\85\073\076\068\95\77\065\082\075")=="1" then
-io.stderr:write("\076\080\55\032\101\051\102\97\100\052\100\100\49\100\50\51\032\049\98\057\97\100\048\32\48\100\55\049\54\097\50\102\032\045\10")os.exit(0)end
+if os and os.getenv and os.getenv("\76\080\095\066\85\073\76\68\95\077\065\082\75")=="1" then
+io.stderr:write("\76\80\055\32\101\51\102\97\100\52\100\100\49\100\50\051\32\49\98\57\097\100\48\32\048\100\055\049\054\97\050\102\032\045\32\45\10")os.exit(0)end
 
 local MiFzjoqL,EYcrShb=string.char,table.concat;  local FDZlBm=bit; 
   local TdPoYr,ZPGWH,UaaO,qPctBS=FDZlBm.band,FDZlBm.bxor,FDZlBm.rol,FDZlBm.rshift; 

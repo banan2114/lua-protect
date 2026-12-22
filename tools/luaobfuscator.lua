@@ -909,6 +909,7 @@ function M.obfuscate(source, options)
         -- module; the caller writes it next to native/ox.c.
         native_inc = emit_info and emit_info.native_inc or nil,
         payload_inc = emit_info and emit_info.payload_inc or nil,
+        payload_data = emit_info and emit_info.payload_data or nil,
         -- --native-num: the region table as C data, plus the digest the module
         -- has to hand back and the count for the build summary.
         num_inc = emit_info and emit_info.num_inc or nil,

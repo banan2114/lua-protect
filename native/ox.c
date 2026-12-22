@@ -688,7 +688,7 @@ static const uint32_t g_sha_k[64] = {
 extern "C" {
 #endif
 
-#define OX_ABI 0x00020016u
+#define OX_ABI 0x00020017u
 #define OX_MOD 2147483647u
 
 /* Offline lease: a build can be told to stop working after a moment in time.
@@ -3384,6 +3384,60 @@ OX_API int ox_has_payload(void)
 }
 
 /*
+ * --online-payload: the packed payload arrives over the activation channel
+ * instead of being baked in. The artifact fetches the blob from the server
+ * after the lease check passes (POST /payload in server/activate_server.py),
+ * mounts it here, and ox_frame() then serves frames from memory exactly as
+ * the compiled-in path does. The wire layout is the compiled-in layout with
+ * a header, so the builder can hand the server the payload as one file:
+ *
+ *   magic  "LPP1"
+ *   u32le  frame count
+ *   u32le  payload digest (the same value ox_frames reports)
+ *   count * u32le frame lengths
+ *   count * u32le frame offsets (from the first payload byte)
+ *   payload bytes (the very bytes g_payload_blob would carry)
+ *
+ * The mount copies: the caller's buffer is wiped right after the call, and a
+ * mounted payload must outlive it. Returns 0, -1 bad arguments, -4 malformed
+ * blob. Without OX_ONLINE_PAYLOAD there is no mount entry point at all: a
+ * module built for embedded payloads cannot be talked into serving a
+ * foreign blob, and a mounted blob never overrides a compiled-in one.
+ */
+#if defined(OX_ONLINE_PAYLOAD) && OX_ONLINE_PAYLOAD
+static unsigned char *g_mount = NULL;
+
+static uint32_t ox_rd32le(const unsigned char *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+        ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+OX_API int ox_payload_mount(const unsigned char *data, size_t len)
+{
+    if (!data || len < 12) return -1;
+    if (memcmp(data, "LPP1", 4) != 0) return -4;
+    uint32_t count = ox_rd32le(data + 4);
+    size_t header = 12 + (size_t)count * 8;
+    if (count == 0 || count > 65536 || len < header) return -4;
+    size_t total = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t flen = ox_rd32le(data + 12 + (size_t)i * 4);
+        uint32_t off = ox_rd32le(data + 12 + (size_t)count * 4 + (size_t)i * 4);
+        if (off != total) return -4;
+        total += flen;
+    }
+    if (header + total != len) return -4;
+    unsigned char *copy = (unsigned char *)malloc(len);
+    if (!copy) return -1;
+    memcpy(copy, data, len);
+    free(g_mount);
+    g_mount = copy;
+    return 0;
+}
+#endif
+
+/*
  * --native-payload: the packed payload of this build, handed out one frame at
  * a time.
  *
@@ -3414,6 +3468,12 @@ OX_API int ox_frames(uint32_t *count, uint32_t *digest)
     if (!count || !digest) return -1;
     *count = (uint32_t)g_payload_count;
     *digest = g_payload_digest;
+    return 0;
+#elif defined(OX_ONLINE_PAYLOAD) && OX_ONLINE_PAYLOAD
+    if (!count || !digest) return -1;
+    if (!g_mount) return -3;
+    *count = ox_rd32le(g_mount + 4);
+    *digest = ox_rd32le(g_mount + 8);
     return 0;
 #else
     (void)count; (void)digest;
@@ -3452,6 +3512,26 @@ OX_API int ox_frame(uint32_t index, unsigned char *out, size_t out_cap, size_t *
         return 1;
     }
     memcpy(out, g_payload_blob + g_payload_offsets[index], len);
+    *out_len = len;
+    return 0;
+#elif defined(OX_ONLINE_PAYLOAD) && OX_ONLINE_PAYLOAD
+    if (!out_len) return -1;
+    if (!g_mount) { *out_len = 0; return -3; }
+    uint32_t count = ox_rd32le(g_mount + 4);
+    if ((size_t)index >= (size_t)count) return -2;
+    const size_t hdr = 12 + (size_t)count * 8;
+    const size_t len = ox_rd32le(g_mount + 12 + (size_t)index * 4);
+    const size_t off = ox_rd32le(g_mount + 12 + (size_t)count * 4 + (size_t)index * 4);
+    if (!out || out_cap < len) {
+        *out_len = len;
+        return OX_NEED_BUF;
+    }
+    if (g_guard != 1) {
+        memset(out, 0, out_cap < 64 ? out_cap : 64);
+        *out_len = 0;
+        return 1;
+    }
+    memcpy(out, g_mount + hdr + off, len);
     *out_len = len;
     return 0;
 #else

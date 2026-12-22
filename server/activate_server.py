@@ -562,6 +562,18 @@ class Config:
             print("activate: signing leases with key %s"
                   % signer_public(seed).hex()[:16], file=sys.stderr)
 
+        # --online-payload (launcher mode): per-build payload blobs, handed
+        # out by POST /payload after the same lease checks /activate runs.
+        # The builder writes one file per build, named by its fingerprint;
+        # the artifact ships none of it. Unset means /payload answers
+        # error=unavailable; set-but-missing stops the process here, at
+        # startup, instead of at the first customer's first start.
+        self.payloads_dir = os.environ.get("ACTIVATION_PAYLOADS")
+        if self.payloads_dir is not None and \
+                not os.path.isdir(self.payloads_dir):
+            raise SystemExit("activate: ACTIVATION_PAYLOADS %s is not a "
+                             "directory" % self.payloads_dir)
+
 
     # The revocation file exists so that the one thing an operator has to be
     # able to do *right now* -- pull a build -- does not require the admin port,
@@ -649,6 +661,28 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _reply_bytes(self, code: int, body: bytes):
+        self.send_response(code)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _payload_blob(self, build: str):
+        # The blob for one fingerprint, or None when this server cannot
+        # serve it (no directory configured, or no file for the build).
+        # Read per request on purpose: swapping a build's blob is then a
+        # file copy, not a restart, and a revoked build's file can simply
+        # be deleted.
+        if not self.config.payloads_dir:
+            return None
+        try:
+            with open(os.path.join(self.config.payloads_dir,
+                                   build + ".bin"), "rb") as handle:
+                return handle.read()
+        except OSError:
+            return None
+
     def do_GET(self):                        # noqa: N802 - http.server API
         # For the container healthcheck and for a load balancer. It answers only
         # that the process is up: no secret, no store contents, no version.
@@ -661,9 +695,10 @@ class Handler(BaseHTTPRequestHandler):
         if not self.config.limiter.allow(self.client_address[0], time.monotonic()):
             self._reply(429, PREFIX.decode() + " error=" + E_RATE)
             return
-        if self.path != "/activate":
+        if self.path not in ("/activate", "/payload"):
             self._reply(404, PREFIX.decode() + " error=not-found")
             return
+        want_payload = self.path == "/payload"
         try:
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
@@ -712,6 +747,16 @@ class Handler(BaseHTTPRequestHandler):
                 self._reply(403, PREFIX.decode() + " error=" + verdict)
                 return
 
+        # Launcher mode (/payload): the blob must exist before a nonce or a
+        # machine slot is spent on it, so a missing build file answers
+        # unavailable instead of burning the customer's quota on a refusal.
+        blob = None
+        if want_payload:
+            blob = self._payload_blob(build)
+            if blob is None:
+                self._reply(403, PREFIX.decode() + " error=unavailable")
+                return
+
         error = cfg.store.accept(request["nonce"], request["hwid"],
                                  cfg.max_machines, now)
         if error:
@@ -725,6 +770,13 @@ class Handler(BaseHTTPRequestHandler):
         # without the public key ignores the tail, a build with one demands it.
         if cfg.signer:
             lease = sign_lease(cfg.signer, lease)
+        if want_payload:
+            # First line is the ordinary lease line (the artifact parses it
+            # exactly like /activate does); everything after the newline is
+            # the packed payload blob for the module to mount.
+            line = (PREFIX.decode() + " lease=" + lease.hex()).encode("ascii")
+            self._reply_bytes(200, line + b"\n" + blob)
+            return
         self._reply(200, PREFIX.decode() + " lease=" + lease.hex())
 
 

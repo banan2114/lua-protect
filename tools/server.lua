@@ -278,6 +278,7 @@ local function cmd_init(argv)
     chmod600(signer_path)
     local public_hex = native.hex(native.signer_public(seed))
 
+    mkdir_p(dir .. "/payloads")
     local revoke_path = dir .. "/revoked.txt"
     if not force then
         local done, werr = write_all(revoke_path, "", true)
@@ -321,6 +322,11 @@ ACTIVATION_REVOKE_FILE=revoked.txt
 
 # Where the quota/replay state lives. Created on first request.
 ACTIVATION_STORE=store.json
+
+# Launcher mode (--online-payload builds): per-build payload blobs live here,
+# one file per build named by its fingerprint (<fp>.bin, the builder prints
+# the name). POST /payload hands a blob out only after the lease checks pass.
+ACTIVATION_PAYLOADS=payloads
 
 # Listen address. Plain HTTP: put TLS in front (nginx/Caddy) before this
 # faces the internet; the lease is a bearer token. 8080 is nginx's on many
@@ -451,6 +457,17 @@ local function cmd_doctor(argv)
         end
     end
 
+    local payloads = resolve_path(cfg_dir, cfg.ACTIVATION_PAYLOADS)
+    if payloads then
+        if mkdir_p(payloads) then
+            check("payloads dir " .. payloads, "ok",
+                "--online-payload blobs are served from here")
+        else
+            check("payloads dir " .. payloads, "fail",
+                "cannot create it; launcher-mode builds need it writable")
+        end
+    end
+
     local admin_on = (cfg.ACTIVATION_ADMIN or ""):lower()
     if admin_on == "1" or admin_on == "true" or admin_on == "yes" or admin_on == "on" then
         local token = cfg.ACTIVATION_ADMIN_TOKEN or ""
@@ -533,7 +550,8 @@ local function cmd_run(argv)
     for key, value in pairs(cfg) do
         if key:sub(1, 11) == "ACTIVATION_" then
             if key == "ACTIVATION_SECRET" or key == "ACTIVATION_SIGN_KEY"
-                or key == "ACTIVATION_STORE" or key == "ACTIVATION_REVOKE_FILE" then
+                or key == "ACTIVATION_STORE" or key == "ACTIVATION_REVOKE_FILE"
+                or key == "ACTIVATION_PAYLOADS" then
                 value = resolve_path(cfg_dir, value)
             end
             env[#env + 1] = key .. "=" .. shell_quote(value)

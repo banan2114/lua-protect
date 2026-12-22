@@ -139,6 +139,7 @@ test("init creates keys and a config the server can run from", function()
     assert(config:find("ACTIVATION_SIGN_KEY=signer.key", 1, true), "config misses the signer")
     assert(config:find("ACTIVATION_PORT=" .. port, 1, true), "config misses the port")
     assert(config:find("ACTIVATION_ADMIN_TOKEN=", 1, true), "config misses the admin token")
+    assert(config:find("ACTIVATION_PAYLOADS=payloads", 1, true), "config misses the payloads dir")
     assert(read_file(data .. "/revoked.txt") ~= nil, "no revoked.txt")
     assert(out:find("signer.key", 1, true) and out:find("doctor", 1, true),
         "the summary does not point at the next command:\n" .. out)

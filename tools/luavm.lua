@@ -62,7 +62,7 @@ local B64_SEPS = { "-", "_", ".", "~", "=", "!" }
 
 -- ABI version exported by native/ox.c (ox_abi()). Bump both together when the
 -- exports or the KDF change: a stale module must be rejected, not misread.
-local NATIVE_ABI = 0x00020016
+local NATIVE_ABI = 0x00020017
 -- The builder reads it too: a module from an older tree only fails at run time
 -- ("native module mismatch"), on a machine that cannot rebuild anything, so
 -- tools/luaprotect.lua asks the module before it packages it.
@@ -805,6 +805,27 @@ local function render_payload_inc(texts, digest)
     end
     parts[#parts + 1] = "    ;"
     return table.concat(parts, "\n") .. "\n"
+end
+
+-- The same payload as a server-side file (--online-payload): the header the
+-- module's ox_payload_mount parses, then the very bytes render_payload_inc
+-- would bake in. The server hands the file out after the lease check.
+local function render_payload_blob(texts, digest)
+    local function le32(v)
+        return string.char(v % 256, math.floor(v / 256) % 256,
+            math.floor(v / 65536) % 256, math.floor(v / 16777216) % 256)
+    end
+    local lens, offsets, at = {}, {}, 0
+    for i = 1, #texts do
+        offsets[i] = at
+        lens[i] = #texts[i]
+        at = at + lens[i]
+    end
+    local parts = { "LPP1", le32(#texts), le32(digest) }
+    for i = 1, #texts do parts[#parts + 1] = le32(lens[i]) end
+    for i = 1, #texts do parts[#parts + 1] = le32(offsets[i]) end
+    parts[#parts + 1] = table.concat(texts)
+    return table.concat(parts)
 end
 
 -- --native-num: the region table as C data, masked. Same rules as the payload
@@ -3006,7 +3027,7 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
     local runtime_sum = payload_digest(table.concat(runtime_blobs), runtime_digest_key)
     -- The C header the module is rebuilt from. Written by the caller (it owns
     -- the filesystem), returned here because only the emitter knows the packing.
-    local native_inc, payload_inc
+    local native_inc, payload_inc, payload_data
     if native_runtime then
         native_inc = render_runtime_inc(native, table.concat(runtime_blobs),
             runtime_alphabet, runtime_sizes, runtime_digests, runtime_digest_key,
@@ -3147,6 +3168,11 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
             cdef[#cdef + 1] = "int ox_frames(uint32_t*,uint32_t*);"
             cdef[#cdef + 1] = "int ox_frame(uint32_t,uint8_t*,size_t,size_t*);"
         end
+        if native.online then
+            cdef[#cdef + 1] = "int ox_payload_mount(const uint8_t*,size_t);"
+            cdef[#cdef + 1] = "int ox_frames(uint32_t*,uint32_t*);"
+            cdef[#cdef + 1] = "int ox_frame(uint32_t,uint8_t*,size_t,size_t*);"
+        end
         if native.num then
             cdef[#cdef + 1] = "int ox_num_info(uint32_t*,uint32_t*);"
             cdef[#cdef + 1] = "int ox_num(uint32_t,double*,uint32_t,uint32_t,uint32_t*);"
@@ -3170,7 +3196,7 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
                 "]]) pcall(__ff.cdef,[[" .. EMBED_CDEF[2] .. "]])") or "",
             " __ns=", quote(native.salt), " __nk=__ff.new('uint32_t[1]')",
         })
-        if native.payload then
+        if native.payload or native.online then
             -- The payload lives in the module, one frame per call: the artifact
             -- asks for a frame's length, allocates just that, and never holds
             -- more than one frame's text. The pairing digest is answered by
@@ -3178,6 +3204,10 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
             -- frame is read.
             native_setup[#native_setup + 1] = table.concat({
                 " __ps=", tostring(payload_sum),
+                -- Online (--online-payload): __mount is defined in the
+                -- activation stanza below, not here: loader statements are
+                -- shuffled into a state machine, and the stanza is the one
+                -- place whose internal order (define, then use) is kept.
                 -- Everything here is inside the closure on purpose: the loader's
                 -- statements are emitted as a shuffled state machine, so a check
                 -- written as a statement could run before the module is loaded.
@@ -3186,6 +3216,16 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
                 " __pl=function(i)",
                 " local __nc=__ff.new('uint32_t[1]') local __nd=__ff.new('uint32_t[1]')",
                 " if not __pn then",
+                -- Online fallback: a start that ran on the cached lease never
+                -- fetched, so the blob comes from the cache file beside the
+                -- lease. Mounted in the activation stanza, this is skipped.
+                native.online and table.concat({
+                    "  if not __pom then",
+                    "   local __cf=io.open(__pcc or '','rb')",
+                    "   if __cf then local __pd=__cf:read('*a') __cf:close()",
+                    "    if __mount(__pd)==0 then __pom=1 end __pd=nil end end",
+                    "  if not __pom then error('damaged payload') end",
+                }) or "",
                 "  if __nx.ox_frames(__nc,__nd)~=0 then error('native module has no payload') end",
                 "  if tonumber(__nd[0])~=__ps then error('damaged payload') end",
                 "  __pn=tonumber(__nc[0]) end",
@@ -3395,6 +3435,39 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
             -- the block below leaves the payload dead instead of open.
             local act = native.activate
             local fp_lit, tag_lit = quote(act.fingerprint), quote(act.tag)
+            -- Online (--online-payload): the reply's first line is the lease
+            -- line and everything after it is the payload blob. The blob is
+            -- cached beside the lease (same ciphertext the embedded mode
+            -- bakes into the module) so a start that runs on the cached
+            -- lease can still mount it; the stanza mounts it into the module
+            -- right after the lease verifies, and the string ref is dropped.
+            local reply_block
+            if native.online then
+                reply_block = table.concat({
+                    "  if __reply then",
+                    "   local __nl=__reply:find(string.char(10),1,true)",
+                    "   local __ln=__nl and __reply:sub(1,__nl-1)",
+                    "   local __blob=__nl and __reply:sub(__nl+1)",
+                    "   local __p,__h if __ln then __p,__h=__ln:match('^(%S+)%s+lease=(%S+)%s*$') end",
+                    "   if __p=='LPACT1' and __h and (#__h==152 or #__h==280) then",
+                    "    local __lease=(__h:gsub('%x%x',function(h) return string.char(tonumber(h,16)) end))",
+                    "    if __nx.ox_activate(__lease,#__lease,__now0,__nn,__le)==0 then __gran=1",
+                    "     local __cf=io.open(__pcc,'wb') if __cf then __cf:write(__blob) __cf:close() end",
+                    "     if __mount(__blob)==0 then __pom=1 end __blob=nil",
+                    "     __wr(__h,__now0,0,__lease)",
+                    "    end end end",
+                })
+            else
+                reply_block = table.concat({
+                    "  if __reply then",
+                    "   local __p,__h=__reply:match('^(%S+)%s+lease=(%S+)%s*$')",
+                    "   if __p=='LPACT1' and __h and (#__h==152 or #__h==280) then",
+                    "    local __lease=(__h:gsub('%x%x',function(h) return string.char(tonumber(h,16)) end))",
+                    "    if __nx.ox_activate(__lease,#__lease,__now0,__nn,__le)==0 then __gran=1",
+                    "     __wr(__h,__now0,0,__lease)",
+                    "    end end end",
+                })
+            end
             loader_stmts[#loader_stmts + 1] = table.concat({
                 "__gran=0",
                 " do local __hn=__ff.new('uint8_t[16]') local __nn=__ff.new('uint8_t[8]')",
@@ -3406,6 +3479,10 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
                 "  local __home=os.getenv('HOME') or os.getenv('USERPROFILE') or os.getenv('APPDATA') or '.'",
                 "  local __cp=__home..'/'..", quote(".lua-protect-" .. native_mod_hex(act.fingerprint) .. ".lease"),
                 act.cache and ("  __cp=" .. quote(act.cache)) or "",
+                native.online and "  __pcc=__cp..'.payload'" or "",
+                -- The mount helper copies into an ffi buffer and wipes it;
+                -- the caller's string ref is dropped right after the call.
+                native.online and "  __mount=function(s) if not __nx.ox_payload_mount then return -1 end local b=__ff.new('uint8_t[?]',#s) __ff.copy(b,s,#s) local rc=__nx.ox_payload_mount(b,#s) __ff.fill(b,#s,0) return rc end" or "",
                 "  local __now0=os.time()",
                 -- One writer for both paths: the seal is what makes the offline
                 -- counter mean anything (see ox_cache_seal in native/ox.c).
@@ -3435,20 +3512,14 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
                     "   local __ok,__v=pcall(__fn,", quote(act.url), ",__body)",
                     "   if __ok and type(__v)=='string' then __reply=__v end end",
                 }),
-                "  if __reply then",
-                "   local __p,__h=__reply:match('^(%S+)%s+lease=(%S+)%s*$')",
                 -- 152 hex digits is a 76-byte lease, 280 a 140-byte signed one:
                 -- a build that carries the issuer key refuses the short form, so
                 -- the loader must not filter it out before the module sees it.
-                "   if __p=='LPACT1' and __h and (#__h==152 or #__h==280) then",
-                "    local __lease=(__h:gsub('%x%x',function(h) return string.char(tonumber(h,16)) end))",
-                "    if __nx.ox_activate(__lease,#__lease,__now0,__nn,__le)==0 then __gran=1",
                 -- Written beside the cache and renamed over it: a process
                 -- killed mid-write leaves either the old lease or the new one,
                 -- never a truncated file the loader has to refuse. A fresh
                 -- grant starts the offline count again at zero.
-                "     __wr(__h,__now0,0,__lease)",
-                "    end end end",
+                reply_block,
                 "  if __gran==0 then",
                 "   local __f=io.open(__cp,'rb') if __f then local __t=__f:read('*a') __f:close()",
                 "    local __h,__ls,__nr,__ms=__t:match('^(%x+)%s*(%d+)%s*(%d*)%s*(%x*)')",
@@ -3616,7 +3687,7 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         local common = "__plen={" .. table.concat(packed, ",") ..
             "} __pg={" .. table.concat(digests, ",") .. "}"
         local frames
-        if native and native.payload then
+        if native and (native.payload or native.online) then
             -- The module owns the split: one call per frame, nothing to slice.
             frames = common .. " __nf=__pl"
         else
@@ -3725,7 +3796,8 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         "__ff,__nx,__ns,__nk,__np,__nb,__nt,__ne,__tk,__tg,__beat,__st," ..
         "__nf,__pg,__plen,__ptl,__pt,__po,__pn" ..
         ((options.native and options.native.key_base) and ",__nq" or "") ..
-        ((native and native.payload) and ",__pl,__ps" or "") ..
+        ((native and (native.payload or native.online)) and ",__pl,__ps" or "") ..
+        ((native and native.online) and ",__pom,__pcc,__mount" or "") ..
         ((options.native and options.native.telemetry) and ",__REPORT" or "") ..
         loader_locals .. "\n"
     if options.obfuscate_loader == false then
@@ -3782,6 +3854,9 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
     if native and native.payload then
         payload_inc = render_payload_inc(payload_texts, payload_sum)
     end
+    if native and native.online then
+        payload_data = render_payload_blob(payload_texts, payload_sum)
+    end
     if native_inc or payload_inc or num_table then
         -- payload_digest is what the module has to hand back: the builder
         -- compares it after the compiler ran, so a module left over from an
@@ -3790,7 +3865,8 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         return loader, {
             native_inc = native_inc,
             payload_inc = payload_inc,
-            payload_digest = payload_inc and payload_sum or nil,
+            payload_data = payload_data,
+            payload_digest = (payload_inc or payload_data) and payload_sum or nil,
             num_regions = num_table,
             num_hidden = num_hidden,
             num_digest = num_digest,

@@ -73,6 +73,7 @@ test: ## Прогнать smoke-, VM-, обфускатор-, release-builder-, 
 	$(LUAJIT) tests/reader.lua
 	$(LUAJIT) tests/telemetry.lua
 	$(LUAJIT) tests/server.lua
+	$(LUAJIT) tests/online.lua
 
 server-init: ## Создать server-data/: ключи и config.env сервера активации
 	$(LUAJIT) tools/server.lua init

@@ -40,9 +40,8 @@ ffi.cdef [[
     void RtlCaptureContext(void *ContextRecord);
 ]]
 
--- Лениво загружаем системные библиотеки: модуль должен загружаться и вне
--- Windows (smoke-тесты, CI). Все реальные обращения к функциям всё равно
--- проходят через safe_get и возвращают nil, которого check() и требует.
+-- Lazily load system libraries: the module must load off-Windows (smoke tests,
+-- CI). All actual lookups go through safe_get and return nil as check() expects.
 local function try_load(name)
     local ok, lib = pcall(ffi.load, name)
     if ok then return lib end
@@ -106,7 +105,7 @@ local funcs_to_check = {
     { name = "lua_rawset",                 fn = _protected.lua_rawset },
     { name = "lua_pushcclosure",           fn = _protected.lua_pushcclosure },
 
-    -- kernel32 (только Windows: на прочих ОС символов нет, и это НЕ детект)
+    -- kernel32 (Windows only: absent on other OSes, NOT a detect)
     { name = "IsDebuggerPresent",          fn = _protected.IsDebuggerPresent,          windows = true },
     { name = "CheckRemoteDebuggerPresent", fn = _protected.CheckRemoteDebuggerPresent, windows = true },
     { name = "GetThreadContext",           fn = _protected.GetThreadContext,           windows = true },
@@ -119,24 +118,21 @@ local funcs_to_check = {
     { name = "FindWindowA",                fn = _protected.FindWindowA,                windows = true },
     -- { name = "CloseHandle",                fn = _protected.CloseHandle,               windows = true }, jit trampoline
 
-    -- ntdll (только Windows)
+    -- ntdll (Windows only)
     -- { name = "DbgBreakPoint",              fn = _protected.DbgBreakPoint,             windows = true }, int3; ret - detect
     { name = "NtQueryInformationProcess",  fn = _protected.NtQueryInformationProcess,  windows = true },
     { name = "NtSetInformationThread",     fn = _protected.NtSetInformationThread,     windows = true },
     { name = "RtlCaptureContext",          fn = _protected.RtlCaptureContext,          windows = true },
 }
 
--- Подписи, которые сами по себе (без разрешения цели) означают подмену:
--- int3/int1/ud2 в прологе ставят только отладчик или патчер, а загрузка
--- 64-битной константы в регистр — классический детур.
+-- Signatures that indicate tampering on their own (without resolving the target):
+-- int3/int1/ud2 in a prologue come from a debugger or patcher, and loading a 64-bit
+-- immediate into a register is a classic detour.
 --
--- Чего здесь сознательно НЕТ: `E8` (call), `68` (push), `C3`/`C2` (ret),
--- `F4` (hlt), `0F 1F` (nop), `48 8D 05` (lea rax,[rip+..]) и любые `FF /2`,
--- `FF /4`. Это обычные инструкции, с которых начинается масса честных функций:
--- на glibc `48 8D 05` в начале имеет хотя бы `time()`, а `E9`/`FF 25` в
--- прологе — нормальный форвард-экспорт (kernel32 -> kernelbase) и PLT-заглушка.
--- Раньше список помечал их как хук, то есть защита на чистой машине убивала
--- процесс (crash_on_detect) по честному коду.
+-- Intentionally OMITTED: `E8` (call), `68` (push), `C3`/`C2` (ret), `F4` (hlt),
+-- `0F 1F` (nop), `48 8D 05` (lea rax,[rip+..]), and `FF /2`, `FF /4`. Legitimate
+-- functions commonly start with these (e.g. glibc `time()` starts with `48 8D 05`,
+-- and `E9`/`FF 25` are normal forwarders/PLT stubs).
 local hook_patterns = {
     exact = {
         { { 0xCC },             "INT3 breakpoint" },
@@ -151,10 +147,9 @@ local hook_patterns = {
           name = "MOV R8-R15, imm64 trampoline" },
     },
 
-    -- Переходы и вызовы в прологе: хук только если цель *не* принадлежит
-    -- никакому модулю (то есть ведёт в анонимную RWX-память, куда пишут
-    -- детуры). Цель внутри того же образа — обычный thunk, цель в другом
-    -- загруженном модуле — форвард-экспорт. Оба случая честные.
+    -- Prologue jumps/calls: only a hook if the target belongs to NO loaded module
+    -- (i.e. anonymous RWX memory used by detours). Same image is a thunk; another
+    -- loaded module is a forwarder. Both are legitimate.
     jumps = {
         { bytes = { 0xE9 },             kind = "rel32", name = "Inline JMP" },
         { bytes = { 0xEB },             kind = "rel8",  name = "Short JMP" },
@@ -167,15 +162,14 @@ local hook_patterns = {
     },
 }
 
--- Логи модуля скрыты по умолчанию. Включаются через lua.set_verbose(true).
+-- Module logs are hidden by default. Enable with lua.set_verbose(true).
 local verbose = false
 local function set_verbose(value)
     verbose = not not value
 end
 
--- Строгость разрешения символов. При true (по умолчанию, fail-closed) любой
--- непрочитанный символ — детект. При false символы, которые хост не
--- экспортирует, пропускаются с verbose-логом (для хостов со static-сборкой Lua).
+-- Symbol resolution strictness. true (default, fail-closed): any unreadable
+-- symbol is a detect. false: skip symbols the host does not export (for static Lua builds).
 lua.strict = true
 
 local function vlog(fmt, ...)
@@ -196,11 +190,10 @@ local function trace(fmt, ...)
     end
 end
 
---- Чистая часть проверки: что говорят первые байты функции сами по себе.
---- Отдельно от is_hooked(), чтобы это можно было тестировать на байтах,
---- не выделяя исполняемую память.
----@param bytes string первые байты пролога (>= 4)
----@return boolean|nil is_hooked nil = «переход, надо смотреть цель»
+--- Pure prologue check: what the leading bytes say on their own.
+--- Separated from is_hooked() so it can be tested without executable memory.
+---@param bytes string leading prologue bytes (>= 4)
+---@return boolean|nil is_hooked nil = jump/call, inspect target
 ---@return string|nil reason
 function lua.match_bytes(bytes)
     assert(type(bytes) == "string", "match_bytes expects a string")
@@ -222,9 +215,8 @@ function lua.match_bytes(bytes)
         end
     end
 
-    -- NOP-площадка в начале функции: так выглядит «место под патч» у горячих
-    -- хуков. Выравнивание компилятора кладёт nop *перед* точкой входа, поэтому
-    -- четыре и более подряд в самой точке входа остаются сигналом.
+    -- NOP sled at function entry (hot-patch landing pad). Compiler alignment puts
+    -- nops *before* the entry point, so 4+ consecutive nops at entry remain a signal.
     if bytes:byte(1) == 0x90 then
         local count = 0
         for i = 1, math.min(#bytes, 16) do
@@ -252,8 +244,8 @@ function lua.match_bytes(bytes)
     return false, "Function is clean"
 end
 
--- Принадлежность указателя модулю: путь к образу, "anon" для приватной
--- памяти (сюда пишут детуры) или nil, если платформа не умеет отвечать.
+-- Module ownership of a pointer: image path, "anon" for private memory
+-- (detours live here), or nil if the platform cannot answer.
 local module_of
 
 do
@@ -266,11 +258,9 @@ do
                 unsigned long State; unsigned long Protect;
                 unsigned long Type; unsigned long pad2;
             } OX_MBI;
-            /* Буфер объявлен void*, а не OX_MBI*: у LuaJIT на одно имя
-               функции одна сигнатура, и модуль, объявивший VirtualQuery со
-               своей структурой, молча заменяет её — после этого вызов из
-               другого модуля с другой структурой падает на конвертации
-               аргумента, а не на вызове. */
+            /* Buffer is void*, not OX_MBI*: LuaJIT keeps one FFI signature per symbol
+               name, so two modules declaring VirtualQuery with different structs
+               would collide at argument conversion time. */
             size_t VirtualQuery(const void *lpAddress, void *mbi, size_t dwLength);
             unsigned long GetModuleFileNameA(void *hModule, char *lpFilename, unsigned long nSize);
         ]])
@@ -318,9 +308,9 @@ end
 
 lua.module_of = module_of
 
---- Лежит ли адрес внутри образа модуля (а не в приватной/неизвестной памяти).
---- "anon" означает приватную страницу: читать её вслепую нельзя — детур,
---- указывающий в анонимную память, это уже детект, а не повод упасть.
+--- Whether an address lies inside a loaded module image (not private/unknown memory).
+--- "anon" is private memory: do not dereference blindly -- a detour pointing into
+--- anonymous memory is already a detect.
 ---@param address ffi.cdata*
 ---@return boolean
 local function in_image(address)
@@ -329,12 +319,11 @@ local function in_image(address)
     return where ~= nil and where ~= "anon"
 end
 
---- Разрешить цель перехода по байтам пролога.
+--- Resolve a jump target from prologue bytes.
 ---
---- `readable` — предикат для косвенного перехода: дисплейсмент берётся из
---- проверяемых байтов, и переход по нему читает адрес, который никто не
---- проверял. Пролог, указывающий в незамапленную страницу, ронял процесс
---- (на macOS — сразу, на Linux — когда как), а `is_hooked` обещает не падать.
+--- `readable` guards indirect jumps: the displacement comes from inspected bytes
+--- and dereferencing an unmapped slot would crash the process (is_hooked promises
+--- never to crash).
 ---@param readable fun(address: ffi.cdata*): boolean|nil
 ---@return ffi.cdata*|nil target
 local function jump_target(ptr, kind, bytes, readable)
@@ -350,8 +339,8 @@ local function jump_target(ptr, kind, bytes, readable)
     elseif kind == "ind32" then
         local disp = ffi.cast("int32_t*", base + 2)[0]
         local slot = ffi.cast("void**", base + 6 + disp)
-        -- Только внутри образа модуля: слот из случайных байтов почти всегда
-        -- указывает в никуда, и чтение по нему — это SIGSEGV, а не детект.
+        -- Only inside a module image: a slot from random bytes usually points nowhere,
+        -- and reading it would SIGSEGV instead of detecting.
         if readable ~= nil and not readable(slot) then return nil end
         target = slot[0]
     end
@@ -360,23 +349,21 @@ end
 
 lua.jump_target = jump_target
 
----@param fn function Lua/C функция
----@return ffi.cdata* ptr  Указатель на машинный код функции
----NB: для cdata нативных функций это реальный адрес кода.
----Для обычных Lua-замыканий — свежий FFI-трамплин LuaJIT, байты которого
----не являются кодом функции, поэтому lua.is_hooked
----осмыслен только для cdata-указателей из _protected.*.
+---@param fn function Lua/C function
+---@return ffi.cdata* ptr  Pointer to the function's machine code
+---NB: for native cdata functions this is the real code address.
+---For plain Lua closures it is a fresh LuaJIT FFI trampoline, so lua.is_hooked
+---is only meaningful for cdata pointers from _protected.*.
 lua.get_cfunc_ptr = function(fn)
     local ptr = ffi.cast("void*", ffi.cast("void(__cdecl*)()", fn))
     return ptr
 end
 
--- Канарские символы: если хост не экспортирует вообще ни одного из них,
--- окружение просто не публикует Lua C API (static build), и байт-скан
--- бессмысленен — пропускаем его вместо массового ложного детекта.
+-- Canary symbols: if the host exports none of these, it does not expose the
+-- Lua C API (static build), so skip byte scanning instead of false positives.
 local LUA_API_CANARIES = { "luaL_newstate", "luaL_openlibs", "lua_pcall" }
 
---- Проверить пролог нативной функции на признаки хука.
+--- Inspect a native function prologue for hooks.
 ---@param ptr ffi.cdata* Unmanaged pointer to the native function
 ---@return boolean is_hooked, string reason
 lua.is_hooked = function(ptr)
@@ -399,8 +386,8 @@ lua.is_hooked = function(ptr)
         return true, reason
     end
 
-    -- Переход в прологе. Регистровые переходы разрешить нельзя: `jmp rax`
-    -- в самом начале честные экспорты не начинают, это детур.
+    -- Jump in prologue. Register jumps cannot be resolved: legitimate exports do
+    -- not start with `jmp rax`, so treat as a detour.
     if kind == "reg" then
         return true, reason .. " (register target)"
     end
@@ -410,16 +397,15 @@ lua.is_hooked = function(ptr)
 
     if target == nil then
         if kind == "ind32" then
-            -- Не «подозрительно», а «не смогли посмотреть»: слот вне образа
-            -- модуля (или карты модулей нет). Детект здесь убивал бы процесс
-            -- на честном PLT-стабе, поэтому пропускаем.
+            -- Not suspicious, just unreadable: slot outside module image (or no module map).
+            -- Flagging here would kill legitimate PLT stubs, so skip.
             return false, reason .. " (indirect slot outside known images, not followed)"
         end
         return true, reason .. " (unresolvable target)"
     end
 
     if module_of == nil then
-        -- Нечем разрешать цели — не выдумываем детект.
+        -- Cannot resolve targets -- do not invent a detect.
         vlog("%s -> %s (module lookup unavailable, skipped)", reason, tostring(target))
         return false, reason .. " (module lookup unavailable, skipped)"
     end
@@ -440,16 +426,15 @@ lua.is_hooked = function(ptr)
         return false, reason .. " (same image)"
     end
 
-    -- Форвард-экспорт: kernel32 -> kernelbase и PLT-заглушки выглядят ровно так.
+    -- Forwarder export: kernel32 -> kernelbase and PLT stubs look exactly like this.
     vlog("%s -> %s (forwarded), skipped", reason, destination)
     return false, reason .. " (forwarded to " .. destination .. ")"
 end
 
 ---@return boolean is_hooked return true if hook founded
----@return string|nil details  При is_hooked == true — список срабатываний через "\n", иначе причина skip'а
+---@return string|nil details  When is_hooked == true, newline-joined findings; otherwise skip reason
 lua.check = function()
-    -- Если хост не экспортирует ни одного символа Lua C API — окружение его
-    -- просто не публикует (static build), и байт-скан бессмысленен.
+    -- If the host exports no Lua C API symbols (static build), skip byte scanning.
     local canaries_resolved = 0
     for _, name in ipairs(LUA_API_CANARIES) do
         if _protected[name] ~= nil then
@@ -464,8 +449,7 @@ lua.check = function()
     local detections = {}
     local flag = false
 
-    -- Windows API есть только на Windows; на прочих ОС пропускаем эти
-    -- символы целиком — их отсутствие не говорит о подмене.
+    -- Windows API exists only on Windows; skip these symbols on other OSes.
     local on_windows = (ffi.os == "Windows")
 
     for _, item in ipairs(funcs_to_check) do

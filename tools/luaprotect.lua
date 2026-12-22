@@ -2582,10 +2582,10 @@ function M.protect(source, options)
             file:write(bytes)
             file:close()
         end
-        -- Pass 1: the seal is there but empty, so the code is already the code the
-        -- digest will describe -- only 32 bytes of .rodata change between the
-        -- passes, and .text has to come out byte-identical, which is checked below.
-        put(native_mod.text_header(slurp(), seal.secret, string.rep("\0", 32)) or "")
+        -- Pass 1: the seals are there but empty, so the code is already the code
+        -- the digests will describe -- only 64 bytes of .rodata change between
+        -- the passes, and both digests have to come out identical, checked below.
+        put(native_mod.text_header(slurp(), seal.secret, string.rep("\0", 32), string.rep("\0", 32)) or "")
         link("first pass, with an empty seal")
         local before = slurp()
         if not before then
@@ -2596,11 +2596,21 @@ function M.protect(source, options)
             error("native_sealed: " .. tostring(seal.lib) .. " has no executable segment " ..
                 "this builder can read (ELF64 only): nothing to seal", 2)
         end
-        put(native_mod.text_header(before, seal.secret, digest))
-        link("second pass, with the digest in the header")
+        local slots = native_mod.data_slot_offsets(before, seal.secret)
+        if not slots then
+            error("native_sealed: cannot locate the seal slots in the first link -- "
+                .. "the header changed shape between passes?", 2)
+        end
+        local data_digest = native_mod.data_digest(before, seal.secret, slots)
+        if not data_digest then
+            error("native_sealed: no non-executable segment to seal in the first link", 2)
+        end
+        put(native_mod.text_header(before, seal.secret, digest, data_digest))
+        link("second pass, with the digests in the header")
         local after = slurp()
-        if not after or native_mod.text_digest(after, seal.secret) ~= digest then
-            error("native_sealed: the second link changed the code the digest describes, " ..
+        if not after or native_mod.text_digest(after, seal.secret) ~= digest
+                or native_mod.data_digest(after, seal.secret, slots) ~= data_digest then
+            error("native_sealed: the second link changed the bytes the digests describe, " ..
                 "so the seal would reject its own module (non-deterministic build?) -- " ..
                 "rebuild without --native-sealed or fix the compiler flags", 2)
         end

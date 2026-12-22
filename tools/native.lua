@@ -504,17 +504,11 @@ function M.text_digest(bytes, secret)
     return sha256.hmac_sha256(secret, M.TEXT_SEAL_LABEL .. segment.bytes)
 end
 
--- --native-sealed: the digest of the executable segment goes into
--- native/ox_text.h, and the module checks it before it trusts its own code. The
--- builder links twice: the header carries a hash of the *first* link, so the
--- second link has to produce the same .text, and the builder warns when it does
--- not (a different digest would mean the seal is a lie).
-function M.text_header(bytes, secret, mac)
-    assert(#secret == M.SECRET_LEN, "secret must be 32 bytes")
-    local digest = mac or M.text_digest(bytes, secret)
-    if not digest then error("not an ELF64 shared object, or no executable segment") end
-    -- Same keystream as ox_seal_mask() in ox.c. Both sides derive it from the
-    -- secret, so the two links differ only in these 32 bytes of .rodata.
+-- One seal keystream, domain-separated: 0x4f585458 ("OXTX") masks the text
+-- digest, 0x4f585244 ("OXRD") the data digest. Same construction as
+-- ox_seal_mask()/ox_seal_mask2() in ox.c, so the two links differ only inside
+-- .rodata.
+local function seal_mask_bytes(secret, domain)
     local function text_mix(x)
         x = bit.bxor(x, bit.rshift(x, 15)) % 4294967296
         x = mul32(x, 0x2545f491)
@@ -522,18 +516,135 @@ function M.text_header(bytes, secret, mac)
     end
     local a = 2166136261
     for i = 1, #secret do a = mul32(bit.bxor(a, secret:byte(i)), 16777619) end
-    local seed = text_mix(bit.bxor(a, 0x4f585458))
+    local seed = text_mix(bit.bxor(a, domain))
+    local out = {}
+    for i = 1, 32 do
+        local step = text_mix((seed + mul32(0x9e3779b9, i - 1)) % 4294967296)
+        out[i] = string.char(bit.band(bit.rshift(step, 24), 0xff))
+    end
+    return table.concat(out)
+end
+M.DATA_SEAL_LABEL = "OXDATA"
+M.DATA_SEAL_DOMAIN = 0x4f585244   -- "OXRD"
+
+-- The non-executable PT_LOAD segments as file ranges, in program-header
+-- order: .rodata plus .data/.got live there. They are hashed from the FILE,
+-- not from memory -- the loader rewrites pointers in them (relocations, lazy
+-- binding), so memory bytes legitimately differ from the linked file, while
+-- the file bytes are exactly what the builder linked.
+function M.data_segments(bytes)
+    if type(bytes) ~= "string" or #bytes < 64 then return nil end
+    if bytes:sub(1, 4) ~= "\127ELF" or bytes:byte(5) ~= 2 then return nil end   -- ELF64 only
+    local phoff = u64(bytes, 0x21)
+    local phentsize = u16(bytes, 0x37)
+    local phnum = u16(bytes, 0x39)
+    if phentsize ~= 56 or phnum == 0 then return nil end
+    local out = {}
+    for i = 0, phnum - 1 do
+        local at = phoff + i * phentsize + 1
+        if at + 55 > #bytes then return nil end
+        if u32(bytes, at) == M.PT_LOAD and bit.band(u32(bytes, at + 4), M.PF_X) == 0 then
+            out[#out + 1] = { offset = u64(bytes, at + 8), size = u64(bytes, at + 32) }
+        end
+    end
+    return out
+end
+
+-- HMAC over the label and every non-executable segment's file bytes, with
+-- the 32-byte seal slots themselves zeroed: both digests sit inside .rodata,
+-- so hashing them verbatim could never satisfy the second link (there they
+-- hold the masked digests). Zeroing makes both links hash the same thing.
+-- `slots` is a list of 0-based file offsets, 32 bytes each.
+function M.data_digest(bytes, secret, slots)
+    assert(#secret == M.SECRET_LEN, "secret must be 32 bytes")
+    local segments = M.data_segments(bytes)
+    if not segments then return nil end
+    local parts = { M.DATA_SEAL_LABEL }
+    for _, seg in ipairs(segments) do
+        local size = seg.size
+        parts[#parts + 1] = string.char(size % 256, math.floor(size / 256) % 256,
+            math.floor(size / 65536) % 256, math.floor(size / 16777216) % 256,
+            math.floor(size / 4294967296) % 256, math.floor(size / 1099511627776) % 256,
+            math.floor(size / 281474976710656) % 256, math.floor(size / 72057594037927936) % 256)
+        local chunk = bytes:sub(seg.offset + 1, seg.offset + size)
+        for _, slot_off in ipairs(slots or {}) do
+            local rel = slot_off - seg.offset   -- 0-based inside the chunk
+            if rel >= 0 and rel < size then
+                local upto = math.min(rel + 32, size)
+                chunk = chunk:sub(1, rel) .. string.rep("\0", upto - rel) .. chunk:sub(upto + 1)
+            end
+        end
+        parts[#parts + 1] = chunk
+    end
+    return sha256.hmac_sha256(secret, table.concat(parts))
+end
+
+-- Where the two seal slots sit in a first-pass file: with zero digests in the
+-- header, each slot holds its mask keystream itself, so both can be found by
+-- content -- the builder links stripped (-s), so there is no symtab to ask.
+-- Layout does not move between the two links (same sizes, same order), so the
+-- offsets found here are the offsets in the sealed file too.
+function M.data_slot_offsets(bytes, secret)
+    local segments = M.data_segments(bytes)
+    if not segments then return nil end
+    local function find_one(domain)
+        local mask = seal_mask_bytes(secret, domain)
+        local found, at = nil, 1
+        while true do
+            local hit = bytes:find(mask, at, true)
+            if not hit then break end
+            local off = hit - 1
+            for _, seg in ipairs(segments) do
+                if off >= seg.offset and off + 32 <= seg.offset + seg.size then
+                    if found then return nil end
+                    found = off
+                end
+            end
+            at = hit + 1
+        end
+        return found
+    end
+    local text_slot = find_one(0x4f585458)
+    local data_slot = find_one(M.DATA_SEAL_DOMAIN)
+    if not text_slot or not data_slot then return nil end
+    return { text_slot, data_slot }
+end
+
+-- --native-sealed: the digest of the executable segment goes into
+-- native/ox_text.h, and the module checks it before it trusts its own code. The
+-- builder links twice: the header carries a hash of the *first* link, so the
+-- second link has to produce the same .text, and the builder warns when it does
+-- not (a different digest would mean the seal is a lie).
+function M.text_header(bytes, secret, mac, mac2)
+    assert(#secret == M.SECRET_LEN, "secret must be 32 bytes")
+    local digest = mac or M.text_digest(bytes, secret)
+    if not digest then error("not an ELF64 shared object, or no executable segment") end
+    -- Masked with a keystream from the same secret, so .rodata carries no plain
+    -- digest to compare against -- and so the two links the builder runs differ
+    -- in data only, which is what keeps both digests valid.
+    local function masked_lines(value, domain)
+        local mask = seal_mask_bytes(secret, domain)
+        local lines, line = {}, {}
+        for i = 1, 32 do
+            line[#line + 1] = string.format("0x%02x,", bit.bxor(value:byte(i), mask:byte(i)) % 256)
+            if #line == 8 then
+                lines[#lines + 1] = "    " .. table.concat(line, " ")
+                line = {}
+            end
+        end
+        if #line > 0 then lines[#lines + 1] = "    " .. table.concat(line, " ") end
+        return lines
+    end
     local parts = {
         "/* Generated by lua-protect --native-sealed -- do not commit.",
         " *",
-        " * The HMAC of this module's executable segment, taken from the file the",
-        " * build produced. ox_guard() recomputes it before the first answer, so a",
-        " * byte patched on disk before the process started no longer passes: the",
-        " * runtime baseline alone can only see changes made after load.",
-        " *",
-        " * Masked with a keystream from the same secret, so .rodata carries no plain",
-        " * digest to compare against -- and so the two links the builder runs differ",
-        " * in data only, which is what keeps the digest valid. */",
+        " * HMACs of this module taken from the file the build produced: the",
+        " * executable segment (checked from memory) and the non-executable",
+        " * segments .rodata/.data (checked from the file itself, zeroes over",
+        " * the slots below). ox_guard() recomputes them before the first",
+        " * answer, so a byte patched on disk before the process started no",
+        " * longer passes: the runtime baseline alone can only see changes",
+        " * made after load. */",
         "#ifndef OX_TEXT_H",
         "#define OX_TEXT_H",
         "",
@@ -541,18 +652,16 @@ function M.text_header(bytes, secret, mac)
         "",
         "static const unsigned char OX_TEXT_SEAL_MAC[32] = {",
     }
-    local line = {}
-    for i = 1, 32 do
-        local step = text_mix((seed + mul32(0x9e3779b9, i - 1)) % 4294967296)
-        local byte = bit.bxor(digest:byte(i), bit.band(bit.rshift(step, 24), 0xff))
-        line[#line + 1] = string.format("0x%02x,", byte % 256)
-        if #line == 8 then
-            parts[#parts + 1] = "    " .. table.concat(line, " ")
-            line = {}
-        end
-    end
-    if #line > 0 then parts[#parts + 1] = "    " .. table.concat(line, " ") end
+    for _, line in ipairs(masked_lines(digest, 0x4f585458)) do parts[#parts + 1] = line end
     parts[#parts + 1] = "};"
+    if mac2 then
+        parts[#parts + 1] = ""
+        parts[#parts + 1] = "#define OX_SEAL_DATA 1"
+        parts[#parts + 1] = ""
+        parts[#parts + 1] = "static const unsigned char OX_SEAL_MAC2[32] = {"
+        for _, line in ipairs(masked_lines(mac2, M.DATA_SEAL_DOMAIN)) do parts[#parts + 1] = line end
+        parts[#parts + 1] = "};"
+    end
     parts[#parts + 1] = ""
     parts[#parts + 1] = "#endif"
     parts[#parts + 1] = ""

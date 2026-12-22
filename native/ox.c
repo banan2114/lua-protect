@@ -1981,6 +1981,217 @@ static int ox_text_seal_check(const unsigned char *base, size_t len)
 }
 #endif
 
+#if defined(OX_TEXT_SEAL) && defined(OX_SEAL_DATA)
+#  if defined(_WIN32)
+static int ox_data_seal_check(void)
+{
+    return 0;   /* the builder seals ELF64 modules only */
+}
+#  else
+static uint64_t ox_rd64_le(const unsigned char *p)
+{
+    uint64_t v = 0;
+    int i;
+    for (i = 7; i >= 0; --i) v = (v << 8) | p[i];
+    return v;
+}
+
+static uint32_t ox_seal_seed2(void)
+{
+    uint32_t a = 2166136261u;
+    int i;
+    for (i = 0; i < 32; ++i) {
+        a ^= ox_secret()[i];
+        a *= 16777619u;
+    }
+    return ox_text_mix(a ^ 0x4f585244u);   /* "OXRD" */
+}
+
+static unsigned char ox_seal_mask2(unsigned int i)
+{
+    return (unsigned char)(ox_text_mix(ox_seal_seed2() + i * 0x9e3779b9u) >> 24);
+}
+
+/* The non-executable segments (.rodata/.data), hashed from the module's own
+ * file: their memory bytes legitimately differ from the linked file
+ * (relocations, lazy binding), while the file bytes are what was linked --
+ * which is also where a pre-load patch lives. Both 32-byte seal slots sit in
+ * .rodata, so they are zeroed on the fly: hashing them verbatim could never
+ * match the second link. A module whose file cannot be found or read
+ * (deleted after an embed load) skips the check, the same way a missing
+ * /proc leaves the text seal off. */
+static int ox_data_seal_check(void)
+{
+    static char maps[OX_MAPS_BYTES];
+    static unsigned char phdrs[128 * 56];
+    static unsigned char chunk[8192];
+    char *cursor = maps, *line, path[1024];
+    const unsigned char *slot_addr = OX_SEAL_MAC2;
+    const unsigned char *text_slot_addr = OX_TEXT_SEAL_MAC;
+    FILE *file;
+    unsigned char ehdr[64];
+    uint64_t slot_off = 0, text_slot_off = 0;
+    int have_slot = 0, have_text_slot = 0, bad = 0;
+    unsigned int i;
+    sha256_ctx inner, outer;
+    unsigned char key[32], pad[64], ipad[64], opad[64], mac[32], le8[8];
+
+    uint64_t self_map_start = 0, self_file_base = 0;
+
+    if (ox_read_file(ox_path_maps(), maps, sizeof(maps)) == 0) return 0;
+    path[0] = '\0';
+    while ((line = ox_next_line(&cursor)) != NULL) {
+        const char *p = line;
+        unsigned long start, end;
+        int field;
+        size_t n;
+        if (ox_hex64(&p, &start) != 0 || *p != '-') continue;
+        ++p;
+        if (ox_hex64(&p, &end) != 0 || *p != ' ') continue;
+        ++p;
+        if ((uintptr_t)&ox_data_seal_check < (uintptr_t)start ||
+            (uintptr_t)&ox_data_seal_check >= (uintptr_t)end)
+            continue;
+        for (field = 0; field < 4; ++field) {
+            while (*p == ' ') ++p;
+            if (field == 1) {   /* the mapping's file offset */
+                unsigned long moff = 0;
+                if (ox_hex64(&p, &moff) == 0) self_file_base = moff;
+            }
+            while (*p && *p != ' ' && *p != '\n') ++p;
+        }
+        self_map_start = start;
+        while (*p == ' ') ++p;
+        for (n = 0; p[n] && p[n] != '\n' && n + 1 < sizeof(path); ++n) path[n] = p[n];
+        path[n] = '\0';
+        break;
+    }
+    if (!path[0]) return 0;
+    {
+        size_t n = strlen(path);
+        const char *gone = " (deleted)";
+        if (n > strlen(gone) && strcmp(path + n - strlen(gone), gone) == 0) return 0;
+    }
+    file = fopen(path, "rb");
+    if (!file) return 0;
+    if (fread(ehdr, 1, sizeof(ehdr), file) != sizeof(ehdr) ||
+        ehdr[0] != 0x7f || ehdr[1] != 'E' || ehdr[2] != 'L' || ehdr[3] != 'F' || ehdr[4] != 2) {
+        fclose(file);
+        return 0;
+    }
+    {
+        uint64_t phoff = ox_rd64_le(ehdr + 32);
+        unsigned int phentsize = ehdr[54] | (ehdr[55] << 8);
+        unsigned int phnum = ehdr[56] | (ehdr[57] << 8);
+        if (phentsize != 56 || phnum == 0 || phnum > 128) {
+            fclose(file);
+            return 0;
+        }
+        if (fseek(file, (long)phoff, SEEK_SET) != 0 ||
+            fread(phdrs, 56, phnum, file) != phnum) {
+            fclose(file);
+            return 0;
+        }
+        {
+            /* p_vaddr is relative to the load bias. Recover it exactly: this
+             * function's runtime address and its file offset (from the same
+             * /proc/self/maps line) pin its link-time vaddr through the segment
+             * that holds that file range, and bias = runtime - link. */
+            uint64_t bias = 0;
+            int have_bias = 0;
+            const unsigned char *self_addr = (const unsigned char *)&ox_data_seal_check;
+            for (i = 0; i < phnum; ++i) {
+                const unsigned char *ph = phdrs + (size_t)i * 56;
+                uint64_t off = ox_rd64_le(ph + 8), filesz = ox_rd64_le(ph + 32);
+                uint64_t self_file_off = self_file_base + ((uint64_t)(uintptr_t)self_addr - self_map_start);
+                if (load32_le(ph) == 1 && self_file_off >= off && self_file_off < off + filesz) {
+                    uint64_t link_self = ox_rd64_le(ph + 16) + (self_file_off - off);
+                    bias = (uint64_t)(uintptr_t)self_addr - link_self;
+                    have_bias = 1;
+                }
+            }
+            if (!have_bias) {
+                fclose(file);
+                return 0;
+            }
+            for (i = 0; i < phnum; ++i) {
+                const unsigned char *ph = phdrs + (size_t)i * 56;
+                uint64_t vaddr = ox_rd64_le(ph + 16), memsz = ox_rd64_le(ph + 40);
+                uint64_t slot_rel = (uint64_t)(uintptr_t)slot_addr - bias;
+                uint64_t text_rel = (uint64_t)(uintptr_t)text_slot_addr - bias;
+                if (load32_le(ph) == 1 && slot_rel >= vaddr && slot_rel < vaddr + memsz) {
+                    slot_off = ox_rd64_le(ph + 8) + (slot_rel - vaddr);
+                    have_slot = 1;
+                }
+                if (load32_le(ph) == 1 && text_rel >= vaddr && text_rel < vaddr + memsz) {
+                    text_slot_off = ox_rd64_le(ph + 8) + (text_rel - vaddr);
+                    have_text_slot = 1;
+                }
+            }
+        }
+        if (!have_slot || !have_text_slot) {
+            fclose(file);
+            return 0;
+        }
+        memcpy(key, ox_secret(), 32);
+        memset(pad, 0, sizeof(pad));
+        memcpy(pad, key, 32);
+        for (i = 0; i < 64; ++i) {
+            ipad[i] = (unsigned char)(pad[i] ^ 0x36);
+            opad[i] = (unsigned char)(pad[i] ^ 0x5c);
+        }
+        sha256_init(&inner);
+        sha256_update(&inner, ipad, sizeof(ipad));
+        sha256_update(&inner, (const unsigned char *)"OXDATA", 6);
+        for (i = 0; i < phnum; ++i) {
+            const unsigned char *ph = phdrs + (size_t)i * 56;
+            uint64_t off = ox_rd64_le(ph + 8), filesz = ox_rd64_le(ph + 32), done = 0;
+            int b;
+            if (load32_le(ph) != 1 || (load32_le(ph + 4) & 1u)) continue;   /* PT_LOAD, !PF_X */
+            memset(le8, 0, sizeof(le8));
+            for (b = 0; b < 8; ++b) {
+                le8[b] = (unsigned char)(filesz & 0xff);
+                filesz >>= 8;
+            }
+            sha256_update(&inner, le8, sizeof(le8));
+            filesz = ox_rd64_le(ph + 32);
+            if (fseek(file, (long)off, SEEK_SET) != 0) {
+                fclose(file);
+                return 0;
+            }
+            while (done < filesz) {
+                size_t want = sizeof(chunk), got, j;
+                if (filesz - done < want) want = (size_t)(filesz - done);
+                got = fread(chunk, 1, want, file);
+                if (got == 0) {
+                    fclose(file);
+                    return 0;
+                }
+                for (j = 0; j < got; ++j) {
+                    uint64_t at = off + done + j;
+                    if ((at >= slot_off && at < slot_off + 32) ||
+                        (at >= text_slot_off && at < text_slot_off + 32))
+                        chunk[j] = 0;
+                }
+                sha256_update(&inner, chunk, got);
+                done += got;
+            }
+        }
+        sha256_final(&inner, mac);
+        sha256_init(&outer);
+        sha256_update(&outer, opad, sizeof(opad));
+        sha256_update(&outer, mac, 32);
+        sha256_final(&outer, mac);
+    }
+    fclose(file);
+    memset(key, 0, sizeof(key));
+    for (i = 0; i < 32; ++i)
+        bad |= (unsigned char)(OX_SEAL_MAC2[i] ^ ox_seal_mask2((unsigned int)i)) ^ mac[i];
+    return bad == 0 ? 0 : -1;
+}
+#  endif
+#endif
+
 static int ox_text_capture(void)
 {
     unsigned char mac[32];
@@ -1998,6 +2209,12 @@ static int ox_text_capture(void)
         g_text_ready = -1;
         return -1;
     }
+#  ifdef OX_SEAL_DATA
+    if (ox_data_seal_check() != 0) {
+        g_text_ready = -1;
+        return -1;
+    }
+#  endif
 #endif
     slices = (unsigned int)(g_text_len / OX_TEXT_SLICE);
     g_text_stride = slices <= OX_TEXT_SLICES ? 1 : (slices + OX_TEXT_SLICES - 1) / OX_TEXT_SLICES;

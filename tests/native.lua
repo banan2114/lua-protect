@@ -2652,6 +2652,67 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
             assert(rc == -5, "the guard answered " .. tostring(rc) .. " instead of -5")
         end)
 
+        test("a module patched in .rodata or .data on disk is refused", function()
+            -- The data seal hashes the non-executable segments from the file:
+            -- one flipped byte in either must fail the guard the same way a
+            -- code patch does (-5), while an unpatched copy still answers 0.
+            local artifact, where = sealed_build("datapatch")
+            local header = assert(read_file(where .. "/ox_text.h"), "no seal header")
+            assert(header:find("#define OX_SEAL_DATA 1", 1, true), "the data seal is not switched on")
+            local code, output = run(artifact)
+            assert(code == 0, "the sealed build did not run: " .. output)
+            local bytes = assert(read_file(where .. "/libox.so"))
+            local secret = assert(read_file(SECRET))
+            local segments = assert(native.data_segments(bytes), "no data segments parsed")
+            assert(native.data_digest(bytes, secret, {}), "no data digest computed")
+            -- Locate both slots from the header's masked bytes, so the patch
+            -- offsets below can stay clear of the 32-byte ranges the digest
+            -- deliberately zeroes.
+            local function slot_of(name)
+                local body = assert(header:match(name .. "%[32%] = {(.-)}"), "no " .. name .. " in header")
+                local seq = {}
+                for hex in body:gmatch("0x(%x%x)") do seq[#seq + 1] = string.char(tonumber(hex, 16)) end
+                assert(#seq == 32, name .. " is not 32 bytes")
+                return assert(bytes:find(table.concat(seq), 1, true), name .. " not found in module") - 1
+            end
+            local slots = { slot_of("OX_TEXT_SEAL_MAC"), slot_of("OX_SEAL_MAC2") }
+            local function guard(rcopy)
+                local probe = where .. "/probe_data.lua"
+                write_file(probe, "local ffi = require('ffi')\n" ..
+                    "ffi.cdef('int ox_guard(void);')\n" ..
+                    "local m = ffi.load('" .. rcopy .. "')\n" ..
+                    "print(m.ox_guard())\n")
+                local pcode, answer = run(probe)
+                assert(pcode == 0, "the probe crashed: " .. answer)
+                return tonumber(answer:match("-?%d+"))
+            end
+            for _, seg in ipairs(segments) do
+                -- The offset-0 segment is ELF headers + dynamic symbols: flip a
+                -- byte there and the loader itself dies before the guard is
+                -- asked anything, which proves nothing about the seal.
+                if seg.offset ~= 0 then
+                -- .rodata: well past the seal slots, inside the tables/strings.
+                -- RW (.data): near the end of the file range, past the GOT.
+                local off
+                if slots[2] >= seg.offset and slots[2] < seg.offset + seg.size then
+                    off = math.min(slots[2] + 4096, seg.offset + seg.size - 16)
+                else
+                    off = seg.offset + seg.size - 16
+                end
+                assert(off >= seg.offset and off < seg.offset + seg.size,
+                    "patch offset outside the segment")
+                local patched = bytes:sub(1, off) ..
+                    string.char((bytes:byte(off + 1) + 1) % 256) .. bytes:sub(off + 2)
+                assert(native.data_digest(patched, secret, slots) ~= native.data_digest(bytes, secret, slots),
+                    "the builder digest did not notice the patch either")
+                local copy = where .. "/lib_data_patched_" .. seg.offset .. ".so"
+                write_file(copy, patched)
+                local rc = guard(copy)
+                assert(rc == -5, "a data-segment patch passed its guard with " .. tostring(rc))
+                end
+            end
+        end)
+
         test("native_sealed refuses what cannot work", function()
             local function fails(options, pattern)
                 local ok, err = pcall(protect.protect, "return 1", options)

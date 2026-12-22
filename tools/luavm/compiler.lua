@@ -336,7 +336,6 @@ local prec = { ["or"]=1, ["and"]=2, ["=="]=3, ["~="]=3, ["<"]=3, [">"]=3, ["<="]
 
 local function parse(source, dialect)
     local luau = dialect == "luau"
-    local lua53 = dialect == "lua53" or dialect == "cfxlua"
     local cfx = dialect == "cfxlua"
     local ts, p = lex(source, dialect), 1
     local function peek(k) return ts[p+(k or 0)] end

@@ -1,7 +1,7 @@
--- Smoke-тесты для lua-protect.
--- Запуск из корня репозитория:  luajit tests/smoke.lua
--- Тесты НЕ вызывают боевую payload и НЕ требуют Windows — все обращения к
--- Windows API либо загейчены внутри модулей, либо не выполняются.
+-- Smoke tests for lua-protect.
+-- Run from repo root:  luajit tests/smoke.lua
+-- Tests do NOT invoke a live payload and do NOT require Windows -- all Windows
+-- API calls are gated inside the modules or skipped.
 local ffi = require("ffi")
 
 local failures = 0
@@ -29,7 +29,7 @@ local function assert_true(value, message)
     error(message or "expected truthy value", 2)
 end
 
--- 1. Модули загружаются на любой платформе (без падения на ffi.load).
+-- 1. Modules load on any platform (without crashing in ffi.load).
 test("libs.lua loads", function()
     local lua = require("libs.lua")
     assert_true(type(lua.check) == "function")
@@ -56,7 +56,7 @@ test("libs.protect loads", function()
     assert_true(type(protect.configure) == "function")
 end)
 
--- 2. antidebug честно гейчен по платформе.
+-- 2. antidebug is properly gated by platform.
 test("antidebug.check reports unsupported platform off-Windows", function()
     local antidebug = require("libs.antidebug")
     if ffi.os ~= "Windows" then
@@ -83,11 +83,11 @@ end)
 
 test("antidebug.process_name_by_pid never crashes and returns proper type", function()
     local antidebug = require("libs.antidebug")
-    local name = antidebug.process_name_by_pid(0) -- pid 0: nil или имя, но без падения
+    local name = antidebug.process_name_by_pid(0) -- pid 0: nil or name, never crash
     assert_true(name == nil or type(name) == "string")
 end)
 
--- 3. Реальные сигнатуры проверок.
+-- 3. Real check signatures.
 test("antihook.check returns boolean and works on clean env", function()
     local antihook = require("libs.antihook")
     local det, reason = antihook.check()
@@ -111,7 +111,7 @@ test("lua.is_hooked on clean libc function returns false", function()
     ffi.cdef [[ void *memchr(const void *s, int c, size_t n); ]]
     local clean_fn = ffi.C.memchr
     if clean_fn == nil then
-        return -- libc без memchr — пропускаем
+        return -- libc without memchr -- skip
     end
     local det, reason = lua.is_hooked(ffi.cast("void*", clean_fn))
     assert_true(det == false, "memchr misdetected as hooked: " .. tostring(reason))
@@ -133,7 +133,7 @@ test("lua.check with strict=false treats missing symbols as inconclusive", funct
     assert_true(det == false, "strict=false must not flag missing symbols: " .. tostring(reason))
 end)
 
--- 3a. Детектор хуков на синтетических байтах (чтение своей malloc'нутой памяти).
+-- 3a. Hook detector on synthetic bytes (reading our own malloc'd memory).
 test("lua.is_hooked detects synthetic hooks and clean prologues", function()
     local lua = require("libs.lua")
     ffi.cdef [[ void *malloc(size_t n); ]]
@@ -146,8 +146,8 @@ test("lua.is_hooked detects synthetic hooks and clean prologues", function()
         return lua.is_hooked(ffi.cast("void*", buf))
     end
 
-    -- Причина теперь несёт класс цели: «Inline JMP -> anonymous memory (…)»,
-    -- потому что переход в анонимную память — хук, а в другой модуль — нет.
+    -- Reason now carries the target class: "Inline JMP -> anonymous memory (...)",
+    -- since jumping to anonymous memory is a hook while another module is not.
     local det, reason = scan("\xE9\x90\x00\x00\x00")          -- Inline JMP
     assert_true(det == true and reason:find("Inline JMP", 1, true) == 1, tostring(reason))
 
@@ -157,11 +157,11 @@ test("lua.is_hooked detects synthetic hooks and clean prologues", function()
     det, reason = scan("\x90\x90\x90\x90\x90")                -- NOP sled
     assert_true(det == true and reason:find("NOP sled", 1, true) == 1, tostring(reason))
 
-    det, reason = scan("\x48\x8B\xC4\x48\x89\x58\x08")       -- mov rax,rsp; save rbx — чистый prologue
+    det, reason = scan("\x48\x8B\xC4\x48\x89\x58\x08")       -- mov rax,rsp; save rbx -- clean prologue
     assert_true(det == false, "clean prologue misdetected: " .. tostring(reason))
 end)
 
--- 3b. Сквозной детект подменённого builtin'а (подмена в _G, восстановление после).
+-- 3b. End-to-end detection of a replaced builtin (swap in _G, restore after).
 test("antihook.check detects a Lua wrapper substituted for a builtin", function()
     local antihook = require("libs.antihook")
     local original_print = _G.print
@@ -175,7 +175,7 @@ test("antihook.check detects a Lua wrapper substituted for a builtin", function(
         "reason must mention the builtin check, got: " .. tostring(reason))
 end)
 
--- 3c. unit-тесты boundary_match (границы слова, а не подстрока).
+-- 3c. unit tests for boundary_match (word boundaries, not substring).
 test("antidebug.boundary_match matches whole words only", function()
     local antidebug = require("libs.antidebug")
     local bm = antidebug.boundary_match
@@ -189,7 +189,7 @@ test("antidebug.boundary_match matches whole words only", function()
     assert_true(bm("proxifier.exe", "proxifier") == true)
 end)
 
--- 4. Конфигурация protect.
+-- 4. protect configuration.
 test("protect.configure accepts known keys and returns module", function()
     local protect = require("libs.protect")
     local ret = protect.configure({ verbose = false, crash_on_detect = true, on_check_error = "fail" })
@@ -198,7 +198,7 @@ end)
 
 test("protect.configure rejects unknown keys", function()
     local protect = require("libs.protect")
-    local ok = pcall(protect.configure, { crsh_on_detect = true }) -- опечатка
+    local ok = pcall(protect.configure, { crsh_on_detect = true }) -- typo
     assert_true(ok == false, "unknown config key must raise an error")
 end)
 
@@ -216,10 +216,10 @@ test("protect.get_config returns a copy", function()
     assert_true(protect.get_config().crash_on_detect ~= "mutated", "get_config must return a copy")
 end)
 
--- 5. dev/hook.lua помечен как внутренний инструмент и не требуется модулями.
+-- 5. dev/hook.lua is marked as an internal tool and not required by modules.
 test("dev/hook.lua dev tool exists and is not required by pipeline modules", function()
     local marker = assert(io.open("dev/hook.lua")):read("*a")
-    assert_true(marker:find("dev-инструмент", 1, true) ~= nil, "dev/hook.lua must carry the internal-tool marker")
+    assert_true(marker:find("dev tool", 1, true) ~= nil, "dev/hook.lua must carry the internal-tool marker")
 
     local files = { "libs/protect.lua", "libs/lua.lua", "libs/antihook.lua", "libs/antidebug.lua", "main.lua", "dummy.lua" }
     for _, name in ipairs(files) do
@@ -229,8 +229,8 @@ test("dev/hook.lua dev tool exists and is not required by pipeline modules", fun
     end
 end)
 
--- 5b. Точка входа: main.lua — не музейный экспонат. Пока проверялся только
--- синтаксис, и опечатка в порядке "защита, потом нагрузка" прошла бы молча.
+-- 5b. Entry point: main.lua must actually gate the payload on protect.run
+-- instead of only passing a syntax check.
 test("main.lua gates the payload on protect.run", function()
     local saved_protect, saved_dummy = package.loaded["libs.protect"], package.loaded["dummy"]
     local real_print = print
@@ -262,8 +262,8 @@ test("main.lua gates the payload on protect.run", function()
     package.loaded["libs.protect"], package.loaded["dummy"] = saved_protect, saved_dummy
 end)
 
--- 6. Пайплайн: fail-closed по ошибке шага + on_check_error=ignore.
--- ВАЖНО: шаги регистрируются на весь процесс — эти тесты должны быть последними.
+-- 6. Pipeline: fail-closed on step error + on_check_error=ignore.
+-- NOTE: steps are process-global -- these tests must run last.
 test("protection.run: check error is fail-closed by default", function()
     local protect = require("libs.protect")
     protect.configure({ crash_on_detect = false, hide_thread = false, anti_attach = false, on_check_error = "fail", verbose = false })
@@ -278,13 +278,13 @@ end)
 test("protection.run: on_check_error=ignore skips broken steps", function()
     local protect = require("libs.protect")
     protect.configure({ crash_on_detect = false, hide_thread = false, anti_attach = false, on_check_error = "ignore", verbose = false })
-    -- шаг "boom" всё ещё зарегистрирован из предыдущего теста
+    -- step "boom" is still registered from the previous test
     local ok, reason = protect.run()
     assert_true(ok == true, "on_check_error=ignore must skip broken steps, got: " .. tostring(reason))
 end)
 
 
--- 7. Быстрые победы: fuzz/property, запертый pipeline, logger, watchdog.
+-- 7. Quick wins: fuzz/property, sealed pipeline, logger, watchdog.
 
 test("lua.is_hooked never crashes on random bytes", function()
     local lua = require("libs.lua")
@@ -424,7 +424,7 @@ end)
 test("protect.configure validates logger type", function()
     local protect = require("libs.protect")
     assert_true(pcall(protect.configure, { logger = "not a function" }) == false)
-    -- невалидный вызов не должен ничего менять: логгер по-прежнему можно снять штатно
+    -- invalid call must not mutate state: logger can still be cleared normally
     protect.configure({ logger = false })
     assert_true(protect.get_config().logger == nil, "logger must be unsettable via false")
 end)
@@ -441,7 +441,7 @@ test("protect.loop: hits confirmed only after watchdog_confirm_hits in a row", f
         shuffle = false,
         watchdog_confirm_hits = 3,
     })
-    -- всегда детектит; boom (если ещё зарегистрирован) глотается on_check_error=ignore
+    -- always detects; boom (if still registered) is swallowed by on_check_error=ignore
     protect.pipeline.add("flaky_step", function() return true, "nope" end)
 
     local ok1, reason1 = protect.loop()
@@ -458,13 +458,13 @@ test("protect.loop: hits confirmed only after watchdog_confirm_hits in a row", f
     protect.configure({ watchdog_confirm_hits = 2, on_check_error = "fail" })
 end)
 
--- 8. Углубление защиты: thread sweep / VirtualQuery RWX / VEH / self-integrity.
+-- 8. Deepened protection: thread sweep / VirtualQuery RWX / VEH / self-integrity.
 
 test("integrity: runtime closure churn (PROTO_CLCOUNT) does not trip verify", function()
     local integrity = require("libs.integrity")
     local fake = {}
-    -- Внутреннее замыкание создаётся на каждый вызов: lj_func.c насыщает
-    -- 3-битный счётчик замыканий прототипа, и сырой string.dump «плывёт».
+    -- Inner closure created per call: lj_func.c saturates the prototype's
+    -- 3-bit closure counter, causing raw string.dump to drift.
     fake.churn = function()
         local inner = function() return 1 end
         return inner()

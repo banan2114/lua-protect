@@ -6,9 +6,9 @@ local protect = require("tools.luaprotect")
 -- path once here instead of teaching every call site.
 local IS_WINDOWS = package.config:sub(1, 1) == "\\"
 
--- Интерпретатор — самый отрицательный индекс arg: при запуске с -e перед
--- скриптом arg[-1] это аргумент -e, а путь к luajit лежит глубже. Именно так
--- windows-раннер запускает suite, и arg[-1] там оказывался строкой кода.
+-- The interpreter sits at the most negative arg index: when launched with -e,
+-- arg[-1] is the -e code string and the luajit path is deeper (this is how
+-- the Windows runner invokes the suite).
 local function interpreter()
     local i, path = -1, nil
 
@@ -20,8 +20,8 @@ local function interpreter()
     return path or "luajit"
 end
 
--- Путь к интерпретатору так, как его понимает cmd.exe: bash отдаёт /d/a/...,
--- cmd понимает только D:\a\... и не дописывает .exe к пути с каталогом.
+-- Interpreter path formatted for cmd.exe: bash gives /d/a/... while cmd
+-- expects D:\a\... and does not append .exe when a directory is present.
 local function windows_exe()
     local path = interpreter():gsub("^/(%a)/", "%1:/"):gsub("/", "\\")
 
@@ -32,14 +32,11 @@ local function windows_exe()
     return path
 end
 
--- Запустить CLI отдельным процессом и вернуть его вывод.
+-- Run the CLI in a subprocess and return its output.
 --
--- На Windows io.popen идёт через cmd.exe, который ломает строку с путём в
--- кавычках: то снимает первую и последнюю кавычку, то не находит файл по
--- абсолютному пути. Вместо того чтобы угадывать его разбор, пробуем четыре
--- написания, от самого безопасного. Первое вообще без кавычек: кладём каталог
--- интерпретатора в PATH и зовём его по имени. Ответ, который сам является
--- руганью оболочки, ответом не считается.
+-- On Windows io.popen goes through cmd.exe, which mishandles quoted paths.
+-- Try four invocation forms from safest onward; the first avoids quotes by
+-- putting the interpreter directory in PATH. Shell errors are not treated as output.
 local SHELL_NOISE = {
     "is not recognized as an internal or external command",
     "operable program or batch file",
@@ -61,8 +58,7 @@ local function sh_quote(text)
     return "'" .. text:gsub("'", [['\'']]) .. "'"
 end
 
--- Возвращается вместо ответа, когда оболочка вообще не смогла запустить
--- процесс: это не ответ CLI, и делать вид, что он что-то сказал, нельзя.
+-- Returned when the shell could not launch the process at all.
 local cli_unavailable = setmetatable({}, { __tostring = function() return "<no process>" end })
 
 local function cli(args)
@@ -105,8 +101,8 @@ local function cli(args)
         end
     end
 
-    -- Пустой ответ не считается ответом: вызывающий получает cli_unavailable и
-    -- сам решает, пропускать проверку или падать.
+    -- Empty output is not a valid reply: caller receives cli_unavailable and
+    -- decides whether to skip or fail.
     return cli_unavailable, tried
 end
 
@@ -151,11 +147,9 @@ local VM_SOURCE = [[
     return table.concat(out, "|"), "marker-string"
 ]]
 
--- Программа, которую VM собирает: раньше здесь был `goto`, и он же был
--- единственным поводом для fallback. Метки теперь поддерживаются (П4), так что
--- механизм отказа проверяется подставным отказом компилятора: проверяется то,
--- что делает билдер, когда VM отказала, а не то, какой синтаксис отказан
--- сегодня.
+-- Program compiled by the VM: labels/goto are now supported (P4), so the
+-- fallback path is tested with a forced compiler failure instead of relying
+-- on unsupported syntax.
 local UNSUPPORTED_SOURCE = [[
     local total = 0
     for i = 1, 5 do
@@ -226,8 +220,8 @@ test("a VM refusal fails the build unless the fallback is asked for", function()
     assert(type(info.fallback) == "string", "fallback reason was not reported")
     assert(evaluate(output) == evaluate(UNSUPPORTED_SOURCE), "fallback output changed behavior")
 
-    -- Контроль: без подставного отказа та же программа собирается в VM. Метки и
-    -- `goto` -- обычный `continue` -- поддерживаются (П4).
+    -- Control: without a forced failure the same program compiles into the VM.
+    -- Labels and `goto` (ordinary `continue`) are supported (P4).
     local compiled, built = protect.protect(UNSUPPORTED_SOURCE, { seed = 103 })
     assert(built.mode == "vm", "goto no longer compiles in the VM: " .. tostring(built.mode))
     assert(evaluate(compiled) == evaluate(UNSUPPORTED_SOURCE), "goto changed behavior")
@@ -276,9 +270,8 @@ test("--vm-strings const declares itself a debug layout", function()
     os.remove(output)
 
     if text == cli_unavailable then
-        -- Проверка требует второго процесса. На windows-раннере cmd.exe его не
-        -- запускает ни одним из написаний (см. cli), и это ограничение среды,
-        -- а не сборки: тот же --version проверяет linux-джоба и шаг rock.
+        -- Requires a subprocess. On the Windows runner cmd.exe cannot launch it
+        -- (environment limitation, not a build bug); Linux and rock jobs cover --version.
         print("skip - the CLI warning is checked where a second process can start")
         return
     end
@@ -328,9 +321,9 @@ test("--customer fingerprints the buyer into the seed and the signed mark", func
 end)
 
 test("--mark-key signs the build and --read-mark proves it", function()
-    -- П7: метка перестаёт быть надписью и становится подписью. Подпись живёт в
-    -- комментарии (нулевая ширина) и в штампе, который печатает сам артефакт,
-    -- поэтому срезанный комментарий метку не прячет.
+    -- P7: the mark is a signature, not a label. It lives in a zero-width
+    -- comment and in the stamp printed by the artifact, so stripping comments
+    -- cannot hide it.
     local ai = require("tools.ai")
     local key_path = os.tmpname() .. ".mark.key"
     local key = string.rep("mark-key-", 4)
@@ -358,14 +351,14 @@ test("--mark-key signs the build and --read-mark proves it", function()
     local said = cli('--read-mark "' .. output .. '" --mark-key "' .. key_path .. '"')
     assert(said:find("signature ok", 1, true), "the CLI did not confirm the mark: " .. tostring(said))
 
-    -- Чужой ключ — не подтверждение: подпись проверяема, а не декоративна.
+    -- A foreign key does not verify: the signature is real, not decorative.
     local wrong = os.tmpname() .. ".other.key"
     local wrong_file = assert(io.open(wrong, "wb")); wrong_file:write(string.rep("x", 32)); wrong_file:close()
     local denied = cli('--read-mark "' .. output .. '" --mark-key "' .. wrong .. '"')
     assert(denied:find("signature does not match", 1, true),
         "a wrong key was accepted: " .. tostring(denied))
 
-    -- Комментарии срезаны: остаётся штамп, который артефакт печатает сам.
+    -- Comments stripped: the stamp printed by the artifact remains.
     local stripped_path = os.tmpname() .. ".stripped.lua"
     local stripped = text:gsub(ai.ZERO, ""):gsub(ai.NON_JOINER, "")
     local stripped_file = assert(io.open(stripped_path, "wb")); stripped_file:write(stripped); stripped_file:close()
@@ -375,8 +368,8 @@ test("--mark-key signs the build and --read-mark proves it", function()
         "the stripped build did not answer its own stamp: " .. tostring(stamped))
     assert(stamped:find("signature ok", 1, true), "the stamp does not verify: " .. tostring(stamped))
 
-    -- И сам артефакт не должен вести себя иначе: штамп — это ветка по env,
-    -- а не изменение поведения. Срезанный вариант тоже работает.
+    -- Behavior must be unchanged: the stamp is an env-gated branch. The stripped
+    -- variant must still run.
     assert(assert(loadstring(stripped))() == 4, "the stripped artifact stopped working")
     assert(assert(loadstring(text))() == 4, "the artifact stopped working")
 

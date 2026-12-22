@@ -159,6 +159,7 @@ CI гоняет наборы на Linux, macOS и Windows (LuaJIT 2.1). Тег `
 - [`docs/api.md`](docs/api.md) — интерфейс сборщика и поля `info`.
 - [`docs/native-module.md`](docs/native-module.md), [`native/README.md`](native/README.md) — нативный модуль.
 - [`docs/activation.md`](docs/activation.md) — протокол активации и лизы.
+- [`docs/server.md`](docs/server.md) — сервер активации за пять минут: `server.lua init` → `doctor` → `run`.
 - [`docs/host-binding.md`](docs/host-binding.md) — привязка к хосту.
 - [`docs/vm-select.md`](docs/vm-select.md) — selective/except: граница, цена, замеры.
 - [`docs/anti-reader.md`](docs/anti-reader.md), [`docs/anti-ai.md`](docs/anti-ai.md),

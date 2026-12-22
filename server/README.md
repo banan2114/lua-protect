@@ -1,5 +1,8 @@
 # Activation backend
 
+> Quickstart (one config file, no env assembly): [`docs/server.md`](../docs/server.md) — `luajit tools/server.lua init`, `doctor`, `run`. This file is the deep reference behind it.
+
+
 A small HTTP service that issues leases for `--activate-url`. Standard library
 Python 3.10+, no dependencies, one file.
 

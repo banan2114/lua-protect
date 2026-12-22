@@ -72,6 +72,19 @@ test: ## Прогнать smoke-, VM-, обфускатор-, release-builder-, 
 	$(LUAJIT) tests/activation.lua
 	$(LUAJIT) tests/reader.lua
 	$(LUAJIT) tests/telemetry.lua
+	$(LUAJIT) tests/server.lua
+
+server-init: ## Создать server-data/: ключи и config.env сервера активации
+	$(LUAJIT) tools/server.lua init
+
+server-doctor: ## Проверить настройку сервера активации и назвать исправления
+	$(LUAJIT) tools/server.lua doctor
+
+server-run: ## Запустить сервер активации из server-data/config.env
+	$(LUAJIT) tools/server.lua run
+
+server-status: ## Спросить живой сервер: health и сводка админки
+	$(LUAJIT) tools/server.lua status
 
 native-test: ## Только тесты нативного модуля
 	$(LUAJIT) tests/native.lua

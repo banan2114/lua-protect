@@ -501,6 +501,69 @@ local function __unblob(s) if s:byte(1)==1 then return __lz(s:sub(2)) end return
 
 local DECODE_SOURCE = B64_SOURCE .. DESC_SOURCE .. LZ_SOURCE
 
+-- Per-build spellings of the static decode/runtime templates (the mba_*
+-- forms inside emit()). File scope on purpose: emit() sits at LuaJIT's
+-- 200-local ceiling, so nothing may add a local there. spell_decode_source
+-- rewrites __dig's one plain loop; spell_runtime does the same for the
+-- frame-chain key and the successor-shuffle step inside the assembled
+-- runtime text. Both assert the shape they rewrite is still present -- a
+-- silent miss would ship the plain spelling in every build.
+local spelled_decode_source = DECODE_SOURCE
+local function spell_decode_source(rand, mba_expr31, mba_fold)
+    local src, n = DECODE_SOURCE:gsub(
+        "h=%(h%*31%+s:byte%(i%)%+key%)%%2147483647", function()
+            return "h=" .. mba_expr31(rand, mba_fold, "h", "(s:byte(i)+key)", false)
+        end, 1)
+    assert(n == 1, "internal: __dig loop spelling not found in DECODE_SOURCE")
+    return src
+end
+local function spell_runtime(runtime, rand, mba_add, mba_fold)
+    local n1, n2
+    runtime, n1 = runtime:gsub("local key = %(__blob_key %+ prev%) %% 2147483647",
+        function() return "local key = " .. mba_add("__blob_key", "prev") end, 1)
+    runtime, n2 = runtime:gsub("st=%(st%*48271%)%%2147483647", function()
+        if rand(2) == 1 then return "st=((st*48271))%2147483647" end
+        return "st=" .. mba_fold("(st*48271)")
+    end, 1)
+    assert(n1 == 1 and n2 == 1, "internal: runtime spelling sites not found")
+    return runtime
+end
+
+-- (acc + add) % M when the addend is past 2^53 (the Knuth products in the
+-- chain keys, ~5.7e18): +c-c wraps and reassociation round there, so only
+-- plain, Mersenne fold and doubling survive -- doubling is exact at any
+-- magnitude because scaling by 2 commutes with rounding. `add` must be
+-- pure: the fold spells it twice.
+local function mba_add_big(rand, mba_fold, acc, add)
+    local form = rand(3)
+    if form == 1 then
+        return "(" .. acc .. "+(" .. add .. "))%2147483647"
+    elseif form == 2 then
+        return mba_fold("(" .. acc .. "+" .. add .. ")")
+    end
+    return "(((" .. acc .. "*2)+((" .. add .. ")*2))/2)%2147483647"
+end
+
+-- Expression spelling of (acc*31 + add) % M for the proto-chain links and
+-- __dig's loop. One expression, no temp statement (mba_step's temp form
+-- would cost a local per record/byte). The *31 as product, difference or
+-- neighbourhood sum; the addend optionally wrapped; the reduction plain
+-- or folded. fold_ok=false keeps per-byte sites from spelling add twice.
+local function mba_expr31(rand, mba_fold, acc, add, fold_ok)
+    local form = rand(fold_ok and 5 or 4)
+    if form == 1 then
+        return "((" .. acc .. "*31)+" .. add .. ")%2147483647"
+    elseif form == 2 then
+        return "((" .. acc .. "*32-" .. acc .. ")+" .. add .. ")%2147483647"
+    elseif form == 3 then
+        return "((" .. acc .. "*30+" .. acc .. ")+" .. add .. ")%2147483647"
+    elseif form == 4 then
+        local c = rand(2147483646)
+        return "((" .. acc .. "*31)+(" .. add .. "+" .. c .. "-" .. c .. "))%2147483647"
+    end
+    return mba_fold("((" .. acc .. "*31)+" .. add .. ")")
+end
+
 local APPEND_SOURCE = [[
 return function(__protos,__constants,__opcodes,__seed,__debug_symbols,__writeu,__mk_i64)
 local function __append_program(program,name)
@@ -976,6 +1039,16 @@ local function emit(program, source_name, options)
     -- verify any one form; what it cannot do is recognise one build's
     -- spelling in the next, and the fold is not one of the linear forms the
     -- off-the-shelf MBA passes eat.
+    -- The same treatment covers the proto-chain links (the Knuth xor key
+    -- and the *31 accumulations), __dig's loop, the frame-chain key, the
+    -- successor shuffle, the self-hash stepper and the bind/emulator
+    -- seeds: every emitted mod-M shape is drawn per build now, so no one
+    -- spelling has to be read twice. One caution the chain sites taught:
+    -- (k*2654435761) is about 5.7e18, past 2^53, where +c-c wraps and
+    -- reassociation stop being exact in doubles -- mba_add_big keeps only
+    -- the forms that survive there (plain, Mersenne fold, doubling:
+    -- scaling by 2 commutes with rounding, so (2a+2b)/2 == a+b bit for
+    -- bit, and the fold identity holds for any integer-valued double).
     local function mba_fold(sum)
         return "((" .. sum .. "%2147483648+math.floor(" .. sum ..
             "/2147483648))%2147483647)"
@@ -1009,15 +1082,27 @@ local function emit(program, source_name, options)
             "math.floor(__mt/2147483648) " .. acc .. "=__mt%2147483647"
     end
     local function mba_add(acc, add)
-        local form = rand(3)
+        local form = rand(5)
+        local c
         if form == 1 then
             return "(" .. acc .. "+" .. add .. ")%2147483647"
         elseif form == 2 then
             return mba_fold("(" .. acc .. "+" .. add .. ")")
+        elseif form == 3 then
+            c = rand(2147483646)
+            return "(" .. acc .. "+(" .. add .. "+" .. c .. "-" .. c .. "))%2147483647"
+        elseif form == 4 then
+            -- Reassociation around a drawn constant. Safe while both
+            -- operands stay below 2^53 (every mba_add caller but the
+            -- Knuth products, which use mba_add_big).
+            c = rand(2147483646)
+            return "((" .. acc .. "+" .. c .. ")+(" .. add .. "-" .. c .. "))%2147483647"
         end
-        local c = rand(2147483646)
-        return "(" .. acc .. "+(" .. add .. "+" .. c .. "-" .. c .. "))%2147483647"
+        -- Doubling: (2a + 2b)/2, exact because the numerator is even and
+        -- scaling by 2 commutes with rounding at any magnitude.
+        return "(((" .. acc .. "*2)+((" .. add .. ")*2))/2)%2147483647"
     end
+
 
     -- Strings are virtualised unless the build asks for the plain constant
     -- table; superinstructions need to know before they are chosen.
@@ -2301,8 +2386,10 @@ local function emit(program, source_name, options)
     if proto_chain then
         chain_state = "local __ck={[1]=" .. tostring(chain_base) .. "}; local __ck_ready=1; local __NPROTOS=" .. tostring(#prototypes) .. "; "
         chain_get = "if not proto.__F_dyn then ck=__ck[id]; if not ck then error('damaged payload') end end; "
-        chain_unseal = "if ck then one=__xor_stream(one,(ck+k*2654435761)%2147483647); for j=1,#one do h=(h*31+one:byte(j)+ck)%2147483647 end end; "
-        chain_advance = "if ck then __ck[id+1]=(ck*31+h)%2147483647; if __ck[id+1]==0 then __ck[id+1]=1 end end; "
+        chain_unseal = "if ck then one=__xor_stream(one," .. mba_add_big(rand, mba_fold, "ck", "(k*2654435761)") ..
+            "); for j=1,#one do h=" .. mba_expr31(rand, mba_fold, "h", "(one:byte(j)+ck)", false) .. " end end; "
+        chain_advance = "if ck then __ck[id+1]=" .. mba_expr31(rand, mba_fold, "ck", "h", true) ..
+            "; if __ck[id+1]==0 then __ck[id+1]=1 end end; "
         chain_walk = "local function __chain_to(id) if id>__NPROTOS then id=__NPROTOS end; while __ck_ready<id do local p=__protos[__ck_ready]; if p and not __code_cache[p] then __decode_core(p) end; __ck_ready=__ck_ready+1 end end "
         chain_hook = "if not proto.__F_dyn then __chain_to(proto.__F_id) end; "
     end
@@ -2449,16 +2536,20 @@ local function emit(program, source_name, options)
         "__make_closure", "__ename", "__dynamic_compiler", "__append_program",
     }
 
+    -- __dig's loop spelled per build into the file-scope slot (emit() is
+    -- at the 200-local ceiling; see spell_decode_source).
+    spelled_decode_source = spell_decode_source(rand, mba_expr31, mba_fold)
+
     local runtime=table.concat({
         "return function(__NF,__G,__L,__RD,__ENV,__CHUNK,__BEAT,__STEP,__nx,__ffi,__TAINT,__LAPSE" .. (sliced and ",__FETCH" or "") .. ")\nlocal __alpha=",
         b64_literal(b64_alphabet),
-        "\nlocal __blob_key=(", tostring(runtime_key_base), "+__RD)%2147483647\nif __blob_key==0 then __blob_key=1 end\nlocal __dig_key=", tostring(payload_digest_key), "\n",
+        "\nlocal __blob_key=" .. mba_add(tostring(runtime_key_base), "__RD") .. "\nif __blob_key==0 then __blob_key=1 end\nlocal __dig_key=", tostring(payload_digest_key), "\n",
         (num_enabled and ("local __numregs=" .. num_literal .. " local __numdigest=" .. num_digest .. "\n") or ""),
         "local __need_step=", tostring(step_base and true or false), "\nlocal __max_steps=", tostring(math.floor(max_steps)), "\nlocal __seed=", tostring(seed), "\nlocal __debug_symbols=", tostring(debug_symbols), "\nlocal __anti=", tostring(options.anti_debug and true or false), "\n",
         "local function __mkconst(v,i) local key=(__seed+i*37)%251+1; local o={} for j=1,#v do o[j]=string.char((v:byte(j)+key+(j*11)%256)%256) end; return table.concat(o) end\n",
         "local function __unmask(v,i) local key=(__seed+i*37)%251+1; local o={} for j=1,#v do o[j]=string.char((v:byte(j)-key-(j*11)%256)%256) end; return table.concat(o) end\n",
         LAPSE_CHECK_SOURCE,
-        DECODE_SOURCE, ((step_base or proto_chain) and STEP_XOR_SOURCE or ""),
+        spelled_decode_source, ((step_base or proto_chain) and STEP_XOR_SOURCE or ""),
         (native_strings and "local __vbuf,__vlen,__vcap\n" or ""),
         [[local function __u(s,p) local v,m=0,1; ]] .. __u_open .. [[ local b=s:byte(p); if not b then error('bad payload') end; p=p+1; v=v+(b%128)*m; if b<128 then return v,p end; m=m*128; if m>2147483648 then error('bad payload') end]] .. __u_close .. [[ end
 local function __str(s,p) local n; n,p=__u(s,p); return s:sub(p,p+n-1),p+n end
@@ -2637,9 +2728,9 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         .. "if __need_step and not proto.__F_dyn then key=__STEP(id) end; "
         .. chain_get
         .. "if not __need_step then proto.__F_code=nil end; "
-        .. "local raw={}; local h=5381; "
+        .. "local raw={}; local h=" .. mba_add("0", "5381") .. "; "
         .. "for k=1,#s do local rec=s[k]; "
-        .. "if key then rec=__xor_stream(rec,(key+k*2654435761)%2147483647) end; "
+        .. "if key then rec=__xor_stream(rec," .. mba_add_big(rand, mba_fold, "key", "(k*2654435761)") .. ") end; "
         .. "local o,on={},0; for j=1,#rec do on=on+1; o[on]=(rec:byte(j)-((__seed+id*__MIX_ID+k*__MIX_I+j*__MIX_OFF)%256))%256 end; "
         .. "local one=string.char(unpack(o,1,on)); "
         .. chain_unseal
@@ -2703,7 +2794,8 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         "local __self_cd=", tostring(math.floor(self_hash_steps)), "\n",
         "local __self_state=", tostring(self_hash_key % 2147483646 + 1), "\n",
         "local function __self_interval() if __self_every<=0 then return 1073741824 end "
-            .. "__self_state=(__self_state*48271)%2147483647 "
+            .. (rand(2) == 1 and "__self_state=((__self_state*48271))%2147483647 "
+                or "__self_state=" .. mba_fold("(__self_state*48271)") .. " ")
             .. "return math.floor(__self_every/2)+1+(__self_state%(__self_every+1)) end\n",
         "local __self_slices,__self_len,__self_turn\n",
         "local function __self_check(__lp)\n",
@@ -2870,6 +2962,10 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         "if __anti and __host_debug and __host_debug.gethook then local __hok,__hook=__host_pcall(__host_debug.gethook); if __hok and __hook~=nil then error(__prefix..'instrumentation detected',0) end end; if __anti and __host_debug and __host_debug.getinfo then local __gi=__host_debug.getinfo; if __host_loadstring then local __ok,__d=__host_pcall(__gi,__host_loadstring,'S'); if __ok and __d and __d.what~='C' then error(__prefix..'instrumentation detected',0) end end; if __host_load and __host_load~=__host_loadstring then local __ok,__d=__host_pcall(__gi,__host_load,'S'); if __ok and __d and __d.what~='C' then error(__prefix..'instrumentation detected',0) end end; local __pok,__pd=__host_pcall(__gi,pcall,'S'); if __pok and __pd and __pd.what~='C' then error(__prefix..'instrumentation detected',0) end end; local __env=__ENV or __global_env; local __chunk_fn=__CHUNK; local __budget={steps=0}; local __result=__pack(__host_pcall(__run,1,__env,{}, __argv,__budget,__chunk_fn)); if not __result[1] then __host_error(__result[2],0) end; " .. (live_decoys and "__decoy_pass(); " or "") .. "return __unpack(__result,2,__result.n)\n",
         "end\nend\n",
     })
+
+    -- Frame-chain key and successor-shuffle step spelled per build inside
+    -- the assembled runtime (file-scope helper; emit() has no locals spare).
+    runtime = spell_runtime(runtime, rand, mba_add, mba_fold)
 
     -- Each slice is finished on its own: field substitution, the renaming
     -- pass and the opcode-alias sweep are all whole-text transforms, and no
@@ -3151,7 +3247,7 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
     if need_decoders then
         loader_stmts[#loader_stmts + 1] = (native_loader or native_runtime) and
             ("__b64=(function()\n" .. B64_SOURCE .. "\nreturn __b64 end)()") or
-            ("__b64,__desc,__dig,__unblob=(function()\n" .. DECODE_SOURCE ..
+            ("__b64,__desc,__dig,__unblob=(function()\n" .. spelled_decode_source ..
                 "\nreturn __b64,__desc,__dig,__unblob end)()")
     end
     -- An embedded module travels compressed (LZSS + base64 is smaller than
@@ -3471,7 +3567,7 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
             "__bf=__ld(" , quote("return (" .. bind_probe .. ")"),
             ") __bv=nil if __bf then local __ok,__v=pcall(__bf) if __ok then __bv=tostring(__v) end end",
             " if __bv==nil then error('damaged payload') end",
-            " __bind=(2166136261+", tostring(bind_salt), ")%2147483647",
+            " __bind=" .. mba_add("2166136261", tostring(bind_salt)),
             " for __i=1,#__bv do " .. mba_step("__bind", "__bv:byte(__i)") .. " end",
         })
         loader_stmts[#loader_stmts + 1] = "__rd=" .. mba_add("__rd", "__bind")
@@ -3482,7 +3578,7 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
             "__af=__ld(", quote("return (" .. check.expr .. ")"),
             ") __ab=nil if __af then local __ok,__v=pcall(__af) if __ok then __ab=tostring(__v) end end",
             " if __ab==nil then __ab='?' end",
-            " __ae=(2166136261+", tostring(emu_salts[index]), ")%2147483647",
+            " __ae=" .. mba_add("2166136261", tostring(emu_salts[index])),
             " for __i=1,#__ab do " .. mba_step("__ae", "__ab:byte(__i)") .. " end",
             " __rd=" .. mba_add("__rd", "__ae"),
         })

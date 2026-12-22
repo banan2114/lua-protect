@@ -1042,8 +1042,11 @@ test("payload ships as chained frames", function()
     assert(visible:find("local function __win(fetch)", 1, true), "runtime lost the frame window")
     -- The key of frame i is built from the plaintext digest of frame i-1: a
     -- frame on its own does not open, and the next one needs the one before.
-    assert(visible:find("local key = (__blob_key + prev) % 2147483647", 1, true),
-        "frames are not chained")
+    -- The frame-chain key is spelled per build now (MBA forms), so the
+    -- plain shape must be gone; the execution check below is the proof
+    -- the key still chains.
+    assert(not visible:find("local key = (__blob_key + prev) % 2147483647", 1, true),
+        "the frame-chain key kept its plain spelling")
     assert(visible:find("if __dig(plain, __dig_key + index) ~= __G[index]", 1, true),
         "a frame is not authenticated")
     assert(assert(loadstring(visible))() == 40000, "framed payload changed execution")
@@ -1459,7 +1462,6 @@ return f6(9)
     local ok, err = pcall(assert(loadstring(skipped)))
     assert(not ok, "skipping the chain walk still ran the program")
     assert(tostring(err):find("damaged payload", 1, true), "wrong failure: " .. tostring(err))
-
     -- A wrong starting key must break the first prototype as well.
     local base = chain:match("__ck={%[1%]=(%d+)%}")
     assert(base, "no chain base in the runtime")
@@ -1467,6 +1469,32 @@ return f6(9)
     assert(wrong ~= chain, "the chain base was not patched")
     local ok2 = pcall(assert(loadstring(wrong)))
     assert(not ok2, "a wrong chain base still decoded the program")
+end)
+
+test("mod-M arithmetic is spelled per build, never plain (MBA)", function()
+    -- Every emitted (x op y) % 2147483647 shape on the key paths -- both
+    -- chain Knuth keys, both *31 accumulations, __dig's loop and the
+    -- decode core's record key -- is drawn per build from the MBA forms.
+    -- The plain spellings must not survive any seed, and the spelled
+    -- builds must still execute identically (the forms are exact).
+    local source = "local t = {} for i = 1, 60 do t[i] = i * i - i end return t[60]"
+    local plain = {
+        "(ck+k*2654435761)%2147483647",
+        "(ck*31+h)%2147483647",
+        "h=(h*31+s:byte(i)+key)%2147483647",
+        "(key+k*2654435761)%2147483647",
+    }
+    for _, seed in ipairs({ 77, 78, 79 }) do
+        local chain = assert(vm.emit(vm.compile(source), "chain.lua",
+            { seed = seed, hide_runtime = false, rename_runtime = false, proto_chain = true }))
+        for _, shape in ipairs(plain) do
+            assert(not chain:find(shape, 1, true),
+                "plain spelling survived seed " .. seed .. ": " .. shape)
+        end
+        -- And the machine still works: spelled keys open the same payload.
+        assert(assert(loadstring(chain))() == 3540,
+            "spelled chain build changed the result (seed " .. seed .. ")")
+    end
 end)
 
 test("long string literals survive the pool boundary", function()

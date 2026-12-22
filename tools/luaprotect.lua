@@ -53,6 +53,7 @@ local PRESETS = {
         hide_runtime = true,
         anti_debug = true,
         self_hash = 131072,
+        code_cache = 16,
         proto_chain = true,
         obfuscate_loader = true,
     },
@@ -84,18 +85,19 @@ for _, key in ipairs({
     "obfuscate_loader", "debug_symbols", "anti_debug", "anti_emulator", "anti_tamper", "split_strings", "opaque_predicates", "cff", "proxify",
     "seed", "max_steps", "dynamic_compiler", "bind_probe", "bind_expect",
     "bind_auto", "bind_roots", "bind_tolerate", "native_lib", "native_secret",
-    "native_embed", "native_guard", "native_loader", "native_strings", "native", "native_key",
+    "native_embed", "native_embed_sign", "native_guard", "native_loader", "native_strings", "native", "native_key",
     "anti_reader",
     "native_runtime", "native_payload", "native_inc", "native_payload_inc", "native_num", "native_num_inc",
     "native_secret_header", "native_names", "native_names_header",
     "native_marks", "native_marks_header", "native_junk", "native_junk_header",
     "native_cff", "native_cff_header", "native_constants", "native_sealed", "native_sealed_header",
-    "native_cc", "native_secret_file", "entropy_keys",
+    "native_cc", "native_secret_file", "entropy_keys", "native_bundle",
+    "native_mut", "native_mut_header",
     "license",
-    "license_tag", "activate_url", "activate_grace", "activate_cache", "activate_offline",
+    "license_tag", "activate_url", "activate_grace", "activate_cache", "activate_offline", "tamper_report",
     "activate_transport", "activate_bind", "activate_inc", "activate_sign_key",
     "name", "source_name", "validate", "stego", "cover", "allow_fallback",
-    "mark_key",
+    "mark_key", "customer",
 }) do
     OPTION_KEYS[key] = true
 end
@@ -155,6 +157,67 @@ local function resolve_options(options)
             end
             resolved[key] = value
         end
+    end
+    -- --native-bundle: the whole native set behind one switch. Every native
+    -- knob used to be opt-in on its own, so a "max" build silently shipped the
+    -- shared module, the payload format and the plain export names unless the
+    -- author remembered a dozen flags. Explicit options still win: the bundle
+    -- only fills what was left nil. It needs --native-cc because half of the
+    -- set (names, sealed, CFF, junk, marks, constants) only exists once the
+    -- module is recompiled around the generated headers.
+    require_boolean("native_bundle", resolved.native_bundle)
+    if resolved.native_bundle then
+        if resolved.native_lib == nil then
+            error("native_bundle needs --native-lib: the bundle hardens the "
+                .. "native module, there is nothing to harden without one", 2)
+        end
+        if resolved.native_cc == nil then
+            error("native_bundle needs --native-cc: the module is rebuilt per "
+                .. "build around generated headers (names, seal, CFF, junk, "
+                .. "marks, constants, runtime, payload); pass the compiler "
+                .. "command that builds it from native/ox.c", 2)
+        end
+        if resolved.native_embed then
+            error("native_bundle does not combine with --native-embed: "
+                .. "per-build export names and seals are compiled into a "
+                .. "module file, and an embedded one is rebuilt around "
+                .. "headers of its own; bundle the embed explicitly or drop "
+                .. "--native-embed", 2)
+        end
+        local bundle = {
+            native_loader = true, native_payload = true,
+            native_runtime = true, native_guard = true,
+            native_sealed = true, native_names = true,
+            native_marks = true, native_junk = true, native_mut = true,
+            native_constants = true, native_cff = true,
+            anti_reader = true, anti_emulator = true,
+        }
+        for key, value in pairs(bundle) do
+            if resolved[key] == nil then resolved[key] = value end
+        end
+        if resolved.native_secret == nil then resolved.native_secret = "auto" end
+        if resolved.code_cache == nil then resolved.code_cache = 8 end
+    end
+    -- --customer TAG: per-buyer fingerprint. Only a hash of the label is ever
+    -- embedded (the label itself stays in the builder's order book), the hash
+    -- is mixed into the seed -- so every seed-driven choice in the artifact
+    -- (opcode tables, handler shapes, decoys, layout) is this customer's --
+    -- and carried as an eighth mark field that --mark-key signs, so a leaked
+    -- copy names its buyer and a forged name does not verify. Recovery is
+    -- --read-mark; diffing two customers' copies localises nothing, because
+    -- the seed they were built from differs everywhere, not in one stamp.
+    if resolved.customer ~= nil then
+        if type(resolved.customer) ~= "string" or resolved.customer == ""
+            or #resolved.customer > 128 then
+            error("customer must be a non-empty string of at most 128 bytes "
+                .. "(a buyer label; only its hash is embedded)", 2)
+        end
+        local digest = require("tools.sha256").sha256("LPCU:" .. resolved.customer)
+        local hex = {}
+        for i = 1, 4 do hex[i] = string.format("%02x", digest:byte(i)) end
+        resolved.customer_code = table.concat(hex)
+        local code = tonumber(resolved.customer_code, 16)
+        resolved.seed = (((resolved.seed or 0) % 2147483648) * 48271 + code) % 2147483648
     end
     if not VERSIONS[resolved.vm or "auto"] and resolved.vm ~= "selective"
         and resolved.vm ~= "except" then
@@ -405,6 +468,24 @@ local function resolve_options(options)
                 "generated there", 2)
         end
     end
+    require_boolean("native_mut", resolved.native_mut)
+    if resolved.native_mut and resolved.native_lib == nil then
+        error("native_mut needs native_lib: the fold it draws lives in the module", 2)
+    end
+    if resolved.native_mut and not resolved.native_cc then
+        error("native_mut needs native_cc: the module is rebuilt with the drawn "
+            .. "arithmetic, and a module without it folds through the stock "
+            .. "multipliers every build shares", 2)
+    end
+    if resolved.native_mut_header ~= nil then
+        if type(resolved.native_mut_header) ~= "string" or resolved.native_mut_header == "" then
+            error("native_mut_header must be a path", 2)
+        end
+        if not resolved.native_mut then
+            error("native_mut_header only applies with native_mut: the arithmetic is "
+                .. "generated there", 2)
+        end
+    end
     require_boolean("native_constants", resolved.native_constants)
     if resolved.native_constants and resolved.native_lib == nil then
         error("native_constants needs native_lib: the tables it hides live in the module", 2)
@@ -451,6 +532,17 @@ local function resolve_options(options)
     require_boolean("native_embed", resolved.native_embed)
     if resolved.native_embed and resolved.native_lib == nil then
         error("native_embed needs native_lib", 2)
+    end
+    require_boolean("native_embed_sign", resolved.native_embed_sign)
+    if resolved.native_embed_sign and not resolved.native_embed then
+        error("native_embed_sign only applies with native_embed: there is no "
+            .. "embedded blob to authenticate", 2)
+    end
+    require_boolean("tamper_report", resolved.tamper_report)
+    if resolved.tamper_report and resolved.activate_url == nil then
+        error("tamper_report needs --activate-url: the report travels over the "
+            .. "activation transport to the same endpoint (LPREP1 lines, see "
+            .. "tools/telemetry.lua)", 2)
     end
     if resolved.license_tag ~= nil and type(resolved.license_tag) ~= "string" then
         error("license_tag must be a string", 2)
@@ -1319,6 +1411,7 @@ end
 local function marks_for(resolved, source, mode)
     local marks = build_marks(resolved.seed, source, mode)
     if resolved.ai_mark then marks.build = resolved.ai_mark end
+    if resolved.customer_code then marks.customer = resolved.customer_code end
     local key = mark_signing_key(resolved)
     if key then require("tools.ai").sign_marks(marks, key) end
     return marks
@@ -1341,8 +1434,9 @@ end
     -- share no long literal here.
 local function stamp_prefix(resolved, marks)
     if not marks then return end
-    local payload = string.format("LP7 %s %s %s %s\n", marks.build,
-        marks.batch or "-", marks.source or "-", marks.tag or "-")
+    local payload = string.format("LP7 %s %s %s %s %s\n", marks.build,
+        marks.batch or "-", marks.source or "-", marks.tag or "-",
+        marks.customer or "-")
     local name = "LP_BUILD_MARK"
     local state = 2166136261
     for i = 1, #payload do state = (state * 16777619 + payload:byte(i)) % 4294967296 end
@@ -1464,6 +1558,16 @@ local function embed_native_module(native, resolved, native_mod)
         error("native module looks empty: " .. resolved.native_lib, 2)
     end
     native.embedded = bytes
+    if native.embed_sign_seed then
+        -- Sign the raw module bytes (over their SHA-256): the loader verifies
+        -- before anything is written to a file or handed to dlopen, so a
+        -- swapped blob is refused instead of executed. Signing the packed
+        -- form would tie the signature to the packer; the bytes are the claim.
+        local ed = require("tools.ed25519")
+        local digest = require("tools.sha256").sha256(bytes)
+        native.embed_pub = ed.public_key(native.embed_sign_seed)
+        native.embed_sig = ed.sign(native.embed_sign_seed, digest)
+    end
     native.lib = resolved.native_lib:match("[^/\\]+$")
     native.temp_name = "ox_" .. native_mod.hex(native.salt) ..
         (resolved.native_lib:match("%.[%a]+$") or ".so")
@@ -1825,7 +1929,7 @@ local function protect_impl(source, options)
             warnings[#warnings + 1] = "max: --native-names and --native-junk are the " ..
                 "expensive half of this (module per build, nothing to match on); " ..
                 "they are not on by default because a module built with them answers " ..
-                "only artifacts built with them"
+                "only artifacts built with them; --native-bundle takes the whole set"
         end
     end
 
@@ -1910,6 +2014,26 @@ local function protect_impl(source, options)
     local native
     if resolved.native_lib then
         local native_mod = require("tools.native")
+        -- The export map is drawn and written before the secret is resolved:
+        -- --native-secret auto recompiles the module on the spot, and with
+        -- -DOX_HAS_NAMES in the command a missing ox_names.h is a compile
+        -- error by design. The feature block below reuses this map; drawing
+        -- it there (after the secret compile) only worked while a stale
+        -- header from an earlier build happened to be lying around.
+        local pre_names_map
+        if resolved.native_names then
+            pre_names_map = native_mod.export_names()
+            local names_path = resolved.native_names_header or "native/ox_names.h"
+            local names_file, names_err = io.open(names_path, "wb")
+            if not names_file then
+                error("native_names: cannot write " .. names_path .. ": " ..
+                    tostring(names_err) ..
+                    "\n(the header goes next to native/ox.c, so that directory must exist)", 2)
+            end
+            names_file:write(native_mod.names_header(pre_names_map))
+            names_file:close()
+            resolved.native_names_map = pre_names_map
+        end
         local secret = resolve_secret(resolved, warnings)
         local salt = native_mod.new_salt()
         native = {
@@ -1931,11 +2055,22 @@ local function protect_impl(source, options)
             -- build, because the flag is only worth anything if the rebuild
             -- actually happened.
             constants = resolved.native_constants,
+            -- --native-embed-sign: the Ed25519 seed that signs the embedded
+            -- module bytes, derived from the same build secret the module is
+            -- compiled with. Whoever holds the secret can forge -- they own
+            -- the build anyway; everybody else gets a blob they cannot swap.
+            embed_sign_seed = resolved.native_embed_sign
+                and require("tools.sha256").sha256(secret .. ":OXEMB") or nil,
         }
         if resolved.native_sealed then
+            -- The seal links the module itself, so it has to link the same
+            -- module the names rebuild produces: with --native-names the raw
+            -- command carries no -DOX_HAS_NAMES and the seal passes would
+            -- overwrite the renamed exports, leaving an artifact that calls
+            -- lp<hex> names its module does not have.
             pending_seal = {
                 lib = resolved.native_lib,
-                cc = resolved.native_cc,
+                cc = native_cc_for(resolved),
                 path = resolved.native_sealed_header or "native/ox_text.h",
                 secret = secret,
             }
@@ -1983,22 +2118,35 @@ local function protect_impl(source, options)
             file:write(native_mod.marks_header())
             file:close()
         end
+        if resolved.native_mut then
+            native.mut = true
+            local path = resolved.native_mut_header or "native/ox_mut.h"
+            local file, err = io.open(path, "wb")
+            if not file then
+                error("native_mut: cannot write " .. path .. ": " .. tostring(err) ..
+                    "\n(the header goes next to native/ox.c, so that directory must exist)", 2)
+            end
+            file:write(native_mod.mut_header())
+            file:close()
+        end
         if resolved.native_names then
-            -- The map is drawn before anything asks the module a question: every
-            -- probe below (payload? lease? which numbers?) and every rebuild in
-            -- this build has to speak the names this module will export.
-            native.names = native_mod.export_names()
+            -- The map was drawn and written above, before the secret compile;
+            -- reusing it (instead of drawing a second one here) is what keeps
+            -- the module recompiled at that point and the artifact in agreement.
+            native.names = pre_names_map or native_mod.export_names()
             -- Same table, named for what it is: the post-build step asks the
             -- module by these names and must not confuse the map with the flag.
             native.names_map = native.names
-            local path = resolved.native_names_header or "native/ox_names.h"
-            local file, err = io.open(path, "wb")
-            if not file then
-                error("native_names: cannot write " .. path .. ": " .. tostring(err) ..
-                    "\n(the header goes next to native/ox.c, so that directory must exist)", 2)
+            if not pre_names_map then
+                local path = resolved.native_names_header or "native/ox_names.h"
+                local file, err = io.open(path, "wb")
+                if not file then
+                    error("native_names: cannot write " .. path .. ": " .. tostring(err) ..
+                        "\n(the header goes next to native/ox.c, so that directory must exist)", 2)
+                end
+                file:write(native_mod.names_header(native.names))
+                file:close()
             end
-            file:write(native_mod.names_header(native.names))
-            file:close()
             -- Probes and the activation gate read the map off `resolved`: they
             -- run in helper functions that only get that table.
             resolved.native_names_map = native.names
@@ -2025,6 +2173,17 @@ local function protect_impl(source, options)
                 fingerprint = fingerprint,
                 sign_public = resolved.activate_sign_public,
             }
+            if resolved.tamper_report then
+                -- The build is named by its salt: it is per build, it is
+                -- already in the artifact as the module salt, and the vendor
+                -- logs it at build time next to the customer code.
+                native.telemetry = {
+                    url = resolved.activate_url,
+                    transport = resolved.activate_transport or "host",
+                    build = native_mod.hex(salt),
+                    customer = resolved.customer_code or "-",
+                }
+            end
         end
         -- Before anything compiles: the header has to match the artifact that
         -- is about to be built, otherwise the module and the .lua disagree about
@@ -2483,7 +2642,8 @@ function M.protect(source, options)
     local marks = info and info.native and info.native.marks
     local junk = info and info.native and info.native.junk
     local cff = info and info.native and info.native.cff
-    if names or marks or junk or cff then
+    local mut = info and info.native and info.native.mut
+    if names or marks or junk or cff or mut then
         local cc = type(options) == "table" and options.native_cc or nil
         local lib = type(options) == "table" and options.native_lib or nil
         -- One definition of "the command that builds a renamed module": the
@@ -2506,6 +2666,8 @@ function M.protect(source, options)
                 which, missing = "native_marks", "the mask its marks are stored under"
             elseif junk then
                 which, missing = "native_junk", "the junk table"
+            elseif mut then
+                which, missing = "native_mut", "the mutated sensor fold"
             else
                 which, missing = "native_cff", "the state numbers of the flattened keys"
             end
@@ -2642,7 +2804,7 @@ function M.protect(source, options)
     return output, info
 end
 
--- A flat list of 97 flags is a wall. `--help` prints the group a first build
+-- A flat list of 103 flags is a wall. `--help` prints the group a first build
 -- needs plus an index, `--help GROUP` prints one group, `--help all` prints
 -- everything. The flags themselves never depend on the grouping.
 local USAGE_HEADER = [[
@@ -2762,6 +2924,12 @@ local USAGE_GROUPS = {
   --ai-plain                  keep those manifests pure ASCII (no lookalikes)
   --mark-key PATH             sign the build mark with this key (16+ bytes); the
                              tag proves a leaked build is yours, --read-mark checks it
+  --customer TAG              per-buyer fingerprint: a hash of the label is
+                             mixed into the seed (every seed-driven choice in
+                             the artifact is this buyer's) and carried in the
+                             signed mark, so a leaked copy names its buyer;
+                             --read-mark prints the code. The label itself is
+                             never embedded
   --read-mark FILE            print the build mark of FILE and stop: reads the
                              comment run, else asks the artifact (LP_BUILD_MARK=1)
 ]],
@@ -2788,6 +2956,13 @@ local USAGE_GROUPS = {
   --native-lib PATH            native key holder (ox.so/ox.dll); the payload key
                              lives there, not in the artifact. With --vm off it
                              holds the string decoder's key instead
+  --native-bundle             the whole native set in one switch: loader,
+                             payload and runtime in the module, guard, sealed,
+                             per-build names/marks/junk/mutated fold/CFF,
+                             anti-reader and anti-emulator on, a fresh secret
+                             per build and a small code cache. Explicit flags
+                             win; needs --native-lib and --native-cc, because
+                             the module is rebuilt around generated headers
   --native-sealed             seal the module's own code: the build links it twice
                              and writes the HMAC of its executable segment into
                              native/ox_text.h, so ox_guard() catches a byte patched
@@ -2820,6 +2995,14 @@ local USAGE_GROUPS = {
                              then finds no LP1/lua-protect/frida in the .so
   --native-marks-header PATH  where --native-marks writes the mask header
                              (default: native/ox_marks.h, next to ox.c)
+  --native-mut                draw the sensor fold's arithmetic per build
+                             (native/ox_mut.h, needs --native-cc): the
+                             multipliers a verdict folds through and the key
+                             finaliser constants differ on every build, so a
+                             worked-out fold does not transfer to the next
+                             customer's module. The clean case is untouched
+  --native-mut-header PATH    where --native-mut writes the arithmetic
+                             (default: native/ox_mut.h, next to ox.c)
   --native-names              draw the module's export names per build and
                              compile them in (needs --native-cc): the .so stops
                              saying ox_open/ox_step, and two builds have nothing
@@ -2837,6 +3020,12 @@ local USAGE_GROUPS = {
                              (default: secret.key next to the header). A later
                              build without --native-secret reads it; a header and
                              a key file that disagree end as "bad payload"
+  --native-embed-sign         authenticate the embedded module before it is
+                             loaded: the build signs the module bytes (key
+                             derived from the build secret) and the loader
+                             verifies the signature before writing anything to
+                             disk or calling dlopen -- a swapped blob is
+                             refused, not executed. Needs --native-embed
   --native-embed              ship the module inside the .lua and unpack at start
   --native-loader             decode the interpreter blob in C: the artifact keeps
                              no base32/xor/LZSS decoder (needs --native-lib)
@@ -2900,6 +3089,13 @@ local USAGE_GROUPS = {
         key = "activation",
         summary = "online activation and leases",
         lines = [[
+  --tamper-report             when a sensor fires (native guard refusal or
+                             the anti-reader poll), report it to the
+                             --activate-url endpoint as one LPREP1 line over
+                             the activation transport. Reports are unsigned
+                             evidence; tools/telemetry.lua accumulates them
+                             and revokes only on repetition. Needs
+                             --activate-url
   --activate-url URL          opt-in online activation: the artifact asks this
                              endpoint for a lease and the module refuses to hand
                              out the payload key without one. Implies a rebuild
@@ -3013,12 +3209,14 @@ local function stamp_from_artifact(path)
     if not pipe then return nil end
     local text = pipe:read("*a") or ""
     pipe:close()
-    local id, batch, source, tag = text:match("LP7 (%x+) (%S+) (%S+) (%S+)")
+    local id, batch, source, tag, customer = text:match("LP7 (%x+) (%S+) (%S+) (%S+) (%S+)")
+    if not id then id, batch, source, tag = text:match("LP7 (%x+) (%S+) (%S+) (%S+)") end
     if not id then return nil end
     local marks = { build = id }
     if batch ~= "-" then marks.batch = batch end
     if source ~= "-" then marks.source = source end
     if tag ~= "-" then marks.tag = tag end
+    if customer and customer ~= "-" then marks.customer = customer end
     return marks
 end
 
@@ -3042,6 +3240,7 @@ local function print_marks(path, key_path)
     if marks.batch then io.stdout:write(string.format("batch %s\n", marks.batch)) end
     if marks.source then io.stdout:write(string.format("source %s\n", marks.source)) end
     if marks.tag then io.stdout:write(string.format("tag %s\n", marks.tag)) end
+    if marks.customer then io.stdout:write(string.format("customer %s\n", marks.customer)) end
     io.stdout:write("mark in " .. where .. "\n")
     if not key_path then
         io.stdout:write(marks.tag and "signature not checked (pass --mark-key)\n"
@@ -3159,6 +3358,7 @@ local function cli_main()
             opts.string_cache = need_number(i, a); i = i + 1
         elseif a == "--name" then
             opts.name = need_value(i, a); i = i + 1
+        elseif a == "--tamper-report" then opts.tamper_report = true
         elseif a == "--activate-url" then
             opts.activate_url = need_value(i, a); i = i + 1
         elseif a == "--activate-grace" then
@@ -3187,6 +3387,8 @@ local function cli_main()
             opts.ai_decoys = tonumber(need_value(i, a)); i = i + 1
         elseif a == "--ai-mark" then
             opts.ai_mark = need_value(i, a); i = i + 1
+        elseif a == "--customer" then
+            opts.customer = need_value(i, a); i = i + 1
         elseif a == "--mark-key" then
             mark_key = need_value(i, a); i = i + 1
         elseif a == "--read-mark" then
@@ -3253,6 +3455,7 @@ local function cli_main()
         elseif a == "--native-names-header" then
             opts.native_names_header = need_value(i, a); i = i + 1
         elseif a == "--native-embed" then opts.native_embed = true
+        elseif a == "--native-embed-sign" then opts.native_embed_sign = true
         elseif a == "--native-loader" then opts.native_loader = true
         elseif a == "--native-runtime" then opts.native_runtime = true
         elseif a == "--native-payload" then opts.native_payload = true
@@ -3270,6 +3473,10 @@ local function cli_main()
             opts.native_inc = need_value(i, a); i = i + 1
         elseif a == "--native-cc" then
             opts.native_cc = need_value(i, a); i = i + 1
+        elseif a == "--native-bundle" then opts.native_bundle = true
+        elseif a == "--native-mut" then opts.native_mut = true
+        elseif a == "--native-mut-header" then
+            opts.native_mut_header = need_value(i, a); i = i + 1
         elseif a == "--native-guard" then opts.native_guard = true
         elseif a == "--anti-reader" then opts.anti_reader = true
         elseif a == "--no-native-strings" then opts.native_strings = false
@@ -3447,6 +3654,10 @@ local function cli_main()
                 "\nluaprotect: build mark %s%s, printed by LP_BUILD_MARK=1", info.ai_mark,
                 info.mark_tag and (" signed (tag " .. info.mark_tag .. ")")
                     or " unsigned (--mark-key signs it)")
+            if info.ai_marks and info.ai_marks.customer then
+                summary = summary .. string.format(
+                    "\nluaprotect: customer fingerprint %s (see --read-mark)", info.ai_marks.customer)
+            end
         end
         if info.native_key then
             summary = summary .. string.format(

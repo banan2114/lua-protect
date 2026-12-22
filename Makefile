@@ -71,6 +71,7 @@ test: ## Прогнать smoke-, VM-, обфускатор-, release-builder-, 
 	$(LUAJIT) tests/numeric.lua
 	$(LUAJIT) tests/activation.lua
 	$(LUAJIT) tests/reader.lua
+	$(LUAJIT) tests/telemetry.lua
 
 native-test: ## Только тесты нативного модуля
 	$(LUAJIT) tests/native.lua

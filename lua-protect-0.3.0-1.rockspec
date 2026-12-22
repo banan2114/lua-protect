@@ -68,6 +68,7 @@ build = {
         ["tools.lexer"] = "tools/lexer.lua",
         ["tools.literals"] = "tools/literals.lua",
         ["tools.native"] = "tools/native.lua",
+        ["tools.telemetry"] = "tools/telemetry.lua",
         ["tools.oracle"] = "tools/oracle.lua",
         ["tools.sha256"] = "tools/sha256.lua",
         ["tools.sha512"] = "tools/sha512.lua",

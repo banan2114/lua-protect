@@ -1184,7 +1184,7 @@ test("CLI: help is grouped and every group is reachable", function()
     -- both had drifted (88 and 87 against 96 real flags). Prose that counts
     -- flags goes stale the moment a group grows, so the count is checked.
     for _, target in ipairs({
-        { path = "README.md", pattern = "все (%d+) флаг" },
+        { path = "README.md", pattern = "all (%d+) flags" },
         { path = "tools/luaprotect.lua", pattern = "flat list of (%d+) flags" },
     }) do
         local handle = assert(io.open(target.path, "rb"))

@@ -5,121 +5,100 @@
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![LuaJIT 2.1+](https://img.shields.io/badge/LuaJIT-2.1%2B-black.svg)](https://luajit.org)
 
-Защита Lua-кода: сборщик компилирует скрипт в собственный байткод (VM),
-прячет интерпретатор внутрь payload, ключ может жить в нативном модуле.
-Плюс `libs/*` — анти-отладка для Windows x64 хоста. На выходе обычный
-Lua-файл; `loadfile`/`require`/`dofile` и аргументы не меняются.
-История изменений — [`CHANGELOG.md`](CHANGELOG.md).
+Lua code protection: compiles scripts into a custom per-build bytecode VM, hides
+the interpreter inside the payload, and optionally keeps decryption keys inside
+a native C module. Includes `libs/*` anti-debugging checks for Windows x64 hosts.
+The output is a regular Lua file; `loadfile`/`require`/`dofile` and arguments
+stay unchanged. See [`CHANGELOG.md`](CHANGELOG.md) for release history.
 
-## Требования
+## Requirements
 
-- LuaJIT 2.1+ (нужны `ffi`, `jit.util`) — для инструментов. Артефакт —
-  обычный Lua 5.1, проверен на LuaJIT 2.1 в CI (три ОС). Исходник на
-  Luau собирается с `--dialect luau` (типы стираются, интерполяция и
-  составные присваивания понижаются в VM); артефакт при этом — тот же
-  чистый Lua без ffi/`loadstring` и запускается на Luau-хосте.
-  Исходник для FXServer собирается с `--dialect cfxlua`: синтаксис
-  Lua 5.4 (битовые операторы, `//`, `<const>`, хэш-строки `` `name` ``
-  → joaat при сборке) понижается в VM, артефакт запускается на
-  CfxLua-хосте.
-- Windows x64 — только для `libs.*`; на других ОС проверки отвечают
-  `unsupported platform`.
-`cc` или MSVC — для нативного модуля `native/ox.c` (Linux, macOS, Windows).
+- LuaJIT 2.1+ (`ffi`, `jit.util`) for the builder tools. Generated artifacts
+  are plain Lua 5.1 by default (tested on LuaJIT 2.1 in CI across 3 OSes).
+  Other supported dialects (VM mode, pure Lua without FFI/`loadstring`):
+  - `--dialect lua52`: Lua 5.2 (`goto`/labels, arithmetic decoders, shims).
+  - `--dialect lua53`: Lua 5.3 (bitwise ops, `//`, `0b...`, integer/float preservation).
+  - `--dialect luau`: Luau (type erasure, interpolation, `continue`, `if`-expr, compound assign).
+  - `--dialect cfxlua`: Lua 5.4 / FiveM FXServer (full `<const>`/`<close>` semantics, `//`, bitwise ops, backtick joaat hashes).
+- Windows x64 is required only for `libs.*`; other OSes return `unsupported platform`.
+- `cc` or MSVC is required only for the optional native module `native/ox.c` (Linux, macOS, Windows).
 
-## Установка
+## Installation
 
-Из чекаута ничего не нужно, кроме LuaJIT:
+From a checkout, only LuaJIT is needed:
 
 ```sh
 git clone https://github.com/banan2114/lua-protect && cd lua-protect
 make test
 ```
 
-Или rock (команда `luaprotect` в PATH, импорт из других проектов):
+Or install as a rock (`luaprotect` on PATH):
 
 ```sh
 luarocks make lua-protect-0.3.0-1.rockspec
 ```
 
-Нативный модуль в rock не входит — его секрет принадлежит проекту:
-`make native` на POSIX, `native\build-windows.bat` на Windows.
+The native module is not bundled in the rock — its secret belongs to your project:
+`make native` on POSIX, `native\build-windows.bat` on Windows.
 
-## Быстрый старт
+## Quick Start
 
 ```sh
 luajit tools/luaprotect.lua examples/protected-app/app.lua -o /tmp/app.lua --preset balanced
 luajit /tmp/app.lua ALPHA-2026
 
 luajit tools/luaprotect.lua game/script.lua -o dist/script.lua --preset max
-# с нативным ключом (ключа в артефакте нет вообще):
+# with native key (no key stored in the artifact):
 make native-secret && make native
 luajit tools/luaprotect.lua game/script.lua -o dist/script.lua --preset max \
     --native-lib native/libox.so --native-guard
 ```
 
-Справка по группам флагов: `--help`, `--help native`, `--help all`
-(все 107 флагов). Коды выхода CLI: 0 — собрано, 1 — сборка не состоялась,
-2 — неверная командная строка.
+Flag reference by group: `--help`, `--help native`, `--help all` (all 107 flags).
+CLI exit codes: 0 — built, 1 — build failed, 2 — invalid command line.
 
-## Пресеты
+## Presets
 
-| | VM | Строки | Junk | Для чего |
+| Preset | VM | Strings | Junk | Use case |
 |---|---|---|---|---|
-| `fast` | нет | cache | 0 | горячий код; переименование и шифрование строк |
-| `balanced` | auto | lazy | 8 | по умолчанию |
-| `max` | auto | inline | 24 | код грузится один раз или его правда надо прятать |
+| `fast` | off | cache | 0 | hot code; renaming and string encryption |
+| `balanced` | auto | lazy | 8 | default |
+| `max` | auto | inline | 24 | load-once code or maximum hiding |
 
-`--vm auto` виртуализует то, что VM поддерживает (включая `goto`).
-Неподдерживаемый синтаксис — ошибка сборки, а не тихий откат;
-откат разрешает `--allow-fallback`.
+`--vm auto` virtualizes everything the VM supports (including `goto`).
+Unsupported syntax fails the build rather than silently falling back; use
+`--allow-fallback` to permit fallback.
 
-### Часть кода — в VM, часть — на хосте
+### Selective VM mode
 
 ```lua
 -- luaprotect: vm
-local function license_ok(key) return LICENSE[key] ~= nil end  -- уйдёт в VM
-local function hot(n) local s = 0 for i = 1, n do s = s + i end return s end  -- останется Lua
+local function license_ok(key) return LICENSE[key] ~= nil end  -- virtualized
+local function hot(n) local s = 0 for i = 1, n do s = s + i end return s end  -- stays Lua
 ```
 
 ```sh
-luajit tools/luaprotect.lua game.lua -o dist/game.lua --vm selective   # только помеченные в VM
-luajit tools/luaprotect.lua game.lua -o dist/game.lua --vm except      # наоборот
+luajit tools/luaprotect.lua game.lua -o dist/game.lua --vm selective   # only marked functions
+luajit tools/luaprotect.lua game.lua -o dist/game.lua --vm except      # all except marked
 luajit tools/luaprotect.lua game.lua -o dist/game.lua --vm selective --vm-fns license_ok,checksum
 ```
 
-Виртуализованная функция не видит локалов чанка (неменяющиеся передаются
-мостиком, переприсваиваемые — отказ с именем переменной). Артефакт не
-меньше полной VM-сборки; выигрыш — в скорости хост-половины (замер:
-0.096 с против 15.1 с на 200k вызовов). Правила границы и неподдерживаемые
-флаги — [`docs/vm-select.md`](docs/vm-select.md).
+See [`docs/vm-select.md`](docs/vm-select.md) for boundary rules and measurements.
 
-`max` добавляет к balanced: перемешивание инструкций и таблицы переходов,
-два непрозрачных литерала (интерпретатор + payload, ключ второго — из
-дайджеста первого), пул строк и окно инструкций по требованию,
-анти-дебаг в Lua. Размеры на `libs/lua.lua` (21 КБ): fast ≈ 29 КБ,
-balanced ≈ 105 КБ, max ≈ 112 КБ.
+## Commonly Used Flags
 
-## Флаги, которые чаще всего нужны
+- `--bind-auto` / `--bind-probe EXPR --bind-expect V` — bind payload opening to the host environment.
+- `--anti-emulator` — checks against foreign Lua runtimes and sandboxes; run `luajit tools/hostcheck.lua` before shipping.
+- `--native-lib PATH` — keep keys inside `.so`/`.dll`; `--native-embed` packs it into one file, `--native-guard` adds tracer/DR/hook/HMAC checks, `--native-sealed` seals the code digest.
+- `--license @token.hex`, `--activate-url URL` — token or lease activation; `--activate-sign-key` enables Ed25519-signed leases.
+- `--cover off|light|full` — wraps the loader in a benign client module (enabled by default in VM builds).
+- `--stego shape` — formats the artifact as ordinary-looking Lua.
+- `--ai-decoys N` — decoy build manifests and marks ([`docs/anti-ai.md`](docs/anti-ai.md)).
+- `--seed N` — reproducible build (same input + seed = identical bytes).
 
-- `--bind-auto` / `--bind-probe EXPR --bind-expect V` — payload не
-  открывается вне ожидаемого хоста.
-- `--anti-emulator` — проверки против чужих Lua и песочниц; проверка
-  хоста перед выкаткой — `luajit tools/hostcheck.lua`.
-- `--native-lib PATH` — ключ внутри `.so`/`.dll`; `--native-embed` пакует
-  модуль в один файл, `--native-guard` добавляет трассер/DR-регистры/хуки/
-  HMAC по коду модуля, `--native-sealed` вшивает дайджест кода модуля.
-- `--license @token.hex`, `--activate-url URL` — токен или лиз с сервера;
-  `--activate-sign-key` подписывает лиз ключом издателя (Ed25519).
-- `--cover off|light|full` — перед загрузчиком обычный клиентский модуль
-  вместо «блоба» (+1–1.6 КБ; в VM-сборках включён по умолчанию).
-- `--stego shape` — артефакт напечатан как обычный Lua.
-- `--ai-decoys N` — фейковые манифесты сборки и метки в артефакте
-  ([`docs/anti-ai.md`](docs/anti-ai.md)).
-- `--seed N` — воспроизводимая сборка (тот же вход+seed = те же байты).
+See `--help <group>` and [`docs/api.md`](docs/api.md) for the full list.
 
-Остальное — `--help <группа>` и [`docs/api.md`](docs/api.md).
-
-## Хост: `libs.protect`
+## Host Layer: `libs.protect`
 
 ```lua
 local protect = require("libs.protect")
@@ -127,58 +106,53 @@ protect.configure({ crash_on_detect = true, verbose = false })
 if protect.run() then -- payload end
 ```
 
-Проверки: PEB, трассеры, аппаратные брейкпоинты, RWX-регионы, прологи
-нативных функций, целостность байткода. Периодическая проверка —
-`protect.loop()` (пример — `dummy.lua`). Детали — `libs/protect.lua`.
+Checks include PEB, tracers, hardware breakpoints, RWX regions, native function
+prologues, and bytecode self-integrity. Use `protect.loop()` for periodic
+watchdog checks (see `dummy.lua`).
 
-## Тесты
+## Tests
 
 ```sh
-make test     # все наборы (~2 мин)
-make fuzz     # комбинации флагов: режим и поведение как заказано
-make perf     # бюджет скорости VM и размера (гоняется в CI)
-make examples # пересборка dist/ демо должна совпасть побайтно
+make test     # all test suites
+make fuzz     # flag-combination matrix
+make perf     # VM speed and artifact size budgets (run in CI)
+make examples # verify demo dist/ artifacts match byte-for-byte
 make lint     # luacheck
 ```
 
-CI гоняет наборы на Linux, macOS и Windows (LuaJIT 2.1). Тег `v*`
-собирает релизный архив и заметки из CHANGELOG.
+CI runs on Linux, macOS, and Windows (LuaJIT 2.1). Pushing a `v*` tag builds
+release archives and notes from `CHANGELOG.md`.
 
-## Чего это не даёт
+## Honest Limits
 
-- VM в сотни раз медленнее LuaJIT на горячем коде: balanced/max — для
-  инициализации и обработчиков, не для кадровых циклов. Рекурсия —
-  максимум 1000 вызовов (хвостовая не ограничена).
-- Ключ нативного модуля можно вызвать тому, кто загрузил модуль:
-  защита от чтения файла, а не от запущенного процесса.
-- Анти-эмулятор и привязка к хосту отсекают чужой рантайм, но не того,
-  кто решил запустить файл как есть.
-- Ложный детект в `libs.*` — краш процесса; в проде `crash_on_detect =
-  false` и сбор причин.
-- Секреты, которые нельзя показывать клиенту, держите на сервере.
+- The VM is hundreds of times slower than LuaJIT on hot loops: use `balanced`/`max`
+  for initialization and handlers, not per-frame loops. Non-tail recursion is capped at 1000 calls.
+- A native module key can still be invoked by anyone who loads the module: it
+  protects against static file reading, not a live attacker inside the process.
+- Anti-emulator and host binding block foreign runtimes, not running the file as-is.
+- A false positive in `libs.*` crashes the host process; in production consider
+  `crash_on_detect = false` with reason logging.
+- Keep true secrets on your server.
 
-Обоснование границ и замеры — [`docs/audit.md`](docs/audit.md).
+See [`docs/audit.md`](docs/audit.md) for measurements and rationale.
 
-## Документация
+## Documentation
 
-- [`docs/kak-zapustit.md`](docs/kak-zapustit.md) — пошагово с нуля: сервер, сборка, активация.
-- [`docs/api.md`](docs/api.md) — интерфейс сборщика и поля `info`.
-- [`docs/native-module.md`](docs/native-module.md), [`native/README.md`](native/README.md) — нативный модуль.
-- [`docs/activation.md`](docs/activation.md) — протокол активации и лизы.
-- [`docs/server.md`](docs/server.md) — сервер активации за пять минут: `server.lua init` → `doctor` → `run`.
-- [`docs/host-binding.md`](docs/host-binding.md) — привязка к хосту.
-- [`docs/vm-select.md`](docs/vm-select.md) — selective/except: граница, цена, замеры.
-- [`docs/anti-reader.md`](docs/anti-reader.md), [`docs/anti-ai.md`](docs/anti-ai.md),
-  [`docs/attribution.md`](docs/attribution.md) — детект читателя, слой против
-  автоматического разбора, подписанная метка сборки.
-- [`docs/shape.md`](docs/shape.md), [`docs/signatures.md`](docs/signatures.md),
-  [`docs/cover.md`](docs/cover.md) — форма файла, статические сигнатуры, накрытие.
-- [`docs/troubleshooting.md`](docs/troubleshooting.md) — разбор сообщений об ошибках.
-- [`docs/sensors.md`](docs/sensors.md) — сенсоры, меняющие ключи.
-- [`tools/luavm/README.md`](tools/luavm/README.md) — поддерживаемое подмножество Lua 5.1.
-- [`examples/protected-app/`](examples/protected-app/README.md) — демо: четыре сборки и `check.lua`.
-- [`docs/audit.md`](docs/audit.md) — замеры, дефекты, тупики (внутренняя история решений).
-- [`roadmap.md`](roadmap.md) — что осталось сделать.
+- [`docs/kak-zapustit.md`](docs/kak-zapustit.md) — step-by-step setup: server, build, activation.
+- [`docs/api.md`](docs/api.md) — builder API and `info` fields.
+- [`docs/native-module.md`](docs/native-module.md), [`native/README.md`](native/README.md) — native module.
+- [`docs/activation.md`](docs/activation.md) — activation protocol and leases.
+- [`docs/server.md`](docs/server.md) — activation server in five minutes (`server.lua init` → `doctor` → `run`).
+- [`docs/host-binding.md`](docs/host-binding.md) — host binding.
+- [`docs/vm-select.md`](docs/vm-select.md) — selective/except VM mode.
+- [`docs/anti-reader.md`](docs/anti-reader.md), [`docs/anti-ai.md`](docs/anti-ai.md), [`docs/attribution.md`](docs/attribution.md) — anti-reader, anti-AI, signed build marks.
+- [`docs/shape.md`](docs/shape.md), [`docs/signatures.md`](docs/signatures.md), [`docs/cover.md`](docs/cover.md) — output shape, static signatures, cover module.
+- [`docs/troubleshooting.md`](docs/troubleshooting.md) — troubleshooting error messages.
+- [`docs/sensors.md`](docs/sensors.md) — sensors that perturb keys.
+- [`tools/luavm/README.md`](tools/luavm/README.md) — supported Lua dialect subsets.
+- [`examples/protected-app/`](examples/protected-app/README.md) — demo artifacts and `check.lua`.
+- [`docs/audit.md`](docs/audit.md) — measurements, defects, dead ends.
+- [`roadmap.md`](roadmap.md) — remaining work.
 - [`SECURITY.md`](SECURITY.md), [`CONTRIBUTING.md`](CONTRIBUTING.md), [`LICENSE`](LICENSE).
 
-Ссылки между документами проверяет `make docs`.
+Relative links between documentation files are verified by `make docs`.

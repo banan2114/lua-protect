@@ -308,10 +308,10 @@ local function resolve_options(options)
     require_integer("layers", resolved.layers, 1, 8)
     require_integer("payload_stages", resolved.payload_stages, 1, 8)
     if resolved.dialect ~= nil and resolved.dialect ~= "lua51" and resolved.dialect ~= "luau"
-        and resolved.dialect ~= "cfxlua" then
-        error("dialect must be 'lua51', 'luau' or 'cfxlua'", 2)
+        and resolved.dialect ~= "lua52" and resolved.dialect ~= "lua53" and resolved.dialect ~= "cfxlua" then
+        error("dialect must be 'lua51', 'lua52', 'lua53', 'luau' or 'cfxlua'", 2)
     end
-    if resolved.dialect == "luau" or resolved.dialect == "cfxlua" then
+    if resolved.dialect == "luau" or resolved.dialect == "lua52" or resolved.dialect == "lua53" or resolved.dialect == "cfxlua" then
         -- A dialect host has no ffi, and the loadstring-contract paths
         -- (dynamic compiler, nested stages, sliced runtime) do not hold
         -- there: everything that needs either is rejected here instead of
@@ -2058,7 +2058,8 @@ local function protect_impl(source, options)
     -- satisfy, so it gets the first word.
     -- A dialect source is validated by the VM compiler below instead: the
     -- host parser cannot even lex its annotations, interpolation or hashes.
-    if resolved.validate ~= false and resolved.dialect ~= "luau" and resolved.dialect ~= "cfxlua" then
+    if resolved.validate ~= false and resolved.dialect ~= "luau"
+        and resolved.dialect ~= "lua52" and resolved.dialect ~= "lua53" and resolved.dialect ~= "cfxlua" then
         local checked = source
         if checked:sub(1, 3) == "\239\187\191" then checked = checked:sub(4) end
         if checked:sub(1, 1) == "#" then checked = checked:gsub("^[^\n]*\n", "") end
@@ -2550,7 +2551,8 @@ local function protect_impl(source, options)
     end
 
     local dynamic_compiler = resolved.dynamic_compiler
-    if dynamic_compiler == nil and resolved.vm ~= "off" and resolved.dialect ~= "luau" and resolved.dialect ~= "cfxlua" then
+    if dynamic_compiler == nil and resolved.vm ~= "off" and resolved.dialect ~= "luau"
+        and resolved.dialect ~= "lua52" and resolved.dialect ~= "lua53" and resolved.dialect ~= "cfxlua" then
         -- Luau builds never embed the dynamic compiler (no loadstring on
         -- the host), and the mention scan itself is a Lua 5.1 lex.
         dynamic_compiler = mentions_dynamic_loading(source)
@@ -3600,7 +3602,7 @@ local function cli_main()
             end
             opts.self_hash = math.floor(value)
         elseif a == "--dialect" then
-            opts.dialect = need_choice(i, a, { "lua51", "luau", "cfxlua" }); i = i + 1
+            opts.dialect = need_choice(i, a, { "lua51", "lua52", "lua53", "luau", "cfxlua" }); i = i + 1
         elseif a == "--dirt" then
             opts.dirt = need_choice(i, a, { "off", "light", "heavy" }); i = i + 1
         elseif a == "--dispatch" then

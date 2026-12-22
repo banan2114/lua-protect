@@ -367,7 +367,7 @@ local function string_decoder(names, key, seed, cipher, native_key, guard, diale
         add("local " .. b .. "={band=bit32.band,bxor=bit32.bxor,rol=bit32.lrotate," ..
             "rshift=bit32.rshift,lshift=bit32.lshift," ..
             "tobit=function(v)return bit32.band(v,4294967295)end}" .. stop() .. gap())
-    elseif dialect_mode == "cfxlua" then
+    elseif dialect_mode == "lua52" or dialect_mode == "lua53" or dialect_mode == "cfxlua" then
         -- CfxLua has neither bit nor bit32: the same mod-2^32 arithmetic
         -- spelled arithmetically. The cipher only ever sees unsigned
         -- 32-bit words, where every field below is exact.
@@ -660,7 +660,8 @@ function M.obfuscate(source, options)
     -- on a Luau source they would choke on types/interpolation. The VM
     -- pipeline spells numbers itself, so skipping them loses cosmetics,
     -- not protection.
-    if options.flow and mangle_numbers and options.dialect ~= "luau" and options.dialect ~= "cfxlua" then
+    if options.flow and mangle_numbers and options.dialect ~= "luau"
+        and options.dialect ~= "lua52" and options.dialect ~= "lua53" and options.dialect ~= "cfxlua" then
         local source_tokens = lex(source)
         numbers.mutate(source_tokens, seed)
         source = to_source(source_tokens)
@@ -668,7 +669,8 @@ function M.obfuscate(source, options)
 
     local emit_info
     if options.flow then
-        if options.dialect ~= "luau" and options.dialect ~= "cfxlua" then
+        if options.dialect ~= "luau" and options.dialect ~= "lua52"
+            and options.dialect ~= "lua53" and options.dialect ~= "cfxlua" then
             -- Dirt goes in before compilation, so it ends up inside the
             -- payload instead of next to it in the wrapper. (Skipped for
             -- Luau: source-level only, the VM carries its own decoys.)
@@ -875,7 +877,7 @@ function M.obfuscate(source, options)
     local out, previous = {}, nil
     if names then
         out[#out + 1] = string_decoder(names, key, cosmetic_seed + 7, cipher, native_key, options.anti_debug,
-            (options.dialect == "luau" and "luau") or (options.dialect == "cfxlua" and "cfxlua") or nil)
+            (options.dialect == "luau" or options.dialect == "lua52" or options.dialect == "lua53" or options.dialect == "cfxlua") and options.dialect or nil)
         local entries = {}
         for id, value in ipairs(values) do
             local nonce

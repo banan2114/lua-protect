@@ -2368,7 +2368,7 @@ local function emit(program, source_name, options)
     if dynamic_compiler then
         compiler_payload = compiler_src or ""
         append_payload = substitute_fields(alias_opcode_names(
-            options.dialect == "cfxlua" and APPEND_SOURCE_CFX or APPEND_SOURCE)):gsub("__NOPS", tostring(nops))
+            (options.dialect == "lua53" or options.dialect == "cfxlua") and APPEND_SOURCE_CFX or APPEND_SOURCE)):gsub("__NOPS", tostring(nops))
         for _, name in ipairs(names) do opcode_pairs[#opcode_pairs+1] = { op_alias[name], opid[name] } end
         for id = #names + 1, nops do opcode_pairs[#opcode_pairs+1] = { alias_name(), id } end
     end
@@ -2553,7 +2553,8 @@ local function emit(program, source_name, options)
     -- own. Slice 0 is the dispatcher; slice 1 the env/debug compatibility
     -- layer; slice 2 (dynamic compiler builds only) the load shims. Keys
     -- derive per slice in the packing section below.
-    local sliced = options.hide_runtime ~= false and options.dialect ~= "luau" and options.dialect ~= "cfxlua"
+    local sliced = options.hide_runtime ~= false and options.dialect ~= "luau"
+        and options.dialect ~= "lua52" and options.dialect ~= "lua53" and options.dialect ~= "cfxlua"
     local SHARED_NAMES = {
         "__protos", "__vm_functions", "__frame_map", "__global_env",
         "__host_pcall", "__host_error", "__host_getfenv", "__host_setfenv",
@@ -2628,19 +2629,19 @@ local function emit(program, source_name, options)
     -- __dig's loop spelled per build into the file-scope slot (emit() is
     -- at the 200-local ceiling; see spell_decode_source).
     spelled_decode_source = spell_decode_source(rand, mba_expr31, mba_fold,
-        options.dialect == "cfxlua" and DECODE_SOURCE_CFX or DECODE_SOURCE)
+        (options.dialect == "lua52" or options.dialect == "lua53" or options.dialect == "cfxlua") and DECODE_SOURCE_CFX or DECODE_SOURCE)
 
     local runtime=table.concat({
         "return function(__NF,__G,__L,__RD,__ENV,__CHUNK,__BEAT,__STEP,__nx,__ffi,__TAINT,__LAPSE" .. (sliced and ",__FETCH" or "") .. ")\nlocal __alpha=",
         b64_literal(b64_alphabet),
-        (options.dialect == "cfxlua" and "\nlocal unpack=table.unpack or unpack" or ""),
+        ((options.dialect == "lua52" or options.dialect == "lua53" or options.dialect == "cfxlua") and "\nlocal unpack=table.unpack or unpack" or ""),
         "\nlocal __blob_key=" .. mba_add(tostring(runtime_key_base), "__RD") .. "\nif __blob_key==0 then __blob_key=1 end\nlocal __dig_key=", tostring(payload_digest_key), "\n",
         (num_enabled and ("local __numregs=" .. num_literal .. " local __numdigest=" .. num_digest .. "\n") or ""),
         "local __need_step=", tostring(step_base and true or false), "\nlocal __max_steps=", tostring(math.floor(max_steps)), "\nlocal __seed=", tostring(seed), "\nlocal __debug_symbols=", tostring(debug_symbols), "\nlocal __anti=", tostring(options.anti_debug and true or false), "\n",
         "local function __mkconst(v,i) local key=(__seed+i*37)%251+1; local o={} for j=1,#v do o[j]=string.char((v:byte(j)+key+(j*11)%256)%256) end; return table.concat(o) end\n",
         "local function __unmask(v,i) local key=(__seed+i*37)%251+1; local o={} for j=1,#v do o[j]=string.char((v:byte(j)-key-(j*11)%256)%256) end; return table.concat(o) end\n",
         LAPSE_CHECK_SOURCE,
-        spelled_decode_source, ((step_base or proto_chain) and (options.dialect == "cfxlua" and STEP_XOR_SOURCE_CFX or STEP_XOR_SOURCE) or ""),
+        spelled_decode_source, ((step_base or proto_chain) and ((options.dialect == "lua52" or options.dialect == "lua53" or options.dialect == "cfxlua") and STEP_XOR_SOURCE_CFX or STEP_XOR_SOURCE) or ""),
         (native_strings and "local __vbuf,__vlen,__vcap\n" or ""),
         [[local function __u(s,p) local v,m=0,1; ]] .. __u_open .. [[ local b=s:byte(p); if not b then error('bad payload') end; p=p+1; v=v+(b%128)*m; if b<128 then return v,p end; m=m*128; if m>2147483648 then error('bad payload') end]] .. __u_close .. [[ end
 local function __str(s,p) local n; n,p=__u(s,p); return s:sub(p,p+n-1),p+n end
@@ -2760,7 +2761,7 @@ local function __unpack_payload()
     elseif tag==3 then constants[i]=true
     elseif tag==4 then constants[i]=false
     elseif tag==5 then local t; t,p=__str(s,p); constants[i]={__i64c=__mk_i64(t,false)}
-    elseif tag==6 then local t; t,p=__str(s,p); constants[i]={__i64c=__mk_i64(t,true)}]],(options.dialect == "cfxlua" and [[
+    elseif tag==6 then local t; t,p=__str(s,p); constants[i]={__i64c=__mk_i64(t,true)}]],((options.dialect == "lua53" or options.dialect == "cfxlua") and [[
     elseif tag==7 then local t; t,p=__str(s,p); constants[i]=tonumber(__unmask(t,i))]] or ""),[[
     else error('bad payload') end
   end
@@ -2849,9 +2850,9 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         sliced and "local __getglobal,__shared,__s1done,__s2done,__run,__make_closure,__dynamic_compiler,__append_program\n" or "",
                 -- Lua 5.4's coroutine.running() returns the main thread (plus true), so
         -- the nil test that means "main" on 5.1 needs the second value there.
-        (options.dialect == "cfxlua" and "local function __getframes() local co,__ismain=coroutine.running(); if not co or __ismain then return __main_frames end; local frames=__frame_map[co]; if not frames then frames={}; __frame_map[co]=frames end; return frames end\n" or "local function __getframes() local co=coroutine.running(); if not co then return __main_frames end; local frames=__frame_map[co]; if not frames then frames={}; __frame_map[co]=frames end; return frames end\n"),
+        ((options.dialect == "lua52" or options.dialect == "lua53" or options.dialect == "cfxlua") and "local function __getframes() local co,__ismain=coroutine.running(); if not co or __ismain then return __main_frames end; local frames=__frame_map[co]; if not frames then frames={}; __frame_map[co]=frames end; return frames end\n" or "local function __getframes() local co=coroutine.running(); if not co then return __main_frames end; local frames=__frame_map[co]; if not frames then frames={}; __frame_map[co]=frames end; return frames end\n"),
         sliced and inst1_piece or table.concat(chunk1_pieces),
-        program.uses_bits and (options.dialect == "cfxlua" and BITOPS_SRC_CFX or BITOPS_SRC) or "",
+        program.uses_bits and ((options.dialect == "lua53" or options.dialect == "cfxlua") and BITOPS_SRC_CFX or BITOPS_SRC) or "",
         program.uses_close and CLOSE_SRC_CFX or "",
         reader_block,
         id_table,
@@ -3155,7 +3156,7 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         for i = 1, #payload_texts do literals[i] = quote(payload_texts[i]) end
         local body = runtime:gsub("^return ", "", 1)
         return table.concat({
-            ((options.dialect == "luau" or options.dialect == "cfxlua") and "local unpack = table.unpack or unpack local getfenv = getfenv or function() return _G end local setfenv = setfenv or function(f) return f end\n" or ""),
+            ((options.dialect == "luau" or options.dialect == "lua52" or options.dialect == "lua53" or options.dialect == "cfxlua") and "local unpack = table.unpack or unpack local getfenv = getfenv or function() return _G end local setfenv = setfenv or function(f) return f end\n" or ""),
             "local __env=_G\n",
             "local __cfn; if type(debug)=='table' and type(debug.getinfo)=='function' then local __i=debug.getinfo(1,'f'); if __i then __cfn=__i.func end end\n",
             -- The same frame contract the loader uses: hand out one text, drop
@@ -4116,7 +4117,7 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
     -- The slice-fetch closure and its tables need loader locals; the buffer
     -- dance scratch lives inside the closure, so no mode needs extra ones.
     local loader_locals = ",__fetch" .. (native_runtime and "" or ",__so,__sc,__sk,__bo,__fmask")
-    local loader = ((options.dialect == "luau" or options.dialect == "cfxlua") and "local unpack = table.unpack or unpack local getfenv = getfenv or function() return _G end local setfenv = setfenv or function(f) return f end\n" or "") ..
+    local loader = ((options.dialect == "luau" or options.dialect == "lua52" or options.dialect == "lua53" or options.dialect == "cfxlua") and "local unpack = table.unpack or unpack local getfenv = getfenv or function() return _G end local setfenv = setfenv or function(f) return f end\n" or "") ..
         "local __r,__a,__k,__n,__g,__p,__dk,__d,__rd,__ld,__mk,__env,__cfn,__t,__s,__pc,__er,__ex," ..
         "__ff,__nx,__ns,__nk,__np,__nb,__nt,__ne,__tk,__tg,__beat,__st," ..
         "__nf,__pg,__plen,__ptl,__pt,__po,__pn" ..

@@ -654,7 +654,7 @@ static const uint32_t g_sha_k[64] = {
 extern "C" {
 #endif
 
-#define OX_ABI 0x00020015u
+#define OX_ABI 0x00020016u
 #define OX_MOD 2147483647u
 
 /* Offline lease: a build can be told to stop working after a moment in time.
@@ -3194,19 +3194,43 @@ OX_API int ox_unpack(const unsigned char *blob, size_t blob_len,
  * the only way in, and ox_guard() has to pass first (a failed guard returns the
  * poison code without touching the buffer, so even the size stays hidden).
  *
+ * The interpreter text is sliced into independently keyed chunks -- the
+ * dispatcher slice, then compatibility slices the loader fetches only when
+ * the first cold call needs them -- so a process dump never holds the whole
+ * interpreter as one compiled text. Slice i's base key derives from slice
+ * 0's by a fixed recurrence (mirrored in tools/luavm.lua), because slices
+ * are fetched in an order the builder cannot know.
+ *
+ *   slice       — 0 .. OX_RT_SLICES-1, as baked into the module
  *   out/out_cap — caller buffer, used in place (pass out_cap 0 and out NULL to
  *                 ask for the size: returns OX_NEED_BUF with *out_len set)
- *   out_len     — decoded length of the interpreter source
- *   digest      — digest of the packed blob, the value the payload key is built
- *                 from; the artifact compares it with its own copy
+ *   out_len     — decoded length of the slice's source
+ *   digest      — digest of the whole packed region (every slice concatenated),
+ *                 the value the payload key is built from; the artifact compares
+ *                 it with its own copy on every fetch
  *
  * Returns 0, OX_NEED_BUF, 1 (guard failed / data did not authenticate), -1 on
- * bad arguments, -3 when this module was built without an interpreter.
+ * bad arguments, -2 on a slice this module does not carry, -3 when this module
+ * was built without an interpreter.
  */
-OX_API int ox_runtime(unsigned char *out, size_t out_cap, size_t *out_len, uint32_t *digest)
+static uint32_t ox_rt_slice_key(uint32_t base, uint32_t slice)
+{
+    uint32_t k = base, i;
+    for (i = 0; i < slice; ++i) {
+        k = (uint32_t)(((uint64_t)k * 131u + (uint64_t)(i * 40503u + 7u)) % (uint64_t)OX_MOD);
+        if (k == 0) k = 1;
+    }
+    return k;
+}
+
+OX_API int ox_runtime_chunk(uint32_t slice, unsigned char *out, size_t out_cap,
+                            size_t *out_len, uint32_t *digest)
 {
 #if defined(OX_RT_INC) && OX_RT_INC
+    uint32_t whole_dummy;
+    int rc;
     if (!out_len || !digest) return -1;
+    if (slice >= (uint32_t)OX_RT_SLICES) return -2;
     if (g_guard != 1) {
         if (out && out_cap) memset(out, 0, out_cap < 64 ? out_cap : 64);
         return 1;
@@ -3214,12 +3238,19 @@ OX_API int ox_runtime(unsigned char *out, size_t out_cap, size_t *out_len, uint3
     /* A NULL buffer is a size query: force the capacity down, so the decoder
        takes its "tell me how much" path and cannot write through the pointer. */
     if (!out) out_cap = 0;
-    return unpack_core((const unsigned char *)g_rt_blob, sizeof(g_rt_blob) - 1,
-                       g_rt_sizes, (size_t)OX_RT_FRAMES, g_rt_digests,
-                       (const char *)g_rt_alpha, sizeof(g_rt_alpha) - 1,
-                       ox_kdf(g_rt_salt), g_rt_digest_key, out, out_cap, out_len, digest);
+    rc = unpack_core((const unsigned char *)g_rt_blob + g_rt_slice_off[slice],
+                     g_rt_slice_off[slice + 1] - g_rt_slice_off[slice],
+                     g_rt_sizes + g_rt_slice_first[slice],
+                     (size_t)g_rt_slice_frames[slice],
+                     g_rt_digests + g_rt_slice_first[slice],
+                     (const char *)g_rt_alpha, sizeof(g_rt_alpha) - 1,
+                     ox_rt_slice_key(ox_kdf(g_rt_salt), slice), g_rt_digest_key,
+                     out, out_cap, out_len, &whole_dummy);
+    *digest = ox_digest((const unsigned char *)g_rt_blob, sizeof(g_rt_blob) - 1,
+                        g_rt_digest_key);
+    return rc;
 #else
-    (void)out; (void)out_cap;
+    (void)slice; (void)out; (void)out_cap;
     if (out_len) *out_len = 0;
     if (digest) *digest = 0;
     return -3;

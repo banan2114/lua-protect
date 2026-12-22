@@ -218,7 +218,7 @@ else
         int ox_unpack(const uint8_t*, size_t, const uint32_t*, size_t, const uint32_t*,
                       const char*, size_t, uint32_t, uint32_t,
                       uint8_t*, size_t, size_t*, uint32_t*);
-        int ox_runtime(uint8_t*, size_t, size_t*, uint32_t*);
+        int ox_runtime_chunk(uint32_t, uint8_t*, size_t, size_t*, uint32_t*);
         int fork(void);
         long ptrace(int, int, void*, void*);
         int waitpid(int, int*, int);
@@ -868,7 +868,7 @@ os.exit(ok and 0 or 1)
         for _, name in ipairs({ "ox_check", "ox_beat", "ox_activate", "ox_activate_cached",
                                 "ox_activate_cached2", "ox_cache_seal", "ox_hwid",
                                 "ox_activation_nonce", "ox_lease_until", "ox_taint",
-                                "ox_unpack", "ox_runtime" }) do
+                                "ox_unpack", "ox_runtime_chunk" }) do
             assert(not plain[name], "a plain build declares " .. name .. " and never calls it")
         end
 
@@ -1522,7 +1522,7 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
             local text = assert(read_file(artifact))
             assert(not text:find("__desc", 1, true) and not text:find("__b64", 1, true),
                 "the artifact still carries the base64/LZSS decoder")
-            assert(text:find("ox_runtime", 1, true), "the artifact does not call ox_runtime")
+            assert(text:find("ox_runtime_chunk", 1, true), "the artifact does not call ox_runtime_chunk")
             -- Control: the same program with the interpreter in the artifact.
             -- Two things have to change: the file gets much smaller and the
             -- longest literal is no longer interpreter-sized.
@@ -1596,24 +1596,39 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
             local lib = ffi.load(where .. "/libox.so")
             assert(lib.ox_guard() == 0, "clean process failed the guard")
             local len, dg = ffi.new("size_t[1]"), ffi.new("uint32_t[1]")
-            assert(lib.ox_runtime(nil, 1 << 20, len, dg) == 2,
+            assert(lib.ox_runtime_chunk(0, nil, 1 << 20, len, dg) == 2,
                 "a null buffer with a generous cap was not treated as a query")
             assert(tonumber(len[0]) > 1024,
                 "implausible interpreter size: " .. tostring(len[0]))
-            assert(lib.ox_runtime(nil, 0, nil, dg) == -1 and lib.ox_runtime(nil, 0, len, nil) == -1,
+            assert(lib.ox_runtime_chunk(0, nil, 0, nil, dg) == -1 and lib.ox_runtime_chunk(0, nil, 0, len, nil) == -1,
                 "missing out parameters were accepted")
+            assert(lib.ox_runtime_chunk(99, nil, 0, len, dg) == -2,
+                "a slice the module does not carry was accepted")
             -- And the ordinary two-step still decodes, digest included.
-            local size = tonumber(len[0])
-            local buf = ffi.new("uint8_t[?]", size)
-            local rc = lib.ox_runtime(buf, size, len, dg)
-            if rc == 2 then
-                size = tonumber(len[0])
-                buf = ffi.new("uint8_t[?]", size)
-                rc = lib.ox_runtime(buf, size, len, dg)
+            local function fetch(i)
+                local size = tonumber(len[0])
+                local buf = ffi.new("uint8_t[?]", size)
+                local rc = lib.ox_runtime_chunk(i, buf, size, len, dg)
+                if rc == 2 then
+                    size = tonumber(len[0])
+                    buf = ffi.new("uint8_t[?]", size)
+                    rc = lib.ox_runtime_chunk(i, buf, size, len, dg)
+                end
+                assert(rc == 0, "decode failed with rc " .. tostring(rc))
+                return ffi.string(buf, tonumber(len[0]))
             end
-            assert(rc == 0, "decode failed with rc " .. tostring(rc))
-            assert(ffi.string(buf, tonumber(len[0])):find("^return function"),
-                "the interpreter text is not the expected chunk")
+            local whole = tonumber(dg[0])
+            assert(fetch(0):find("^return function"),
+                "the dispatcher slice is not the expected chunk")
+            -- Every slice answers with the same whole-region digest: that is
+            -- the value the artifact pairs this module with its own build.
+            assert(lib.ox_runtime_chunk(0, nil, 0, len, dg) == 2 and tonumber(dg[0]) == whole,
+                "the whole-region digest moved between calls")
+            local slice1 = fetch(1)
+            assert(tonumber(dg[0]) == whole, "slice 1 answered with a different digest")
+            assert(slice1:find("^return function%("),
+                "slice 1 is not an installer chunk")
+            assert(#slice1 > 1024, "slice 1 is implausibly small: " .. #slice1)
             local code = run(artifact)
             assert(code == 0, "artifact failed: " .. tostring(code))
         end)
@@ -1720,7 +1735,11 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
             local a = assert(read_file(first .. "/ox_rt.inc"))
             local b = assert(read_file(second .. "/ox_rt.inc"))
             assert(a ~= b, "two builds share an identical interpreter header")
-            assert(a:find("OX_RT_FRAMES 3") ~= nil, "the header lost its frame count")
+            local slices = tonumber(a:match("#define OX_RT_SLICES (%d+)"))
+            local frames = tonumber(a:match("#define OX_RT_FRAMES (%d+)"))
+            assert(slices and slices >= 2, "the header lost its slice count")
+            assert(frames and frames % slices == 0,
+                "the header lost its frame count")
             -- The usual real-world mistake: the artifact was rebuilt but the
             -- module was not. The build digest of the baked blob catches it.
             build_module(first .. "/libox.so", SECRET, "", a)

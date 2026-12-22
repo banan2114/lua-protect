@@ -2842,7 +2842,7 @@ local USAGE_GROUPS = {
                              no base32/xor/LZSS decoder (needs --native-lib)
   --native-runtime            keep the interpreter itself in the module: the
                              artifact carries only the program payload and calls
-                             ox_runtime(). Writes the C header the module is
+                             ox_runtime_chunk(). Writes the C header the module is
                              rebuilt from (see --native-inc / --native-cc)
   --native-inc PATH           where --native-runtime writes that header
                              (default: native/ox_rt.inc, next to ox.c)
@@ -3404,7 +3404,7 @@ local function cli_main()
             end
             if info.native.runtime then
                 summary = summary .. string.format(
-                    "\nluaprotect: interpreter inside the module (ox_runtime), header %s",
+                    "\nluaprotect: interpreter slices inside the module (ox_runtime_chunk), header %s",
                     tostring(info.native_inc or "native/ox_rt.inc"))
                 if not opts.native_cc then
                     summary = summary .. "\nluaprotect: rebuild the module from that header " ..

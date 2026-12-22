@@ -303,7 +303,7 @@ end
     -- per-proto encryption text are shared verbatim with the runtime (ox_step keys).
 local STEP_XOR_SOURCE = [==[
 local function __xor_stream(s,k)
-  local bxor,lshift,rshift=bit.bxor,bit.lshift,bit.rshift
+  local bxor,lshift,rshift=(bit or bit32).bxor,(bit or bit32).lshift,(bit or bit32).rshift
   local out,n={},0
   local x=k%4294967296
   for i=1,#s do
@@ -450,7 +450,7 @@ end
 
 local DESC_SOURCE = [==[
 local function __desc(s,key)
-  local bxor,lshift,rshift=bit.bxor,bit.lshift,bit.rshift
+  local bxor,lshift,rshift=(bit or bit32).bxor,(bit or bit32).lshift,(bit or bit32).rshift
   local out,n,block,bn={},0,{},0
   local x=key%4294967296
   if x==0 then x=1 end
@@ -2464,7 +2464,7 @@ local function emit(program, source_name, options)
     -- own. Slice 0 is the dispatcher; slice 1 the env/debug compatibility
     -- layer; slice 2 (dynamic compiler builds only) the load shims. Keys
     -- derive per slice in the packing section below.
-    local sliced = options.hide_runtime ~= false
+    local sliced = options.hide_runtime ~= false and options.dialect ~= "luau"
     local SHARED_NAMES = {
         "__protos", "__vm_functions", "__frame_map", "__global_env",
         "__host_pcall", "__host_error", "__host_getfenv", "__host_setfenv",
@@ -3058,6 +3058,7 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         for i = 1, #payload_texts do literals[i] = quote(payload_texts[i]) end
         local body = runtime:gsub("^return ", "", 1)
         return table.concat({
+            (options.dialect == "luau" and "local unpack = table.unpack or unpack local getfenv = getfenv or function() return _G end local setfenv = setfenv or function(f) return f end\n" or ""),
             "local __env=_G\n",
             "local __cfn; if type(debug)=='table' and type(debug.getinfo)=='function' then local __i=debug.getinfo(1,'f'); if __i then __cfn=__i.func end end\n",
             -- The same frame contract the loader uses: hand out one text, drop
@@ -3136,7 +3137,14 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
             local part = packed:sub(from, from + part_len - 1)
             if #part > 0 then
                 local digest = payload_digest(part, runtime_digest_key)
-                runtime_blobs[#runtime_blobs + 1] = b64_encode(xor_bytes(part, layer_key), runtime_alphabet, runtime_sep, runtime_gap)
+                -- Each part ends with the separator: the parts are concatenated
+                -- into one literal below, and without it the tail segment of
+                -- one part (up to gap-1 symbols) merges with the head segment
+                -- of the next (up to gap), an alphanumeric run long enough to
+                -- trip the very signature the separator exists to break.
+                -- Offsets and the runtime digest are computed from these same
+                -- strings, and the decoder skips separators, so this is free.
+                runtime_blobs[#runtime_blobs + 1] = b64_encode(xor_bytes(part, layer_key), runtime_alphabet, runtime_sep, runtime_gap) .. runtime_sep
                 runtime_sizes[#runtime_sizes + 1] = #part
                 runtime_digests[#runtime_digests + 1] = digest
                 layer_key = (layer_key * 131 + digest) % 2147483647
@@ -4011,7 +4019,8 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
     -- The slice-fetch closure and its tables need loader locals; the buffer
     -- dance scratch lives inside the closure, so no mode needs extra ones.
     local loader_locals = ",__fetch" .. (native_runtime and "" or ",__so,__sc,__sk,__bo,__fmask")
-    local loader = "local __r,__a,__k,__n,__g,__p,__dk,__d,__rd,__ld,__mk,__env,__cfn,__t,__s,__pc,__er,__ex," ..
+    local loader = (options.dialect == "luau" and "local unpack = table.unpack or unpack local getfenv = getfenv or function() return _G end local setfenv = setfenv or function(f) return f end\n" or "") ..
+        "local __r,__a,__k,__n,__g,__p,__dk,__d,__rd,__ld,__mk,__env,__cfn,__t,__s,__pc,__er,__ex," ..
         "__ff,__nx,__ns,__nk,__np,__nb,__nt,__ne,__tk,__tg,__beat,__st," ..
         "__nf,__pg,__plen,__ptl,__pt,__po,__pn" ..
         ((options.native and options.native.key_base) and ",__nq" or "") ..

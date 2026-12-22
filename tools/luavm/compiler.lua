@@ -7,11 +7,16 @@ local function syntax(token, message)
     error(string.format("luavm:%d:%d: %s", token.line, token.col, message), 0)
 end
 
-local function lex(source)
+local function lex(source, luau)
     -- Editors on Windows happily prepend a UTF-8 BOM; Lua itself never accepts
     -- it, so drop it instead of failing with "unsupported character".
     if source:sub(1, 3) == "\239\187\191" then source = source:sub(4) end
     local out, i, line, col, n = {}, 1, 1, 1, #source
+    -- Luau string interpolation: a stack of suspended strings. While a
+    -- frame is live the token loop lexes the interpolated expression as
+    -- ordinary tokens (brace depth tracked on the frame) until the `}`
+    -- that closes it, then lex_string_chunk resumes the literal text.
+    local interp = {}
     local function advance(k)
         local s = source:sub(i, i + k - 1)
         for j = 1, #s do
@@ -21,6 +26,62 @@ local function lex(source)
         return s
     end
     local function add(kind, value, l, c) out[#out + 1] = { kind = kind, value = value, line = l, col = c } end
+    -- One literal chunk of a Luau string. Scans until the closing quote
+    -- (frame popped) or an interpolation `{` (frame suspended, interp
+    -- token emitted; the main loop resumes this frame at the matching
+    -- `}`). Backtick strings are multiline; `\{` reaches the escape
+    -- fallback below and lands as a literal `{`.
+    local function lex_string_chunk(frame, l, cc)
+        local buf = {}
+        while i <= n do
+            local ch = source:sub(i, i)
+            if ch == frame.quote then
+                advance(1)
+                interp[#interp] = nil
+                add("string", table.concat(buf), l, cc)
+                return
+            end
+            if ch == "{" then
+                advance(1)
+                add("string", table.concat(buf), l, cc)
+                add("interp", "{", line, col)
+                frame.depth = 0
+                return
+            end
+            if ch == "\n" or ch == "\r" then
+                -- Luau interpolated strings are single-line, like quoted ones.
+                syntax({ line = l, col = cc }, "newline in quoted string")
+            end
+            if ch ~= "\\" then buf[#buf + 1] = ch; advance(1)
+            else
+                advance(1)
+                if i > n then syntax({ line = l, col = cc }, "unfinished escape") end
+                local esc = source:sub(i, i)
+                local map = { a="\a", b="\b", f="\f", n="\n", r="\r", t="\t", v="\v", ["\\"]="\\", ["\""]="\"", ["'"]="'" }
+                if map[esc] then buf[#buf + 1] = map[esc]; advance(1)
+                elseif esc:match("%d") then
+                    local digits = source:match("^(%d%d?%d?)", i)
+                    local value = tonumber(digits)
+                    if value > 255 then syntax({ line=l, col=cc }, "decimal escape out of range") end
+                    buf[#buf + 1] = string.char(value); advance(#digits)
+                elseif esc == "x" and source:sub(i + 1, i + 2):match("^%x%x$") then
+                    buf[#buf + 1] = string.char(tonumber(source:sub(i + 1, i + 2), 16)); advance(3)
+                elseif esc == "z" then
+                    advance(1)
+                    while i <= n and source:sub(i, i):match("%s") do advance(1) end
+                elseif esc == "\n" or esc == "\r" then
+                    local follow = source:sub(i + 1, i + 1)
+                    if (esc == "\r" and follow == "\n") or (esc == "\n" and follow == "\r") then
+                        advance(2)
+                    else
+                        advance(1)
+                    end
+                    buf[#buf + 1] = "\n"
+                else buf[#buf + 1] = esc; advance(1) end
+            end
+        end
+        syntax({ line = l, col = cc }, "unfinished string")
+    end
     local function long_open(at)
         local eq = source:match("^%[(=*)%[", at)
         return eq and ("[" .. eq .. "["), eq
@@ -50,6 +111,17 @@ local function lex(source)
                 local eol = source:find("\n", i, true)
                 advance(eol and (eol - i) or (n - i + 1))
             end
+        elseif luau and c == "}" and #interp > 0 and interp[#interp].depth == 0 then
+            local frame = interp[#interp]
+            local l, cc = line, col
+            advance(1)
+            add("interp", "}", l, cc)
+            lex_string_chunk(frame, l, cc)
+        elseif luau and c == "`" then
+            local l, cc = line, col
+            interp[#interp + 1] = { quote = c, depth = 0 }
+            advance(1)
+            lex_string_chunk(interp[#interp], l, cc)
         elseif c == "'" or c == '"' then
             local l, cc, quote = line, col, c
             advance(1)
@@ -107,12 +179,33 @@ local function lex(source)
             local l, cc = line, col
             local word = source:match("^([%a_][%w_]*)", i)
             advance(#word)
-            if word == "nil" or word == "true" or word == "false" then add("literal", word, l, cc)
+            if luau and word == "continue" then add("kw", word, l, cc)
+            elseif word == "nil" or word == "true" or word == "false" then add("literal", word, l, cc)
             elseif word == "and" or word == "or" or word == "not" then add("op", word, l, cc)
             elseif ({ ["local"]=1, ["function"]=1, ["if"]=1, ["then"]=1, ["elseif"]=1, ["else"]=1, ["end"]=1, ["while"]=1, ["do"]=1, ["break"]=1, ["return"]=1, ["for"]=1, ["in"]=1, ["repeat"]=1, ["until"]=1 })[word] then add("kw", word, l, cc)
             else add("name", word, l, cc) end
         elseif c:match("%d") or (c == "." and source:sub(i+1,i+1):match("%d")) then
             local l, cc = line, col
+            if luau then
+                local raw = source:match("^(0[xX][%x_]*%.?[%x_]*[pP][%+%-]?[%d_]+)", i)
+                    or source:match("^(0[xX][%x_]+)", i)
+                    or source:match("^(0[bB][01_]+)", i)
+                    or source:match("^(%d[%d_]*%.?[%d_]*[eE][%+%-]?[%d_]+)", i)
+                    or source:match("^(%.[%d][%d_]*[eE][%+%-]?[%d_]+)", i)
+                    or source:match("^(%d[%d_]*%.?[%d_]*)", i)
+                    or source:match("^(%.[%d][%d_]*)", i)
+                if not raw then syntax({line=l,col=cc}, "invalid number") end
+                local clean = raw:gsub("_", "")
+                local value
+                if clean:sub(1, 2):lower() == "0b" then
+                    value = 0
+                    for d in clean:sub(3):gmatch("%d") do value = value * 2 + tonumber(d) end
+                else
+                    value = tonumber(clean)
+                end
+                if value == nil then syntax({line=l,col=cc}, "invalid number") end
+                advance(#raw); add("number", value, l, cc)
+            else
             local num = source:match("^(0[xX]%x*%.?%x*[pP][%+%-]?%d+)", i)
                 or source:match("^(0[xX]%x+)", i)
                 or source:match("^(%d+%.?%d*[eE][%+%-]?%d+)", i)
@@ -137,15 +230,24 @@ local function lex(source)
             else
                 advance(#num); add("number", tonumber(num), l, cc)
             end
+            end
         else
             local l, cc = line, col
             local three, two = source:sub(i,i+2), source:sub(i,i+1)
             if three == "..." then advance(3); add("punct", three, l, cc)
+            elseif luau and three == "..=" then advance(3); add("op", three, l, cc)
             elseif two == "::" then advance(2); add("punct", two, l, cc)
+            elseif luau and two == "->" then advance(2); add("punct", two, l, cc)
+            elseif luau and ({ ["+="]=1, ["-="]=1, ["*="]=1, ["/="]=1, ["%="]=1, ["^="]=1 })[two] then
+                advance(2); add("op", two, l, cc)
             elseif two == "==" or two == "~=" or two == "<=" or two == ">=" or two == ".."
                 or two == "<<" or two == ">>" then advance(2); add("op", two, l, cc)
-            elseif c:match("[%(%)%{%}%[%],;.=+%-%*/%%%^#<>:&|~]") then
+            elseif c:match(luau and "[%(%)%{%}%[%],;.=+%-%*/%%%^#<>:&|~?]" or "[%(%)%{%}%[%],;.=+%-%*/%%%^#<>:&|~]") then
                 advance(1)
+                if luau and #interp > 0 then
+                    if c == "{" then interp[#interp].depth = interp[#interp].depth + 1
+                    elseif c == "}" then interp[#interp].depth = interp[#interp].depth - 1 end
+                end
                 local kind = c:match("[%(%)%{%}%[%],;.:]") and "punct" or "op"
                 add(kind, c, l, cc)
             else syntax({line=l,col=cc}, "unsupported character " .. string.format("%q", c)) end
@@ -162,25 +264,134 @@ local prec = { ["or"]=1, ["and"]=2, ["=="]=3, ["~="]=3, ["<"]=3, [">"]=3, ["<="]
     ["|"]=4, ["~"]=5, ["&"]=6, ["<<"]=7, [">>"]=7, [".."] = 8,
     ["+"]=9, ["-"]=9, ["*"]=10, ["/"]=10, ["%"] = 10, ["^"]=12 }
 
-local function parse(source)
-    local ts, p = lex(source), 1
+local function parse(source, luau)
+    local ts, p = lex(source, luau), 1
     local function peek(k) return ts[p+(k or 0)] end
     local function take() local t=ts[p]; p=p+1; return t end
     local function accept(v) if peek().value==v then return take() end end
     local function expect(v) local t=take(); if t.value~=v then syntax(t,"expected '"..v.."', got '"..tostring(t.value).."'") end; return t end
     local expr, block, statement
 
+    -- Luau types are parsed and thrown away (the VM has no types): every
+    -- shape the grammar allows in annotation position is skipped here,
+    -- including generics (whose closing `>` may arrive fused as `>>`).
+    local parse_type
+    local function split_gt()
+        local t = peek()
+        if t and t.value == ">>" then
+            ts[p] = { kind = "op", value = ">", line = t.line, col = t.col + 1 }
+            table.insert(ts, p + 1, { kind = "op", value = ">", line = t.line, col = t.col })
+        end
+    end
+    local function expect_gt()
+        split_gt()
+        local t = take()
+        if t.value ~= ">" then syntax(t, "expected '>' in type") end
+    end
+    local function skip_type_params()
+        local depth = 1
+        while depth > 0 do
+            local t = peek()
+            if not t or t.kind == "eof" then syntax(t or ts[#ts], "unterminated type parameter list") end
+            split_gt()
+            t = take()
+            if t.value == "<" then depth = depth + 1
+            elseif t.value == ">" then depth = depth - 1 end
+        end
+    end
+    local parse_type_primary
+    local function parse_type_postfix()
+        parse_type_primary()
+        while true do
+            if peek().value == "?" then
+                take() -- optional-type suffix
+            elseif peek().value == "<" then
+                take()
+                if peek().value ~= ">" then
+                    repeat parse_type() until not accept(",")
+                end
+                expect_gt()
+            else break end
+        end
+    end
+    local function parse_type_inter()
+        parse_type_postfix()
+        while accept("&") do parse_type_postfix() end
+    end
+    parse_type = function()
+        parse_type_inter()
+        while accept("|") do parse_type_inter() end
+    end
+    parse_type_primary = function()
+        local t = peek()
+        if accept("(") then
+            -- Parenthesised type or function-type parameters; a following
+            -- `->` makes it a function type.
+            if peek().value ~= ")" then
+                repeat
+                    if accept("...") then
+                        if accept(":") then parse_type()
+                        elseif peek().value ~= ")" and peek().value ~= "," then parse_type() end
+                    elseif peek().kind == "name" and peek(1) and peek(1).value == ":" then
+                        take(); take(); parse_type()
+                    else
+                        parse_type()
+                    end
+                until not accept(",")
+            end
+            expect(")")
+            if accept("->") then parse_type() end
+        elseif accept("{") then
+            while peek().value ~= "}" do
+                if peek().value == "..." then
+                    take() -- rest element in a table type: nothing follows it
+                elseif accept("[") then
+                    parse_type(); expect("]"); expect(":"); parse_type()
+                elseif peek().kind == "name" and peek(1) and (peek(1).value == ":" or peek(1).value == "?") then
+                    take(); accept("?"); expect(":"); parse_type()
+                else
+                    -- A bare element type: `{T}` is the array shorthand.
+                    parse_type()
+                end
+                if not accept(",") and not accept(";") then break end
+            end
+            expect("}")
+        elseif t.kind == "name" and t.value == "typeof" and ts[p + 1] and ts[p + 1].value == "(" then
+            take(); take(); expr(1); expect(")")
+        elseif t.kind == "string" or t.kind == "number" or t.kind == "literal" then
+            take()
+        elseif t.kind == "name" then
+            take()
+            while accept(".") do
+                local n = take()
+                if n.kind ~= "name" then syntax(n, "expected type name") end
+            end
+        elseif accept("...") then
+            local v = peek().value
+            if v ~= ")" and v ~= "," and v ~= ">" and v ~= "|" and v ~= "&" and v ~= "}" then parse_type() end
+        elseif accept("-") then
+            local n = take()
+            if n.kind ~= "number" then syntax(n, "expected number in type") end
+        else syntax(t, "expected type") end
+    end
+
+    local compound_ops = { ["+="]=1, ["-="]=1, ["*="]=1, ["/="]=1, ["%="]=1, ["^="]=1, ["..="]=1 }
+    local tmpn = 0
+
     local function function_body(tok, method)
+        if luau and accept("<") then skip_type_params() end
         expect("(")
         local params, vararg = {}, false
         if peek().value ~= ")" then
             repeat
-                if accept("...") then vararg=true; break end
+                if accept("...") then vararg=true; if luau and accept(":") then parse_type() end; break end
                 local n=take(); if n.kind~="name" then syntax(n,"expected parameter name") end
                 params[#params+1]=n.value
+                if luau and accept(":") then parse_type() end
             until not accept(",")
         end
         expect(")")
+        if luau and accept(":") then parse_type() end
         if method then table.insert(params,1,"self") end
         local body=block({ ["end"]=true })
         expect("end")
@@ -199,7 +410,7 @@ local function parse(source)
     local function call_arguments()
         if peek().value=="(" then return args() end
         if peek().kind=="string" then local t=take(); return {{tag="Literal",value=t.value,line=t.line}} end
-        if peek().value=="{" then local t=take(); return {table_constructor(t)} end
+        if peek().kind=="punct" and peek().value=="{" then local t=take(); return {table_constructor(t)} end
         syntax(peek(),"expected function arguments")
     end
 
@@ -226,13 +437,36 @@ local function parse(source)
     local function primary()
         local t=take()
         local node
-        if t.kind=="number" or t.kind=="string" then node={tag="Literal",value=t.value,line=t.line}
+        if t.kind=="number" then node={tag="Literal",value=t.value,line=t.line}
+        elseif t.kind=="string" then
+            node={tag="Literal",value=t.value,line=t.line}
+            if luau then
+                while peek().kind=="interp" and peek().value=="{" do
+                    take()
+                    local e=expr(1)
+                    local close=take(); if close.kind~="interp" then syntax(close,"expected '}' to close interpolation") end
+                    local chunk=take(); if not chunk or chunk.kind~="string" then syntax(chunk or t,"expected string chunk after interpolation") end
+                    if not (e.tag=="Literal" and type(e.value)=="string") then
+                        e={tag="Call",fn={tag="Var",name="tostring",line=e.line},args={e},line=e.line}
+                    end
+                    node={tag="Binary",op="..",left=node,right=e,line=t.line}
+                    node={tag="Binary",op="..",left=node,right={tag="Literal",value=chunk.value,line=chunk.line},line=t.line}
+                end
+            end
         elseif t.kind=="literal" then node={tag="Literal",value=(t.value=="nil" and nil or t.value=="true"),is_nil=t.value=="nil",line=t.line}
         elseif t.kind=="name" then node={tag="Var",name=t.value,line=t.line}
         elseif t.value=="..." then node={tag="Vararg",line=t.line}
         elseif t.value=="(" then local inner=expr(1); expect(")"); node={tag="Paren",x=inner,line=t.line}
         elseif t.value=="{" then node=table_constructor(t)
         elseif t.value=="function" then node=function_body(t,false)
+        elseif luau and t.value=="if" then
+            local branches={}
+            local cond=expr(1); expect("then")
+            branches[#branches+1]={cond=cond,value=expr(1)}
+            while accept("elseif") do cond=expr(1); expect("then"); branches[#branches+1]={cond=cond,value=expr(1)} end
+            local other={tag="Literal",is_nil=true,line=t.line}
+            if accept("else") then other=expr(1) end
+            node={tag="IfExpr",branches=branches,other=other,line=t.line}
         elseif t.value=="-" or t.value=="not" or t.value=="#" or t.value=="~" then node={tag="Unary",op=t.value,x=expr(11),line=t.line}
         else syntax(t,"expected expression") end
 
@@ -243,7 +477,8 @@ local function parse(source)
                 local m=take(); if m.kind~="name" then syntax(m,"expected method name") end
                 local fn={tag="Index",base=node,key={tag="Literal",value=m.value,line=m.line},line=m.line}
                 node={tag="Call",fn=fn,args=call_arguments(),self=node,line=t.line}
-            elseif peek().value=="(" or peek().kind=="string" or peek().value=="{" then node={tag="Call",fn=node,args=call_arguments(),line=t.line}
+            elseif luau and peek().value=="::" then take(); parse_type()
+            elseif peek().value=="(" or peek().kind=="string" or (peek().kind=="punct" and peek().value=="{") then node={tag="Call",fn=node,args=call_arguments(),line=t.line}
             else break end
         end
         return node
@@ -285,9 +520,17 @@ local function parse(source)
                 return {tag="LocalFunction",name=name.value,fn=function_body(name,false),line=t.line}
             end
             local names={}
-            repeat local n=take(); if n.kind~="name" then syntax(n,"expected local name") end; names[#names+1]=n.value until not accept(",")
+            repeat local n=take(); if n.kind~="name" then syntax(n,"expected local name") end; names[#names+1]=n.value; if luau and accept(":") then parse_type() end until not accept(",")
             local values=accept("=") and exprlist() or {}
             return {tag="Local",names=names,values=values,line=t.line}
+        elseif luau and t.kind=="name" and ((t.value=="type" and ts[p+1] and ts[p+1].kind=="name" and ts[p+2] and (ts[p+2].value=="=" or ts[p+2].value=="<"))
+            or (t.value=="export" and ts[p+1] and ts[p+1].value=="type" and ts[p+2] and ts[p+2].kind=="name")) then
+            -- `type Name<...> = Type` / `export type ...`: erased whole.
+            if t.value=="export" then take() end
+            take(); take()
+            if accept("<") then skip_type_params() end
+            expect("="); parse_type(); accept(";")
+            return {tag="Empty",line=t.line}
         elseif accept("function") then
             local n=take(); if n.kind~="name" then syntax(n,"expected function name") end
             local target={tag="Var",name=n.value,line=n.line}
@@ -309,12 +552,13 @@ local function parse(source)
         elseif accept("do") then local body=block({["end"]=true}); expect("end"); return {tag="Do",body=body,line=t.line}
         elseif accept("for") then
             local n=take(); if n.kind~="name" then syntax(n,"expected for variable") end
+            if luau and accept(":") then parse_type() end
             if accept("=") then
                 local init=expr(1); expect(","); local limit=expr(1); local step=accept(",") and expr(1) or {tag="Literal",value=1,line=t.line}
                 expect("do"); local body=block({["end"]=true}); expect("end")
                 return {tag="ForNum",name=n.value,init=init,limit=limit,step=step,body=body,line=t.line}
             end
-            local names={n.value}; while accept(",") do local x=take(); if x.kind~="name" then syntax(x,"expected loop variable") end; names[#names+1]=x.value end
+            local names={n.value}; while accept(",") do local x=take(); if x.kind~="name" then syntax(x,"expected loop variable") end; names[#names+1]=x.value; if luau and accept(":") then parse_type() end end
             expect("in"); local values=exprlist(); expect("do"); local body=block({["end"]=true}); expect("end")
             return {tag="ForIn",names=names,values=values,body=body,line=t.line}
         elseif accept("::") then
@@ -328,6 +572,7 @@ local function parse(source)
             -- statement form -- the word followed by a label name -- is a jump.
             take(); local n=take(); accept(";")
             return {tag="Goto",name=n.value,line=t.line}
+        elseif luau and accept("continue") then return {tag="Continue",line=t.line}
         elseif accept("break") then return {tag="Break",line=t.line}
         elseif accept("return") then
             local values={}
@@ -336,6 +581,27 @@ local function parse(source)
         end
 
         local first=expr(1)
+        if luau and compound_ops[peek().value] then
+            local op=take().value:sub(1,-2)
+            local value=expr(1)
+            if first.tag=="Var" then
+                return {tag="Assign",targets={first},values={{tag="Binary",op=op,
+                    left={tag="Var",name=first.name,line=first.line},right=value,line=first.line}},line=t.line}
+            elseif first.tag=="Index" then
+                tmpn=tmpn+1
+                local to, tk = "\1obj"..tmpn, "\1key"..tmpn
+                local function ref()
+                    return {tag="Index",base={tag="Var",name=to,line=first.line},
+                        key={tag="Var",name=tk,line=first.line},line=first.line}
+                end
+                return {tag="Do",body={
+                    {tag="Local",names={to},values={first.base},line=t.line},
+                    {tag="Local",names={tk},values={first.key},line=t.line},
+                    {tag="Assign",targets={ref()},values={{tag="Binary",op=op,left=ref(),right=value,line=t.line}},line=t.line},
+                },line=t.line}
+            end
+            syntax(t,"compound assignment target is not a variable")
+        end
         if peek().value=="=" or peek().value=="," then
             local targets={first}; while accept(",") do targets[#targets+1]=expr(1) end
             expect("="); local values=exprlist()
@@ -522,6 +788,15 @@ local function compile_ast(chunk_body)
                 if opcode=="BAND" or opcode=="BOR" or opcode=="BXOR" or opcode=="SHL" or opcode=="SHR" then used_bits=true end
                 emit(ctx,opcode)
             end
+        elseif tag=="IfExpr" then
+            local exits={}
+            for _,branch in ipairs(node.branches) do
+                emit_expr(ctx,branch.cond,false); local skip=emit(ctx,"JMPF",0)
+                emit_expr(ctx,branch.value,false); exits[#exits+1]=emit(ctx,"JMP",0)
+                ctx.proto.code[skip][2]=#ctx.proto.code+1
+            end
+            emit_expr(ctx,node.other,false)
+            for _,j in ipairs(exits) do ctx.proto.code[j][2]=#ctx.proto.code+1 end
         elseif tag=="Paren" then emit_expr(ctx,node.x,false)
         elseif tag=="Index" then emit_expr(ctx,node.base,false); emit_expr(ctx,node.key,false); emit(ctx,"GETTABLE")
         elseif tag=="Table" then
@@ -633,16 +908,17 @@ local function compile_ast(chunk_body)
             elseif tag=="Do" then emit_block(ctx,s.body,true)
             elseif tag=="While" then
                 local start=#ctx.proto.code+1; emit_expr(ctx,s.cond,false); local exit=emit(ctx,"JMPF",0)
-                local loop={breaks={}}; ctx.loops[#ctx.loops+1]=loop
+                local loop={breaks={},continue_pc=start}; ctx.loops[#ctx.loops+1]=loop
                 emit_block(ctx,s.body,true); emit(ctx,"JMP",start)
                 local finish=#ctx.proto.code+1; ctx.proto.code[exit][2]=finish
                 ctx.loops[#ctx.loops]=nil; for _,j in ipairs(loop.breaks) do ctx.proto.code[j][2]=finish end
             elseif tag=="Repeat" then
                 local start=#ctx.proto.code+1; scope_push(ctx)
-                local loop={breaks={}}; ctx.loops[#ctx.loops+1]=loop
-                emit_block(ctx,s.body,false); emit_expr(ctx,s.cond,false); local back=emit(ctx,"JMPF",start)
+                local loop={breaks={},continues={}}; ctx.loops[#ctx.loops+1]=loop
+                emit_block(ctx,s.body,false); local condpc=#ctx.proto.code+1; emit_expr(ctx,s.cond,false); local back=emit(ctx,"JMPF",start)
                 local finish=#ctx.proto.code+1; ctx.proto.code[back][2]=start; ctx.loops[#ctx.loops]=nil
                 for _,j in ipairs(loop.breaks) do ctx.proto.code[j][2]=finish end
+                for _,j in ipairs(loop.continues) do ctx.proto.code[j][2]=condpc end
                 scope_pop(ctx)
             elseif tag=="ForNum" then
                 scope_push(ctx)
@@ -659,11 +935,12 @@ local function compile_ast(chunk_body)
                     ctx.scopes[#ctx.scopes][s.name]=ctrl
                 end
                 local start=#ctx.proto.code+1; local test=emit(ctx,"FORTEST",ctrl,lim,step,0)
-                local loop={breaks={}}; ctx.loops[#ctx.loops+1]=loop
+                local loop={breaks={},continues={}}; ctx.loops[#ctx.loops+1]=loop
                 if own then emit(ctx,"NEWCELL",var); emit(ctx,"GETL",ctrl); emit(ctx,"SETL",var) end
-                emit_block(ctx,s.body,true); emit(ctx,"FORINC",ctrl,step); emit(ctx,"JMP",start)
+                emit_block(ctx,s.body,true); local contpc=#ctx.proto.code+1; emit(ctx,"FORINC",ctrl,step); emit(ctx,"JMP",start)
                 local finish=#ctx.proto.code+1; ctx.proto.code[test][5]=finish; ctx.loops[#ctx.loops]=nil
-                for _,j in ipairs(loop.breaks) do ctx.proto.code[j][2]=finish end; scope_pop(ctx)
+                for _,j in ipairs(loop.breaks) do ctx.proto.code[j][2]=finish end
+                for _,j in ipairs(loop.continues) do ctx.proto.code[j][2]=contpc end; scope_pop(ctx)
             elseif tag=="ForIn" then
                 scope_push(ctx)
                 emit_values(ctx,s.values,true)
@@ -676,7 +953,7 @@ local function compile_ast(chunk_body)
                 end
                 local start=#ctx.proto.code+1
                 local iter=emit(ctx,fresh and "ITERNF" or "ITERN",#vars,f,st,ctrl,0,vars)
-                local loop={breaks={}}; ctx.loops[#ctx.loops+1]=loop
+                local loop={breaks={},continue_pc=start}; ctx.loops[#ctx.loops+1]=loop
                 emit_block(ctx,s.body,true); emit(ctx,"JMP",start)
                 local finish=#ctx.proto.code+1; ctx.proto.code[iter][6]=finish; ctx.loops[#ctx.loops]=nil
                 for _,j in ipairs(loop.breaks) do ctx.proto.code[j][2]=finish end; scope_pop(ctx)
@@ -716,6 +993,11 @@ local function compile_ast(chunk_body)
             elseif tag=="Break" then
                 if #ctx.loops==0 then error("luavm:"..s.line..": break outside loop",0) end
                 ctx.loops[#ctx.loops].breaks[#ctx.loops[#ctx.loops].breaks+1]=emit(ctx,"JMP",0)
+            elseif tag=="Continue" then
+                local loop=ctx.loops[#ctx.loops]
+                if not loop then error("luavm:"..s.line..": continue outside loop",0) end
+                if loop.continue_pc then emit(ctx,"JMP",loop.continue_pc)
+                else loop.continues[#loop.continues+1]=emit(ctx,"JMP",0) end
             else error("internal compiler error: statement "..tostring(tag),0) end
         end
         local frame = table.remove(ctx.jumps)
@@ -740,9 +1022,12 @@ local function compile_ast(chunk_body)
     return {protos=protos,entry=1,uses_bits=used_bits or nil}
 end
 
-function M.compile(source)
+function M.compile(source, dialect)
     if type(source)~="string" then error("source must be a string",2) end
-    return compile_ast(parse(source))
+    if dialect ~= nil and dialect ~= "lua51" and dialect ~= "luau" then
+        error("unknown dialect '" .. tostring(dialect) .. "' (want 'lua51' or 'luau')", 2)
+    end
+    return compile_ast(parse(source, dialect == "luau"))
 end
 
 return M

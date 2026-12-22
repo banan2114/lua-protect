@@ -111,9 +111,13 @@ _G.__lp_activate = function(url, body)
         hwid = req.hwid, nonce = req.nonce, expires = os.time() + 3600 })
     local blob = read_all(%q)
     if mode == "forged" then
-        local at = #blob - 8
-        blob = blob:sub(1, at) .. string.char((blob:byte(at + 1) + 1) %% 256)
-            .. blob:sub(at + 2)
+        -- Corrupt the stored pairing digest (blob header bytes 9..12), not a
+        -- body byte: flipping a body byte can also knock a symbol out of the
+        -- frame alphabet, and then the decoder refuses with 'bad payload'
+        -- before the pairing check this test is about ever runs (a ~1-in-7
+        -- flake, depending on where the flipped symbol landed).
+        blob = blob:sub(1, 8) .. string.char((blob:byte(9) + 1) %% 256)
+            .. blob:sub(10)
     end
     return "LPACT1 lease=" .. native.hex(lease) .. "\n" .. blob
 end

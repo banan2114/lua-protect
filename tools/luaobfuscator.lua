@@ -324,7 +324,7 @@ local function native_key_bootstrap(names, native_key, guard)
     return out
 end
 
-local function string_decoder(names, key, seed, cipher, native_key, guard)
+local function string_decoder(names, key, seed, cipher, native_key, guard, luau)
     local state = math.floor(math.abs(seed or 1)) % 2147483647
     if state == 0 then state = 1 end
     local function rand(limit)
@@ -360,7 +360,16 @@ local function string_decoder(names, key, seed, cipher, native_key, guard)
     local function add(text) out[#out + 1] = text end
 
     add("local " .. c .. "," .. names.concat .. "=string.char,table.concat" .. stop() .. gap())
-    add("local " .. b .. "=bit" .. stop() .. gap())
+    if luau then
+        -- A Luau host has bit32, not LuaJIT's bit: same mod-2^32 arithmetic
+        -- (both rshift are logical), spelled through a small shim table so
+        -- the cipher text below stays exactly as generated.
+        add("local " .. b .. "={band=bit32.band,bxor=bit32.bxor,rol=bit32.lrotate," ..
+            "rshift=bit32.rshift,lshift=bit32.lshift," ..
+            "tobit=function(v)return bit32.band(v,4294967295)end}" .. stop() .. gap())
+    else
+        add("local " .. b .. "=bit" .. stop() .. gap())
+    end
     add("local " .. names.band .. "," .. names.bxor .. "," .. names.rol .. "," .. names.rshift ..
         "=" .. b .. ".band," .. b .. ".bxor," .. b .. ".rol," .. b .. ".rshift" .. stop() .. gap())
     -- The XTEA variant shifts left; bind it only when that cipher is in play so
@@ -637,7 +646,11 @@ function M.obfuscate(source, options)
     if cosmetic_seed == 0 then cosmetic_seed = 1 end
 
     local mangle_numbers = options.mangle_numbers ~= false
-    if options.flow and mangle_numbers then
+    -- The token-level pre-passes below speak Lua 5.1 only (tools.lexer);
+    -- on a Luau source they would choke on types/interpolation. The VM
+    -- pipeline spells numbers itself, so skipping them loses cosmetics,
+    -- not protection.
+    if options.flow and mangle_numbers and options.dialect ~= "luau" then
         local source_tokens = lex(source)
         numbers.mutate(source_tokens, seed)
         source = to_source(source_tokens)
@@ -645,11 +658,14 @@ function M.obfuscate(source, options)
 
     local emit_info
     if options.flow then
-        -- Dirt goes in before compilation, so it ends up inside the payload
-        -- instead of next to it in the wrapper.
-        source = require("tools.luaobfuscator.dirt").apply(source, seed, options.dirt or "light")
+        if options.dialect ~= "luau" then
+            -- Dirt goes in before compilation, so it ends up inside the
+            -- payload instead of next to it in the wrapper. (Skipped for
+            -- Luau: source-level only, the VM carries its own decoys.)
+            source = require("tools.luaobfuscator.dirt").apply(source, seed, options.dirt or "light")
+        end
         local vm = require("tools.luavm")
-        local program = vm.compile(source)
+        local program = vm.compile(source, options.dialect)
         source, emit_info = vm.emit(program, options.name or "=(obfuscated)", {
             seed = seed,
             max_steps = options.max_steps,
@@ -668,6 +684,7 @@ function M.obfuscate(source, options)
             live_decoys = options.live_decoys,
             layers = options.layers,
             payload_stages = options.payload_stages,
+            dialect = options.dialect,
             obfuscate_loader = options.obfuscate_loader,
             bind_probe = options.bind_probe,
             bind_expect = options.bind_expect,
@@ -847,7 +864,8 @@ function M.obfuscate(source, options)
 
     local out, previous = {}, nil
     if names then
-        out[#out + 1] = string_decoder(names, key, cosmetic_seed + 7, cipher, native_key, options.anti_debug)
+        out[#out + 1] = string_decoder(names, key, cosmetic_seed + 7, cipher, native_key, options.anti_debug,
+            options.dialect == "luau")
         local entries = {}
         for id, value in ipairs(values) do
             local nonce

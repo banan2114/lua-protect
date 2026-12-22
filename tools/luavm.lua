@@ -4117,14 +4117,8 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
     -- The slice-fetch closure and its tables need loader locals; the buffer
     -- dance scratch lives inside the closure, so no mode needs extra ones.
     local loader_locals = ",__fetch" .. (native_runtime and "" or ",__so,__sc,__sk,__bo,__fmask")
-    local loader_c_api_shim = ""
-    if options.native_lib and (options.dialect == "lua52" or options.dialect == "lua53" or options.dialect == "cfxlua") then
-        loader_c_api_shim = string.format(
-            "local __ox_fn,__ox_err=package.loadlib(%q,'luaopen_ox') local __ox=__ox_fn and __ox_fn() or require('ox') if not __ox or not __ox.open then error('failed to load native ox module: '..tostring(__ox_err),0) end\n",
-            options.native_lib)
-    end
     local loader = ((options.dialect == "luau" or options.dialect == "lua52" or options.dialect == "lua53" or options.dialect == "cfxlua") and "local unpack = table.unpack or unpack local getfenv = getfenv or function() return _G end local setfenv = setfenv or function(f) return f end\n" or "") ..
-        loader_c_api_shim ..
+        ((options.native_lib and (options.dialect == "lua52" or options.dialect == "lua53" or options.dialect == "cfxlua")) and string.format("local __ox_fn,__ox_err=package.loadlib(%q,'luaopen_ox') local __ox=__ox_fn and __ox_fn() or require('ox') if not __ox or not __ox.open then error('failed to load native ox module: '..tostring(__ox_err),0) end\n", options.native_lib) or "") ..
         "local __r,__a,__k,__n,__g,__p,__dk,__d,__rd,__ld,__mk,__env,__cfn,__t,__s,__pc,__er,__ex," ..
         "__ff,__nx,__ns,__nk,__np,__nb,__nt,__ne,__tk,__tg,__beat,__st," ..
         "__nf,__pg,__plen,__ptl,__pt,__po,__pn" ..

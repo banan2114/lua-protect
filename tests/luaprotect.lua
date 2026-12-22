@@ -1135,7 +1135,9 @@ test("CLI: errors name the argument, not a builder line", function()
     -- A syntax error names the user's file and line, never the builder's.
     local scratch = os.tmpname()
     local scratch_file = assert(io.open(scratch, "wb"))
-    scratch_file:write("return 1 // 2\n")
+    -- Invalid in every dialect, `auto` included (`//` alone would now be
+    -- detected as lua53 and build fine -- see tests/dialect.lua).
+    scratch_file:write("return 1 +")
     scratch_file:close()
     code, _, err = cli_inproc({ scratch, "--quiet" })
     os.remove(scratch)

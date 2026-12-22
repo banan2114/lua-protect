@@ -4207,6 +4207,11 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
     return loader
 end
 
+-- No auto-detection here, on purpose: compile and emit take the dialect
+-- separately, so guessing at compile time would desynchronise the pair (a
+-- lua53-tagged program under a lua51 emitter is a bad payload, not a build).
+-- Detection lives in the builder (tools/luaprotect.lua), where the resolved
+-- dialect reaches both the compiler and the emitter.
 M.compile=compiler.compile
 M.emit=emit
 if ... == "tools.luavm" then return M end

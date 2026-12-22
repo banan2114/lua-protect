@@ -311,6 +311,7 @@ luajit tools/luaprotect.lua app.lua -o dist/app.lua --preset balanced
 # Maximum VM + obfuscation
 luajit tools/luaprotect.lua app.lua -o dist/app.max.lua --preset max</code></pre>
         <h2>Target another dialect</h2>
+        <p>Omitting <code>--dialect</code> (or passing <code>--dialect auto</code>) detects obvious signs in the source — Luau types/interpolation/<code>continue</code>, CfxLua <code>&lt;const&gt;</code>/backtick hashes, Lua 5.3 <code>//</code>, <code>*.luau</code>/<code>fxmanifest.lua</code> names — and falls back to Lua 5.1 otherwise. An explicit <code>--dialect</code> always wins; pin it whenever the target is not obvious from the source.</p>
         <pre><code>luajit tools/luaprotect.lua app.lua -o dist/app.52.lua   --dialect lua52 --preset max
 luajit tools/luaprotect.lua app.lua -o dist/app.53.lua   --dialect lua53 --preset max
 luajit tools/luaprotect.lua app.lua -o dist/app.luau.lua --dialect luau  --preset max

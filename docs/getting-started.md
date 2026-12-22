@@ -16,6 +16,10 @@ luajit tools/luaprotect.lua app.lua -o dist/app.lua --preset balanced
 # Maximum VM hiding
 luajit tools/luaprotect.lua app.lua -o dist/app.max.lua --preset max
 
+# Other Lua dialects: detected automatically from obvious signs (Luau types /
+# interpolation / `continue`, CfxLua `<const>` / backtick hashes, Lua 5.3 `//`,
+# `*.luau` / `fxmanifest.lua` names); plain Lua 5.1 stays lua51.
+# Pin --dialect explicitly whenever the target is not obvious from the source.
 # Other Lua dialects (pure Lua VM output)
 luajit tools/luaprotect.lua app.lua -o dist/app.52.lua   --dialect lua52 --preset max
 luajit tools/luaprotect.lua app.lua -o dist/app.53.lua   --dialect lua53 --preset max

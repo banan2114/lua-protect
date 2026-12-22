@@ -959,10 +959,9 @@ os.exit(ok and 0 or 1)
     end)
 
     test("each sensor lands in its own part of the key", function()
-        -- Пункт А из docs/advice-review-2026-12-02.md: не один рубильник, а
-        -- несколько независимых вердиктов, каждый в своём куске материала.
-        -- Модуль для теста собран с -DOX_TEST_SENSORS: в релизе этих
-        -- экспортов нет.
+        -- Item A from docs/advice-review-2026-12-02.md: multiple independent verdicts,
+        -- each affecting its own slice of key material. Built with -DOX_TEST_SENSORS;
+        -- release modules do not export these.
         local dir = DIR .. "/sensors"
         local lib = dir .. "/libox.so"
         sh("mkdir -p '" .. dir .. "'")
@@ -985,9 +984,8 @@ os.exit(ok and 0 or 1)
             return n
         end
 
-        -- Сначала чистый модуль: материал — это ровно секрет, поэтому ни один
-        -- ключ, запечённый в артефакт при сборке, не меняется оттого, что
-        -- проверки появились. Это главное свойство: ложных отказов не бывает.
+        -- Clean module first: material equals the raw secret, so no key baked at
+        -- build time changes because sensors exist (zero false positives).
         local secret = assert(read_file(SECRET))
         assert(key() == secret, "a clean module does not derive the secret itself")
         assert(module.ox_guard() == 0, "clean process failed the guard")
@@ -999,8 +997,8 @@ os.exit(ok and 0 or 1)
         if expected == 0 then expected = 1 end
         assert(clean == expected, "the clean module does not derive the builder's key")
 
-        -- Каждый вердикт двигает свой кусок ключа: 24 из 32 байт и больше, и
-        -- два разных вердикта не дают один и тот же ключ.
+        -- Each verdict shifts its own slice: >=24 of 32 bytes, and distinct verdicts
+        -- never yield the same key.
         local verdicts = { 0x7f4a7c15, 0x85ebca6b, 0xc2b2ae35, 0x165667b1, 0x27d4eb2f }
         local seen = { [secret] = true }
         for i, bits in ipairs(verdicts) do
@@ -1011,14 +1009,13 @@ os.exit(ok and 0 or 1)
             assert(distance(got, secret) >= 24,
                 "sensor " .. i .. " moved only " .. distance(got, secret) .. " of 32 bytes")
             seen[got] = true
-            module.ox_test_tamper(bits)          -- снять вердикт
+            module.ox_test_tamper(bits)          -- clear verdict
             assert(key() == secret, "a verdict could not be taken back")
         end
 
-        -- И рабочий ключ перестаёт совпадать с тем, что вывел сборщик: тот же
-        -- salt, тот же индекс, другой ответ. Данные не открыть, а сообщения
-        -- «я тебя поймал» нет — это и есть «мусор вместо отказа», только
-        -- сразу, а не через пять минут.
+        -- The derived working key no longer matches the builder's: same salt, same
+        -- index, different output. Data fails to open silently with no explicit
+        -- detection message.
         module.ox_test_tamper(verdicts[5])
         assert(module.ox_open(salt, 16, 0, out) == 0, "ox_open failed after tampering")
         assert(tonumber(out[0]) ~= clean,

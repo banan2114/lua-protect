@@ -4,34 +4,34 @@ test.lua
 Thumbs.db
 .DS_Store
 
-# Демо-архив для передачи наружу (генерируется, см. examples/protected-app)
+# Shareable demo archive (generated, see examples/protected-app)
 examples/protected-app.zip
 
-# Локальные сборки пользовательских скриптов (не коммитим)
+# Local builds of user scripts (do not commit)
 builds/
 
-# Артефакты защищённых скриптов в корне (локальные, не для git)
+# Protected script artifacts at repo root (local only)
 /demonside.max.lua
 /demonside.balanced.lua
 /demonside.bound.lua
 /demonside.guard.lua
 /demonside-protected.zip
 
-# Нативный ключ: секрет, сгенерированный заголовок и собранные модули
+# Native key: secret, generated header, and built modules
 native/secret.key
 native/ox_secret.h
-# --native-runtime: интерпретатор одной сборки, вшиваемый в модуль
+# --native-runtime: single-build interpreter embedded in the module
 native/ox_rt.inc
-# --native-payload: payload одной сборки, вшиваемый в модуль
+# --native-payload: single-build payload embedded in the module
 native/ox_payload.inc
-# --native-num: регионы числовых циклов одной сборки, вшиваемые в модуль
+# --native-num: single-build numeric loop regions embedded in the module
 native/ox_num.inc
 native/ox_build.inc
-# --native-names: экспорты одной сборки, вшиваемые в модуль
+# --native-names: single-build exports embedded in the module
 native/ox_names.h
-# --native-marks: байт, под которым сборка хранит свои метки
+# --native-marks: byte under which the build stores its marks
 native/ox_marks.h
-# --native-junk: мусор одной сборки (байты + зерно)
+# --native-junk: single-build junk (bytes + seed)
 native/ox_junk.h
 native/ox_hard.h
 ox_text.h

@@ -1491,7 +1491,7 @@ local function decoy_count(resolved, mode)
     return tonumber(asked) or 0
 end
 
--- --mark-key: the vendor's signing key for the build mark (П7 in
+-- --mark-key: the vendor's signing key for the build mark (P7 in
 -- docs/audit-2026-12-02.md). Any file of 16+ bytes; read as raw bytes, so a
 -- hex-text key and a binary key both work.
 local function mark_signing_key(resolved)
@@ -2029,7 +2029,7 @@ local function protect_impl(source, options)
     -- max + a module that is rebuilt on this machine: the module is the boundary,
     -- so it is exactly the thing that must not be shared between builds. A leaked
     -- .so then opens one artifact instead of every artifact the customer has
-    -- (docs/audit-2026-12-02.md, П3). Explicit options win; --native-secret PATH
+    -- (docs/audit-2026-12-02.md, P3). Explicit options win; --native-secret PATH
     -- keeps the old shared-key behaviour on purpose.
     if resolved.preset == "max" and resolved.native_cc and resolved.native_lib then
         if resolved.native_secret == nil then
@@ -2441,7 +2441,7 @@ local function protect_impl(source, options)
             native.num = true
             -- --native-num-hide (native_num = "hide"): the regions whose entry
             -- reads the builder can prove numeric leave the payload. That is the
-            -- secrecy half of П2 for the arithmetic, at the cost of the
+            -- secrecy half of P2 for the arithmetic, at the cost of the
             -- fallback -- a wrong module is then an error instead of a slow
             -- answer, and nothing may interrupt a region once it started.
             native.num_hide = (resolved.native_num == "hide") or nil

@@ -1,7 +1,6 @@
-/* Прототип численного блока для П2 (docs/audit-2026-12-02.md): плоская
-   программа из четвёрок (op,a,b,c) и регистры в double. Ничего не знает про
-   Lua — нужен только потолок скорости, чтобы решить, стоит ли уносить
-   численные инструкции в модуль. */
+/* Numeric block prototype for P2 (docs/audit-2026-12-02.md): flat program of
+   (op,a,b,c) quads and double registers. Knows nothing about Lua -- used only
+   to measure the speed ceiling for moving numeric ops into the native module. */
 #include <stdint.h>
 #include <stddef.h>
 

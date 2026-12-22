@@ -33,8 +33,8 @@ test("arithmetic, locals, while, if/else, break", function()
 end)
 
 test("goto and labels: a corpus that has to agree with LuaJIT", function()
-    -- П4: метки и goto в VM. Каждый случай считается дважды -- обычным LuaJIT
-    -- и собранным артефактом, -- и ответы обязаны совпасть.
+    -- P4: labels and goto in the VM. Each case runs twice -- under plain LuaJIT
+    -- and the built artifact -- and both answers must match.
     local corpus = {
         { name = "forward over a block", source = [[
             local n = 0
@@ -99,7 +99,7 @@ test("goto and labels: a corpus that has to agree with LuaJIT", function()
             ", LuaJIT says " .. tostring(expected))
     end
 
-    -- Запрещённые случаи: не «соберётся и соврёт», а отказ с текстом.
+    -- Forbidden cases: fail with a clear error instead of compiling wrong code.
     local refused = {
         { name = "no such label", source = "goto nowhere", want = "no visible label" },
         { name = "into the scope of a local", source = "goto l local x = 1 ::l:: return x",

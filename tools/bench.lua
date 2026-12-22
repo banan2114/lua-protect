@@ -6,7 +6,7 @@ local protect = require("tools.luaprotect")
 local CASES = {
     {
         name = "loop",
-        what = "численный цикл, 1e6 итераций",
+        what = "numeric loop, 1e6 iterations",
         source = [[
 local s = 0
 for i = 1, 1000000 do s = s + i % 7 end
@@ -16,7 +16,7 @@ return s
     },
     {
         name = "calls",
-        what = "100 000 вызовов функции",
+        what = "100,000 function calls",
         source = [[
 local function add(a, b) return a + b end
 local s = 0
@@ -27,7 +27,7 @@ return s
     },
     {
         name = "mixed",
-        what = "fib(21) и таблица",
+        what = "fib(21) and table",
         source = [[
 local function fib(n) if n < 2 then return n end return fib(n - 1) + fib(n - 2) end
 local t = {}

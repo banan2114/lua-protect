@@ -336,13 +336,12 @@ static int ox_drop_dumpable(void)
 #endif  /* !_WIN32 */
 
 #if defined(_WIN32)
-/* ---------------------------------------------------------- три общих хелпера --
- * Ниже (и выше) весь файл пользуется ox_len/ox_now_seconds/ox_cpu_seconds, а
- * определены они были только в ветке !_WIN32 вместе с сырыми syscall'ами.
- * На Linux это незаметно, на MSVC/MinGW сборка падала на линковке: три
- * неразрешённых символа, то есть модуль на Windows не собирался вообще.
- * Здесь те же три функции через kernel32: контракт тот же (секунды Unix,
- * cpu-секунды всегда >= 1, ox_len без libc).
+/* ------------------------------------------------------- three shared helpers --
+ * The rest of the file calls ox_len/ox_now_seconds/ox_cpu_seconds, which were
+ * originally defined only in the !_WIN32 branch next to raw syscalls. On
+ * Windows (MSVC/MinGW) linking failed with three unresolved symbols. These
+ * are the same three functions via kernel32 with the same contract (Unix
+ * seconds, cpu seconds always >= 1, libc-free ox_len).
  */
 static size_t ox_len(const char *s)
 {
@@ -359,7 +358,7 @@ static uint32_t ox_now_seconds(void)
     GetSystemTimeAsFileTime(&ft);
     v.LowPart = ft.dwLowDateTime;
     v.HighPart = ft.dwHighDateTime;
-    /* 100-нс тики от 1601-01-01; эпоха Unix — 116444736000000000 из них. */
+    /* 100-ns ticks since 1601-01-01; Unix epoch is 116444736000000000 ticks in. */
     return (uint32_t)((v.QuadPart - 116444736000000000ULL) / 10000000ULL);
 }
 
@@ -374,7 +373,7 @@ static uint32_t ox_cpu_seconds(void)
     k.HighPart = kernel.dwHighDateTime;
     u.LowPart = user.dwLowDateTime;
     u.HighPart = user.dwHighDateTime;
-    /* +1, как в Unix-ветке: ноль означал бы "нет времени", а не "быстро". */
+    /* +1, matching the Unix branch: zero means "no time", not "fast". */
     return (uint32_t)((k.QuadPart + u.QuadPart) / 10000000ULL) + 1u;
 }
 #endif  /* _WIN32 */
@@ -3921,7 +3920,7 @@ OX_API int ox_frame(uint32_t index, unsigned char *out, size_t out_cap, size_t *
  * being Lua source and runs at the C rate instead of the dispatcher's. What it
  * does not buy is secrecy -- the instructions stay in the payload for the
  * fallback, so a reader who decodes the program gains nothing new here. That is
- * the honest half of П2 (docs/native-num.md); the other half is a dispatcher for
+ * the honest half of P2 (docs/native-num.md); the other half is a dispatcher for
  * the whole instruction set, which is a different project.
  *
  * ox_num() is not gated on the guard, deliberately: it hands out no code, only

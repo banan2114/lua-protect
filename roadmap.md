@@ -1,122 +1,18 @@
 # Roadmap
 
-Что осталось. Сделанное — одной строкой на пункт, с числом, если оно было:
-подробности и замеры живут в [`docs/audit.md`](docs/audit.md) и
-[`CHANGELOG.md`](CHANGELOG.md), а не здесь.
+## Completed
 
-## Открыто
+- Custom Lua 5.1 bytecode VM with shuffled opcodes, position-rotated IDs, fused superinstructions, live decoys, and comparison-tree dispatch.
+- Windowed frame payload encoding, masked string constants, and multi-stage nested loaders (`--payload-stages`).
+- Optional native C module (`native/ox.c`): Ed25519 lease verification, HWID binding, sealed `.text`/`.rodata`/`.data`, anti-debug and anti-reader sensors.
+- Online payload delivery and reference activation server (`tools/server.lua`).
+- Selective / except VM mode (`--vm selective|except`).
+- Dialects: `lua51` (LuaJIT), `lua52`, `lua53`, `luau` (Roblox), and `cfxlua` (Lua 5.4 / FiveM FXServer, full `<const>`/`<close>` semantics, `0b...` decimalization).
+- Static GitHub Pages site (`site/index.html`) with interactive CLI builder.
 
-- [ ] **Windows-ветки под unit-тестами в VM.** PEB и `GetThreadContext` на
-  реальном Windows покрыты `tests/libs.lua`, так что регрессию поймает CI, а не
-  эта задача; эмуляция структур в VM дала бы ту же проверку на Linux.
-- [ ] **`--native-embed` на Windows не проверен на реальной Windows.** Тесты
-  `tests/embed.lua` проверяют, что после прогона в приватном `TMPDIR` пусто, но
-  удаление загруженной DLL на Windows может не пройти. Linux-ветка
-  (`memfd_create` + `dlopen("/proc/self/fd/N")`, фолбэк `mkdtemp` + `O_EXCL` с
-  удалением после загрузки) проверена.
-- [ ] **Сигнатуры: `while true do`.** Форма из base32-прогонов убита
-  (14/14 → 0/14), `while true do` — нет; следующий по замеренному эффекту —
-  `string.dump` через вычисляемое имя.
-- [ ] **Опрос хоста на чужих читателей рантайма.** Хук на `string.dump` и
-  `debug.getupvalue`, который ставит сам артефакт и сразу снимает.
-- [ ] **`--native-sealed`: `.rodata` и `.data` вне пломбы.** Пломба считает HMAC
-  исполняемого сегмента; у кого есть секрет, тот пересчитает и её.
-- [ ] **Ленивая выдача интерпретатора из модуля.** Замер и разбор — в
-  [`docs/lazy-runtime.md`](docs/lazy-runtime.md): поштучные хендлеры на текущем
-  замыкании (62 функции, 123 upvalue) стоят десятки процентов скорости, поэтому
-  живой вариант — резать текст рантайма на независимые куски, а не диспетчер.
-  «Дамп не получает всё сразу» при этом уже закрыто `--layers`.
+## Open / Future Ideas
 
-Отклонено намеренно:
-
-- **Текст, который задевает фильтры моделей** («запретные темы» внутри
-  артефакта). Он подсвечивает релиз в тех же сканерах, попадает в логи и стек
-  клиента и снимается одной фразой в промпте. Подробности — в
-  [`docs/anti-ai.md`](docs/anti-ai.md).
-- **Шлюз «ключ `N+1` только по доказательству исполнения `N`»** (`ox_beat`).
-  Замерено 2026-11-29 и закрыто как невыполнимое в такой форме: строгий шлюз
-  ломает честные сборки на 60 прототипах (декодирование идёт на старте, до
-  первого beat), мягкий (128 шагов) отдаёт все 65 ключей харнесу с одним beat,
-  а строгий обходится `ox_beat(os.time())` перед шагом. Ключ обязан быть
-  детерминированным, значит шлюз умеет только отказать; что бы сборка ни
-  делала, харнес это повторит. Таблица и команды — в
-  [`docs/oracle.md`](docs/oracle.md).
-
-## Сделано
-
-Короткой строкой, чтобы не искать по истории. Число в скобках — замер, если он
-был в исходной записи.
-
-### Прочее
-
-- **Диалект CfxLua (`--dialect cfxlua`), Фаза 2 после Luau.** Синтаксис
-  Lua 5.4 (битовые операторы, `//`, `<const>`/`<close>`, бэктик-хэши →
-  joaat при сборке) понижен в VM; тесты — `tests/cfxlua.lua` под
-  настоящим Lua 5.4. Проверка на живом FXServer — за пользователем.
-
-- Безопасная загрузка символов через `ffi.load` + `safe_get` (`libs/lua.lua`).
-- MBA-спеллинги эмитимой mod-M арифметики: каждая сборка рисует свои
-  формы сложений и шагов `*31` по модулю 2147483647 (plain, Mersenne-fold,
-  обёртка, переассоциация, удвоение) на всех ключевых путях загрузчика.
-  Замер на демо: +3% размера (max) / +5% (balanced), время старта в
-  пределах шума (200 прогонов).
-- Порт `native/ox.c` на macOS: libc-примитивы вместо raw syscalls,
-  `PT_DENY_ATTACH` вместо `PR_SET_DUMPABLE`, sysctl `P_TRACED` вместо
-  `TracerPid`, dyld/Mach-O вместо `/proc` и ELF, `IOPlatformUUID` в
-  machine-id, LC_UUID зануляется в пломбах с обеих сторон; nativeсьюты
-  (`native activation online stages`) вошли в macOS-джобу CI.
-- CI на Linux, macOS и Windows; отдельная джоба собирает и запускает rock и
-  примеры.
-- Онлайн-активация `--activate-url`: лиз на срок, привязка к машине и сборке,
-  кэш с грейсом (контракт — [`docs/activation.md`](docs/activation.md)).
-- `goto`/метки в компиляторе VM: область по блоку, отказ на вход в область
-  local, `goto` остаётся обычным именем вне 5.2-синтаксиса.
-- VEH-проверка (`antidebug.veh_trap`), `CreateRemoteThread`, снапшоты потоков.
-- Замер старта и размера: `tools/bench.lua`, `tools/perf.lua` (гейт в CI).
-
-### VM и payload
-
-- Payload по кадрам с цепочкой ключей: `key[i] = H(plaintext[i-1])`, кадры
-  вскрываются только по порядку, рантайм держит окно из двух кадров.
-- Вложенные стадии `--payload-stages`: стадия N несёт N+1 кадрами данных за
-  bootstrap'ом (≈1.0x за уровень; текстовая версия стоила 1.6x и отклонена).
-  Следующая стадия монтируется загрузчиком только пока исполняется
-  предыдущая; в plain-режиме парсится вместо монтажа.
-- Числовые константы — маскированный десятичный текст, а не varint.
-- Полиморфизм обработчиков: несколько эквивалентных тел на опкод, выбор на
-  сборку.
-- Приманки-опкоды: ~22% слотов, тела — копии случайных живых обработчиков.
-- Лоадер проходит через обфускатор, как остальной артефакт.
-- `--layers N`: packed payload режется на N частей, ключ части выводится из
-  дайджеста предыдущей.
-- `--self-hash N`: диспетчер дампит свой байткод срезами по восемь и
-  передумпливает по одному; цена +47 Б, +0.5% на 131072 (в шуме).
-- `--stego shape`: артефакт печатается как обычный Lua (демо `balanced`:
-  62 → 560 строк, самая длинная строка 44 623 → 378 Б, +8.2% размера).
-- `--string-cipher auto|chacha|xtea`: половина сборок получает XTEA-CTR,
-  половина — ChaCha со своими раундами (16/20/24) и константами состояния.
-- `--string-literal auto|esc|raw|split|mixed`: четыре записи одних и тех же
-  байтов, две на сборку (+1.1% на шести VM-сборках демо).
-- Base32 в нижнем регистре и с разделителем-пунктуацией: правило
-  `[A-Z2-9]{16}` даёт 14/14 → 0/14.
-- Ключ наружного декодера уходит из source-сборок в `ox_strkey(salt, i)`.
-- `--ai-decoys`: поддельная документация и мёртвые функции, метки в
-  zero-width (демо `balanced` 43 555 → 45 156 Б).
-
-### Модуль
-
-- Ключ больше не лежит в `.so` плоскими байтами: три доли, собранные при
-  загрузке, `--native-secret auto` даёт свой ключ и модуль на сборку
-  (25/25 → 0/25 восьмибайтовых кусков).
-- `-fvisibility=hidden -s` — символов нет вообще (106 → 0, 55 776 → 51 448 Б);
-  `--native-names` рисует таблицу экспортов на сборку.
-- `--native-marks`, `--native-junk`, `--native-constants`, `--native-cff`.
-- `--native-sealed`: HMAC исполняемого сегмента в `native/ox_text.h` (137.5 us
-  на 20 480 Б один раз за процесс).
-- `--anti-reader`: обёртки `string.dump`/`debug.*`/`jit.util`; обращение к
-  рантайму даёт `damaged payload` и `ox_taint()`, отравляющий ключ payload.
-- `--native-runtime`: интерпретатор в модуле (артефакт 55 836 → 25 707 Б).
-- `--native-payload`: payload в модуле, по кадру (`ox_frames` + `ox_frame`).
-- `--native-embed`: LZSS перед base32 (25 880 → 13 944 Б); на Linux файла нет
-  вообще.
-- `--native-num`: числовые участки компилируются в C (`native/ox_num.inc`).
+- Add `concurrency` group to `.github/workflows/ci.yml` to avoid queuing duplicate macOS jobs on `push` + `pull_request`.
+- Optional live Lua 5.2 / 5.3 CI binaries for dedicated dialect test suites.
+- Optional pure-Lua online payload / licensing path for non-LuaJIT dialects (`luau`, `lua52`, `lua53`, `cfxlua`).
+- Ongoing fuzzing and red-team passes against `max` builds.

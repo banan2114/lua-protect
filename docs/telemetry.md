@@ -1,67 +1,16 @@
-# Отчёт о срабатывании сенсоров (`LPREP1`, `--tamper-report`)
+# Tamper Telemetry
 
-Детект сенсоров до сих пор был локальным: модуль тихо портил ключ, артефакт
-умирал «damaged payload», и вендор об этом никогда не узнавал. `--tamper-report`
-замыкает петлю: когда сенсор срабатывает, артефакт отправляет **одну строку
-отчёта** на тот же эндпоинт, что и активация (`--activate-url`), тем же
-транспортом, и сервер копит эти строки до порога, за которым отзывает сборку.
+Builds configured with `--tamper-report URL` emit compact `LPREP1` reports when a sensor triggers.
 
-```sh
-luajit tools/luaprotect.lua app.lua -o app.lua \
-  --preset max --native-bundle \
-  --activate-url https://example.invalid/activate \
-  --tamper-report --customer alice
-```
+## Format
 
-## Контракт
+Each report encodes the build mark, machine fingerprint, tripped sensor bitmask, and timestamp.
 
-Одна строка в обе стороны, как у активации (`docs/activation.md`):
+## Server Aggregation
 
-```
-вход:  LPREP1 build=<соль сборки hex> customer=<код|-> sensor=<id> hwid=<hex|-> now=<unix>
-ответ: LPREP1 flagged | LPREP1 revoked | LPREP1 error=<слово>
-```
+`tools/telemetry.lua` parses and stores incoming reports:
+- A single report flags the build/machine.
+- Repeated reports across multiple machines revoke the build automatically.
+- Persisted store files replay to the same verdict on restart.
 
-- `build` — соль сборки в hex: она уникальна на сборку и уже лежит в артефакте
-  как соль модуля; вендор связывает её с конкретной сборкой по логу сборки.
-- `customer` — код покупателя из `--customer` (или `-`).
-- `sensor` — что сработало: `guard<код>` (native guard отказал с этим кодом)
-  или `reader<код>` (anti-reader поймал чужой ридер; код — причина из
-  `ox_taint`).
-- `hwid` — 16 байт `ox_hwid` в hex, или `-`, если машина его не отдала.
-
-Отправка — fire-and-forget: ответ не влияет ни на что, сбой транспорта молча
-проглатывается. Срабатывание сенсора — тоже, как и раньше: ключ испорчен,
-артефакт умирает обычным «damaged payload».
-
-## Политика сервера: флаг, а не рефлекс
-
-Отчёт **не подписан** — намеренно. Клиент не держит секрета, которым можно
-было бы подписывать (всё в артефакте можно поднять и подделать), поэтому
-отчёт — улика для накопления, а не вердикт сам по себе. Справочная реализация
-(`tools/telemetry.lua handle`, стор — текстовый лог отчётов) отзывает сборку
-только по повторению:
-
-- та же сборка и машина трипнула **3+ разных сенсора**, или
-- та же сборка появилась на **5+ разных машинах** (признак массовой утечки).
-
-Один отчёт — всегда просто `flagged`: странная машина одного легитимного
-клиента не должна стоить ему сборки. Пороги лежат в `tools/telemetry.lua`
-(`M.SENSOR_LIMIT`, `M.MACHINE_LIMIT`) и меняются в одном месте; стор
-воспроизводится из лога, поэтому рестарт сервера ничего не «забывает».
-
-## Что репортится, а что нет
-
-Репортится срабатывание guard в загрузчике (до вывода ключа) и taint из
-anti-reader (на каждой точке, где артефакт сам ловит ридер). Не репортится:
-тихая порча ключа сенсорами без отказа guard — у неё нет момента «сейчас»,
-который можно было бы назвать; и self-hash в VM — он бросает ошибку в рантайме
-без точки с сетевым транспортом под рукой. Это осознанный остаток, а не
-пропавший случай: протокол расширяется новым `sensor=`, политика его подхватит.
-
-## Проверка
-
-`tests/telemetry.lua`: протокол туда-обратно, пороги политики, перезагрузка
-стора из файла и живой артефакт целиком — чистый запуск не шлёт ничего,
-обёрнутый `string.dump` до загрузки даёт ровно один отчёт `reader1` с кодом
-покупателя и умирает «damaged payload», как и без телеметрии.
+See [`server.md`](server.md) for running the reference server.

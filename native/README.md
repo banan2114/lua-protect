@@ -6,7 +6,8 @@ Optional C hardening module built per project so the payload decryption key neve
 
 ```sh
 make native-secret   # generate native/secret.key
-make native          # build native/libox.so (or .dylib on macOS)
+make native          # build native/libox.so (or .dylib on macOS) for LuaJIT FFI
+make native-lua      # build native/ox.so (luaopen_ox) for Lua 5.2/5.3/5.4 (set LUA_INC)
 make native-force    # rebuild without regenerating secret.key
 ```
 

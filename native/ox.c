@@ -463,6 +463,18 @@ static uint32_t g_tamper = 0;
 #define OX_T_INJECTED 0x165667b1u   /* a library appeared that was not ours */
 #define OX_T_READER   0x27d4eb2fu   /* the artifact caught its own code being read */
 
+/* --native-mut: the sensor fold and the tamper mix below, drawn per build
+ * (native/ox_mut.h). Without the header the stock multipliers apply and the
+ * behaviour is identical; with it, two builds fold a verdict through different
+ * arithmetic, so a reader who worked out the fold for one customer's module
+ * starts again on the next. The clean case never reaches the arithmetic:
+ * g_tamper == 0 returns the secret untouched either way. */
+#if defined(__has_include)
+#  if __has_include("ox_mut.h")
+#    include "ox_mut.h"
+#  endif
+#endif
+
 #ifndef OX_TAMPER_ADD_MUL
 #define OX_TAMPER_ADD_MUL 3u
 #endif
@@ -670,18 +682,6 @@ static const uint32_t g_sha_k[64] = {
 #if defined(__has_include)
 #  if __has_include("ox_marks.h")
 #    include "ox_marks.h"
-#  endif
-#endif
-
-/* --native-mut: the sensor fold and the tamper mix below, drawn per build
- * (native/ox_mut.h). Without the header the stock multipliers apply and the
- * behaviour is identical; with it, two builds fold a verdict through different
- * arithmetic, so a reader who worked out the fold for one customer's module
- * starts again on the next. The clean case never reaches the arithmetic:
- * g_tamper == 0 returns the secret untouched either way. */
-#if defined(__has_include)
-#  if __has_include("ox_mut.h")
-#    include "ox_mut.h"
 #  endif
 #endif
 

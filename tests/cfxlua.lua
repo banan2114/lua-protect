@@ -266,6 +266,14 @@ print(table.concat(log, " "))
 ]==], { { preset = "balanced" }, { preset = "max" } })
 
 if have_lua54 then
+    test("binary literals decimalize for lua 5.4", function()
+        local art_path = build_artifact("print(0b1010, 0B1111_0000, math.type(0b101))\n", {})
+        local got = normalize(run_lua54(art_path))
+        assert(got == "10\t240\tinteger\n", "unexpected binary literal output: " .. got)
+    end)
+end
+
+if have_lua54 then
     test("close non-closable value fails at declaration", function()
         local art_path = build_artifact("local f <close> = 5\nprint(f)\n", {})
         local ok, out = pcall(run_lua54, art_path)

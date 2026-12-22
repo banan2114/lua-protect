@@ -250,8 +250,9 @@ local function lex(source, dialect)
                     or source:match("^(%.[%d][%d_]*)", i)
                 if not raw then syntax({line=l,col=cc}, "invalid number") end
                 local clean = raw:gsub("_", "")
+                local is_bin = clean:sub(1, 2):lower() == "0b"
                 local value
-                if clean:sub(1, 2):lower() == "0b" then
+                if is_bin then
                     value = 0
                     for d in clean:sub(3):gmatch("%d") do value = value * 2 + tonumber(d) end
                 else
@@ -264,8 +265,11 @@ local function lex(source, dialect)
                     -- result of // and % on them, printing): the payload
                     -- carries the spelling as a marker constant (like the
                     -- LuaJIT __i64 token below) and the host's tonumber
-                    -- rebuilds the right type at load time
-                    add("number", { __num = clean }, l, cc)
+                    -- rebuilds the right type at load time.
+                    -- Vanilla Lua 5.4 tonumber() does not accept 0b..., so
+                    -- binary literals are decimalized at build time.
+                    local spelling = is_bin and string.format("%.0f", value) or clean
+                    add("number", { __num = spelling }, l, cc)
                 else
                     add("number", value, l, cc)
                 end

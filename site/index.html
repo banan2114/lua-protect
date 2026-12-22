@@ -1,0 +1,255 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>lua-protect — VM &amp; Native Protection for Lua</title>
+  <meta name="description" content="Bytecode virtualization, runtime obfuscation, and optional native hardening for LuaJIT, Lua 5.2, Lua 5.3, Luau, and CfxLua (Lua 5.4)." />
+  <style>
+    :root {
+      --bg: #0b0e14;
+      --card: #121722;
+      --border: #232b3a;
+      --text: #e6edf3;
+      --muted: #9aa4b2;
+      --accent: #58a6ff;
+      --accent-soft: rgba(88, 166, 255, 0.12);
+      --green: #3fb950;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      line-height: 1.6;
+    }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .wrap { max-width: 980px; margin: 0 auto; padding: 0 24px; }
+    header {
+      padding: 28px 0;
+      border-bottom: 1px solid var(--border);
+    }
+    .nav {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+    .brand { font-weight: 700; font-size: 1.05rem; letter-spacing: 0.2px; }
+    .links { display: flex; gap: 18px; font-size: 0.92rem; }
+    .hero { padding: 64px 0 44px; }
+    .badge {
+      display: inline-block;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-size: 0.8rem;
+      font-weight: 600;
+      margin-bottom: 16px;
+    }
+    h1 {
+      font-size: clamp(2rem, 4.5vw, 3rem);
+      line-height: 1.12;
+      margin: 0 0 16px;
+      letter-spacing: -0.02em;
+    }
+    .lead {
+      color: var(--muted);
+      font-size: 1.08rem;
+      max-width: 680px;
+      margin: 0 0 28px;
+    }
+    .cta { display: flex; gap: 12px; flex-wrap: wrap; }
+    .btn {
+      display: inline-block;
+      padding: 10px 18px;
+      border-radius: 8px;
+      font-weight: 600;
+      font-size: 0.92rem;
+      border: 1px solid var(--border);
+      background: var(--card);
+      color: var(--text);
+    }
+    .btn.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #07101d;
+    }
+    section { padding: 36px 0; }
+    h2 { font-size: 1.45rem; margin: 0 0 18px; letter-spacing: -0.01em; }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 16px;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 20px;
+    }
+    .card h3 { margin: 0 0 8px; font-size: 1.02rem; }
+    .card p { margin: 0; color: var(--muted); font-size: 0.93rem; }
+    pre {
+      background: #080b10;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px 18px;
+      overflow-x: auto;
+      font-family: var(--mono);
+      font-size: 0.88rem;
+      line-height: 1.55;
+      color: #d1d7e0;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow: hidden;
+      font-size: 0.92rem;
+    }
+    th, td {
+      padding: 12px 14px;
+      text-align: left;
+      border-bottom: 1px solid var(--border);
+    }
+    th { color: var(--muted); font-weight: 600; font-size: 0.84rem; text-transform: uppercase; letter-spacing: 0.04em; }
+    tr:last-child td { border-bottom: none; }
+    code { font-family: var(--mono); font-size: 0.9em; color: #c9e2ff; }
+    .ok { color: var(--green); font-weight: 600; }
+    footer {
+      border-top: 1px solid var(--border);
+      padding: 28px 0 40px;
+      margin-top: 24px;
+      color: var(--muted);
+      font-size: 0.88rem;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="wrap nav">
+      <div class="brand">lua-protect</div>
+      <nav class="links">
+        <a href="#dialects">Dialects</a>
+        <a href="#features">Features</a>
+        <a href="#quickstart">Quick Start</a>
+        <a href="https://github.com/banan2114/lua-protect">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <section class="hero">
+      <span class="badge">VM Virtualization + Native Hardening</span>
+      <h1>Protect Lua scripts across LuaJIT, Lua 5.2–5.4, Luau, and CfxLua.</h1>
+      <p class="lead">
+        <code>lua-protect</code> compiles Lua source into a custom per-build virtual machine with
+        shuffled opcodes, frame-windowed payloads, optional MBA obfuscation, and a native C module
+        for licensing, online payload delivery, integrity checks, and anti-debugging.
+      </p>
+      <div class="cta">
+        <a class="btn primary" href="#quickstart">Quick Start</a>
+        <a class="btn" href="https://github.com/banan2114/lua-protect#readme">Read Docs on GitHub</a>
+      </div>
+    </section>
+
+    <section id="dialects">
+      <h2>Supported Dialects</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>Dialect</th>
+            <th>Target Runtime</th>
+            <th>Mode</th>
+            <th>Highlights</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>lua51</code> (default)</td>
+            <td>LuaJIT 2.1 / Lua 5.1</td>
+            <td><span class="ok">Full (VM + Native)</span></td>
+            <td>FFI, native module, online payload, nested stages, selective VM</td>
+          </tr>
+          <tr>
+            <td><code>lua52</code></td>
+            <td>Lua 5.2</td>
+            <td>VM (pure Lua)</td>
+            <td><code>goto</code>/labels, arithmetic decoders, <code>unpack</code>/env shims</td>
+          </tr>
+          <tr>
+            <td><code>lua53</code></td>
+            <td>Lua 5.3</td>
+            <td>VM (pure Lua)</td>
+            <td>Bitwise ops, <code>//</code>, <code>0b...</code>, integer/float constant preservation</td>
+          </tr>
+          <tr>
+            <td><code>luau</code></td>
+            <td>Luau (Roblox, etc.)</td>
+            <td>VM (pure Lua)</td>
+            <td>Type erasure, interpolation, <code>continue</code>, <code>if</code>-expressions, compound assign</td>
+          </tr>
+          <tr>
+            <td><code>cfxlua</code></td>
+            <td>Lua 5.4 / FiveM / FXServer</td>
+            <td>VM (pure Lua)</td>
+            <td>Full <code>&lt;const&gt;</code>/<code>&lt;close&gt;</code> semantics, <code>//</code>, bitwise ops, backtick joaat hashes</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section id="features">
+      <h2>Core Architecture</h2>
+      <div class="grid">
+        <div class="card">
+          <h3>Custom VM</h3>
+          <p>Per-build opcode shuffle, position-rotated IDs, fused superinstructions, live decoys, and comparison-tree dispatch.</p>
+        </div>
+        <div class="card">
+          <h3>Windowed Payload</h3>
+          <p>Chained frame encoding with a small plaintext window, masked string constants, and optional multi-stage loaders.</p>
+        </div>
+        <div class="card">
+          <h3>Native Module</h3>
+          <p>Optional C runtime with Ed25519 lease verification, HWID binding, sealed <code>.text</code>/<code>.rodata</code>/<code>.data</code> checks, and anti-debug sensors.</p>
+        </div>
+        <div class="card">
+          <h3>Online Delivery</h3>
+          <p>Keep the protected payload off disk and serve it only after activation via the built-in reference server.</p>
+        </div>
+      </div>
+    </section>
+
+    <section id="quickstart">
+      <h2>Quick Start</h2>
+      <pre><code># Default (LuaJIT / Lua 5.1)
+luajit bin/luaprotect.lua app.lua -o dist/app.lua --preset balanced
+
+# Maximum VM + obfuscation preset
+luajit bin/luaprotect.lua app.lua -o dist/app.max.lua --preset max
+
+# Target another Lua dialect
+luajit bin/luaprotect.lua app.lua -o dist/app.luau.lua --dialect luau
+luajit bin/luaprotect.lua app.lua -o dist/app.54.lua   --dialect cfxlua
+luajit bin/luaprotect.lua app.lua -o dist/app.53.lua   --dialect lua53
+luajit bin/luaprotect.lua app.lua -o dist/app.52.lua   --dialect lua52</code></pre>
+    </section>
+  </main>
+
+  <footer>
+    <div class="wrap">
+      lua-protect · Open source on <a href="https://github.com/banan2114/lua-protect">GitHub</a>
+    </div>
+  </footer>
+</body>
+</html>

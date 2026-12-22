@@ -664,8 +664,8 @@ else
         luavm.compile = original
         assert(plain_ok, "a gateless fallback was refused")
 
-        -- И контроль: без подставного отказа та же программа (с `goto`) в VM
-        -- собирается, а не уходит в fallback.
+        -- Control: without a forced failure the same program (with `goto`) compiles
+        -- into the VM instead of falling back.
         local built, info = luaprotect.protect(source, { preset = "balanced", seed = 7 })
         assert(info.mode == "vm", "goto no longer compiles in the VM: " .. tostring(info.mode))
         assert(built and #built > 0, "no artifact")

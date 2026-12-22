@@ -1,46 +1,31 @@
-# Политика безопасности
+# Security Policy
 
-`lua-protect` — инструмент, который сам повышает стоимость чтения чужого кода,
-поэтому «сломалось» здесь значит не только «упало».
+`lua-protect` raises the cost of reverse-engineering Lua code, so "broken" covers both crashes and unintended bypasses.
 
-## Что считается уязвимостью
+## What counts as a vulnerability
 
-- Обход защиты, который не является заявленным пределом: например, артефакт
-  выполняет подменённый payload, проверка отключается одной строкой в
-  документированном месте, или ключ восстанавливается из артефакта без нативного
-  модуля в тех режимах, где ключа в файле быть не должно.
-- Ложное срабатывание: `libs.*` или guard обвиняет честный процесс в отладке.
-- Падение или зависание хоста по вине библиотеки, включая Windows-пути.
-- Ключ, `secret.key` или HWID утекают за пределы процесса: в дампе, в temp-файле,
-  в логе, в аргументах командной строки.
-- Ошибки в сборщике, которые выполняют или портят чужой код: инъекция в шаблон,
-  выход за границы при разборе, RCE через `--native-lib` или `--activate-url`.
+- A protection bypass that is not a documented limit: e.g., an artifact executes a tampered payload, a check can be disabled with a single documented line, or a key is recoverable from an artifact in a mode where the key must stay inside the native module.
+- False positives: `libs.*` or a guard falsely accuses a clean process of debugging.
+- Crashes or hangs in the host caused by the library, including Windows paths.
+- Leakage of keys, `secret.key`, or HWID outside the process (dumps, temp files, logs, command-line arguments).
+- Builder bugs that execute or corrupt untrusted input: template injection, parser out-of-bounds, RCE via `--native-lib` or `--activate-url`.
 
-## Что уязвимостью не считается
+## What is NOT a vulnerability
 
-Это записано в README и `docs/audit.md`, повторяем здесь, чтобы не тратить время
-друг друга:
+As documented in `README.md` and `docs/audit.md`:
 
-- Шифрование payload не является криптографической границей: ключ едет внутри
-  файла, враждебный хост может прогнать наш декодер за нас.
-- `libs.*` работает только на Windows x64; на других платформах проверки честно
-  отвечают `unsupported platform` — это не баг.
-- Артефакт читается человеком с отладчиком. Он защищает время и делает кражу
-  атрибутируемой, а не делает код нечитаемым.
+- Payload encryption is not a cryptographic boundary: in pure-Lua builds the key travels with the artifact, and a hostile host can run the decoder itself.
+- `libs.*` targets Windows x64; returning `unsupported platform` on other OSes is expected behavior.
+- An artifact can still be analyzed by a human with a debugger. The goal is to protect time and enable attribution, not to make code mathematically unreadable.
 
-## Как сообщить
+## Reporting a vulnerability
 
-Приватно, через **Security → Advisories → Report a vulnerability** в этом
-репозитории (или письмом на адрес из профиля, если приватные advisories
-недоступны). Не открывайте публичный issue до ответа.
+Report privately via **Security → Advisories → Report a vulnerability** in this repository. Do not open a public issue before receiving a reply.
 
-Полезно приложить:
+Helpful details to include:
 
-- версию (`luaprotect --version` или коммит), ОС и версию LuaJIT;
-- флаги сборки и `--seed`, если артефакт собран вами; **не** присылайте чужой
-  код, который вы пытаетесь распаковать;
-- минимальный скрипт, на котором видно проблему, и что вы ожидали увидеть.
+- Version (`luaprotect --version` or commit), OS, and LuaJIT version;
+- Build flags and `--seed` if you built the artifact; do **not** send third-party code you are trying to unpack;
+- A minimal script reproducing the issue, plus expected vs actual behavior.
 
-Отвечаю в течение недели. Поддерживается текущая ветка `main` (0.2.x); для
-исправления, которое меняет поведение, будет advisory и патч-релиз, а не тихое
-изменение в `main`.
+Expect a response within a week. The `main` branch is actively maintained; behavioral security fixes receive an advisory and patch release.

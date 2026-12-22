@@ -1,54 +1,42 @@
-# Как помочь
+# Contributing
 
-Репозиторий небольшой и держится на трёх правилах: тест, замер, честный предел.
+This repository is small and follows three rules: test, measure, and state limits honestly.
 
-## Перед pull request
+## Before opening a pull request
 
 ```sh
-make test    # 382 проверки в 14 наборах, ~70 с
-make fuzz    # 38 сборок по матрице флагов, ~16 с
-make lint    # luacheck по 56 нашим файлам, должно быть 0/0
-make docs    # относительные ссылки между документами, должно быть 0 битых
+make test    # full test suite
+make fuzz    # flag-matrix builds
+make lint    # luacheck across libs, tools, tests, bin (must be 0/0)
+make docs    # verify relative links between docs (must be 0 broken)
 ```
 
-Всё это гоняется в CI (Linux, macOS и Windows), PR без зелёных проверок не
-мержится. Нужен LuaJIT 2.1+ — с PUC Lua инструменты не работают.
+All of these run in CI (Linux, macOS, and Windows). PRs must be green before merging.
+Requires LuaJIT 2.1+ (PUC Lua is not supported for the builder tools).
 
-## Что приветствуется
+## What is welcome
 
-- Баг с воспроизведением: минимальный скрипт, команда сборки с флагами и
-  `--seed`, ожидаемое и полученное поведение.
-- Тест на платформенную ветку, которую сейчас нечем проверить (Windows-пути
-  анти-отладки, `--native-embed`).
-- Пункт из [`roadmap.md`](roadmap.md) с замером «до/после»: в этом проекте
-  изменение в защите без замера не считается улучшением.
-- Исправление ложно положительных срабатываний — они дороже пропусков.
+- Bug reports with a minimal reproducer: script, build command with flags and `--seed`, expected vs actual behavior.
+- Tests for platform-specific paths not covered on Linux (Windows anti-debug paths, `--native-embed`).
+- Items from [`roadmap.md`](roadmap.md) with before/after measurements: a protection change without measurement is not considered an improvement.
+- Fixes for false positives — they are more costly than misses.
 
-## Стиль
+## Style
 
-- Lua 5.1-синтаксис: ни `goto`, ни `\xNN` в строках, ни целочисленного деления.
-- Никаких новых зависимостей: `libs/*` и `tools/*` работают на голом LuaJIT.
-- Документация и комментарии — по-русски, идентификаторы и CLI — по-английски.
-- Длинные строки в `.luacheckrc` разрешены осознанно (таблицы опкодов), не
-  выключайте остальные проверки.
-- Заявлять предел честно: если приём обходится отладчиком за минуту — так и
-  напишите в `README`/`docs`, а не в комментарии «это безопасно».
+- Lua 5.1 syntax in the builder/runtime: no `goto`, no `\xNN` escapes, no integer division.
+- No new runtime dependencies: `libs/*` and `tools/*` run on plain LuaJIT.
+- Documentation and comments are in English, matching identifiers and CLI flags.
+- Long lines are intentionally allowed in `.luacheckrc` (opcode tables); keep all other rules enabled.
+- State limits honestly: if a technique is bypassed in a minute with a debugger, document that in `README`/`docs`.
 
-## Документация
+## Documentation
 
-Правило одно: документ описывает **текущее состояние**, а не историю его
-достижения. Сделанное живёт одной строкой в `roadmap.md` и подробнее — в
-`CHANGELOG.md`; замер остаётся в `docs/`, если он отвечает на вопрос, который
-кто-то задаст снова.
+One rule: documentation describes the **current state**, not its history. Completed work lives as a summary line in `roadmap.md` and details in `CHANGELOG.md`; measurements stay in `docs/` when they answer a recurring question.
 
-- Нет пункта — нет файла. Удаляя документ, прогоните `make docs`: ссылка на
-  удалённый файл — это документ, которого больше нет.
-- Не начинайте с «этот документ отвечает на вопрос…»: первая строка — сам
-  ответ.
-- Одна мысль — один раз. Если факт уже в `CHANGELOG.md` или `README.md`, в
-  `docs/` он повторяется только там, где нужен как аргумент, и без
-  пересказа истории.
+- Run `make docs` whenever adding, moving, or removing a doc file.
+- Start with the answer, not boilerplate framing.
+- Say each fact once; link instead of duplicating.
 
-## Лицензия
+## License
 
-Присылая код, вы соглашаетесь на MIT (см. [`LICENSE`](LICENSE)).
+By contributing, you agree to license your changes under MIT (see [`LICENSE`](LICENSE)).

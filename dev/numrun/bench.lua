@@ -30,7 +30,7 @@ for _ = 1, 5 do
 end
 print(string.format("result %s (sum) in %d instructions", tostring(regs[0]), steps))
 print(string.format("C: %.1f ms, %.1f M instr/s", best * 1000, steps / best / 1e6))
--- потолок без вызова: тот же цикл в чистом LuaJIT
+-- ceiling without call overhead: the same loop in plain LuaJIT
 local t0 = os.clock()
 local s = 0
 for i = 1, N do s = s + i % 7 end

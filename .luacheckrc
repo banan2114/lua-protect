@@ -1,21 +1,21 @@
--- luacheck: настройки для lua-protect (LuaJIT, Lua 5.1 API)
+-- luacheck: configuration for lua-protect (LuaJIT, Lua 5.1 API)
 std = "luajit"
 
--- Кодовая база использует глобальные FFI-штуки LuaJIT.
+-- The codebase uses LuaJIT's global FFI primitives.
 read_globals = {
     "ffi",
     "bit",
     "jit",
 }
 
--- В LuaJIT 5.1-семантика: unpack/setfenv/getfenv — глобалы.
+-- LuaJIT has 5.1 semantics: unpack/setfenv/getfenv are globals.
 globals = {
 }
 
--- Неиспользуемые аргументы допустимы (callback-предикаты перед вызовом).
+-- Unused arguments are allowed (callback predicates).
 unused_args = false
 
--- newproxy/module/loadstring/gcinfo/newproxy могут отсутствовать в обычном Lua.
+-- newproxy/module/loadstring/gcinfo may be absent in stock Lua.
 allow_defined = true
 
 ignore = {
@@ -34,14 +34,13 @@ exclude_files = {
     "examples/protected-app/dist/**",
 }
 
--- Длина строки не проверяется: в кодовой базе есть таблицы опкодов, длинные
--- сообщения об ошибках и русские комментарии, которые читаются хуже, если их
--- разорвать по 120 колонкам. Остальные правила включены.
+-- Line length is unchecked: opcode tables and long error messages are harder
+-- to read when wrapped at 120 columns. All other rules remain enabled.
 max_line_length = false
 
--- Тесты намеренно переиспользуют имена (`local dir = DIR .. "/x"` внутри кейса)
--- и подменяют встроенные функции на месте: сборка должна это заметить, поэтому
--- подмена и есть проверка. В libs/ и tools/ те же коды остаются ошибками.
+-- Tests intentionally reuse names (`local dir = DIR .. "/x"` per case) and
+-- replace builtins in place to verify detection. In libs/ and tools/ these
+-- codes remain errors.
 files = {
     ["tests/*.lua"] = {
         ignore = { "122", "431" },

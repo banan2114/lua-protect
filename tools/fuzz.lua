@@ -120,7 +120,7 @@ local rows = {
     { name = "vm/xtea", options = { preset = "balanced", string_cipher = "xtea" }, mode = "vm" },
     -- `goto` and labels. This row used to be the fallback row: the VM refused
     -- the syntax, and `allow_fallback` turned the build into source obfuscation.
-    -- The VM compiles it now (П4), so the row checks that the jump runs.
+    -- The VM compiles it now (P4), so the row checks that the jump runs.
     -- The split rows carry their own program: a selective/except build needs a
     -- marker, and the shared SOURCE has none. They check mode and size; the
     -- boundary rules and the results are covered by tests/vmselect.lua.

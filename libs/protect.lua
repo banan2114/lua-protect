@@ -3,8 +3,8 @@ local antidebug  = require("libs.antidebug")
 local antihook   = require("libs.antihook")
 local integrity  = require("libs.integrity")
 
--- Снимки байткода модулей снимаются ДО загрузки хостового кода: с этого
--- момента любая подмена функций в их таблицах детектируется verify().
+-- Module bytecode snapshots are taken BEFORE host code loads: from this
+-- point any function swap in their export tables is detected by verify().
 integrity.watch("lua", lua)
 integrity.watch("antihook", antihook)
 integrity.watch("antidebug", antidebug)
@@ -13,29 +13,29 @@ local protection = {}
 
 protection._VERSION = "0.1.0"
 
--- Семя ГПСЧ для перемешки порядка проверок в watchdog. os.time() даёт только
--- секундную гранулярность, поэтому добавляем ASLR-энтропию адреса таблицы.
--- (Не криптография, просто чтобы порядок шагов не был стабильной сигнатурой.)
+-- PRNG seed for shuffling watchdog check order. os.time() has 1-second
+-- granularity, so mix in ASLR entropy from a table address (not cryptographic,
+-- just avoids a fixed step order signature).
 local addr_entropy = tonumber((tostring({}):match("0x(%x+)") or "0"), 16) or 0
 math.randomseed(os.time() + (addr_entropy % 1000000))
 math.random(); math.random(); math.random()
 
--- Конфигурация защиты. Переопределяется через protection.configure{}.
+-- Protection configuration. Override via protection.configure{}.
 local config = {
-    crash_on_detect       = true,   -- вызывать antidebug.crash() при детекте
+    crash_on_detect       = true,   -- call antidebug.crash() on detect
     hide_thread           = true,   -- NtSetInformationThread(ThreadHideFromDebugger)
-    anti_attach           = true,   -- нейтрализация DbgBreakPoint в ntdll
-    on_check_error        = "fail", -- реакция на ошибку самой проверки: "fail" | "ignore"
-    verbose               = false,  -- подробные [OK]-логи; угрозы логируются и в тихом режиме
-    watchdog_confirm_hits = 2,      -- сколько ПОДРЯД детектов одного шага нужно до реакции (только loop)
-    shuffle               = true,   -- перемешивать порядок проверок в loop
+    anti_attach           = true,   -- neutralize DbgBreakPoint in ntdll
+    on_check_error        = "fail", -- behavior on check error: "fail" | "ignore"
+    verbose               = false,  -- verbose [OK] logs; threats always log
+    watchdog_confirm_hits = 2,      -- consecutive hits on the same step before reacting (loop only)
+    shuffle               = true,   -- shuffle check order in loop
     logger                = nil,    -- function(msg: string); nil -> print
-    integrity_check       = true,   -- проверять байткод собственных модулей (string.dump-снапшоты)
-    rwx_check             = true,   -- VirtualQuery-скан приватных RWX-регионов (Windows)
-    veh_check             = false,  -- VEH-ловушка, экспериментально и не проверено (Windows)
+    integrity_check       = true,   -- verify own module bytecode (string.dump snapshots)
+    rwx_check             = true,   -- VirtualQuery scan of private RWX regions (Windows)
+    veh_check             = false,  -- VEH trap, experimental and unverified (Windows)
 }
 
--- Белый список ключей конфигурации (защищает от опечаток).
+-- Whitelist of config keys (catches typos).
 local CONFIG_KEYS = {
     crash_on_detect       = true,
     hide_thread           = true,
@@ -50,16 +50,16 @@ local CONFIG_KEYS = {
     veh_check             = true,
 }
 
---- Переопределить конфигурацию защиты.
---- Неизвестный ключ — ошибка (защита от молчаливых опечаток).
---- Настройки применяются атомарно: при любой невалидной опции конфигурация
---- не меняется вообще. Снять логгер — передать logger = false.
+--- Override protection configuration.
+--- Unknown keys raise an error (catches silent typos).
+--- Applied atomically: any invalid option leaves config unchanged.
+--- Pass logger = false to clear the logger.
 ---@param opts table
 ---@return table protection
 function protection.configure(opts)
     assert(type(opts) == "table", "configure() expects a table")
 
-    -- Фаза 1: валидация на объединении (ничего не применяя).
+    -- Phase 1: validate merged config without mutating state.
     for key, _ in pairs(opts) do
         if not CONFIG_KEYS[key] then
             error(string.format("unknown config key: %s", tostring(key)), 2)
@@ -84,7 +84,7 @@ function protection.configure(opts)
         error("watchdog_confirm_hits must be an integer >= 1", 2)
     end
 
-    -- logger: function | nil | false (false снимает логгер)
+    -- logger: function | nil | false (false clears the logger)
     if merged.logger == false then
         merged.logger = nil
     end
@@ -92,7 +92,7 @@ function protection.configure(opts)
         error("logger must be a function(msg: string), false (to unset) or omitted", 2)
     end
 
-    -- Фаза 2: применение (всё провалидировано).
+    -- Phase 2: apply (all options validated).
     for key, value in pairs(opts) do
         if key == "logger" and value == false then
             config.logger = nil
@@ -108,7 +108,7 @@ function protection.configure(opts)
     return protection
 end
 
---- Текущая конфигурация (копия).
+--- Current configuration (shallow copy).
 ---@return table
 function protection.get_config()
     local copy = {}
@@ -118,8 +118,8 @@ function protection.get_config()
     return copy
 end
 
--- Все сообщения идут через logger() хоста, если он задан (игры часто не имеют
--- консоли); иначе — через print. Угрозы печатаются всегда, но маршрут — тот же.
+-- Route all messages through the host logger() if set (games often lack a
+-- console); otherwise print. Threats always log through the same route.
 local function emit(fmt, ...)
     local msg = string.format(fmt, ...)
 
@@ -139,8 +139,8 @@ local function vlog(fmt, ...)
     end
 end
 
--- Шаги пайплайна — приватны: снаружи их нельзя ни прочитать, ни удалить.
--- Единственный способ добавить проверку — pipeline.add().
+-- Pipeline steps are private: cannot be read or removed externally.
+-- The only way to register a check is pipeline.add().
 local steps = {}
 
 local pipeline   = {}; do
@@ -150,7 +150,7 @@ local pipeline   = {}; do
         if not ok then
             local err = tostring(detected)
 
-            -- Ошибка самой проверки: fail-closed или молчаливый пропуск.
+            -- Check error itself: fail-closed or silent skip.
             if config.on_check_error == "fail" then
                 return true, string.format("%s errored: %s", name, err)
             end
@@ -162,15 +162,15 @@ local pipeline   = {}; do
         return detected, reason
     end
 
-    -- Счётчики подряд идущих детектов одного шага (для watchdog, чтобы
-    -- транзиентный сбой не крэшил хост).
+    -- Consecutive hit counters per step (watchdog: prevents a transient glitch
+    -- from crashing the host).
     local hit_counts = {}
 
     local function run_all(tag, confirm_hits)
         confirm_hits = confirm_hits or 1
 
-        -- Перемешка порядка только для watchdog: на старте порядок детерминирован
-        -- (проще отлаживать), в цикле — иначе порядок проверок является сигнатурой.
+        -- Shuffle order only in watchdog: startup order is deterministic (easier to
+        -- debug), while loop order is shuffled so it is not a signature.
         local order = {}
         for i = 1, #steps do
             order[i] = steps[i]
@@ -196,10 +196,9 @@ local pipeline   = {}; do
                 hit_counts[entry.name] = n
 
                 if n < confirm_hits then
-                    -- Одиночный/неподтверждённый детект — подозрение, не реакция.
+                    -- Single/unconfirmed hit is suspicious, not a reaction.
                     emit("[%s] [SUSPICIOUS] %s (%d/%d): %s", tag, entry.name, n, confirm_hits, tostring(reason))
-                    -- Не выходим: пусть другие шаги тоже отработают,
-                    -- подтверждённый детект может быть ниже по списку.
+                    -- Keep going so other steps run; a confirmed hit may follow.
                 else
                     emit("[%s] [DETECTED] %s: %s", tag, entry.name, tostring(reason))
                     hit_counts = {}
@@ -253,20 +252,20 @@ end)
 protection.pipeline = pipeline
 
 local function handle_trigger(tag, reason)
-    -- Сюда попадаем только в случае детекта. Сообщение отправляется всегда —
-    -- даже в тихом режиме; сам процесс может быть уничтожен crash().
+    -- Reached only on detect. Message always logs even in quiet mode;
+    -- the process itself may be terminated by crash().
     emit("[%s] THREAT DETECTED: %s", tag, tostring(reason))
 
     if config.crash_on_detect then
-        -- crash() либо уничтожает процесс, либо выбрасывает Lua-ошибку
-        -- (последний рубеж) — это осознанно громкий отказ.
+        -- crash() either terminates the process or raises a Lua error
+        -- (last resort) -- intentionally loud failure.
         antidebug.crash()
     end
 end
 
---- Единоразовая проверка при старте (fail-fast, без подтверждения подряд).
---- @return boolean ok       true, если все проверки пройдены
---- @return string|nil reason  причина срабатывания (при ok == false)
+--- One-shot startup check (fail-fast, no consecutive confirmation).
+--- @return boolean ok       true if all checks passed
+--- @return string|nil reason  trigger reason when ok == false
 function protection.run()
     if config.hide_thread then
         if antidebug.is_supported() then
@@ -304,13 +303,12 @@ function protection.run()
     return true
 end
 
---- Единоразовый проход проверок для watchdog-цикла.
---- Реакция наступает только после config.watchdog_confirm_hits ПОДРЯД детектов
---- одного и того же шага — транзиентный сбой крэшем не заканчивается.
---- Сам по себе НЕ ждёт между проходами — вызывающий код обязан соблюдать
---- интервал (например, через ffi Sleep, как в dummy.lua).
---- @return boolean ok       true, если реакции не потребовалось
---- @return string|nil reason  причина срабатывания (при ok == false)
+--- Single check pass for a watchdog loop.
+--- Reacts only after config.watchdog_confirm_hits CONSECUTIVE hits on the same
+--- step so transient glitches do not crash. Does NOT sleep between passes --
+--- caller handles the interval (e.g. ffi Sleep as in dummy.lua).
+--- @return boolean ok       true if no reaction was needed
+--- @return string|nil reason  trigger reason when ok == false
 function protection.loop()
     local triggered, reason = pipeline.run_all("LOOP", config.watchdog_confirm_hits)
     if triggered then
@@ -320,8 +318,8 @@ function protection.loop()
     return true
 end
 
--- Снимок собственных функций: с этого момента любая подмена protection.*
--- в памяти детектируется integrity.verify(). Делается ДО return модуля.
+-- Snapshot own functions: any in-memory swap of protection.* is now detected
+-- by integrity.verify(). Taken before returning the module.
 integrity.watch("protect", protection)
 
 return protection

@@ -108,8 +108,8 @@ test("the mark survives a copy-paste with text around it", function()
 end)
 
 test("sign_marks tags the fields and survives the round trip", function()
-    -- П7: метка — не надпись, а подпись. Тег считается по полям, которые билд не
-    -- выдумывает (build/batch/source), и переживает encode -> read.
+    -- P7: the mark is a signature, not a label. The tag is computed from fields
+    -- the build does not invent (build/batch/source) and survives encode -> read.
     local key = string.rep("k", 32)
     local marks = { build = ID, batch = "1a2b3c", source = "deadbeef" }
     local tag = ai.sign_marks(marks, key)
@@ -120,15 +120,15 @@ test("sign_marks tags the fields and survives the round trip", function()
     assert(back.build == ID and back.batch == "1a2b3c" and back.source == "deadbeef",
         "the fields changed on the way through")
     assert(ai.verify_marks(back, key) == true, "a mark does not verify with its own key")
-    -- Подпись зависит от полей: тот же ключ, другой build id — другой тег.
+    -- The signature depends on the fields: same key, different build id -> different tag.
     local other = { build = "0123456789ab", batch = "1a2b3c", source = "deadbeef" }
     assert(ai.sign_marks(other, key) ~= tag, "two builds share a tag")
 end)
 
 test("customer field rides the mark and old marks still decode", function()
-    -- --customer: восьмизначный код покупателя между source и tag. Подпись
-    -- считается по нему же, поэтому чужой код под готовый тег не подставить,
-    -- а старая раскладка (без поля) читается как раньше.
+    -- --customer: 8-char buyer code between source and tag. Included in the
+    -- signature so another code cannot be swapped under an existing tag, while
+    -- the older layout (without this field) still reads as before.
     local key = string.rep("k", 32)
     local with = { build = ID, batch = "1a2b3c", source = "deadbeef",
         customer = "76d4f649" }
@@ -156,7 +156,7 @@ test("verify_marks answers nil when it has nothing to check", function()
     ai.sign_marks(signed, key)
     assert(ai.verify_marks(signed, nil) == nil, "a missing key still verified")
     assert(ai.verify_marks(signed, string.rep("x", 32)) == false, "a foreign key verified")
-    -- Один бит в поле — уже не та сборка.
+    -- Flipping a single bit in a field makes it a different build.
     signed.source = "00000000"
     assert(ai.verify_marks(signed, key) == false, "an edited field still verified")
 end)

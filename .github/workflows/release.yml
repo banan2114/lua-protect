@@ -92,7 +92,7 @@ jobs:
             inside && /^## / { exit }
             inside { print }
           ' CHANGELOG.md > notes.md
-          test -s notes.md || echo "См. CHANGELOG.md" > notes.md
+          test -s notes.md || echo "See CHANGELOG.md" > notes.md
 
       - name: publish
         env:

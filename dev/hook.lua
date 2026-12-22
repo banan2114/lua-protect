@@ -1,15 +1,15 @@
 -- =============================================================================
--- ВНУТРЕННИЙ dev-инструмент для ручной проверки срабатывания детекторов.
--- НЕ входит в боевой пайплайн защиты и НЕ должен попадать в релиз.
+-- INTERNAL dev tool for manually verifying detector triggers.
+-- NOT part of the production protection pipeline and must not ship in releases.
 --
--- ВНИМАНИЕ: патчит чужой исполняемый код через VirtualProtect -> RWX.
--- Подобные шаблоны детектируются AV/EDR. Использовать только в изолированной
--- тестовой среде.
+-- WARNING: patches executable code via VirtualProtect -> RWX.
+-- Patterns like this are flagged by AV/EDR. Use only in an isolated
+-- test environment.
 --
--- Известные ограничения:
---   * BUF_SIZE=16 байт копируются безусловно — у функции короче 16 байт чтение
---     может выйти на границу страницы;
---   * ошибка второго VirtualProtect (возврат старой защиты) молча игнорируется.
+-- Known limitations:
+--   * BUF_SIZE=16 bytes are copied unconditionally; a shorter function may read
+--     past a page boundary;
+--   * errors from the second VirtualProtect (restore) are silently ignored.
 -- =============================================================================
 local ffi = require('ffi')
 
@@ -62,7 +62,7 @@ function hook:_apply_patch(bytes_table)
     end
     self.is_hooked = true
     if not patched then
-        -- патч применён, но старая защита страницы не восстановлена
+        -- patch applied, but original page protection was not restored
         return true, "patched, but failed to restore original page protection"
     end
     return true

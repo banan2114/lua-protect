@@ -1,28 +1,28 @@
-name: Баг
-description: Что-то сломалось, ведёт себя не так или ложно срабатывает
+name: Bug report
+description: Something broke, behaves unexpectedly, or triggers a false positive
 labels: ["bug"]
 body:
   - type: markdown
     attributes:
       value: |
-        Спасибо за отчёт. Минимальное воспроизведение экономит неделю.
+        Thanks for reporting. A minimal reproducer saves a ton of time.
 
-        Если это **обход защиты** — не пишите здесь, см. [SECURITY.md](../blob/main/SECURITY.md).
+        If this is a **protection bypass**, do not post it here — see [SECURITY.md](../blob/main/SECURITY.md).
   - type: textarea
     id: what
     attributes:
-      label: Что произошло
-      description: Ожидаемое и полученное поведение, текст ошибки целиком.
+      label: What happened
+      description: Expected vs actual behavior and full error output.
       placeholder: |
-        Ждал: артефакт печатает 42.
-        Получил: `damaged payload`.
+        Expected: artifact prints 42.
+        Actual: `damaged payload`.
     validations:
       required: true
   - type: textarea
     id: repro
     attributes:
-      label: Как воспроизвести
-      description: Команда сборки и запуска, флаги, `--seed`. Минимальный скрипт приложите текстом.
+      label: Steps to reproduce
+      description: Build and run commands, flags, `--seed`. Include a minimal script inline.
       placeholder: |
         luajit tools/luaprotect.lua t.lua -o out/t.lua --preset max --seed 7
         luajit out/t.lua
@@ -31,29 +31,29 @@ body:
   - type: input
     id: env
     attributes:
-      label: Окружение
-      description: ОС и архитектура, версия LuaJIT (`luajit -v`), версия проекта (`luaprotect --version` или коммит).
+      label: Environment
+      description: OS and arch, LuaJIT version (`luajit -v`), project version (`luaprotect --version` or commit).
       placeholder: Windows 11 x64, LuaJIT 2.1.0-beta3, 0.2.0
     validations:
       required: true
   - type: dropdown
     id: area
     attributes:
-      label: Что задето
+      label: Area affected
       options:
-        - сборщик (`tools/luaprotect.lua`)
+        - builder (`tools/luaprotect.lua`)
         - VM (`tools/luavm/*`)
-        - хост-слой (`libs/*`, анти-отладка)
-        - нативный модуль (`native/ox.c`)
-        - CI, тесты, линт
-        - документация
+        - host layer (`libs/*`, anti-debug)
+        - native module (`native/ox.c`)
+        - CI, tests, lint
+        - documentation
     validations:
       required: true
   - type: checkboxes
     id: honesty
     attributes:
-      label: Проверьте до отправки
+      label: Checklist
       options:
-        - label: Я приложил минимальный скрипт, а не весь проект
-        - label: Я не прикладываю чужой код, который пытаюсь распаковать
-        - label: Я прочитал «Честные пределы» в README и это не они
+        - label: I included a minimal reproducer, not the whole project
+        - label: I am not attaching third-party code I am trying to unpack
+        - label: I read the Honest Limits section in README and this is not covered there

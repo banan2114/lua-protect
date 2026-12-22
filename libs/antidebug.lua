@@ -1,8 +1,8 @@
 local ffi = require("ffi")
 
--- Модуль — только Windows x64. Загружаем библиотеки лениво и под pcall, чтобы
--- модуль можно было require в CI/Linux для smoke-тестов (все проверки при
--- этом честно отвечают "unsupported platform", а не падают на require).
+-- Windows x64 only. Load libraries lazily under pcall so the module can be
+-- required on Linux/CI for smoke tests (checks return "unsupported platform"
+-- instead of failing at require time).
 local IS_WINDOWS = (ffi.os == "Windows") and (ffi.arch == "x64")
 
 local function try_load(name)
@@ -23,10 +23,9 @@ local function unsupported()
     return false, string.format("unsupported platform: %s/%s (requires Windows x64)", ffi.os, ffi.arch)
 end
 
--- Ищет entry как "слово" внутри name — совпадение засчитывается,
--- только если символы вокруг матча не буквенно-цифровые. Так "winobj" не будет
--- детектиться на "winobject.exe", а "gdb.exe" — на "xgdb.exe".
--- Компромисс осознанный: лучше редкий false negative, чем краш на легитимном хосте.
+-- Matches entry as a whole word inside name (surrounding chars must be
+-- non-alphanumeric), so "winobj" does not match "winobject.exe" and "gdb.exe"
+-- does not match "xgdb.exe". Favors avoiding false positives on legitimate hosts.
 local function boundary_match(name, entry)
     local init = 1
 
@@ -228,11 +227,10 @@ ffi.cdef [[
         void*                 ContextRecord;
     } EXCEPTION_POINTERS_MIN;
 
-    /* void*, а не MEMORY_BASIC_INFORMATION*: у LuaJIT на одно имя функции
-       одна сигнатура на весь процесс. libs/lua.lua объявляет VirtualQuery со
-       своей структурой; кто загрузился последним, тот и определяет сигнатуру,
-       и вызов из другого модуля падает на конвертации аргумента. Так падал
-       windows-CI: проверки libs.antidebug получали ошибку вместо ответа. */
+    /* void*, not MEMORY_BASIC_INFORMATION*: LuaJIT keeps one FFI signature per
+       symbol name process-wide. libs/lua.lua declares VirtualQuery with its own
+       struct; whichever loads last wins and calls from the other module fail
+       at argument conversion time. */
     size_t VirtualQuery(void* lpAddress, void* lpBuffer, size_t dwLength);
     DWORD  GetCurrentThreadId(void);
     HANDLE OpenThread(DWORD dwDesiredAccess, BOOL bInheritHandle, DWORD dwThreadId);
@@ -370,7 +368,7 @@ local config                 = {
 
     window_class_generic = {
         "TForm",          -- Delphi/Lazarus VCL — Cheat Engine
-        "Qt5QWindowIcon", -- Qt5 tray-icon класс — IDA/x64dbg
+        "Qt5QWindowIcon", -- Qt5 tray-icon class (IDA/x64dbg)
     },
 
     window_name_blacklist = {
@@ -385,7 +383,7 @@ local config                 = {
 
 local antidebug              = {}
 
--- Логи модуля скрыты по умолчанию. Включаются через antidebug.set_verbose(true).
+-- Module logs are hidden by default. Enable with antidebug.set_verbose(true).
 local verbose = false
 local function vlog(fmt, ...)
     if verbose then
@@ -393,8 +391,7 @@ local function vlog(fmt, ...)
     end
 end
 
--- Ассерты структуры CONTEXT выполняются только на целевой платформе: на прочих
--- они бессмысленны, а на целевой — защита от сломанной FFI-раскладки.
+-- CONTEXT struct assertions run only on the target platform to catch broken FFI layout.
 if IS_WINDOWS then
     assert(ffi.sizeof("CONTEXT64_DEBUG") == 1232)
     assert(ffi.alignof("CONTEXT64_DEBUG") == 16)
@@ -409,8 +406,7 @@ end
 
 local CONTEXT_DEBUG_REGISTERS_AMD64 = 0x00100010
 
--- Конвертация uint64 в "%08X%08X". Корректна на little-endian (целевой
--- Windows x64): первая половина — старшие 32 бита.
+-- Format uint64 as "%08X%08X" (little-endian Windows x64: high 32 bits first).
 local function hex64(value)
     local storage = ffi.new("uint64_t[1]", value)
     local parts = ffi.cast("uint32_t*", storage)
@@ -422,9 +418,8 @@ local function hex64(value)
     )
 end
 
---- Собрать RWX-страницу с машинным кодом.
---- @return ffi.cdata*|nil  nil, если VirtualAlloc не выделил память
---- (например, процесс под ACG/CIG) — вызывающий код обязан это обработать.
+--- Allocate an RWX page with machine code.
+--- @return ffi.cdata*|nil  nil if VirtualAlloc failed (e.g. ACG/CIG).
 local function asm(bytes, ctype)
     ctype = ctype or "void(*)()"
 
@@ -439,7 +434,7 @@ local function asm(bytes, ctype)
         PAGE_EXECUTE_READWRITE
     )
 
-    -- В LuaJIT NULL-указатель == nil.
+    -- In LuaJIT a NULL pointer compares equal to nil.
     if mem == nil then
         return nil
     end
@@ -484,7 +479,7 @@ function antidebug.check_nt_info()
     end
 
     -- ProcessDebugObjectHandle (30)
-    -- cdata-указатели не бывают falsy в смысле "не cdata", поэтому сравниваем по значению.
+    -- cdata pointers are never falsy in Lua, so compare by value.
     local debug_object = ffi.new("HANDLE[1]")
     status = ntdll.NtQueryInformationProcess(current_process, 30, debug_object, ffi.sizeof("HANDLE"), nil)
     if status == 0 and ffi.cast("uintptr_t", debug_object[0]) ~= 0 then
@@ -511,8 +506,8 @@ function antidebug.scan_windows()
         if TRACE then io.stdout:write("    scan_windows: " .. what .. "\n"); io.stdout:flush() end
     end
 
-    -- Уникальные классы: сами по себе достаточны, кросс-проверка не нужна.
-    -- В LuaJIT NULL cdata == nil, поэтому сравнение корректно.
+    -- Unique window classes: sufficient on their own, no cross-check needed.
+    -- In LuaJIT NULL cdata == nil, so comparison is safe.
     for _, class_name in ipairs(config.window_class_blacklist) do
         trace("class " .. class_name)
         if api.FindWindowA(class_name, nil) ~= nil then
@@ -527,11 +522,9 @@ function antidebug.scan_windows()
         end
     end
 
-    -- Generic-классы (Qt5, Delphi VCL и т.п.): совпадение по классу — не
-    -- приговор. Триггерим, только если процесс-владелец окна ЕСТЬ в
-    -- process_blacklist. Имя процесса берём через Toolhelp-снапшот
-    -- (process_name_by_pid): это заметно надёжнее снапшота модулей ЧУЖОГО
-    -- процесса, который часто падает (штраф по доступу/WOW64).
+    -- Generic classes (Qt5, Delphi VCL, etc.): trigger only if the owning process
+    -- is in process_blacklist. Resolved via Toolhelp snapshot (more reliable than
+    -- cross-process module snapshots under access/WOW64 restrictions).
     for _, class_name in ipairs(config.window_class_generic) do
         trace("generic " .. class_name)
         local hwnd = api.FindWindowA(class_name, nil)
@@ -647,9 +640,8 @@ function antidebug.check_modules(target_pid)
     return false, "No blacklisted modules found"
 end
 
---- Имя exe-файла процесса по PID через Toolhelp-снапшот.
---- Работает для чужого процесса и не требует прав на чтение его памяти
---- (в отличие от снапшота модулей). Возвращает nil, если процесс не найден.
+--- Executable name for a PID via Toolhelp snapshot (does not require reading
+--- the target process memory). Returns nil if not found.
 ---@param target_pid integer
 ---@return string|nil exe_name
 function antidebug.process_name_by_pid(target_pid)
@@ -696,10 +688,8 @@ function antidebug.hide_current_thread()
     return false, string.format("Failed to hide thread, NTSTATUS: 0x%X", status)
 end
 
--- Общая логика проверки аппаратных брейкпоинтов в CONTEXT (текущий поток или
--- чужой-собственный через SuspendThread). prefix — человекочитаемое имя
--- источника контекста для reason.
--- Возвращает (true, reason) при детекте, иначе (false, nil).
+-- Shared hardware-breakpoint check for a CONTEXT (current thread or another
+-- own thread via SuspendThread). Returns (true, reason) on detect, else (false, nil).
 local function breakpoints_in_context(ctx, prefix)
     prefix = prefix or ""
 
@@ -717,9 +707,8 @@ local function breakpoints_in_context(ctx, prefix)
         )
     end
 
-    -- Младший байт DR7: биты L0..L3/G0..G3 (local/global enable) — активный
-    -- аппаратный брейкпоинт, даже если сам DR-адрес уже "очищен".
-    -- Младшие 32 бита берём кастом напрямую как uint32 — без плавающей точки.
+    -- Low byte of DR7: L0..L3/G0..G3 enable bits indicate an active hardware
+    -- breakpoint even if DR0-DR3 were cleared. Cast directly to uint32.
     local break_bits = bit.band(tonumber(ffi.cast("uint32_t", ctx.Dr7)), 0x000000FF)
     if break_bits ~= 0 then
         return true, prefix .. string.format("DR7 has breakpoints enabled: 0x%X", ctx.Dr7)
@@ -742,7 +731,7 @@ function antidebug.check_hardware_breakpoints()
     if ok == 0 then
         local error_code = tonumber(kernel32.GetLastError())
 
-        -- Неудача контекста — это inconclusive, а НЕ "чисто" и не детект.
+        -- Context failure is inconclusive, neither clean nor detected.
         return false, string.format(
             "inconclusive: GetThreadContext failed, GetLastError=%d",
             error_code
@@ -800,8 +789,8 @@ function antidebug.check_peb_beingdebugged()
     return false
 end
 
---- Ядерный отладчик: NtQuerySystemInformation(SystemKernelDebuggerInformation=35).
---- В отличие от PEB/DR — виден даже при активном анти-анти-дебаге в user-mode.
+--- Kernel debugger check: NtQuerySystemInformation(SystemKernelDebuggerInformation=35).
+--- Visible even under user-mode anti-anti-debug.
 function antidebug.check_kernel_debugger()
     if not LIBS_OK then
         return unsupported()
@@ -814,7 +803,7 @@ function antidebug.check_kernel_debugger()
     local status = ntdll.NtQuerySystemInformation(SYSTEM_KERNEL_DEBUGGER_INFORMATION, info, 2, nil)
 
     if status ~= 0 then
-        -- Inconclusive, не "чисто" и не детект.
+        -- Inconclusive, neither clean nor detected.
         return false, string.format("inconclusive: NtQuerySystemInformation(35) failed, NTSTATUS=0x%X", status)
     end
 
@@ -825,22 +814,16 @@ function antidebug.check_kernel_debugger()
     return false
 end
 
---- KUSER_SHARED_DATA (маппинг 0x00007FFE0000 на x86, 0xFFFFF78000000000 на x64).
---- NtGlobalFlag: те же биты 0x70, что и в PEB, но читается из общей страницы —
---- у неё иная поверхность подделки, чем у PEB.
--- Адрес страницы KUSER_SHARED_DATA: 0xFFFFF78000000000 на x64, 0x7FFE0000 на x86.
+--- KUSER_SHARED_DATA (0x00007FFE0000 on x86, 0xFFFFF78000000000 on x64).
+--- Reads NtGlobalFlag (0x70) from the shared page (different spoofing surface than PEB).
 --
--- Литерал ОБЯЗАН быть ULL. Без суффикса LuaJIT читает его как double
--- (1.8446744e19), а приведение double к указателю переполняет int64: адрес
--- выходит 0x8000000000000000, и первое же чтение — access violation. Именно так
--- падала проверка на windows-раннере, пока литерал был без суффикса: под Linux
--- эта ветка не выполняется, и падение видел только CI.
+-- Literal MUST be ULL. Without the suffix LuaJIT parses it as a double and
+-- casting to a pointer overflows int64 to 0x8000000000000000, causing an AV.
 local KUSER_SHARED_DATA = (ffi.arch == "x64")
     and ffi.cast("const uint8_t*", 0xFFFFF78000000000ULL)
     or ffi.cast("const uint8_t*", 0x7FFE0000)
 
--- Отдаётся наружу без разыменования: тест проверяет адрес на любой платформе,
--- потому что ошибка — в преобразовании литерала, а не в чтении страницы.
+-- Exposed without dereferencing so tests can verify the address on any platform.
 function antidebug.kuser_shared_address()
     return KUSER_SHARED_DATA
 end
@@ -856,9 +839,7 @@ function antidebug.check_kuser_shared_data()
         io.stdout:flush()
     end
 
-    -- Чтение по фиксированному адресу — единственное место модуля, которое
-    -- падает не ошибкой, а исключением доступа, если страницы нет. Спрашиваем
-    -- у системы, отображена ли она, и только потом читаем.
+    -- Fixed-address read: verify the page is mapped before dereferencing.
     local info = ffi.new("MEMORY_BASIC_INFORMATION")
     local queried = kernel32.VirtualQuery(ffi.cast("void*", KUSER_SHARED_DATA), info, ffi.sizeof(info))
 
@@ -876,13 +857,10 @@ function antidebug.check_kuser_shared_data()
     return false
 end
 
---- Все СОБСТВЕННЫЕ потоки процесса (кроме текущего): SuspendThread +
---- GetThreadContext(CONTEXT_DEBUG_REGISTERS) + ResumeThread. Ловит аппаратные
---- брейкпоинты, которые отладчик поставил на ЧУЖОЙ поток (текущая-поток-проверка
---- их не видит). Текущий поток не трогаем: SuspendThread себя + контекст = дедлок.
---- Ошибки OpenThread/SuspendThread/GetThreadContext одного потока не валят всю
---- проверку — поток помечается skipped; если не удалось проверить НИ ОДНОГО —
---- inconclusive (не детект).
+--- Inspect all OTHER threads in this process via SuspendThread +
+--- GetThreadContext(CONTEXT_DEBUG_REGISTERS) + ResumeThread. Skips the current
+--- thread to avoid deadlock. Per-thread errors skip that thread; if zero threads
+--- could be checked, returns inconclusive.
 function antidebug.check_thread_contexts()
     if not LIBS_OK then
         return unsupported()
@@ -967,15 +945,13 @@ function antidebug.check_thread_contexts()
     return false, string.format("No hardware breakpoints in %d threads (%d skipped)", checked, skipped)
 end
 
---- VirtualQuery-проход по адресному пространству: приватные (MEM_PRIVATE)
---- committed-регионы с PAGE_EXECUTE_READWRITE / PAGE_EXECUTE_WRITECOPY.
+--- VirtualQuery sweep for private (MEM_PRIVATE) committed RWX/WCX regions.
 ---
---- На штатной сборке LuaJIT x64 (LUAJIT_SECURITY_MCODE=1, по умолчанию)
---- mcode-страницы в "квiescence" — PAGE_EXECUTE_READ, на время генерации —
---- PAGE_READWRITE; RWX не бывает никогда, находка нетипична.
+--- On standard LuaJIT x64 (LUAJIT_SECURITY_MCODE=1) mcode pages are RX at rest
+--- and RW during emission; RWX pages should not appear.
 ---
---- ЛОЖНЫЕ СРАБАТЫВАНИЯ возможны на сборках -DLUAJIT_SECURITY_MCODE=0 и на
---- хостах с другими JIT-движками (V8 и т.п.) — там проверку надо отключать:
+--- Possible FALSE POSITIVES with -DLUAJIT_SECURITY_MCODE=0 or other JIT engines
+--- (e.g. V8) -- disable this check there:
 --- protect.configure{ rwx_check = false }.
 function antidebug.scan_rwx_memory()
     if not LIBS_OK then
@@ -1008,7 +984,7 @@ function antidebug.scan_rwx_memory()
         end
 
         if info[0].State == MEM_COMMIT then
-            local prot = bit.band(tonumber(info[0].Protect), 0xFF) -- без PAGE_GUARD/NOCACHE
+            local prot = bit.band(tonumber(info[0].Protect), 0xFF) -- strip PAGE_GUARD/NOCACHE
             local is_rwx = (prot == PAGE_EXECUTE_READWRITE or prot == PAGE_EXECUTE_WRITECOPY)
 
             if is_rwx and info[0].Type == MEM_PRIVATE then
@@ -1035,17 +1011,13 @@ function antidebug.scan_rwx_memory()
     return false, string.format("No private RWX regions (%d regions walked)", walked)
 end
 
--- Пользовательский код исключения для VEH-пробы. Не пересекается со стандартными.
+-- Custom exception code for the VEH probe (does not collide with standard codes).
 local VEH_PROBE_CODE = 0xE0000001
 
---- VEH-ловушка: vectored handler с First=1 на пользовательский код исключения +
---- RaiseException с ним же. Если отладчик глотает исключения первого шанса и НЕ
---- передаёт их процессу, обработчик не вызывается → детект.
---- Отладчики, передающие неизвестные исключения приложению (по умолчанию),
---- триггер НЕ вызывают — это проверка на «тихие» анти-анти-дебаги, не на любой
---- отладчик подряд. Как продолжение: при RaiseException с flags=0 выполнение
---- после обработчика продолжается, поэтому CONTINUE_EXECUTION безопасен.
---- ЭКСПЕРИМЕНТАЛЬНО: ни на одном реальном Windows не проверялось.
+--- VEH trap: registers a First=1 vectored handler for a custom exception code
+--- and raises it. If a debugger swallows first-chance exceptions instead of
+--- forwarding them, the handler never runs -> detect.
+--- EXPERIMENTAL: not tested on real Windows.
 function antidebug.veh_trap()
     if not LIBS_OK then
         return unsupported()
@@ -1110,8 +1082,7 @@ function antidebug.anti_attach()
     elseif byte == 0xC3 then
         outcome = "DbgBreakPoint already neutralized (0xC3)"
     else
-        -- Неожиданное содержимое (например, уже перехватано E9/FF25) — не
-        -- трогаем чужой байт и честно сообщаем об этом.
+        -- Unexpected bytes (e.g. already hooked with E9/FF25) -- leave untouched.
         outcome = nil
     end
 
@@ -1128,13 +1099,11 @@ function antidebug.anti_attach()
     return true, outcome
 end
 
--- Завершает процесс. Достижимо в обычном случае только через один из способов
--- ниже; каждый вызов под pcall, чтобы ни один не срывавал всю цепочку.
--- Если ничего не сработало — выбрасывает Lua-ошибку (громкий отказ, а не
--- тихий возврат в защищённый код).
+-- Terminates the process. Tries each method under pcall; if none succeed,
+-- raises a Lua error (loud failure rather than returning into protected code).
 function antidebug.crash()
     local function call_shellcode(bytes)
-        local fn = asm(bytes)   -- может быть nil под ACG/CIG
+        local fn = asm(bytes)   -- may be nil under ACG/CIG
         if fn ~= nil then
             pcall(fn)
         end
@@ -1171,7 +1140,7 @@ function antidebug.crash()
         pcall(os.exit, 1)
     end
 
-    -- 7) Последний рубеж: ничего не сработало — громко падаем
+    -- 7) Last resort: nothing worked -- fail loudly
     error("antidebug.crash(): all termination methods failed", 0)
 end
 
@@ -1183,20 +1152,19 @@ function antidebug.check()
     local fns = {
         { "is_debugger_present", antidebug.is_debugger_present },
         { "check_nt_info", antidebug.check_nt_info },
-        { "check_kernel_debugger", antidebug.check_kernel_debugger },    -- ядерный отладчик (35)
-        { "check_hardware_breakpoints", antidebug.check_hardware_breakpoints },  -- DR7 текущего потока
-        { "check_thread_contexts", antidebug.check_thread_contexts },    -- DR во всех своих потоках
+        { "check_kernel_debugger", antidebug.check_kernel_debugger },    -- kernel debugger (35)
+        { "check_hardware_breakpoints", antidebug.check_hardware_breakpoints },  -- current thread DR7
+        { "check_thread_contexts", antidebug.check_thread_contexts },    -- DR across all own threads
         { "check_peb_global_flags", antidebug.check_peb_global_flags },
         { "check_peb_beingdebugged", antidebug.check_peb_beingdebugged },
-        { "check_kuser_shared_data", antidebug.check_kuser_shared_data },  -- тот же 0x70, но shared page
+        { "check_kuser_shared_data", antidebug.check_kuser_shared_data },  -- same 0x70, via shared page
         { "scan_windows", antidebug.scan_windows },
         { "process_check", antidebug.process_check },
         { "check_modules", antidebug.check_modules },
     }
 
     for _, step in ipairs(fns) do
-        -- Печатается до вызова: если проверка убивает процесс (не ошибка Lua,
-        -- а именно смерть), последняя напечатанная строка — единственный след.
+        -- Printed before calling so if a check kills the process the last line is the trace.
         if TRACE then io.stdout:write("  antidebug: " .. step[1] .. "\n"); io.stdout:flush() end
 
         local detected, reason = step[2]()
@@ -1213,13 +1181,13 @@ antidebug.set_verbose = function(value)
     verbose = not not value
 end
 
--- Экспортировано для тестируемости (матчер подстрок по "словам").
+-- Exported for testability (whole-word substring matcher).
 antidebug.boundary_match = boundary_match
 
--- Обратная совместимость: check_dr7 влит в check_hardware_breakpoints.
+-- Backwards compatibility: check_dr7 merged into check_hardware_breakpoints.
 antidebug.check_dr7 = antidebug.check_hardware_breakpoints
 
--- true, если модуль реально может работать (Windows x64 + загруженные библиотеки).
+-- true if the module can actually run (Windows x64 + loaded libraries).
 antidebug.is_supported = function()
     return LIBS_OK
 end

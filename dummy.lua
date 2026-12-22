@@ -1,7 +1,6 @@
--- Демонстрационная полезная нагрузка: периодический watchdog.
--- Вся логика детекта — через libs.protect.loop() (никакой отдельной
--- копии конфигурации здесь нет). Интервал ожидания соблюдается ffi Sleep
--- на Windows и busy-wait на прочих ОС.
+-- Demo payload: periodic watchdog.
+-- All detection logic runs through libs.protect.loop() (no separate config
+-- copy here). The wait interval uses ffi Sleep on Windows and busy-wait elsewhere.
 local ffi = require("ffi")
 local protect = require("libs.protect")
 
@@ -11,8 +10,8 @@ if IS_WINDOWS then
     ffi.cdef [[ void Sleep(unsigned int dwMilliseconds); ]]
 end
 
-local INTERVAL_MS = 5000  -- базовый интервал watchdog
-local JITTER_MS   = 1500  -- ± джиттер: фиксированный шаг — сигнатура
+local INTERVAL_MS = 5000  -- base watchdog interval
+local JITTER_MS   = 1500  -- +/- jitter: a fixed cadence is a signature
 
 local function sleep_ms(ms)
     if IS_WINDOWS then
@@ -37,7 +36,7 @@ function M.run()
     while true do
         local ok, reason = protect.loop()
         if not ok then
-            -- crash_on_detect=false: просто останавливаемся.
+            -- crash_on_detect=false: just stop.
             print(string.format("[APP] watchdog triggered, exiting: %s", tostring(reason)))
             return
         end

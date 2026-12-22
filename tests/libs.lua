@@ -1,6 +1,5 @@
--- Поведенческие тесты хостового слоя (libs/*): раньше у него была только
--- проверка «модуль загружается», поэтому ложные срабатывания и побочные
--- эффекты жили незамеченными.
+-- Behavioral tests for the host layer (libs/*): previously only module loading
+-- was checked, so false positives and side effects went unnoticed.
 package.path = "./?.lua;" .. package.path
 
 local ffi = require("ffi")
@@ -52,8 +51,8 @@ test("match_bytes: a detour trampoline is a hook", function()
 end)
 
 test("match_bytes: plain x86 prologues are clean, not hooks", function()
-    -- 48 8D 05 = lea rax,[rip+..] — на glibc с этого начинается time();
-    -- раньше он считался хуком и убивал процесс на чистой машине.
+    -- 48 8D 05 = lea rax,[rip+..] -- glibc's time() starts with this; previously
+    -- it was flagged as a hook and killed the process on a clean machine.
     local clean = {
         bytes(0x48, 0x8D, 0x05, 0x11, 0x22, 0x33, 0x44),
         bytes(0xE8, 0x00, 0x00, 0x00, 0x00),      -- call rel32
@@ -164,7 +163,7 @@ if ffi.os == "Linux" or ffi.os == "OSX" or ffi.os == "BSD" then
     end)
 
     test("is_hooked: a real clean libc function is not a hook", function()
-        -- Регрессия: prologue `48 8D 05` (lea rax,[rip+..]) раньше давал детект.
+        -- Regression: prologue `48 8D 05` (lea rax,[rip+..]) previously triggered a detect.
         local fn = ffi.C.time
         local det, why = lua.is_hooked(lua.get_cfunc_ptr(fn))
         assert(det == false, "a clean libc function was flagged: " .. tostring(why))
@@ -236,12 +235,12 @@ test("integrity: snapshots survive closures and JIT", function()
     local det, why = integrity.verify()
     assert(det == false, "a fresh snapshot already mismatched: " .. tostring(why))
 
-    -- PROTO_CLCOUNT: каждое создание замыкания «портит» дамп без нормализации.
+    -- PROTO_CLCOUNT: each closure creation alters the dump without normalization.
     for i = 1, 20 do mod.closure_maker(i) end
     det, why = integrity.verify()
     assert(det == false, "closures made the snapshot drift: " .. tostring(why))
 
-    -- JIT-компиляция не должна менять байткод.
+    -- JIT compilation must not change the bytecode dump.
     mod.hot(500000)
     det, why = integrity.verify()
     assert(det == false, "JIT made the snapshot drift: " .. tostring(why))
@@ -261,8 +260,8 @@ test("integrity: a replaced function is detected, a byte-identical one is not", 
     assert(det == true, "a replaced function was not detected")
     assert(tostring(why):find("swap.f"), "the report does not name the function: " .. tostring(why))
 
-    -- Документированная граница: замена на функцию с тем же нормализованным
-    -- дампом не детектируется (это трипвайр, а не подпись).
+    -- Documented boundary: replacing with a function that has the same normalized
+    -- dump is not detected (this is a tripwire, not a signature).
     mod.f = original
     det = integrity.verify()
     assert(det == false, "restoring the original function still mismatched")
@@ -299,7 +298,7 @@ test("integrity: normalize survives garbage and stripped dumps", function()
         assert(result == nil or type(result) == "string", "normalize returned a non-string")
     end
 
-    -- Порченый реальный дамп: результат либо nil, либо строка, но не падение.
+    -- Corrupted real dump: must return nil or a string, never crash.
     for cut = 1, math.min(#plain, 40) do
         local truncated = plain:sub(1, cut)
         local ok = pcall(normalize, truncated)

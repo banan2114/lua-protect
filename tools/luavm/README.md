@@ -1,6 +1,6 @@
 # Lua VM (`tools/luavm`)
 
-Custom register/stack bytecode VM compiler and emitter supporting five Lua dialects.
+Custom register/stack bytecode VM compiler and emitter supporting five Lua dialects. Dialect auto-detection (`tools/dialect.lua`) lives in the builder: `protect()`/the CLI default to `auto` and resolve one dialect for both compile and emit; `vm.compile` itself takes an explicit dialect (or the `lua51` default).
 
 ## Supported Dialects
 

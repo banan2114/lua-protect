@@ -42,6 +42,7 @@ build = {
         ["libs.integrity"] = "libs/integrity.lua",
 
         ["tools.luaprotect"] = "tools/luaprotect.lua",
+        ["tools.dialect"] = "tools/dialect.lua",
         ["tools.luaobfuscator"] = "tools/luaobfuscator.lua",
         ["tools.luaobfuscator.antitamper"] = "tools/luaobfuscator/antitamper.lua",
         ["tools.luaobfuscator.cff"] = "tools/luaobfuscator/cff.lua",

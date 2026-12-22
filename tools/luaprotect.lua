@@ -20,6 +20,7 @@ local M = {}
 
 local obfuscator = require("tools.luaobfuscator")
 local lexer = require("tools.lexer")
+local dialect_detect = require("tools.dialect")
 
 M._VERSION = "0.3.0"
 
@@ -145,7 +146,7 @@ local function require_string(option, value)
     end
 end
 
-local function resolve_options(options)
+local function resolve_options(options, source)
     options = options or {}
     local resolved = M.preset(options.preset or "balanced")
     -- The name travels with the resolved table: the defaults for max depend on
@@ -158,6 +159,17 @@ local function resolve_options(options)
             end
             resolved[key] = value
         end
+    end
+    -- Dialect: an explicit choice always wins. Unset and "auto" mean the
+    -- same thing -- detect from the source (tools/dialect.lua), conserving
+    -- the lua51 default whenever the evidence is not obvious. Detection runs
+    -- before every dialect-gated check below, so `--preset fast` on Luau
+    -- source is refused as a luau build, not silently built as 5.1 source.
+    if resolved.dialect == nil or resolved.dialect == "auto" then
+        local detected, reason = dialect_detect.detect(source,
+            resolved.name or resolved.source_name)
+        resolved.dialect = detected
+        if reason then resolved.dialect_reason = reason end
     end
     -- --native-bundle: the whole native set behind one switch. Every native
     -- knob used to be opt-in on its own, so a "max" build silently shipped the
@@ -307,9 +319,9 @@ local function resolve_options(options)
     require_integer("payload_frame_bytes", resolved.payload_frame_bytes, 0, 1048576)
     require_integer("layers", resolved.layers, 1, 8)
     require_integer("payload_stages", resolved.payload_stages, 1, 8)
-    if resolved.dialect ~= nil and resolved.dialect ~= "lua51" and resolved.dialect ~= "luau"
+    if resolved.dialect ~= nil and resolved.dialect ~= "auto" and resolved.dialect ~= "lua51" and resolved.dialect ~= "luau"
         and resolved.dialect ~= "lua52" and resolved.dialect ~= "lua53" and resolved.dialect ~= "cfxlua" then
-        error("dialect must be 'lua51', 'lua52', 'lua53', 'luau' or 'cfxlua'", 2)
+        error("dialect must be 'lua51', 'lua52', 'lua53', 'luau', 'cfxlua' or 'auto'", 2)
     end
     if resolved.dialect == "luau" or resolved.dialect == "lua52" or resolved.dialect == "lua53" or resolved.dialect == "cfxlua" then
         -- A dialect host has no ffi, and the loadstring-contract paths
@@ -1128,6 +1140,7 @@ local function protect_selective(source, resolved, dynamic_compiler, warnings)
             mode = "source", fallback = tostring(vm_info), string_mode = plain_info.string_mode,
             seed = plain_info.seed, bytes = #output, source_bytes = #source,
             selective = { mode = resolved.vm, functions = parts.names },
+            dialect = resolved.dialect, dialect_reason = resolved.dialect_reason,
             warnings = warnings,
         }
     end
@@ -1165,6 +1178,7 @@ local function protect_selective(source, resolved, dynamic_compiler, warnings)
             plain_bytes = #plain_output,
             vm_bytes = #vm_output,
         },
+        dialect = resolved.dialect, dialect_reason = resolved.dialect_reason,
         warnings = warnings,
     }
 end
@@ -2022,9 +2036,14 @@ local pending_seal = nil
 local function protect_impl(source, options)
     local cover_info
     assert(type(source) == "string", "source must be a string")
-    local resolved = resolve_options(options)
+    local resolved = resolve_options(options, source)
     -- Things the build can tell the human but not refuse (see below).
     local warnings = {}
+    if resolved.dialect_reason then
+        warnings[#warnings + 1] = "dialect auto-detected as " .. resolved.dialect ..
+            " (" .. resolved.dialect_reason .. "); pass --dialect " .. resolved.dialect ..
+            " to pin it or --dialect lua51 to override"
+    end
 
     -- max + a module that is rebuilt on this machine: the module is the boundary,
     -- so it is exactly the thing that must not be shared between builds. A leaked
@@ -2668,6 +2687,7 @@ local function protect_impl(source, options)
                 stego = resolved.stego,
                 shape = shape_info,
                 cover = cover_info,
+                dialect = resolved.dialect, dialect_reason = resolved.dialect_reason,
                 warnings = warnings,
             }
         end
@@ -2776,6 +2796,7 @@ local function protect_impl(source, options)
         stego = resolved.stego,
         shape = shape_info,
         cover = cover_info,
+        dialect = resolved.dialect, dialect_reason = resolved.dialect_reason,
         warnings = warnings,
     }
 end
@@ -3007,17 +3028,22 @@ local USAGE_GROUPS = {
                              level. Needs the payload in the module (or
                              --online-payload) to mount the next stage over
                              the current one; plain builds parse instead
-  --dialect DIALECT           source dialect: lua51 (default), luau or
-                             cfxlua. Luau sources are parsed with types
-                             erased (annotations, generics, casts),
-                             compound assignment, string interpolation,
-                             `continue` and if-expressions lowered to
-                             the VM. CfxLua sources add Lua 5.4 syntax:
-                             bitwise operators, `//`, `<const>`/`<close>`
-                             attributes and backtick hashes (joaat,
-                             computed at build time). VM mode only for
-                             both: no ffi on those hosts, so the native
-                             module family is unavailable there.
+  --dialect DIALECT           source dialect: auto (default), lua51, lua52,
+                             lua53, luau or cfxlua. `auto` -- and omitting
+                             the flag -- detects only obvious signs outside
+                             strings/comments: Luau types, interpolation,
+                             `continue`, compound assignment; CfxLua
+                             `<const>`/`<close>` and backtick hashes; Lua
+                             5.3 `//` and `0b...`; `\u{...}` escapes;
+                             *.luau / fxmanifest.lua file names;
+                             unmistakable host APIs (Instance.new,
+                             Citizen.). Anything else stays lua51, exactly
+                             as before, and an explicit --dialect always
+                             wins over detection. Luau sources are parsed
+                             with types erased (annotations, generics,
+                             casts) and lowered to the VM. CfxLua adds Lua
+                             5.4 semantics and backtick joaat hashes.
+                             VM mode only for non-lua51 dialects.
   --name NAME                 source name embedded in runtime errors
   --line-numbers exact|proto|none  error line detail (default: proto)
   --payload-frames N          minimum payload frames (default: 1)
@@ -3602,7 +3628,7 @@ local function cli_main()
             end
             opts.self_hash = math.floor(value)
         elseif a == "--dialect" then
-            opts.dialect = need_choice(i, a, { "lua51", "lua52", "lua53", "luau", "cfxlua" }); i = i + 1
+            opts.dialect = need_choice(i, a, { "auto", "lua51", "lua52", "lua53", "luau", "cfxlua" }); i = i + 1
         elseif a == "--dirt" then
             opts.dirt = need_choice(i, a, { "off", "light", "heavy" }); i = i + 1
         elseif a == "--dispatch" then

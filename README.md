@@ -15,7 +15,10 @@ stay unchanged. See [`CHANGELOG.md`](CHANGELOG.md) for release history.
 
 - LuaJIT 2.1+ (`ffi`, `jit.util`) for the builder tools. Generated artifacts
   are plain Lua 5.1 by default (tested on LuaJIT 2.1 in CI across 3 OSes).
-  Other supported dialects (VM mode, pure Lua without FFI/`loadstring`):
+  Dialect auto-detection is on by default (`--dialect auto`): obvious signs only
+  (Luau/CfxLua/Lua 5.2–5.3 syntax, `*.luau` / `fxmanifest.lua` names, unmistakable
+  host APIs); anything ambiguous stays `lua51`, and an explicit `--dialect` always
+  wins. Other supported dialects (VM mode, pure Lua without FFI/`loadstring`):
   - `--dialect lua52`: Lua 5.2 (`goto`/labels, arithmetic decoders, shims).
   - `--dialect lua53`: Lua 5.3 (bitwise ops, `//`, `0b...`, integer/float preservation).
   - `--dialect luau`: Luau (type erasure, interpolation, `continue`, `if`-expr, compound assign).

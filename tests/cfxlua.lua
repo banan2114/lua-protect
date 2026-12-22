@@ -1,0 +1,252 @@
+-- CfxLua dialect (--dialect cfxlua): Lua 5.4 syntax lowered to the VM --
+-- bitwise operators and `//` (true 5.4 integer semantics in the artifact),
+-- `<const>`/`<close>` attributes parsed, backtick hashes folded to their
+-- joaat value at build time.
+--
+-- The differential cases run the ORIGINAL under a real Lua 5.4 binary and
+-- the protected artifact under the same binary. Vanilla 5.4 has no backtick
+-- hashes (that is a CfxLua extension), so the hash case instead compares
+-- the artifact's output against joaat values computed here with LuaJIT's
+-- bit library -- a second implementation, so a bug in either shows.
+-- Without a binary (LUA54_BIN env or `lua5.4` on PATH) the differential
+-- cases skip; CI builds Lua 5.4.6+ from source, so a missing binary there
+-- is a loud failure, not a silent pass. Validation cases need no binary.
+package.path = "./?.lua;" .. package.path
+
+local protect = require("tools.luaprotect")
+local vm = require("tools.luavm")
+
+local passed, failed, skipped = 0, 0, 0
+
+local function test(name, fn)
+    local ok, err = pcall(fn)
+    if ok then
+        passed = passed + 1
+        print("ok   - " .. name)
+    else
+        failed = failed + 1
+        print("FAIL - " .. name .. ": " .. tostring(err))
+    end
+end
+
+local function skip(name, why)
+    skipped = skipped + 1
+    print("skip - " .. name .. " (" .. why .. ")")
+end
+
+local DIR = (os.tmpname()):gsub("[/\\][^/\\]*$", "") .. "/lua-protect-cfxlua"
+os.execute("rm -rf '" .. DIR .. "' && mkdir -p '" .. DIR .. "'")
+
+local function write_file(path, data)
+    local file = assert(io.open(path, "wb"))
+    file:write(data)
+    file:close()
+end
+
+local function find_lua54()
+    local candidates = { os.getenv("LUA54_BIN"), "lua5.4", "lua54" }
+    for _, bin in ipairs(candidates) do
+        if bin then
+            local probe = DIR .. "/probe.lua"
+            write_file(probe, "print(_VERSION)\n")
+            local pipe = io.popen("'" .. bin .. "' '" .. probe .. "' 2>&1")
+            local text = pipe and (pipe:read("*a") or "") or ""
+            if pipe then pipe:close() end
+            if text:find("5%.4") then return bin end
+        end
+    end
+    return nil
+end
+
+local LUA54_BIN = find_lua54()
+local have_lua54 = LUA54_BIN ~= nil
+
+local function run_lua54(path)
+    local pipe = io.popen("'" .. LUA54_BIN .. "' '" .. path .. "' 2>&1")
+    local text = pipe and (pipe:read("*a") or "") or ""
+    if pipe then pipe:close() end
+    return text
+end
+
+local function normalize(text)
+    text = text:gsub("\r\n", "\n")
+    text = text:gsub("0x[0-9a-fA-F]+", "0xADDR")
+    return text
+end
+
+local counter = 0
+local function build_artifact(source, opts)
+    opts.preset = opts.preset or "balanced"
+    opts.seed = opts.seed or 7
+    opts.dialect = "cfxlua"
+    counter = counter + 1
+    opts.name = "case" .. counter .. ".lua"
+    local artifact = protect.protect(source, opts)
+    -- the artifact contract: plain Lua 5.4 the host parser accepts
+    local path = DIR .. "/case" .. counter .. ".art.lua"
+    write_file(path, artifact)
+    return path
+end
+
+local function differential(name, source, variants)
+    if not have_lua54 then
+        skip(name, "no lua5.4 binary (set LUA54_BIN)")
+        return
+    end
+    test(name, function()
+        local src_path = DIR .. "/case" .. counter .. ".lua"
+        write_file(src_path, source)
+        local expected = normalize(run_lua54(src_path))
+        for _, opts in ipairs(variants) do
+            local art_path = build_artifact(source, opts)
+            local got = normalize(run_lua54(art_path))
+            assert(got == expected,
+                "output differs (preset " .. tostring(opts.preset or "balanced") .. "):\n" ..
+                "-- original --\n" .. expected .. "-- artifact --\n" .. got)
+        end
+    end)
+end
+
+-- Reference joaat (Jenkins one-at-a-time, case-insensitive), LuaJIT bit
+-- flavour: deliberately a different implementation route from the
+-- compiler's arithmetic one, signed 32-bit like GetHashKey.
+local function joaat(s)
+    local h = 0
+    for i = 1, #s:lower() do
+        h = bit.band(h + s:lower():byte(i), 0xFFFFFFFF)
+        h = bit.band(h + bit.lshift(h, 10), 0xFFFFFFFF)
+        h = bit.bxor(h, bit.rshift(h, 6))
+    end
+    h = bit.band(h + bit.lshift(h, 3), 0xFFFFFFFF)
+    h = bit.bxor(h, bit.rshift(h, 11))
+    return bit.band(h + bit.lshift(h, 15), 0xFFFFFFFF)
+end
+
+local function hash_case(name, words)
+    if not have_lua54 then
+        skip(name, "no lua5.4 binary (set LUA54_BIN)")
+        return
+    end
+    test(name, function()
+        local lines = {}
+        for _, w in ipairs(words) do lines[#lines + 1] = "print(`" .. w .. "`)" end
+        lines[#lines + 1] = "print(`ABC` == `abc`, `` == 0, math.type(`x`))"
+        local source = table.concat(lines, "\n") .. "\n"
+        local expected = {}
+        for _, w in ipairs(words) do expected[#expected + 1] = tostring(joaat(w)) end
+        expected[#expected + 1] = "true\ttrue\tinteger"
+        local art_path = build_artifact(source, {})
+        local got = normalize(run_lua54(art_path))
+        local want = table.concat(expected, "\n") .. "\n"
+        assert(got == want, "hash output differs:\n-- joaat --\n" .. want .. "-- artifact --\n" .. got)
+    end)
+end
+
+hash_case("backtick hashes are joaat", { "abc", "ABC", "test", "WEAPON_PISTOL", "shape", "" })
+
+-- Bitwise ops and floor division with true 5.4 semantics, precedence,
+-- integer/float typing through the VM, closures, tables.
+differential("bitwise and integer division", [==[
+local function fib(n) if n < 2 then return n end return fib(n-1) + fib(n-2) end
+print("fib", fib(12))
+print("idiv", 7//2, -7//2, 7//-2, -7//-2, 100//7)
+print("mod", 7%3, -7%3, 7.5//2, 7.5%2)
+print("bits", 0xFF & 0x0F, 0xF0 | 0x0F, 0xFF ~ 0x0F, ~0, ~255)
+print("prec", 1+2<<3, 2*3//4, 1|2&3, 8>>1+1, 1<<2+1, 10-4//2)
+print("shifts", 1<<62, -1>>1, -8>>1, 255>>8, 1<<64, 5>>64)
+print("types", math.type(7//2), math.type(7/2), math.type(2*3), math.type(1<<40))
+print("float", 7/2, 1.5*2)
+local x = 0x80000000
+print("bignum", x, x >> 31, x & 0xFFFFFFFF)
+]==], {
+    { preset = "balanced" },
+    { preset = "max" },
+    { preset = "balanced", string_cipher = "xtea" },
+    { preset = "balanced", string_cipher = "chacha" },
+})
+
+-- Attributes parse and erase; the values stay usable. (<close> on a value
+-- whose __close is silent, so erasure is unobservable here; the semantics
+-- of to-be-closed on real scope exits is a documented limitation.)
+differential("local attributes", [==[
+local x <const> = 41
+local y <const>, z = x + 1, 9
+local f <close> = setmetatable({ n = 5 }, { __close = function() end })
+print("attrs", x, y, z, f.n)
+]==], { { preset = "balanced" } })
+
+-- 5.4 surface: \u escapes, string.format with integers, goto, numeric
+-- for with integer bounds staying integer.
+differential("lua 5.4 surface", [==[
+print("uni", "☃A")
+print("fmt", string.format("%d %x %05d", 255, 255, 42))
+local s = 0
+for i = 1, 5 do s = s + i end
+print("sum", s, math.type(s))
+local n = 0
+::again::
+n = n + 1
+if n < 3 then goto again end
+print("goto", n)
+print("hex", 0xFF, 0x10p2)
+]==], { { preset = "balanced" } })
+
+-- A plain 5.1-shaped program under the cfxlua dialect: nothing about the
+-- additions may disturb the core language.
+differential("plain program regression", [==[
+local t = {}
+for i = 1, 5 do t[i] = i * i end
+print("tab", table.concat(t, ","))
+local function counter() local n = 0 return function() n = n + 1 return n end end
+local c = counter()
+print("closure", c(), c(), c())
+local s = 0
+for i = 1, 10 do if i % 2 == 0 then s = s + i end end
+print("sum", s)
+local Vec = {}
+Vec.__index = Vec
+function Vec.new(x, y) return setmetatable({x = x, y = y}, Vec) end
+function Vec:len2() return self.x * self.x + self.y * self.y end
+print("vec", Vec.new(3, 4):len2())
+]==], { { preset = "balanced" } })
+
+-- Validation: shapes a CfxLua host cannot run are refused at build time.
+local function expect_error(name, source, opts)
+    test(name, function()
+        local ok, err = pcall(protect.protect, source, opts)
+        assert(not ok, "build unexpectedly succeeded")
+        assert(tostring(err):find("cfxlua", 1, true),
+            "error does not name the dialect restriction: " .. tostring(err))
+    end)
+end
+
+expect_error("cfxlua rejects source mode (fast preset)",
+    "print(1)", { preset = "fast", dialect = "cfxlua", seed = 1 })
+expect_error("cfxlua rejects native_lib",
+    "print(1)", { preset = "balanced", dialect = "cfxlua", seed = 1, native_lib = "native/libox.so" })
+expect_error("cfxlua rejects dynamic_compiler",
+    "print(1)", { preset = "balanced", dialect = "cfxlua", seed = 1, dynamic_compiler = true })
+expect_error("cfxlua rejects payload_stages > 1",
+    "print(1)", { preset = "balanced", dialect = "cfxlua", seed = 1, payload_stages = 2 })
+expect_error("cfxlua rejects --vm selective",
+    "print(1)", { preset = "balanced", dialect = "cfxlua", seed = 1, vm = "selective" })
+expect_error("cfxlua rejects bind_auto",
+    "print(GetHashKey('x'))", { preset = "balanced", dialect = "cfxlua", seed = 1, bind_auto = true })
+
+test("unknown dialect rejected by protect and compiler", function()
+    local ok = pcall(protect.protect, "print(1)",
+        { preset = "balanced", dialect = "cobol", seed = 1 })
+    assert(not ok, "protect accepted dialect 'cobol'")
+    local ok2 = pcall(vm.compile, "print(1)", "cobol")
+    assert(not ok2, "compiler accepted dialect 'cobol'")
+end)
+
+test("lua51 and luau dialects still compile", function()
+    assert(vm.compile("local x = 1 print(x)"), "plain compile broke")
+    assert(vm.compile("local x = 1 print(x)", "lua51"), "explicit lua51 compile broke")
+    assert(vm.compile("local x: number = 1 print(x)", "luau"), "luau compile broke")
+end)
+
+print(string.format("%d/%d cfxlua dialect tests passed, %d skipped",
+    passed, passed + failed, skipped))
+os.exit(failed == 0 and 0 or 1)

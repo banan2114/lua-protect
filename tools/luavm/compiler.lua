@@ -7,7 +7,47 @@ local function syntax(token, message)
     error(string.format("luavm:%d:%d: %s", token.line, token.col, message), 0)
 end
 
-local function lex(source, luau)
+local function utf8_encode(cp)
+    if cp < 0x80 then return string.char(cp)
+    elseif cp < 0x800 then return string.char(0xC0 + math.floor(cp / 0x40), 0x80 + cp % 0x40)
+    elseif cp < 0x10000 then return string.char(0xE0 + math.floor(cp / 0x1000), 0x80 + math.floor(cp / 0x40) % 0x40, 0x80 + cp % 0x40)
+    elseif cp < 0x200000 then return string.char(0xF0 + math.floor(cp / 0x40000), 0x80 + math.floor(cp / 0x1000) % 0x40, 0x80 + math.floor(cp / 0x40) % 0x40, 0x80 + cp % 0x40)
+    elseif cp < 0x4000000 then return string.char(0xF8 + math.floor(cp / 0x400000), 0x80 + math.floor(cp / 0x10000) % 0x40, 0x80 + math.floor(cp / 0x1000) % 0x40, 0x80 + math.floor(cp / 0x40) % 0x40, 0x80 + cp % 0x40)
+    else return string.char(0xFC + math.floor(cp / 0x4000000), 0x80 + math.floor(cp / 0x100000) % 0x40, 0x80 + math.floor(cp / 0x10000) % 0x40, 0x80 + math.floor(cp / 0x1000) % 0x40, 0x80 + math.floor(cp / 0x40) % 0x40, 0x80 + cp % 0x40) end
+end
+
+-- CfxLua backtick hashes: joaat (Jenkins one-at-a-time) over the lowercased
+-- bytes, the same signed value GetHashKey returns on the host. Arithmetic
+-- only: this compiler also runs embedded (the dynamic compiler), where a
+-- host `bit` library may not exist.
+local function joaat32(s)
+    local function bxor(a, b)
+        local r, m = 0, 1
+        for _ = 1, 32 do
+            local x, y = a % 2, b % 2
+            if x ~= y then r = r + m end
+            a = (a - x) / 2; b = (b - y) / 2; m = m * 2
+        end
+        return r
+    end
+    local MOD = 4294967296
+    local h = 0
+    local lower = s:lower()
+    for i = 1, #lower do
+        h = (h + lower:byte(i)) % MOD
+        h = (h + (h * 1024) % MOD) % MOD
+        h = bxor(h, math.floor(h / 64))
+    end
+    h = (h + (h * 8) % MOD) % MOD
+    h = bxor(h, math.floor(h / 2048))
+    h = (h + (h * 32768) % MOD) % MOD
+    if h >= 2147483648 then h = h - MOD end
+    return h
+end
+
+local function lex(source, dialect)
+    local luau = dialect == "luau"
+    local cfx = dialect == "cfxlua"
     -- Editors on Windows happily prepend a UTF-8 BOM; Lua itself never accepts
     -- it, so drop it instead of failing with "unsupported character".
     if source:sub(1, 3) == "\239\187\191" then source = source:sub(4) end
@@ -66,6 +106,12 @@ local function lex(source, luau)
                     buf[#buf + 1] = string.char(value); advance(#digits)
                 elseif esc == "x" and source:sub(i + 1, i + 2):match("^%x%x$") then
                     buf[#buf + 1] = string.char(tonumber(source:sub(i + 1, i + 2), 16)); advance(3)
+                elseif esc == "u" and dialect ~= "lua51" and source:sub(i + 1, i + 1) == "{" then
+                    local hex = source:match("^%{(%x+)%}", i + 1)
+                    if not hex then syntax({ line = l, col = cc }, "missing '}' in unicode escape") end
+                    local cp = tonumber(hex, 16)
+                    if cp > 0x7FFFFFFF then syntax({ line = l, col = cc }, "unicode escape out of range") end
+                    buf[#buf + 1] = utf8_encode(cp); advance(#hex + 3)
                 elseif esc == "z" then
                     advance(1)
                     while i <= n and source:sub(i, i):match("%s") do advance(1) end
@@ -81,6 +127,49 @@ local function lex(source, luau)
             end
         end
         syntax({ line = l, col = cc }, "unfinished string")
+    end
+    local function lex_quoted(quote, l, cc)
+        local buf = {}
+        while i <= n and source:sub(i, i) ~= quote do
+            local ch = source:sub(i, i)
+            if ch == "\n" or ch == "\r" then syntax({ line = l, col = cc }, "newline in quoted string") end
+            if ch ~= "\\" then buf[#buf + 1] = ch; advance(1)
+            else
+                advance(1)
+                if i > n then syntax({ line = l, col = cc }, "unfinished escape") end
+                local esc = source:sub(i, i)
+                local map = { a="\a", b="\b", f="\f", n="\n", r="\r", t="\t", v="\v", ["\\"]="\\", ["\""]="\"", ["'"]="'" }
+                if map[esc] then buf[#buf + 1] = map[esc]; advance(1)
+                elseif esc:match("%d") then
+                    local digits = source:match("^(%d%d?%d?)", i)
+                    local value = tonumber(digits)
+                    if value > 255 then syntax({ line=l, col=cc }, "decimal escape out of range") end
+                    buf[#buf + 1] = string.char(value); advance(#digits)
+                elseif esc == "x" and source:sub(i + 1, i + 2):match("^%x%x$") then
+                    buf[#buf + 1] = string.char(tonumber(source:sub(i + 1, i + 2), 16)); advance(3)
+                elseif esc == "u" and dialect ~= "lua51" and source:sub(i + 1, i + 1) == "{" then
+                    local hex = source:match("^%{(%x+)%}", i + 1)
+                    if not hex then syntax({ line = l, col = cc }, "missing '}' in unicode escape") end
+                    local cp = tonumber(hex, 16)
+                    if cp > 0x7FFFFFFF then syntax({ line = l, col = cc }, "unicode escape out of range") end
+                    buf[#buf + 1] = utf8_encode(cp); advance(#hex + 3)
+                elseif esc == "z" then
+                    advance(1)
+                    while i <= n and source:sub(i, i):match("%s") do advance(1) end
+                elseif esc == "\n" or esc == "\r" then
+                    local follow = source:sub(i + 1, i + 1)
+                    if (esc == "\r" and follow == "\n") or (esc == "\n" and follow == "\r") then
+                        advance(2)
+                    else
+                        advance(1)
+                    end
+                    buf[#buf + 1] = "\n"
+                else buf[#buf + 1] = esc; advance(1) end
+            end
+        end
+        if source:sub(i, i) ~= quote then syntax({ line=l, col=cc }, "unfinished string") end
+        advance(1)
+        return table.concat(buf)
     end
     local function long_open(at)
         local eq = source:match("^%[(=*)%[", at)
@@ -122,46 +211,11 @@ local function lex(source, luau)
             interp[#interp + 1] = { quote = c, depth = 0 }
             advance(1)
             lex_string_chunk(interp[#interp], l, cc)
-        elseif c == "'" or c == '"' then
+        elseif c == "'" or c == '"' or (cfx and c == "`") then
             local l, cc, quote = line, col, c
             advance(1)
-            local buf = {}
-            while i <= n and source:sub(i, i) ~= quote do
-                local ch = source:sub(i, i)
-                if ch == "\n" or ch == "\r" then syntax({ line = l, col = cc }, "newline in quoted string") end
-                if ch ~= "\\" then buf[#buf + 1] = ch; advance(1)
-                else
-                    advance(1)
-                    if i > n then syntax({ line = l, col = cc }, "unfinished escape") end
-                    local esc = source:sub(i, i)
-                    local map = { a="\a", b="\b", f="\f", n="\n", r="\r", t="\t", v="\v", ["\\"]="\\", ["\""]="\"", ["'"]="'" }
-                    if map[esc] then buf[#buf + 1] = map[esc]; advance(1)
-                    elseif esc:match("%d") then
-                        local digits = source:match("^(%d%d?%d?)", i)
-                        local value = tonumber(digits)
-                        if value > 255 then syntax({ line=l, col=cc }, "decimal escape out of range") end
-                        buf[#buf + 1] = string.char(value); advance(#digits)
-                    elseif esc == "x" and source:sub(i + 1, i + 2):match("^%x%x$") then
-                        -- LuaJIT (and Lua 5.2+) hex escape; \xNN is one byte, not "xNN".
-                        buf[#buf + 1] = string.char(tonumber(source:sub(i + 1, i + 2), 16)); advance(3)
-                    elseif esc == "z" then
-                        -- Skip the following whitespace, newlines included.
-                        advance(1)
-                        while i <= n and source:sub(i, i):match("%s") do advance(1) end
-                    elseif esc == "\n" or esc == "\r" then
-                        -- Escaped line break: \r\n, \n\r and a lone \r all mean one \n.
-                        local follow = source:sub(i + 1, i + 1)
-                        if (esc == "\r" and follow == "\n") or (esc == "\n" and follow == "\r") then
-                            advance(2)
-                        else
-                            advance(1)
-                        end
-                        buf[#buf + 1] = "\n"
-                    else buf[#buf + 1] = esc; advance(1) end
-                end
-            end
-            if source:sub(i, i) ~= quote then syntax({ line=l, col=cc }, "unfinished string") end
-            advance(1); add("string", table.concat(buf), l, cc)
+            local value = lex_quoted(quote, l, cc)
+            add(cfx and quote == "`" and "hash" or "string", value, l, cc)
         elseif c == "[" and long_open(i) then
             local l, cc = line, col
             local opener, eq = long_open(i)
@@ -186,7 +240,7 @@ local function lex(source, luau)
             else add("name", word, l, cc) end
         elseif c:match("%d") or (c == "." and source:sub(i+1,i+1):match("%d")) then
             local l, cc = line, col
-            if luau then
+            if luau or cfx then
                 local raw = source:match("^(0[xX][%x_]*%.?[%x_]*[pP][%+%-]?[%d_]+)", i)
                     or source:match("^(0[xX][%x_]+)", i)
                     or source:match("^(0[bB][01_]+)", i)
@@ -204,7 +258,17 @@ local function lex(source, luau)
                     value = tonumber(clean)
                 end
                 if value == nil then syntax({line=l,col=cc}, "invalid number") end
-                advance(#raw); add("number", value, l, cc)
+                advance(#raw)
+                if cfx and type(value) == "number" then
+                    -- 5.4 keeps integers and floats apart (math.type, the
+                    -- result of // and % on them, printing): the payload
+                    -- carries the spelling as a marker constant (like the
+                    -- LuaJIT __i64 token below) and the host's tonumber
+                    -- rebuilds the right type at load time
+                    add("number", { __num = clean }, l, cc)
+                else
+                    add("number", value, l, cc)
+                end
             else
             local num = source:match("^(0[xX]%x*%.?%x*[pP][%+%-]?%d+)", i)
                 or source:match("^(0[xX]%x+)", i)
@@ -238,6 +302,7 @@ local function lex(source, luau)
             elseif luau and three == "..=" then advance(3); add("op", three, l, cc)
             elseif two == "::" then advance(2); add("punct", two, l, cc)
             elseif luau and two == "->" then advance(2); add("punct", two, l, cc)
+            elseif cfx and two == "//" then advance(2); add("op", two, l, cc)
             elseif luau and ({ ["+="]=1, ["-="]=1, ["*="]=1, ["/="]=1, ["%="]=1, ["^="]=1 })[two] then
                 advance(2); add("op", two, l, cc)
             elseif two == "==" or two == "~=" or two == "<=" or two == ">=" or two == ".."
@@ -262,10 +327,12 @@ end
 -- parser places unary operators by level.
 local prec = { ["or"]=1, ["and"]=2, ["=="]=3, ["~="]=3, ["<"]=3, [">"]=3, ["<="]=3, [">="]=3,
     ["|"]=4, ["~"]=5, ["&"]=6, ["<<"]=7, [">>"]=7, [".."] = 8,
-    ["+"]=9, ["-"]=9, ["*"]=10, ["/"]=10, ["%"] = 10, ["^"]=12 }
+    ["+"]=9, ["-"]=9, ["*"]=10, ["/"]=10, ["//"]=10, ["%"] = 10, ["^"]=12 }
 
-local function parse(source, luau)
-    local ts, p = lex(source, luau), 1
+local function parse(source, dialect)
+    local luau = dialect == "luau"
+    local cfx = dialect == "cfxlua"
+    local ts, p = lex(source, dialect), 1
     local function peek(k) return ts[p+(k or 0)] end
     local function take() local t=ts[p]; p=p+1; return t end
     local function accept(v) if peek().value==v then return take() end end
@@ -453,6 +520,7 @@ local function parse(source, luau)
                     node={tag="Binary",op="..",left=node,right={tag="Literal",value=chunk.value,line=chunk.line},line=t.line}
                 end
             end
+        elseif t.kind=="hash" then node={tag="Literal",value=joaat32(t.value),line=t.line}
         elseif t.kind=="literal" then node={tag="Literal",value=(t.value=="nil" and nil or t.value=="true"),is_nil=t.value=="nil",line=t.line}
         elseif t.kind=="name" then node={tag="Var",name=t.value,line=t.line}
         elseif t.value=="..." then node={tag="Vararg",line=t.line}
@@ -520,7 +588,7 @@ local function parse(source, luau)
                 return {tag="LocalFunction",name=name.value,fn=function_body(name,false),line=t.line}
             end
             local names={}
-            repeat local n=take(); if n.kind~="name" then syntax(n,"expected local name") end; names[#names+1]=n.value; if luau and accept(":") then parse_type() end until not accept(",")
+            repeat local n=take(); if n.kind~="name" then syntax(n,"expected local name") end; names[#names+1]=n.value; if luau and accept(":") then parse_type() end; if cfx and peek().value=="<" then take(); local a=take(); if a.kind~="name" or (a.value~="const" and a.value~="close") then syntax(a,"expected 'const' or 'close' in local attribute") end; expect(">") end until not accept(",")
             local values=accept("=") and exprlist() or {}
             return {tag="Local",names=names,values=values,line=t.line}
         elseif luau and t.kind=="name" and ((t.value=="type" and ts[p+1] and ts[p+1].kind=="name" and ts[p+2] and (ts[p+2].value=="=" or ts[p+2].value=="<"))
@@ -683,6 +751,7 @@ local function compile_ast(chunk_body)
     -- Set by any prototype that touches a bitwise operator: the runtime carries
     -- the helpers for them only when the program needs them.
     local used_bits=false
+    local used_idiv=false
     local emit_expr, emit_block, compile_function, emit_tail
     local function new_proto()
         local p={code={},lines={},upvalues={},upvalue_map={},params={},local_names={},vararg=false,vararg_slot=nil}
@@ -780,12 +849,13 @@ local function compile_ast(chunk_body)
             else
                 emit_expr(ctx,node.right,false)
                 local map={ ["+"]="ADD",["-"]="SUB",["*"]="MUL",["/"]="DIV",["%"]="MOD",["^"]="POW",[".."]="CONCAT",["=="]="EQ",["~="]="NE",["<"]="LT",[">"]="GT",["<="]="LE",[">="]="GE",
-                    ["&"]="BAND",["|"]="BOR",["~"]="BXOR",["<<"]="SHL",[">>"]="SHR" }
+                    ["&"]="BAND",["|"]="BOR",["~"]="BXOR",["<<"]="SHL",[">>"]="SHR",["//"]="IDIV" }
                 local opcode=map[node.op]
                 -- A build that never touches a bitwise operator must not carry
                 -- the helpers for them: that block is the same bytes in every
                 -- artifact, and identical bytes are what a signature compares.
                 if opcode=="BAND" or opcode=="BOR" or opcode=="BXOR" or opcode=="SHL" or opcode=="SHR" then used_bits=true end
+                if opcode=="IDIV" then used_idiv=true end
                 emit(ctx,opcode)
             end
         elseif tag=="IfExpr" then
@@ -1019,15 +1089,15 @@ local function compile_ast(chunk_body)
     root.vararg = true
     root.vararg_slot = define(rootctx, "...")
     emit_block(rootctx,chunk_body,false); emit(rootctx,"RETURN",0); root.slots=rootctx.next_slot
-    return {protos=protos,entry=1,uses_bits=used_bits or nil}
+    return {protos=protos,entry=1,uses_bits=used_bits or nil,uses_idiv=used_idiv or nil}
 end
 
 function M.compile(source, dialect)
     if type(source)~="string" then error("source must be a string",2) end
-    if dialect ~= nil and dialect ~= "lua51" and dialect ~= "luau" then
-        error("unknown dialect '" .. tostring(dialect) .. "' (want 'lua51' or 'luau')", 2)
+    if dialect ~= nil and dialect ~= "lua51" and dialect ~= "luau" and dialect ~= "cfxlua" then
+        error("unknown dialect '" .. tostring(dialect) .. "' (want 'lua51', 'luau' or 'cfxlua')", 2)
     end
-    return compile_ast(parse(source, dialect == "luau"))
+    return compile_ast(parse(source, dialect))
 end
 
 return M

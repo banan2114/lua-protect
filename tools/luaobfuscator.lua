@@ -324,7 +324,7 @@ local function native_key_bootstrap(names, native_key, guard)
     return out
 end
 
-local function string_decoder(names, key, seed, cipher, native_key, guard, luau)
+local function string_decoder(names, key, seed, cipher, native_key, guard, dialect_mode)
     local state = math.floor(math.abs(seed or 1)) % 2147483647
     if state == 0 then state = 1 end
     local function rand(limit)
@@ -360,13 +360,23 @@ local function string_decoder(names, key, seed, cipher, native_key, guard, luau)
     local function add(text) out[#out + 1] = text end
 
     add("local " .. c .. "," .. names.concat .. "=string.char,table.concat" .. stop() .. gap())
-    if luau then
+    if dialect_mode == "luau" then
         -- A Luau host has bit32, not LuaJIT's bit: same mod-2^32 arithmetic
         -- (both rshift are logical), spelled through a small shim table so
         -- the cipher text below stays exactly as generated.
         add("local " .. b .. "={band=bit32.band,bxor=bit32.bxor,rol=bit32.lrotate," ..
             "rshift=bit32.rshift,lshift=bit32.lshift," ..
             "tobit=function(v)return bit32.band(v,4294967295)end}" .. stop() .. gap())
+    elseif dialect_mode == "cfxlua" then
+        -- CfxLua has neither bit nor bit32: the same mod-2^32 arithmetic
+        -- spelled arithmetically. The cipher only ever sees unsigned
+        -- 32-bit words, where every field below is exact.
+        add("local " .. b .. "={band=function(a,c) local r,s2=0,1 for i=1,32 do local x,y=a%2,c%2 if x==1 and y==1 then r=r+s2 end a=(a-x)/2 c=(c-y)/2 s2=s2*2 end return r end," ..
+            "bxor=function(a,c) local r,s2=0,1 for i=1,32 do local x,y=a%2,c%2 if x~=y then r=r+s2 end a=(a-x)/2 c=(c-y)/2 s2=s2*2 end return r end," ..
+            "rol=function(a,n) return ((a*2^n)%4294967296)+math.floor(a/2^(32-n)) end," ..
+            "rshift=function(a,n) return math.floor(a/2^n) end," ..
+            "lshift=function(a,n) return (a*2^n)%4294967296 end," ..
+            "tobit=function(v) return v%4294967296 end}" .. stop() .. gap())
     else
         add("local " .. b .. "=bit" .. stop() .. gap())
     end
@@ -650,7 +660,7 @@ function M.obfuscate(source, options)
     -- on a Luau source they would choke on types/interpolation. The VM
     -- pipeline spells numbers itself, so skipping them loses cosmetics,
     -- not protection.
-    if options.flow and mangle_numbers and options.dialect ~= "luau" then
+    if options.flow and mangle_numbers and options.dialect ~= "luau" and options.dialect ~= "cfxlua" then
         local source_tokens = lex(source)
         numbers.mutate(source_tokens, seed)
         source = to_source(source_tokens)
@@ -658,7 +668,7 @@ function M.obfuscate(source, options)
 
     local emit_info
     if options.flow then
-        if options.dialect ~= "luau" then
+        if options.dialect ~= "luau" and options.dialect ~= "cfxlua" then
             -- Dirt goes in before compilation, so it ends up inside the
             -- payload instead of next to it in the wrapper. (Skipped for
             -- Luau: source-level only, the VM carries its own decoys.)
@@ -865,7 +875,7 @@ function M.obfuscate(source, options)
     local out, previous = {}, nil
     if names then
         out[#out + 1] = string_decoder(names, key, cosmetic_seed + 7, cipher, native_key, options.anti_debug,
-            options.dialect == "luau")
+            (options.dialect == "luau" and "luau") or (options.dialect == "cfxlua" and "cfxlua") or nil)
         local entries = {}
         for id, value in ipairs(values) do
             local nonce

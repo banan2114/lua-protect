@@ -307,34 +307,37 @@ local function resolve_options(options)
     require_integer("payload_frame_bytes", resolved.payload_frame_bytes, 0, 1048576)
     require_integer("layers", resolved.layers, 1, 8)
     require_integer("payload_stages", resolved.payload_stages, 1, 8)
-    if resolved.dialect ~= nil and resolved.dialect ~= "lua51" and resolved.dialect ~= "luau" then
-        error("dialect must be 'lua51' or 'luau'", 2)
+    if resolved.dialect ~= nil and resolved.dialect ~= "lua51" and resolved.dialect ~= "luau"
+        and resolved.dialect ~= "cfxlua" then
+        error("dialect must be 'lua51', 'luau' or 'cfxlua'", 2)
     end
-    if resolved.dialect == "luau" then
-        -- A Luau host has no ffi and (on Roblox) no loadstring: everything
-        -- that needs either is rejected here instead of building an
-        -- artifact that dies on load. The VM itself is pure Lua and runs.
+    if resolved.dialect == "luau" or resolved.dialect == "cfxlua" then
+        -- A dialect host has no ffi, and the loadstring-contract paths
+        -- (dynamic compiler, nested stages, sliced runtime) do not hold
+        -- there: everything that needs either is rejected here instead of
+        -- building an artifact that dies on load. The VM itself is pure
+        -- Lua and runs on both.
         if resolved.vm == "off" then
-            error("dialect 'luau' needs VM mode: source mode has no Luau parser", 2)
+            error("dialect '" .. resolved.dialect .. "' needs VM mode: source mode has no dialect parser", 2)
         end
         if resolved.vm == "selective" or resolved.vm == "except" then
-            error("dialect 'luau' cannot use --vm " .. resolved.vm ..
+            error("dialect '" .. resolved.dialect .. "' cannot use --vm " .. resolved.vm ..
                 ": the source splitter is a Lua 5.1 lexer/parser", 2)
         end
         if resolved.bind_auto then
-            error("dialect 'luau' cannot use bind_auto: host-root scanning " ..
+            error("dialect '" .. resolved.dialect .. "' cannot use bind_auto: host-root scanning " ..
                 "uses the Lua 5.1 lexer (pass bind_roots explicitly instead)", 2)
         end
         for _, key in ipairs({ "native", "native_lib", "native_runtime", "native_payload",
                 "native_loader", "native_embed", "native_strings", "online_payload",
                 "dynamic_compiler", "bind_probe", "bind_expect" }) do
             if resolved[key] then
-                error("dialect 'luau' cannot use " .. key ..
-                    ": a Luau host has no ffi/loadstring for it", 2)
+                error("dialect '" .. resolved.dialect .. "' cannot use " .. key ..
+                    ": unavailable on a dialect host (ffi/loadstring paths)", 2)
             end
         end
         if (tonumber(resolved.payload_stages) or 1) > 1 then
-            error("dialect 'luau' cannot use payload_stages > 1: stages load through loadstring", 2)
+            error("dialect '" .. resolved.dialect .. "' cannot use payload_stages > 1: stages load through loadstring", 2)
         end
     end
     require_boolean("live_decoys", resolved.live_decoys)
@@ -2053,9 +2056,9 @@ local function protect_impl(source, options)
     -- synthetic copy ("luavm:1:550: expected expression") instead of the
     -- author's line. The host parser is the same one the artifact has to
     -- satisfy, so it gets the first word.
-    -- A Luau source is validated by the VM compiler below instead: the host
-    -- parser cannot even lex its annotations or string interpolation.
-    if resolved.validate ~= false and resolved.dialect ~= "luau" then
+    -- A dialect source is validated by the VM compiler below instead: the
+    -- host parser cannot even lex its annotations, interpolation or hashes.
+    if resolved.validate ~= false and resolved.dialect ~= "luau" and resolved.dialect ~= "cfxlua" then
         local checked = source
         if checked:sub(1, 3) == "\239\187\191" then checked = checked:sub(4) end
         if checked:sub(1, 1) == "#" then checked = checked:gsub("^[^\n]*\n", "") end
@@ -2547,7 +2550,7 @@ local function protect_impl(source, options)
     end
 
     local dynamic_compiler = resolved.dynamic_compiler
-    if dynamic_compiler == nil and resolved.vm ~= "off" and resolved.dialect ~= "luau" then
+    if dynamic_compiler == nil and resolved.vm ~= "off" and resolved.dialect ~= "luau" and resolved.dialect ~= "cfxlua" then
         -- Luau builds never embed the dynamic compiler (no loadstring on
         -- the host), and the mention scan itself is a Lua 5.1 lex.
         dynamic_compiler = mentions_dynamic_loading(source)
@@ -3002,13 +3005,17 @@ local USAGE_GROUPS = {
                              level. Needs the payload in the module (or
                              --online-payload) to mount the next stage over
                              the current one; plain builds parse instead
-  --dialect DIALECT           source dialect: lua51 (default) or luau.
-                             Luau sources are parsed with types erased
-                             (annotations, generics, casts), compound
-                             assignment, string interpolation, `continue`
-                             and if-expressions lowered to the VM. VM
-                             mode only: no ffi on a Luau host, so the
-                             native module family is unavailable there.
+  --dialect DIALECT           source dialect: lua51 (default), luau or
+                             cfxlua. Luau sources are parsed with types
+                             erased (annotations, generics, casts),
+                             compound assignment, string interpolation,
+                             `continue` and if-expressions lowered to
+                             the VM. CfxLua sources add Lua 5.4 syntax:
+                             bitwise operators, `//`, `<const>`/`<close>`
+                             attributes and backtick hashes (joaat,
+                             computed at build time). VM mode only for
+                             both: no ffi on those hosts, so the native
+                             module family is unavailable there.
   --name NAME                 source name embedded in runtime errors
   --line-numbers exact|proto|none  error line detail (default: proto)
   --payload-frames N          minimum payload frames (default: 1)
@@ -3593,7 +3600,7 @@ local function cli_main()
             end
             opts.self_hash = math.floor(value)
         elseif a == "--dialect" then
-            opts.dialect = need_choice(i, a, { "lua51", "luau" }); i = i + 1
+            opts.dialect = need_choice(i, a, { "lua51", "luau", "cfxlua" }); i = i + 1
         elseif a == "--dirt" then
             opts.dirt = need_choice(i, a, { "off", "light", "heavy" }); i = i + 1
         elseif a == "--dispatch" then

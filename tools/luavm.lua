@@ -119,6 +119,12 @@ local function pack_payload(constants, prototypes, compiler_source, append_sourc
         if type(v) == "number" then
             out[#out+1] = "\1"
             put_str(out, mask_number(string.format("%.17g", v), i, seed or 0))
+        elseif type(v) == "table" and v.__num ~= nil then
+            -- A Lua 5.4 number spelling (cfxlua dialect): integer and float
+            -- are different types there, so the spelling travels and the
+            -- host's tonumber rebuilds 7 as an integer and 0x10p2 as a float.
+            out[#out+1] = "\7"
+            put_str(out, mask_number(v.__num, i, seed or 0))
         elseif type(v) == "string" then
             out[#out+1] = "\2"
             put_str(out, v)
@@ -316,6 +322,24 @@ local function __xor_stream(s,k)
   return string.char(unpack(out,1,n))
 end
 ]==]
+-- Arithmetic twin of STEP_XOR_SOURCE for hosts with neither `bit` nor
+-- `bit32` (CfxLua): same mod-2^32 unsigned domain, so the builder-side
+-- bit-based xor_stream above and this emitted text produce identical bytes.
+local STEP_XOR_SOURCE_CFX = [==[
+local function __xor_stream(s,k)
+  local function bx(a,b) local r,m=0,1 for i=1,32 do local x,y=a%2,b%2 if x~=y then r=r+m end a=(a-x)/2 b=(b-y)/2 m=m*2 end return r end
+  local out,n={},0
+  local x=k%4294967296
+  for i=1,#s do
+    x=bx(x,(x*8192)%4294967296)
+    x=bx(x,math.floor(x/131072))
+    x=bx(x,(x*32)%4294967296)
+    n=n+1
+    out[n]=bx(s:byte(i),x%256)
+  end
+  return string.char(unpack(out,1,n))
+end
+]==]
 local xor_stream = assert(loadstring(STEP_XOR_SOURCE .. "\nreturn __xor_stream"))()
 
 local B64_SOURCE = [==[
@@ -499,7 +523,33 @@ end
 local function __unblob(s) if s:byte(1)==1 then return __lz(s:sub(2)) end return s:sub(2) end
 ]==]
 
+-- Arithmetic twin of DESC_SOURCE for CfxLua hosts (see STEP_XOR_SOURCE_CFX).
+local DESC_SOURCE_CFX = [==[
+local function __desc(s,key)
+  local function bx(a,b) local r,m=0,1 for i=1,32 do local x,y=a%2,b%2 if x~=y then r=r+m end a=(a-x)/2 b=(b-y)/2 m=m*2 end return r end
+  local out,n,block,bn={},0,{},0
+  local x=key%4294967296
+  if x==0 then x=1 end
+  for i=1,#s do
+    x=bx(x,(x*8192)%4294967296)
+    x=bx(x,math.floor(x/131072))
+    x=bx(x,(x*32)%4294967296)
+    bn=bn+1
+    block[bn]=bx(s:byte(i),x%256)
+    if bn==256 then
+      n=n+1
+      out[n]=string.char(unpack(block,1,256))
+      block,bn={},0
+    end
+  end
+  if bn>0 then n=n+1; out[n]=string.char(unpack(block,1,bn)) end
+  return table.concat(out)
+end
+local function __dig(s,key) local h=5381; key=key or 0; for i=1,#s do h=(h*31+s:byte(i)+key)%2147483647 end; return h end
+]==]
+
 local DECODE_SOURCE = B64_SOURCE .. DESC_SOURCE .. LZ_SOURCE
+local DECODE_SOURCE_CFX = B64_SOURCE .. DESC_SOURCE_CFX .. LZ_SOURCE
 
 -- Per-build spellings of the static decode/runtime templates (the mba_*
 -- forms inside emit()). File scope on purpose: emit() sits at LuaJIT's
@@ -509,12 +559,12 @@ local DECODE_SOURCE = B64_SOURCE .. DESC_SOURCE .. LZ_SOURCE
 -- runtime text. Both assert the shape they rewrite is still present -- a
 -- silent miss would ship the plain spelling in every build.
 local spelled_decode_source = DECODE_SOURCE
-local function spell_decode_source(rand, mba_expr31, mba_fold)
-    local src, n = DECODE_SOURCE:gsub(
+local function spell_decode_source(rand, mba_expr31, mba_fold, whole)
+    local src, n = whole:gsub(
         "h=%(h%*31%+s:byte%(i%)%+key%)%%2147483647", function()
             return "h=" .. mba_expr31(rand, mba_fold, "h", "(s:byte(i)+key)", false)
         end, 1)
-    assert(n == 1, "internal: __dig loop spelling not found in DECODE_SOURCE")
+    assert(n == 1, "internal: __dig loop spelling not found in the decode source")
     return src
 end
 local function spell_runtime(runtime, rand, mba_add, mba_fold)
@@ -564,6 +614,9 @@ local function mba_expr31(rand, mba_fold, acc, add, fold_ok)
     return mba_fold("((" .. acc .. "*31)+" .. add .. ")")
 end
 
+-- The cfxlua twin of APPEND_SOURCE (built below once the plain source is
+-- defined): addconst there also has to turn a {__num=...} spelling marker
+-- into the host number instead of storing the table as a string constant.
 local APPEND_SOURCE = [[
 return function(__protos,__constants,__opcodes,__seed,__debug_symbols,__writeu,__mk_i64)
 local function __append_program(program,name)
@@ -619,6 +672,18 @@ end
 return __append_program
 end
 ]]
+
+-- cfxlua variant: addconst also converts {__num=...} spelling markers via
+-- the host tonumber. Plain find/sub keeps the base source untouched.
+local APPEND_SOURCE_CFX = (function()
+    local needle = "elseif type(v)=='table' and v.__i64 then __constants[id]={__i64c=__mk_i64(v.__i64,v.unsigned)}"
+    local at = APPEND_SOURCE:find(needle, 1, true)
+    assert(at, "APPEND_SOURCE addconst anchor")
+    local cut = at + #needle
+    return APPEND_SOURCE:sub(1, cut) ..
+        " elseif type(v)=='table' and v.__num~=nil then __constants[id]=tonumber(v.__num)" ..
+        APPEND_SOURCE:sub(cut + 1)
+end)()
 
 -- Strings are not decoded by a named function: the STR handler rebuilds each
 -- literal from the pool inside the dispatch loop, so there is no single
@@ -708,6 +773,14 @@ local BITOPS_SRC = "local __bit=__global_env.bit if type(__bit)~='table' or type
     " __shr=function(a,b) local n=b%32 return __b32(math.floor((a%4294967296)/2^n)) end\n" ..
     "end\n"
 
+-- CfxLua twin of BITOPS_SRC: the host language has the operators, and they
+-- carry Lua 5.4's 64-bit semantics (the arithmetic block above is 32-bit
+-- LuaJIT-bit semantics, which would be wrong for user-level `~x`/`>>`).
+local BITOPS_SRC_CFX = "local function __bt(x) if type(x)~='number' then __host_error('attempt to perform arithmetic on a '..(type(x)=='nil' and 'nil value' or type(x)..' value'),2) end return x end\n" ..
+    "local function __band(a,b) return a & b end local function __bor(a,b) return a | b end\n" ..
+    "local function __bxor(a,b) return a ~ b end local function __shl(a,b) return a << b end local function __shr(a,b) return a >> b end\n" ..
+    "local function __bnot(a) return ~a end\n"
+
 local base_handlers={
     STR=STR_BODY,
     CONST="push(__getconst(a))", NIL="push(nil)", GETG="push(__getglobal(__frame,__getconst(a)))", SETG="__frame.env[__getconst(a)] = pop()",
@@ -716,7 +789,7 @@ local base_handlers={
     REFT="local k, t = pop(), pop(); push({k=3,t=t,n=k})",
     ASSIGN="__assign(a,b)", INITLOCALS="__initlocals(a,b)", POP="pop()", DUP="push(__stack[__top])", SWAP="local x,y=pop(),pop(); push(x); push(y)",
     NEG="push(-pop())", NOT="push(not pop())", LEN="push(#pop())",
-    ADD="local y,x=pop(),pop(); push(x+y)", SUB="local y,x=pop(),pop(); push(x-y)", MUL="local y,x=pop(),pop(); push(x*y)", DIV="local y,x=pop(),pop(); push(x/y)", MOD="local y,x=pop(),pop(); push(x%y)", POW="local y,x=pop(),pop(); push(x^y)", CONCAT="local y,x=pop(),pop(); push(x..y)",
+    ADD="local y,x=pop(),pop(); push(x+y)", SUB="local y,x=pop(),pop(); push(x-y)", MUL="local y,x=pop(),pop(); push(x*y)", DIV="local y,x=pop(),pop(); push(x/y)", IDIV="local y,x=pop(),pop(); push(x//y)", MOD="local y,x=pop(),pop(); push(x%y)", POW="local y,x=pop(),pop(); push(x^y)", CONCAT="local y,x=pop(),pop(); push(x..y)",
     BAND="local y,x=pop(),pop(); push(__band(__bt(x),__bt(y)))",
     BOR="local y,x=pop(),pop(); push(__bor(__bt(x),__bt(y)))",
     BXOR="local y,x=pop(),pop(); push(__bxor(__bt(x),__bt(y)))",
@@ -764,7 +837,9 @@ local function program_fingerprint(program)
             mix(tostring(ins[1]))
             for k = 2, #ins do
                 local value = ins[k]
-                if type(value) == "table" then
+                if type(value) == "table" and value.__num ~= nil then
+                    mix("n:" .. value.__num)
+                elseif type(value) == "table" then
                     for j = 1, #value do mix(tostring(value[j])) end
                 else
                     mix(tostring(value))
@@ -1163,7 +1238,7 @@ local function emit(program, source_name, options)
     -- signature compares. A program that never shifts or ands pays nothing.
     local bit_names = { BAND=true, BOR=true, BXOR=true, SHL=true, SHR=true, BNOT=true }
     for name, body in pairs(base_handlers) do
-        if not (bit_names[name] and not program.uses_bits) then
+        if not (bit_names[name] and not program.uses_bits) and not (name == "IDIV" and not program.uses_idiv) then
             handlers[name] = (name == "STR") and str_body or body
         end
     end
@@ -1300,6 +1375,7 @@ local function emit(program, source_name, options)
         -- address, which would make the index (and the artifact) depend on the
         -- run. Key it by its digits instead.
         local key = type(v)=="table" and v.__i64 and ("i64:"..(v.unsigned and "u" or "s")..v.__i64)
+            or (type(v)=="table" and v.__num~=nil and ("num:"..v.__num))
             or (type(v)..":"..tostring(v))
         if const_index[key] then return const_index[key] end
         local i=#constants+1; constants[i]=v; const_index[key]=i; return i
@@ -1317,6 +1393,7 @@ local function emit(program, source_name, options)
         if type(value)=="number" then
             out[#out+1]=string.char(tag_num); put_varint(out,value)
         elseif type(value)=="table" then
+            if value.__num~=nil or value.__i64 then error("luavm: uninterned numeric constant reached the record encoder", 0) end
             out[#out+1]=string.char(tag_tab); put_varint(out,#value)
             for _,v in ipairs(value) do put_varint(out,v) end
         else error("unexpected VM operand "..type(value)) end
@@ -2279,7 +2356,8 @@ local function emit(program, source_name, options)
     local compiler_payload, append_payload, opcode_pairs = "", "", {}
     if dynamic_compiler then
         compiler_payload = compiler_src or ""
-        append_payload = substitute_fields(alias_opcode_names(APPEND_SOURCE)):gsub("__NOPS", tostring(nops))
+        append_payload = substitute_fields(alias_opcode_names(
+            options.dialect == "cfxlua" and APPEND_SOURCE_CFX or APPEND_SOURCE)):gsub("__NOPS", tostring(nops))
         for _, name in ipairs(names) do opcode_pairs[#opcode_pairs+1] = { op_alias[name], opid[name] } end
         for id = #names + 1, nops do opcode_pairs[#opcode_pairs+1] = { alias_name(), id } end
     end
@@ -2464,7 +2542,7 @@ local function emit(program, source_name, options)
     -- own. Slice 0 is the dispatcher; slice 1 the env/debug compatibility
     -- layer; slice 2 (dynamic compiler builds only) the load shims. Keys
     -- derive per slice in the packing section below.
-    local sliced = options.hide_runtime ~= false and options.dialect ~= "luau"
+    local sliced = options.hide_runtime ~= false and options.dialect ~= "luau" and options.dialect ~= "cfxlua"
     local SHARED_NAMES = {
         "__protos", "__vm_functions", "__frame_map", "__global_env",
         "__host_pcall", "__host_error", "__host_getfenv", "__host_setfenv",
@@ -2538,18 +2616,20 @@ local function emit(program, source_name, options)
 
     -- __dig's loop spelled per build into the file-scope slot (emit() is
     -- at the 200-local ceiling; see spell_decode_source).
-    spelled_decode_source = spell_decode_source(rand, mba_expr31, mba_fold)
+    spelled_decode_source = spell_decode_source(rand, mba_expr31, mba_fold,
+        options.dialect == "cfxlua" and DECODE_SOURCE_CFX or DECODE_SOURCE)
 
     local runtime=table.concat({
         "return function(__NF,__G,__L,__RD,__ENV,__CHUNK,__BEAT,__STEP,__nx,__ffi,__TAINT,__LAPSE" .. (sliced and ",__FETCH" or "") .. ")\nlocal __alpha=",
         b64_literal(b64_alphabet),
+        (options.dialect == "cfxlua" and "\nlocal unpack=table.unpack or unpack" or ""),
         "\nlocal __blob_key=" .. mba_add(tostring(runtime_key_base), "__RD") .. "\nif __blob_key==0 then __blob_key=1 end\nlocal __dig_key=", tostring(payload_digest_key), "\n",
         (num_enabled and ("local __numregs=" .. num_literal .. " local __numdigest=" .. num_digest .. "\n") or ""),
         "local __need_step=", tostring(step_base and true or false), "\nlocal __max_steps=", tostring(math.floor(max_steps)), "\nlocal __seed=", tostring(seed), "\nlocal __debug_symbols=", tostring(debug_symbols), "\nlocal __anti=", tostring(options.anti_debug and true or false), "\n",
         "local function __mkconst(v,i) local key=(__seed+i*37)%251+1; local o={} for j=1,#v do o[j]=string.char((v:byte(j)+key+(j*11)%256)%256) end; return table.concat(o) end\n",
         "local function __unmask(v,i) local key=(__seed+i*37)%251+1; local o={} for j=1,#v do o[j]=string.char((v:byte(j)-key-(j*11)%256)%256) end; return table.concat(o) end\n",
         LAPSE_CHECK_SOURCE,
-        spelled_decode_source, ((step_base or proto_chain) and STEP_XOR_SOURCE or ""),
+        spelled_decode_source, ((step_base or proto_chain) and (options.dialect == "cfxlua" and STEP_XOR_SOURCE_CFX or STEP_XOR_SOURCE) or ""),
         (native_strings and "local __vbuf,__vlen,__vcap\n" or ""),
         [[local function __u(s,p) local v,m=0,1; ]] .. __u_open .. [[ local b=s:byte(p); if not b then error('bad payload') end; p=p+1; v=v+(b%128)*m; if b<128 then return v,p end; m=m*128; if m>2147483648 then error('bad payload') end]] .. __u_close .. [[ end
 local function __str(s,p) local n; n,p=__u(s,p); return s:sub(p,p+n-1),p+n end
@@ -2669,7 +2749,8 @@ local function __unpack_payload()
     elseif tag==3 then constants[i]=true
     elseif tag==4 then constants[i]=false
     elseif tag==5 then local t; t,p=__str(s,p); constants[i]={__i64c=__mk_i64(t,false)}
-    elseif tag==6 then local t; t,p=__str(s,p); constants[i]={__i64c=__mk_i64(t,true)}
+    elseif tag==6 then local t; t,p=__str(s,p); constants[i]={__i64c=__mk_i64(t,true)}]],(options.dialect == "cfxlua" and [[
+    elseif tag==7 then local t; t,p=__str(s,p); constants[i]=tonumber(__unmask(t,i))]] or ""),[[
     else error('bad payload') end
   end
   local pn; pn,p=__u(s,p)
@@ -2755,9 +2836,11 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         "local function __ename(err, name, src) err=tostring(err) local head,rest=err:match('^([^:\\n]*):(.*)$') if head and (head=='luavm' or head:sub(1,1)=='!') then if name then return name..':'..rest end local shown=src and src:sub(1,40) or '' return '[string \\''..shown:gsub('[\\n\\r]',' ')..'\\']:'..rest end return err end\n" ..
         "local __global_env=_G local __main_frames,__frame_map,__vm_functions={},setmetatable({}, {__mode='k'}),setmetatable({}, {__mode='k'}); local __host_pcall,__host_error=__global_env[" .. name_expression("pcall") .. "],__global_env[" .. name_expression("error") .. "]; local __self_name=",quote(runtime_chunk_name:sub(2)),"; local __host_getfenv,__host_setfenv=__global_env[" .. name_expression("getfenv") .. "],__global_env[" .. name_expression("setfenv") .. "]; local __host_loadfile=loadfile; local __max_frames=1000; local __vm_loadstring,__vm_load,__vm_loadfile,__debug_proxy; local __host_debug=debug; local __host_loadstring,__host_load=__global_env[" .. name_expression("loadstring") .. "],__global_env[" .. name_expression("load") .. "]\n",
         sliced and "local __getglobal,__shared,__s1done,__s2done,__run,__make_closure,__dynamic_compiler,__append_program\n" or "",
-        "local function __getframes() local co=coroutine.running(); if not co then return __main_frames end; local frames=__frame_map[co]; if not frames then frames={}; __frame_map[co]=frames end; return frames end\n",
+                -- Lua 5.4's coroutine.running() returns the main thread (plus true), so
+        -- the nil test that means "main" on 5.1 needs the second value there.
+        (options.dialect == "cfxlua" and "local function __getframes() local co,__ismain=coroutine.running(); if not co or __ismain then return __main_frames end; local frames=__frame_map[co]; if not frames then frames={}; __frame_map[co]=frames end; return frames end\n" or "local function __getframes() local co=coroutine.running(); if not co then return __main_frames end; local frames=__frame_map[co]; if not frames then frames={}; __frame_map[co]=frames end; return frames end\n"),
         sliced and inst1_piece or table.concat(chunk1_pieces),
-        program.uses_bits and BITOPS_SRC or "",
+        program.uses_bits and (options.dialect == "cfxlua" and BITOPS_SRC_CFX or BITOPS_SRC) or "",
         reader_block,
         id_table,
         "local __guard_msg=",quote("instrumentation detected"),"\n",
@@ -3058,7 +3141,7 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         for i = 1, #payload_texts do literals[i] = quote(payload_texts[i]) end
         local body = runtime:gsub("^return ", "", 1)
         return table.concat({
-            (options.dialect == "luau" and "local unpack = table.unpack or unpack local getfenv = getfenv or function() return _G end local setfenv = setfenv or function(f) return f end\n" or ""),
+            ((options.dialect == "luau" or options.dialect == "cfxlua") and "local unpack = table.unpack or unpack local getfenv = getfenv or function() return _G end local setfenv = setfenv or function(f) return f end\n" or ""),
             "local __env=_G\n",
             "local __cfn; if type(debug)=='table' and type(debug.getinfo)=='function' then local __i=debug.getinfo(1,'f'); if __i then __cfn=__i.func end end\n",
             -- The same frame contract the loader uses: hand out one text, drop
@@ -4019,7 +4102,7 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
     -- The slice-fetch closure and its tables need loader locals; the buffer
     -- dance scratch lives inside the closure, so no mode needs extra ones.
     local loader_locals = ",__fetch" .. (native_runtime and "" or ",__so,__sc,__sk,__bo,__fmask")
-    local loader = (options.dialect == "luau" and "local unpack = table.unpack or unpack local getfenv = getfenv or function() return _G end local setfenv = setfenv or function(f) return f end\n" or "") ..
+    local loader = ((options.dialect == "luau" or options.dialect == "cfxlua") and "local unpack = table.unpack or unpack local getfenv = getfenv or function() return _G end local setfenv = setfenv or function(f) return f end\n" or "") ..
         "local __r,__a,__k,__n,__g,__p,__dk,__d,__rd,__ld,__mk,__env,__cfn,__t,__s,__pc,__er,__ex," ..
         "__ff,__nx,__ns,__nk,__np,__nb,__nt,__ne,__tk,__tg,__beat,__st," ..
         "__nf,__pg,__plen,__ptl,__pt,__po,__pn" ..

@@ -18,6 +18,10 @@ Lua-файл; `loadfile`/`require`/`dofile` и аргументы не меня�
   Luau собирается с `--dialect luau` (типы стираются, интерполяция и
   составные присваивания понижаются в VM); артефакт при этом — тот же
   чистый Lua без ffi/`loadstring` и запускается на Luau-хосте.
+  Исходник для FXServer собирается с `--dialect cfxlua`: синтаксис
+  Lua 5.4 (битовые операторы, `//`, `<const>`, хэш-строки `` `name` ``
+  → joaat при сборке) понижается в VM, артефакт запускается на
+  CfxLua-хосте.
 - Windows x64 — только для `libs.*`; на других ОС проверки отвечают
   `unsupported platform`.
 `cc` или MSVC — для нативного модуля `native/ox.c` (Linux, macOS, Windows).

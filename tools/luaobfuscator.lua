@@ -667,6 +667,7 @@ function M.obfuscate(source, options)
             junk_protos = options.junk_protos,
             live_decoys = options.live_decoys,
             layers = options.layers,
+            payload_stages = options.payload_stages,
             obfuscate_loader = options.obfuscate_loader,
             bind_probe = options.bind_probe,
             bind_expect = options.bind_expect,

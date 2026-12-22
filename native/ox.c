@@ -3435,6 +3435,43 @@ OX_API int ox_payload_mount(const unsigned char *data, size_t len)
     g_mount = copy;
     return 0;
 }
+
+/* Serving from the mounted blob. Helpers because ox_frames()/ox_frame() call
+ * them both when the mount is the only payload there is (--online-payload)
+ * and when it replaces a compiled-in one (nested stages: stage N+1 is
+ * mounted over a compiled-in stage N). */
+static int ox_mount_frames(uint32_t *count, uint32_t *digest)
+{
+    if (!count || !digest) return -1;
+    if (!g_mount) return -3;
+    *count = ox_rd32le(g_mount + 4);
+    *digest = ox_rd32le(g_mount + 8);
+    return 0;
+}
+
+static int ox_mount_frame(uint32_t index, unsigned char *out, size_t out_cap,
+                          size_t *out_len)
+{
+    if (!out_len) return -1;
+    if (!g_mount) { *out_len = 0; return -3; }
+    uint32_t count = ox_rd32le(g_mount + 4);
+    if ((size_t)index >= (size_t)count) return -2;
+    const size_t hdr = 12 + (size_t)count * 8;
+    const size_t len = ox_rd32le(g_mount + 12 + (size_t)index * 4);
+    const size_t off = ox_rd32le(g_mount + 12 + (size_t)count * 4 + (size_t)index * 4);
+    if (!out || out_cap < len) {
+        *out_len = len;
+        return OX_NEED_BUF;
+    }
+    if (g_guard != 1) {
+        memset(out, 0, out_cap < 64 ? out_cap : 64);
+        *out_len = 0;
+        return 1;
+    }
+    memcpy(out, g_mount + hdr + off, len);
+    *out_len = len;
+    return 0;
+}
 #endif
 
 /*
@@ -3464,17 +3501,16 @@ OX_API int ox_payload_mount(const unsigned char *data, size_t len)
  */
 OX_API int ox_frames(uint32_t *count, uint32_t *digest)
 {
+#if defined(OX_ONLINE_PAYLOAD) && OX_ONLINE_PAYLOAD
+    if (g_mount) return ox_mount_frames(count, digest);
+#endif
 #if defined(OX_PAYLOAD_INC) && OX_PAYLOAD_INC
     if (!count || !digest) return -1;
     *count = (uint32_t)g_payload_count;
     *digest = g_payload_digest;
     return 0;
 #elif defined(OX_ONLINE_PAYLOAD) && OX_ONLINE_PAYLOAD
-    if (!count || !digest) return -1;
-    if (!g_mount) return -3;
-    *count = ox_rd32le(g_mount + 4);
-    *digest = ox_rd32le(g_mount + 8);
-    return 0;
+    return ox_mount_frames(count, digest);
 #else
     (void)count; (void)digest;
     return -3;
@@ -3498,6 +3534,9 @@ OX_API int ox_frames(uint32_t *count, uint32_t *digest)
  */
 OX_API int ox_frame(uint32_t index, unsigned char *out, size_t out_cap, size_t *out_len)
 {
+#if defined(OX_ONLINE_PAYLOAD) && OX_ONLINE_PAYLOAD
+    if (g_mount) return ox_mount_frame(index, out, out_cap, out_len);
+#endif
 #if defined(OX_PAYLOAD_INC) && OX_PAYLOAD_INC
     if (!out_len) return -1;
     if ((size_t)index >= (size_t)g_payload_count) return -2;
@@ -3515,25 +3554,7 @@ OX_API int ox_frame(uint32_t index, unsigned char *out, size_t out_cap, size_t *
     *out_len = len;
     return 0;
 #elif defined(OX_ONLINE_PAYLOAD) && OX_ONLINE_PAYLOAD
-    if (!out_len) return -1;
-    if (!g_mount) { *out_len = 0; return -3; }
-    uint32_t count = ox_rd32le(g_mount + 4);
-    if ((size_t)index >= (size_t)count) return -2;
-    const size_t hdr = 12 + (size_t)count * 8;
-    const size_t len = ox_rd32le(g_mount + 12 + (size_t)index * 4);
-    const size_t off = ox_rd32le(g_mount + 12 + (size_t)count * 4 + (size_t)index * 4);
-    if (!out || out_cap < len) {
-        *out_len = len;
-        return OX_NEED_BUF;
-    }
-    if (g_guard != 1) {
-        memset(out, 0, out_cap < 64 ? out_cap : 64);
-        *out_len = 0;
-        return 1;
-    }
-    memcpy(out, g_mount + hdr + off, len);
-    *out_len = len;
-    return 0;
+    return ox_mount_frame(index, out, out_cap, out_len);
 #else
     (void)index; (void)out; (void)out_cap;
     if (out_len) *out_len = 0;

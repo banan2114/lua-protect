@@ -763,7 +763,7 @@ end
 -- --native-payload: the packed payload as C data. Same idea as the interpreter
 -- header above, and the same rules: generated per build, keyed to the module,
 -- never committed.
-local function render_payload_inc(texts, digest)
+local function render_payload_inc(texts, digest, with_mount)
     local offsets, lens = {}, {}
     local at = 0
     for i = 1, #texts do
@@ -782,6 +782,12 @@ local function render_payload_inc(texts, digest)
         "static const uint32_t g_payload_count = " .. tostring(#texts) .. "u;",
         "static const uint32_t g_payload_digest = " .. tostring(digest) .. "u;",
     }
+    if with_mount then
+        -- Nested stages over a compiled-in payload: the module also needs the
+        -- mount entry point, and ox.c serves a mounted blob in preference to
+        -- the compiled-in one (stage N+1 mounts over stage N).
+        table.insert(parts, 1, "#define OX_ONLINE_PAYLOAD 1\n")
+    end
     local function numbers(name, list)
         local out = { "static const size_t " .. name .. "[] = {" }
         local line = "    "
@@ -826,6 +832,38 @@ local function render_payload_blob(texts, digest)
     for i = 1, #texts do parts[#parts + 1] = le32(offsets[i]) end
     parts[#parts + 1] = table.concat(texts)
     return table.concat(parts)
+end
+
+-- Nested stages wrap (--payload-stages, see the call site in emit for the
+-- design): stage N carries stage N+1 as raw data frames behind a marked
+-- bootstrap frame, plus a trailing meta frame with the next stage's frame
+-- digests. Returns the outermost texts and shape-consistent placeholder
+-- digest/length tables (the outer frames are never runtime-decoded).
+local function stage_wrap_texts(texts, digests, lens, digest_key, stages)
+    for _ = 2, stages do
+        local blob = render_payload_blob(texts,
+            payload_digest(table.concat(texts), digest_key))
+        local meta = ""
+        if digests then
+            local parts = {}
+            for i = 1, #digests do
+                parts[i] = tostring(digests[i]) .. ":" .. tostring(lens[i] or 0)
+            end
+            meta = table.concat(parts, ",") .. ","
+        end
+        local wrapped = { "LPSTG1:return __lp_stage()(...)" }
+        for at = 1, #blob, 16384 do
+            wrapped[#wrapped + 1] = blob:sub(at, at + 16383)
+        end
+        wrapped[#wrapped + 1] = meta
+        texts, digests = wrapped, nil
+    end
+    local out_digests, out_lens = {}, {}
+    for i = 1, #texts do
+        out_digests[i] = 0
+        out_lens[i] = #texts[i]
+    end
+    return texts, out_digests, out_lens
 end
 
 -- --native-num: the region table as C data, masked. Same rules as the payload
@@ -2950,7 +2988,8 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
     local runtime_alphabet = table.concat(runtime_alphabet_chars) .. runtime_sep
 
     -- Chained layers: part j+1's key derives from part j's plaintext digest, so
-    -- parts decode only in order. (Nested stages were measured at 1.6x/level and rejected.)
+    -- parts decode only in order. (Nested stages --payload-stages wrap the
+    -- finished payload instead; measured at ~1.0x/level, see the wrap below.)
     local layers = tonumber(options.layers) or 3
     layers = math.floor(layers)
     if layers < 1 then layers = 1 elseif layers > 8 then layers = 8 end
@@ -3043,6 +3082,30 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
     -- (--native-payload) and the pairing digest the artifact keeps.
     local payload_blob = table.concat(payload_texts)
     local payload_sum = payload_digest(payload_blob, payload_digest_key)
+
+    -- Nested stages (--payload-stages N): stage N carries stage N+1 as raw
+    -- data frames, not as text. Frame 1 of every outer stage is a bootstrap
+    -- chunk (marked "LPSTG1:") that calls the loader's __lp_stage(): it
+    -- concatenates frames 2..k-1 into the next stage's LPP1 blob, mounts or
+    -- parses it, and hands back that stage's first frame -- the next
+    -- bootstrap, or the program itself. The last frame carries the next
+    -- stage's frame digests (the runtime factory takes them per call, and
+    -- the loader cannot recompute them without decoding). The rejected
+    -- first implementation carried the inner blob as escaped text inside the
+    -- outer chunk source and paid 1.6x per level (47 -> 103 -> 147 -> 221
+    -- KB); as data frames a level costs a header, a meta frame and a few
+    -- hundred bytes of bootstrap, so the growth is ~1.0x per level.
+    -- Normalized into the options table, not a local: emit is at LuaJIT's
+    -- 200-local limit and this is not the place to spend one.
+    options.payload_stages = math.floor(tonumber(options.payload_stages) or 1)
+    if options.payload_stages < 1 then options.payload_stages = 1
+    elseif options.payload_stages > 8 then options.payload_stages = 8 end
+    if options.payload_stages > 1 then
+        payload_texts, payload_digests, payload_lens = stage_wrap_texts(
+            payload_texts, payload_digests, payload_lens, payload_digest_key, options.payload_stages)
+        payload_blob = table.concat(payload_texts)
+        payload_sum = payload_digest(payload_blob, payload_digest_key)
+    end
 
     -- Loader gets the same treatment as the rest (CFF state machine, renames, mangled
     -- literals); with --native-loader the decoder moves into the module instead.
@@ -3167,6 +3230,12 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         if native.payload then
             cdef[#cdef + 1] = "int ox_frames(uint32_t*,uint32_t*);"
             cdef[#cdef + 1] = "int ox_frame(uint32_t,uint8_t*,size_t,size_t*);"
+            if options.payload_stages > 1 then
+                -- Staged compiled-in payloads mount the next stage over this
+                -- one; the payload header carries OX_ONLINE_PAYLOAD so the
+                -- export exists.
+                cdef[#cdef + 1] = "int ox_payload_mount(const uint8_t*,size_t);"
+            end
         end
         if native.online then
             cdef[#cdef + 1] = "int ox_payload_mount(const uint8_t*,size_t);"
@@ -3237,6 +3306,11 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
                 " __rc=__nx.ox_frame(i-1,__bb,tonumber(__bc[0]),__bc)",
                 " if __rc~=0 then error('damaged payload') end",
                 " return __ff.string(__bb,tonumber(__bc[0])) end",
+                -- Staged compiled-in payloads mount each next stage over this
+                -- one; the module carries ox_payload_mount only when the
+                -- payload header defined OX_ONLINE_PAYLOAD (the emitter asks).
+                (options.payload_stages > 1 and native.payload and not native.online)
+                    and " __mount=function(s) if not __nx.ox_payload_mount then return -1 end local b=__ff.new('uint8_t[?]',#s) __ff.copy(b,s,#s) local rc=__nx.ox_payload_mount(b,#s) __ff.fill(b,#s,0) return rc end" or "",
             })
         end
         if native.embedded then
@@ -3690,6 +3764,15 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         if native and (native.payload or native.online) then
             -- The module owns the split: one call per frame, nothing to slice.
             frames = common .. " __nf=__pl"
+        elseif options.payload_stages > 1 then
+            -- Staged builds peek frame 1 (bootstrap or program?) and then
+            -- may rewind to a shorter stage, so the provider is a table, not
+            -- the sequential cursor below.
+            frames = common .. " __ptl={" .. table.concat(lens, ",") .. "}" ..
+                " __pt=" .. quote(payload_blob) ..
+                " __ptab={} do local __p=1 for __j=1,#__ptl do" ..
+                " __ptab[__j]=__pt:sub(__p,__p+__ptl[__j]-1) __p=__p+__ptl[__j] end end __pt=nil" ..
+                " __nf=function(i) return __ptab[i] end"
         else
             frames = common .. " __ptl={" .. table.concat(lens, ",") .. "}" ..
                 " __pt=" .. quote(payload_blob) .. " __po=1" ..
@@ -3705,11 +3788,51 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
     if native and native.activate then
         loader_stmts[#loader_stmts + 1] = " __haslease=1"
     end
-    local loader_tail = "return __mk(__nf,__pg,__plen,__rd,__env,__cfn," .. ((options.native and options.native.beat) and "__beat" or "nil") ..
+    local mk_args = "__nf,__pg,__plen,__rd,__env,__cfn," ..
+        ((options.native and options.native.beat) and "__beat" or "nil") ..
         "," .. (step_base and "__step" or "nil") ..
         "," .. (native_strings and "__nx,__ff" or "nil,nil") ..
         "," .. ((options.native and options.native.reader) and "__taint" or "nil") ..
-        "," .. ((native and native.activate) and "__lapsed" or "nil") .. ",__fetch)(...)\n"
+        "," .. ((native and native.activate) and "__lapsed" or "nil") .. ",__fetch"
+    local loader_tail = "return __mk(" .. mk_args .. ")(...)\n"
+    if options.payload_stages > 1 then
+        -- __lp_stage (the bootstrap's only door): collect frames 2..(last-1)
+        -- into the next stage's blob, frames' last is its digest meta. In
+        -- module modes the blob mounts over the current stage and the
+        -- provider cache (__pn/__ps) is repointed at it; in plain mode the
+        -- blob is parsed and becomes the provider table. Then frame 1
+        -- decides: marked -> next bootstrap (the door stays armed), unmarked
+        -- -> the program (the door is removed before it can be seen).
+        local le32 = "local function __le(__p) return __blob:byte(__p)+__blob:byte(__p+1)*256+__blob:byte(__p+2)*65536+__blob:byte(__p+3)*16777216 end"
+        local collect = "__stage=function()" ..
+            " local __texts={} local __i=2" ..
+            " while true do local __t=__nf(__i) if not __t then break end __texts[#__texts+1]=__t __i=__i+1 end" ..
+            " if #__texts<2 then error('damaged payload') end" ..
+            " local __meta=__texts[#__texts] __texts[#__texts]=nil" ..
+            " local __blob=table.concat(__texts)" ..
+            " local __digests={} local __mlens={} for __dm,__lm in __meta:gmatch('(%d+):(%d+),') do __digests[#__digests+1]=tonumber(__dm) __mlens[#__mlens+1]=tonumber(__lm) end"
+        local install
+        if native and (native.payload or native.online) then
+            install = " if __mount(__blob)~=0 then error('damaged payload') end " .. le32 ..
+                " __ps=__le(9) __pn=nil __plen=__mlens"
+        else
+            install = " if __blob:sub(1,4)~='LPP1' then error('damaged payload') end " .. le32 ..
+                " local __cnt=__le(5) local __hlens={} __ptab={} local __off=13+__cnt*8" ..
+                " for __j=1,__cnt do __hlens[__j]=__le(9+__j*4) __ptab[__j]=__blob:sub(__off,__off+__hlens[__j]-1) __off=__off+__hlens[__j] end" ..
+                " __plen=__mlens" ..
+                " if __off-1~=#__blob then error('damaged payload') end"
+        end
+        loader_stmts[#loader_stmts + 1] = collect .. install ..
+            " __pg=__digests" ..
+            " local __first=__nf(1)" ..
+            " if __first and __first:sub(1,7)=='LPSTG1:' then __env.__lp_stage=__stage local __f=__ld(__first:sub(8)) if not __f then error('damaged payload') end return __f end" ..
+            " __env.__lp_stage=nil" ..
+            " return __mk(" .. mk_args .. ") end"
+        loader_stmts[#loader_stmts + 1] = "__build=function() local __first=__nf(1)" ..
+            " if __first and __first:sub(1,7)=='LPSTG1:' then local __f=__ld(__first:sub(8)) if not __f then error('damaged payload') end return __f end" ..
+            " return __mk(" .. mk_args .. ") end"
+        loader_tail = "__env.__lp_stage=__stage return __build()(...)\n"
+    end
 
     -- Bind the loader's own calls to the early reads, but never inside a string
     -- literal: anti-emulator checks travel as quoted expressions, and rewriting
@@ -3799,6 +3922,9 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         ((native and (native.payload or native.online)) and ",__pl,__ps" or "") ..
         ((native and native.online) and ",__pom,__pcc,__mount" or "") ..
         ((options.native and options.native.telemetry) and ",__REPORT" or "") ..
+        ((options.payload_stages > 1) and ",__stage,__build" or "") ..
+        ((options.payload_stages > 1 and not (native and (native.payload or native.online))) and ",__ptab" or "") ..
+        ((options.payload_stages > 1 and native and native.payload and not native.online) and ",__mount" or "") ..
         loader_locals .. "\n"
     if options.obfuscate_loader == false then
         loader = loader .. table.concat(loader_stmts, "\n") .. "\n" .. loader_tail
@@ -3852,7 +3978,7 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
     end
 
     if native and native.payload then
-        payload_inc = render_payload_inc(payload_texts, payload_sum)
+        payload_inc = render_payload_inc(payload_texts, payload_sum, options.payload_stages > 1)
     end
     if native and native.online then
         payload_data = render_payload_blob(payload_texts, payload_sum)

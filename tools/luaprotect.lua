@@ -78,7 +78,7 @@ local VERSIONS = { auto = true, on = true, off = true }
 local OPTION_KEYS = {}
 for _, key in ipairs({
     "vm", "vm_fns", "string_mode", "line_numbers", "dispatch", "dirt", "self_hash",
-    "proto_chain", "payload_frames", "payload_frame_bytes", "layers", "junk_protos", "junk_count", "live_decoys",
+    "proto_chain", "payload_frames", "payload_frame_bytes", "layers", "payload_stages", "junk_protos", "junk_count", "live_decoys",
     "vm_strings", "string_cache", "code_cache", "mangle_numbers", "shuffle_blocks",
     "encrypt_strings", "rename_locals", "superops", "hide_runtime", "string_cipher",
     "string_literal", "ai_decoys", "ai_plain", "ai_mark",
@@ -306,6 +306,7 @@ local function resolve_options(options)
     -- 0 turns it off (frames then come from payload_frames alone).
     require_integer("payload_frame_bytes", resolved.payload_frame_bytes, 0, 1048576)
     require_integer("layers", resolved.layers, 1, 8)
+    require_integer("payload_stages", resolved.payload_stages, 1, 8)
     require_boolean("live_decoys", resolved.live_decoys)
     if resolved.live_decoys and resolved.vm == "off" then
         error("live_decoys needs VM mode: decoys are prototypes of the payload", 2)
@@ -1019,6 +1020,7 @@ local function obfuscate_options(resolved, flow, dynamic_compiler, string_mode)
         junk_protos = resolved.junk_protos,
         live_decoys = resolved.live_decoys,
         layers = resolved.layers,
+        payload_stages = resolved.payload_stages,
         obfuscate_loader = resolved.obfuscate_loader,
         superops = resolved.superops,
         dispatch = resolved.dispatch,
@@ -1358,6 +1360,37 @@ end
 -- Whether the module carries a payload (--native-payload compiled into
 -- ox_payload.inc). nil means "cannot tell": a module for another OS, or a
 -- builder without ffi -- in that case the artifact's own check decides.
+-- Does the module export ox_payload_mount? Asked in a child, like
+-- module_probe_has: the verify runs right after a rebuild, and an in-process
+-- load answers for the module this process mapped before the rebuild. The
+-- child reads the symbol's address only -- calling it would need a blob.
+local function module_has_mount(path, names)
+    local interp = probe_interpreter()
+    if not interp then return nil end
+    local alias = (names and names.ox_payload_mount) or "ox_payload_mount"
+    local script = table.concat({
+        'local ffi = require("ffi")',
+        'local ok, lib = pcall(ffi.load, ' .. string.format("%q", tostring(path)) .. ')',
+        'if not ok then io.write("?") return end',
+        'pcall(ffi.cdef, "int ' .. alias .. '(const uint8_t*,size_t);")',
+        'local got = pcall(function() return lib[' .. string.format("%q", alias) .. '] end)',
+        'io.write(got and "1" or "0")',
+    }, "\n")
+    local file = os.tmpname()
+    local handle = io.open(file, "wb")
+    if not handle then return nil end
+    handle:write(script)
+    handle:close()
+    local pipe = io.popen("'" .. interp .. "' '" .. file .. "' 2>&1")
+    local out = pipe and pipe:read("*a") or ""
+    if pipe then pipe:close() end
+    os.remove(file)
+    local answer = tostring(out):match("([01?])")
+    if answer == "1" then return true end
+    if answer == "0" then return false end
+    return nil
+end
+
 local function module_has_payload(path, names)
     return (module_symbol(path, names, "int", "ox_has_payload"))
 end
@@ -1808,6 +1841,18 @@ local function apply_native_payload(resolved, native, info)
             return "native_payload: `" .. resolved.native_cc ..
                 "` produced a module without the payload; rebuild " ..
                 tostring(resolved.native_lib) .. " from " .. path
+        end
+        if (tonumber(resolved.payload_stages) or 1) > 1
+                and module_has_mount(resolved.native_lib, resolved.native_names_map) == false then
+            -- Staged payloads mount stage 2 over the compiled-in stage 1: a
+            -- module rebuilt without OX_ONLINE_PAYLOAD has no mount entry
+            -- point and every start dies in __lp_stage. When the answer
+            -- cannot be had (nil) the check passes and the artifact still
+            -- fails closed at that first mount.
+            return "native_payload: " .. tostring(resolved.native_lib) ..
+                " has no ox_payload_mount, but --payload-stages mounts" ..
+                " stage 2 over the compiled-in stage 1; rebuild it" ..
+                " (the header with OX_ONLINE_PAYLOAD is at " .. path .. ")"
         end
         -- Presence is not enough: the module can carry the payload of an older
         -- build and still export ox_payload. Ask which one it holds.
@@ -2875,7 +2920,7 @@ function M.protect(source, options)
     return output, info
 end
 
--- A flat list of 105 flags is a wall. `--help` prints the group a first build
+-- A flat list of 106 flags is a wall. `--help` prints the group a first build
 -- needs plus an index, `--help GROUP` prints one group, `--help all` prints
 -- everything. The flags themselves never depend on the grouping.
 local USAGE_HEADER = [[
@@ -2915,6 +2960,13 @@ local USAGE_GROUPS = {
                              a trace no longer separates them from real code.
                              VM mode, needs decoys (--junk-protos > 0)
   --layers N                  chained payload layers, 1..8 (default: 3)
+  --payload-stages N          nested payload stages, 1..8 (default: 1 = off):
+                             stage N carries N+1 as data frames behind a
+                             bootstrap chunk, so the program exists only
+                             while the previous stage runs; ~1.0x size per
+                             level. Needs the payload in the module (or
+                             --online-payload) to mount the next stage over
+                             the current one; plain builds parse instead
   --name NAME                 source name embedded in runtime errors
   --line-numbers exact|proto|none  error line detail (default: proto)
   --payload-frames N          minimum payload frames (default: 1)
@@ -3430,6 +3482,8 @@ local function cli_main()
             opts.max_steps = need_number(i, a); i = i + 1
         elseif a == "--layers" then
             opts.layers = need_number(i, a); i = i + 1
+        elseif a == "--payload-stages" then
+            opts.payload_stages = need_number(i, a); i = i + 1
         elseif a == "--live-decoys" then opts.live_decoys = true
         elseif a == "--junk-protos" then
             opts.junk_protos = need_number(i, a); i = i + 1

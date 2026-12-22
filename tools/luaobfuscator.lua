@@ -310,7 +310,7 @@ local function native_key_bootstrap(names, native_key, guard)
     -- the words below are shifted, every literal decrypts to garbage, and the
     -- artifact looks damaged rather than disabled.
     add("local __bad=" .. (guard and
-        "(type(string.dump)==\"function\" and (pcall(string.dump,pcall) or pcall(string.dump,error)))" or
+        "(type(string[string.char(100,117,109,112)])==\"function\" and (pcall(string[string.char(100,117,109,112)],pcall) or pcall(string[string.char(100,117,109,112)],error)))" or
         "false"))
     add("if not __bad then local ok,v=pcall(function() return " .. lib ..
         ".ox_build_expires() end) if ok then local e=tonumber(v) or 0" ..

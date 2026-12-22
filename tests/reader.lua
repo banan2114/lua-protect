@@ -223,6 +223,36 @@ test("replacing a wrapper is noticed", function()
     assert(out:find("damaged payload", 1, true), "wrong failure: " .. out)
 end)
 
+test("a chaining wrapper installed mid-run is polled out", function()
+    -- Not a replacement — a wrapper around ours, which is how a reader keeps
+    -- the original answers flowing. The poll compares slot identity at every
+    -- check, so the chain is refused at the next one.
+    local source = table.concat({
+        "local keep = string.dump",
+        "string.dump = function(f) return keep(f) end",
+        "local s = 0 for i = 1, 3000 do s = s + i end",
+        "print('ran', s)",
+        "",
+    }, "\n")
+    local path = DIR .. "/chain.lua"
+    write_file(path, assert(build(source, { anti_reader = true })))
+    local out = run(path)
+    assert(not out:find("ran", 1, true), "a chained wrapper was ignored: " .. out)
+    assert(out:find("damaged payload", 1, true), "wrong failure: " .. out)
+end)
+
+test("a line hook that dumps is refused", function()
+    -- Foreign code already tracing the process and dumping as it goes: the
+    -- canary swap in the poll fires on the poll's own lines, and the run stops.
+    local prelude = DIR .. "/linehook.lua"
+    write_file(prelude, table.concat({
+        "local orig = string.dump\n",
+        "debug.sethook(function() pcall(orig, print) end, '', 1)\n",
+    }))
+    local out = run(CLEAN, prelude)
+    assert(not out:find("ran", 1, true), "the artifact ran under a dumping line hook: " .. out)
+end)
+
 test("the detection is not there when it is not asked for", function()
     -- The control for the previous test: same program, no --anti-reader.
     local source = table.concat({

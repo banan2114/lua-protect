@@ -35,17 +35,21 @@ function M.generate(seed)
     local v_info = gen_name(rng, "_")
     local v_fn = gen_name(rng, "_")
     local magic = rng(90000) + 10000
+    -- The hang spelling is drawn per build: `while true do end` is a text rule.
+    local hang_pick = rng(3)
+    local hang = hang_pick == 1 and "repeat until false"
+        or hang_pick == 2 and "while 1 do end" or "for __w=1,9e999 do end"
 
     return table.concat({
         string.format("local function %s() return %d end", v_fn, magic),
         string.format("local %s,%s=pcall(%s)", v_ok, v_res, v_fn),
-        string.format("if not %s or %s~=%d then while true do end end", v_ok, v_res, magic),
+        string.format("if not %s or %s~=%d then %s end", v_ok, v_res, magic, hang),
         string.format("local %s=debug", v_dbg),
         string.format("if type(%s)=='table' and type(%s.getinfo)=='function' then", v_dbg, v_dbg),
         string.format("local %s=%s.getinfo(%s,'S')", v_info, v_dbg, v_fn),
-        string.format("if not %s or %s.what=='C' then while true do end end", v_info, v_info),
+        string.format("if not %s or %s.what=='C' then %s end", v_info, v_info, hang),
         string.format("local %s_p=%s.getinfo(pcall,'S')", v_info, v_dbg),
-        string.format("if %s_p and %s_p.what~='C' then while true do end end", v_info, v_info),
+        string.format("if %s_p and %s_p.what~='C' then %s end", v_info, v_info, hang),
         "end",
     }, " ")
 end

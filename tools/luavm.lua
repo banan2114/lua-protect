@@ -860,6 +860,15 @@ local function emit(program, source_name, options)
     -- The renamers that polish the generated source take their own seeds.
     local name_seed=(seed+fingerprint*131)%2147483647
     local function rand(max) rng=(rng*48271)%2147483647; return (rng%max)+1 end
+    -- Infinite-loop spelling, drawn per site: the literal `while true do` is a
+    -- one-regex signature for the loader and the dispatcher, so no build emits
+    -- it. `9e999` is +inf in both Lua and LuaJIT.
+    local function loop_form(varname)
+        local form = rand(3)
+        if form == 1 then return "repeat", " until false" end
+        if form == 2 then return "while 1 do", " end" end
+        return "for " .. varname .. "=1,9e999 do", " end"
+    end
 
     -- Strings are virtualised unless the build asks for the plain constant
     -- table; superinstructions need to know before they are chosen.
@@ -2160,11 +2169,18 @@ local function emit(program, source_name, options)
             -- happened, with the error a corrupted payload produces, and the key
             -- stays poisoned for whatever comes next in this process.
             "local function __deny(why) __taint(why) error('damaged payload',0) end\n",
-            "local function __verify() if __tainted~=0 then return end for __i=1,#__watch do local __w=__watch[__i] if __w[1]()~=__w[2] then __taint(9) return end end end\n",
+            -- Host poll: watched slots must still hold our wrappers, and a
+            -- canary swap on the dump/getupvalue slots must come back clean --
+            -- installed by the artifact and removed at once, so a foreign
+            -- reader firing on those very lines, or racing the restore, taints.
+            "local function __verify() if __tainted~=0 then return end for __i=1,#__watch do local __w=__watch[__i] if __w[1]()~=__w[2] then __taint(9) return end end\n" ..
+            " local __dt=string local __dn=" .. name_expression("dump") .. " local __cur=__dt[__dn]\n" ..
+            " if type(__cur)=='function' then local __fired=0 __dt[__dn]=function(...) __fired=__fired+1 return __cur(...) end __dt[__dn]=__cur if __fired~=0 or __dt[__dn]~=__cur then __taint(10) return end end\n" ..
+            " if __host_debug then local __g=__host_debug.getupvalue if type(__g)=='function' then local __f2=0 __host_debug.getupvalue=function(...) __f2=__f2+1 return __g(...) end __host_debug.getupvalue=__g if __f2~=0 or __host_debug.getupvalue~=__g then __taint(10) return end end end end\n",
             -- Layer 2: the wrappers themselves.
-            "local __sd=string.dump\n",
-            "if type(__sd)=='function' then string.dump=function(f) if __ours[f] then __deny(2) end return __sd(f) end\n",
-            " __watch[#__watch+1]={function() return string.dump end,string.dump} end\n",
+            "local __sd=string[" .. name_expression("dump") .. "]\n",
+            "if type(__sd)=='function' then string[" .. name_expression("dump") .. "]=function(f) if __ours[f] then __deny(2) end return __sd(f) end\n",
+            " __watch[#__watch+1]={function() return string[" .. name_expression("dump") .. "] end,string[" .. name_expression("dump") .. "]} end\n",
             "if __host_debug then\n",
             " local function __w(name,why) local o=__host_debug[name] if type(o)~='function' then return end\n",
             "  local w=function(x,...) if __ours[x] then __deny(why) end return o(x,...) end\n",
@@ -2197,6 +2213,10 @@ local function emit(program, source_name, options)
         "__lapsecheck=(function() if not __LAPSE then return function() end end\n",
         " return function() if __LAPSE() then error('damaged payload') end end end)()\n",
     })
+    local __u_open, __u_close = loop_form("__lp")
+    local __readu_open, __readu_close = loop_form("__lp")
+    local __loop_open, __loop_close = loop_form("__lp")
+    local __load_open, __load_close = loop_form("__lp")
     local runtime=table.concat({
         "return function(__NF,__G,__L,__RD,__ENV,__CHUNK,__BEAT,__STEP,__nx,__ffi,__TAINT,__LAPSE)\nlocal __alpha=",
         b64_literal(b64_alphabet),
@@ -2208,7 +2228,7 @@ local function emit(program, source_name, options)
         LAPSE_CHECK_SOURCE,
         DECODE_SOURCE, ((step_base or proto_chain) and STEP_XOR_SOURCE or ""),
         (native_strings and "local __vbuf,__vlen,__vcap\n" or ""),
-        [[local function __u(s,p) local v,m=0,1; while true do local b=s:byte(p); if not b then error('bad payload') end; p=p+1; v=v+(b%128)*m; if b<128 then return v,p end; m=m*128; if m>2147483648 then error('bad payload') end end end
+        [[local function __u(s,p) local v,m=0,1; ]] .. __u_open .. [[ local b=s:byte(p); if not b then error('bad payload') end; p=p+1; v=v+(b%128)*m; if b<128 then return v,p end; m=m*128; if m>2147483648 then error('bad payload') end]] .. __u_close .. [[ end
 local function __str(s,p) local n; n,p=__u(s,p); return s:sub(p,p+n-1),p+n end
 -- Frames, not a stream. The payload arrives one frame at a time (the loader
 -- hands out a frame's text and drops it; with --native-payload the module does
@@ -2376,7 +2396,7 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
 ]],
         "local __unpack=unpack\nlocal function __pack(...) return {n=select('#',...),...} end\n",
         getconst_src,
-        "local function __readu(s,p) local v,m=0,1; while true do local b=string.byte(s,p); if not b then error('truncated bytecode') end; p=p+1; v=v+(b%128)*m; if b<128 then return v,p end; m=m*128; if m>2147483648 then error('bad bytecode integer') end end end\n",
+        "local function __readu(s,p) local v,m=0,1; " .. __readu_open .. " local b=string.byte(s,p); if not b then error('truncated bytecode') end; p=p+1; v=v+(b%128)*m; if b<128 then return v,p end; m=m*128; if m>2147483648 then error('bad bytecode integer') end" .. __readu_close .. " end\n",
         "local function __decode(proto,pc,code) local s=code[pc]; if not s then return nil end; local op,n=string.byte(s,1,2); local p=3; n=(n-__ARGB)%256; local a={}; for i=1,n do local tag=string.byte(s,p); p=p+1; if tag==__TAG_NUM then a[i],p=__readu(s,p) elseif tag==__TAG_TAB then local len; len,p=__readu(s,p); local xs={}; for j=1,len do xs[j],p=__readu(s,p) end; a[i]=xs else error('bad bytecode operand') end end; return op,a end\n",
         "local __code_cache=setmetatable({}, {__mode='k'}); local __code_order={}; local __code_used={}; "
         .. "local __CODE_LIMIT=" .. tostring(code_cache_limit) .. "; "
@@ -2436,7 +2456,7 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         -- table.concat (the usual way to harvest decrypted literals) shows up
         -- as dumpable. If the host has no string.dump at all the signal is
         -- skipped instead of turning into a false positive.
-        "local __host_dump=string.dump\n",
+        "local __host_dump=string[" .. name_expression("dump") .. "]\n",
         "local function __wrapped() if type(__host_dump)~='function' then return false end if not __host_pcall(__host_dump,function() end) then return false end if __host_pcall(__host_dump,string.char) then return true end if __host_pcall(__host_dump,table.concat) then return true end if __host_pcall(__host_dump,__host_pcall) then return true end if __host_pcall(__host_dump,__host_error) then return true end if type(bit)=='table' and __host_pcall(__host_dump,bit.band) then return true end return false end\n",
         "local function __guard() if __host_debug and __host_debug.gethook then local ok,h=__host_pcall(__host_debug.gethook); if ok and h~=nil then error(__guard_msg,0) end end end\n",
         -- A debug hook stays installed until it is removed, so checking on
@@ -2565,7 +2585,7 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         -- Declared first and assigned second: `local f = function() ... f ... end`
         -- would not see `f` inside the body (its scope starts after the
         -- statement), and the self-hash would dump a nil.
-        " local __loop\n __loop=function() while true do\n",
+        " local __loop\n __loop=function() " .. __loop_open .. "\n",
         "  local pc=__pc; local ins=__cache[pc]; if not ins then local __o,__a=__decode(__proto,pc,__code); if not __o then return nil end; __o=(__o-1+__delta+(pc*((__delta*7+(__proto.__F_id or 1)*13)%__nops))%__nops)%__nops+1; local __sp=__map[__o]; if not __sp then __bad(__o) end; ins={__sp,__a}; local __cn=__cache[true] or 0; if __cn>=__INS_LIMIT then __cache={}; __ins_cache[__proto]=__cache; __cn=0 end; __cache[pc]=ins; __cache[true]=__cn+1 end; local __sp=ins[1]; local args=ins[2]; local a,b,c,d,e,f=args[1],args[2],args[3],args[4],args[5],args[6]; __frame.pc=pc; __pc=__next[pc]\n",
         (emitted_line_tracking or "  __frame.pc=pc"),
         "  __steps=__steps+1; if __max_steps>0 and __steps>__max_steps then error('instruction limit exceeded') end; if __anti and __steps%8192==0 then __guard() if __steps%65536==0 then __guard_core() end end",
@@ -2586,7 +2606,7 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
             " __rver=__rver+1 if __rver>=4 then __rver=0 __verify() if __tainted~=0 then error('damaged payload') end end end" or ""),
         "\n",
         "  ",dispatch,"\n",
-        " end end\n",
+        __loop_close .. " end\n",
         " local __result=__pack(__host_pcall(__loop))\n __budget.steps=__steps\n",
         " __frames[#__frames]=nil\n",
         " if not __result[1] then local err=__result[2]; if type(err)~='string' then __host_error(err,0) end; if __self_name~='' and err:sub(1,#__self_name+1)==__self_name..':' then err=err:sub(#__self_name+2):gsub('^%d+: ','',1); local ln=__proto.__F_lines[__frame.pc or 1] or __proto.__F_linedefined or 0; err=(__proto.__F_name or 'source')..':'..ln..': '..err end; err=err:gsub([[(attempt to [%a ]-) ([%a]+) '[^']*' %((a %a+ value)%)]],function(v,k,d) if k=='local' or k=='upvalue' or k=='global' or k=='field' or k=='method' then return v..' '..d end end):gsub([[(attempt to [%a ]-) ([%a]+) '[^']*']],function(v,k) if k=='local' or k=='upvalue' or k=='global' or k=='field' or k=='method' then return v end end); __host_error(err,0) end\n",
@@ -2604,7 +2624,7 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         dynamic_compiler and "local function __writeu(out,v) v=math.floor(v); repeat local b=v%128; v=math.floor(v/128); if v>0 then b=b+128 end; out[#out+1]=string.char(b) until v==0 end\n" or "",
         dynamic_compiler and ("local __append_program; if __host_loadstring then local __af=__host_loadstring(__append_source," .. quote(append_chunk_name) .. "); if __af then local __mk=__af(); if __mk then __append_program=__mk(__protos,__constants,__opcodes,__seed,__debug_symbols,__writeu,__mk_i64) end end end\n") or "",
         dynamic_compiler and "__vm_loadstring=function(src,name,mode,env) if type(src)=='number' then src=tostring(src) end if type(src)~='string' then __host_error(\"bad argument #1 to 'loadstring' (string expected, got \"..type(src)..\")\",2) end if mode~=nil and not (type(mode)=='string' and mode:find('t',1,true)) then return nil,'attempt to load chunk with wrong mode' end if not __dynamic_compiler or not __append_program then return nil,'dynamic compiler unavailable' end local ok,p=__host_pcall(__dynamic_compiler.compile,src) if not ok then return nil,__ename(p,name,src) end local good,id=pcall(__append_program,p,name or '=(loadstring)') if not good then return nil,__ename(id,name,src) end local frames=__getframes() local frame=frames[#frames] return __make_closure(id,type(env)=='table' and env or __global_env,{},frame and frame.budget or {steps=0}) end\n" or "",
-        dynamic_compiler and "__vm_load=function(reader,name,mode,env) if type(reader)=='string' or type(reader)=='number' then return __vm_loadstring(reader,name,mode,env) end if type(reader)~='function' then __host_error(\"bad argument #1 to 'load' (function expected, got \"..type(reader)..\")\",2) end local chunks={} while true do local ok,x=__host_pcall(reader) if not ok then return nil,x end if x==nil then break end if type(x)~='string' then return nil,'reader must return a string' end chunks[#chunks+1]=x end return __vm_loadstring(table.concat(chunks),name or '=(load)',mode,env) end\n" or "",
+        dynamic_compiler and "__vm_load=function(reader,name,mode,env) if type(reader)=='string' or type(reader)=='number' then return __vm_loadstring(reader,name,mode,env) end if type(reader)~='function' then __host_error(\"bad argument #1 to 'load' (function expected, got \"..type(reader)..\")\",2) end local chunks={} " .. __load_open .. " local ok,x=__host_pcall(reader) if not ok then return nil,x end if x==nil then break end if type(x)~='string' then return nil,'reader must return a string' end chunks[#chunks+1]=x" .. __load_close .. " return __vm_loadstring(table.concat(chunks),name or '=(load)',mode,env) end\n" or "",
         dynamic_compiler and "__vm_loadfile=function(path,mode,env) if type(path)~='string' then __host_error(\"bad argument #1 to 'loadfile' (string expected, got \"..type(path)..\")\",2) end local f,e=io.open(path,'rb') if not f then return nil,e end local src=f:read('*a') f:close() return __vm_loadstring(src,'@'..path,mode,env) end\n" or "",
         (dynamic_compiler and "" or "local function __disabled_loader() return nil,'dynamic compilation disabled' end; __vm_loadstring=__disabled_loader; __vm_load=__disabled_loader; __vm_loadfile=__disabled_loader\n"),
         "return function(...)\n",
@@ -2850,7 +2870,7 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         -- on Lua functions, so a wrapper is visible: the key is shifted and the
         -- payload reads as damaged, with no message naming the reason.
         table.insert(loader_stmts, 4,
-            "do local __wf=string.dump if type(__wf)=='function' then"
+            "do local __wf=string[" .. name_expression("dump") .. "] if type(__wf)=='function' then"
             .. " if __pc(__wf,__pc) or __pc(__wf,__er) then __d=(__d+1)%2147483647 end end end")
     end
 
@@ -3231,10 +3251,10 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
                 -- installed before the artifact started -- the usual way to record
                 -- what a loaded chunk does. Caught here, the payload never opens.
                 " do local function __c(f) if type(f)~='function' then return true end",
-                "  local __ok,__i=__pc(function() return debug.getinfo(f,'S') end)",
+                "  local __ok,__i=__pc(function() return debug[" .. name_expression("getinfo") .. "](f,'S') end)",
                 "  return not (__ok and __i) or __i.what=='C' end",
                 "  if type(debug)=='table' then",
-                "   if not __c(string.dump) or not __c(debug.getupvalue) or not __c(debug.sethook) or not __c(debug.getinfo) then __taint(1) end",
+                "   if not __c(string[" .. name_expression("dump") .. "]) or not __c(debug[" .. name_expression("getupvalue") .. "]) or not __c(debug[" .. name_expression("sethook") .. "]) or not __c(debug[" .. name_expression("getinfo") .. "]) then __taint(1) end",
                 "  end",
                 "  if type(jit)=='table' and type(jit.util)=='table' then",
                 "   if not __c(jit.util.funcbc) or not __c(jit.util.funcinfo) then __taint(1) end",
@@ -3285,7 +3305,7 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         -- on Lua closures, so a Lua wrapper on a C primitive used by the
         -- decoder (string.char, table.concat, bit.*) is dumpable and refused.
         loader_stmts[#loader_stmts + 1] = table.concat({
-            "local __dp=string.dump if type(__dp)=='function' and pcall(__dp,function() end) then if pcall(__dp,string.char) or pcall(__dp,table.concat) or pcall(__dp,__ld) or pcall(__dp,pcall) or (type(bit)=='table' and pcall(__dp,bit.band)) then error(",
+            "local __dp=string[" .. name_expression("dump") .. "] if type(__dp)=='function' and pcall(__dp,function() end) then if pcall(__dp,string.char) or pcall(__dp,table.concat) or pcall(__dp,__ld) or pcall(__dp,pcall) or (type(bit)=='table' and pcall(__dp,bit.band)) then error(",
             guard_msg, ",0) end end",
         })
     end
@@ -3407,7 +3427,8 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         local physical = {}
         for i = 1, n do physical[i] = i end
         for i = n, 2, -1 do local j = rand(i); physical[i], physical[j] = physical[j], physical[i] end
-        local parts = { "local __s=" .. state[1], "\nwhile true do\n" }
+        local loader_open, loader_close = loop_form("__li")
+        local parts = { "local __s=" .. state[1], "\n" .. loader_open .. "\n" }
         local first = true
         for _, index in ipairs(physical) do
             local target = index < n and state[index + 1] or 0
@@ -3418,7 +3439,11 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         for _ = 1, math.floor(n / 2) do
             parts[#parts + 1] = " elseif __s==" .. new_state() .. " then __t=nil\n"
         end
-        parts[#parts + 1] = " else break end\nend\n"
+        if loader_close == " until false" then
+            parts[#parts + 1] = " else __s=0 end until __s==0\n"
+        else
+            parts[#parts + 1] = " else break end\nend\n"
+        end
         return table.concat(parts)
     end
 

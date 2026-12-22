@@ -497,7 +497,11 @@ test("loader ships as a shuffled state machine with mangled constants", function
     local plain = vm.emit(program, "test.lua", { seed = 12, obfuscate_loader = false, rename_runtime = false })
     local raw = vm.emit(program, "test.lua", { seed = 12, rename_runtime = false })
     assert(not plain:find("while true do", 1, true), "plain loader should stay linear")
-    assert(raw:find("while true do", 1, true), "loader was not flattened")
+    -- The state machine's loop spelling is drawn per build (repeat / while 1 /
+    -- for over +inf); the literal `while true do` is a signature and ships never.
+    assert(not raw:find("while true do", 1, true), "flattened loader kept the while-true spelling")
+    assert(raw:find("until __s==", 1, true) or raw:find("while 1 do", 1, true) or
+           raw:find("for __li=", 1, true), "loader was not flattened")
     local branches, junk = 0, 0
     for _ in raw:gmatch("elseif __s==") do branches = branches + 1 end
     for _ in raw:gmatch("then __t=nil") do junk = junk + 1 end

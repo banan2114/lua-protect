@@ -121,16 +121,17 @@ local BUILDERS = {
                 }
             elseif variant == 2 then
                 local at = r.name({})
+                local loop_pair = r.pick({ { "  while 1 do", "  end" }, { "  repeat", "  until false" } })
                 return {
                     "function " .. f .. "(" .. a .. ", " .. b .. ")",
                     "  " .. b .. " = " .. b .. " or " .. sep,
                     "  local " .. c .. ", " .. at .. " = {}, 1",
-                    "  while true do",
+                    loop_pair[1],
                     "    local stop = " .. a .. ":find(" .. b .. ", " .. at .. ", " .. r.int(1, 3) .. ")",
                     "    if not stop then break end",
                     "    " .. c .. "[#" .. c .. " + 1] = " .. a .. ":sub(" .. at .. ", stop - 1)",
                     "    " .. at .. " = stop + #" .. b .. " + " .. r.int(0, 2),
-                    "  end",
+                    loop_pair[2],
                     "  " .. c .. "[#" .. c .. " + 1] = " .. a .. ":sub(" .. at .. ")",
                     "  return " .. c,
                     "end",

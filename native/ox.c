@@ -395,14 +395,24 @@ static uint32_t g_tamper = 0;
 #define OX_T_INJECTED 0x165667b1u   /* a library appeared that was not ours */
 #define OX_T_READER   0x27d4eb2fu   /* the artifact caught its own code being read */
 
+#ifndef OX_TAMPER_ADD_MUL
+#define OX_TAMPER_ADD_MUL 3u
+#endif
+#ifndef OX_TAMPER_SUB_MUL
+#define OX_TAMPER_SUB_MUL 5u
+#endif
+#ifndef OX_TAMPER_WORD_MUL
+#define OX_TAMPER_WORD_MUL 2654435761u
+#endif
+
 static void ox_tamper_xor(uint32_t v) { g_tamper ^= v; }
-static void ox_tamper_add(uint32_t v) { g_tamper = g_tamper * 3u + v; }
-static void ox_tamper_sub(uint32_t v) { g_tamper = g_tamper * 5u - v; }
+static void ox_tamper_add(uint32_t v) { g_tamper = g_tamper * OX_TAMPER_ADD_MUL + v; }
+static void ox_tamper_sub(uint32_t v) { g_tamper = g_tamper * OX_TAMPER_SUB_MUL - v; }
 
 /* 0 while clean, and a number that changes every key when not. */
 static uint32_t ox_tamper_word(void)
 {
-    return g_tamper ? g_tamper * 2654435761u : 0;
+    return g_tamper ? g_tamper * OX_TAMPER_WORD_MUL : 0;
 }
 
 /*
@@ -420,7 +430,19 @@ static const unsigned char *ox_key(void)
 
     if (g_tamper == 0 || g_secret_state != 1) return secret;
     for (i = 0; i < 32; ++i) {
-        uint32_t mix = g_tamper * (uint32_t)(2 * i + 1) * 2654435761u;
+        uint32_t mix = g_tamper * (uint32_t)(2 * i + 1) * OX_TAMPER_WORD_MUL;
+#ifdef OX_MUT_PRESENT
+        /* Per-build finaliser over the tamper word: xor/shift/multiply mixing
+         * with constants drawn for this module only. Only reached when a
+         * sensor has spoken, so the shape costs nothing on a clean run, and
+         * the result is wrong-key material either way -- the constants are
+         * not a check anyone has to pass. */
+        mix ^= mix >> 13;
+        mix *= OX_MUT_C1;
+        mix += (mix << 3) ^ (g_tamper * OX_MUT_C2);
+        mix ^= mix >> 7;
+        mix *= OX_MUT_C3;
+#endif
         material[i] = (unsigned char)(secret[i] ^ (unsigned char)(mix >> 24));
     }
     return material;
@@ -580,6 +602,18 @@ static const uint32_t g_sha_k[64] = {
 #if defined(__has_include)
 #  if __has_include("ox_marks.h")
 #    include "ox_marks.h"
+#  endif
+#endif
+
+/* --native-mut: the sensor fold and the tamper mix below, drawn per build
+ * (native/ox_mut.h). Without the header the stock multipliers apply and the
+ * behaviour is identical; with it, two builds fold a verdict through different
+ * arithmetic, so a reader who worked out the fold for one customer's module
+ * starts again on the next. The clean case never reaches the arithmetic:
+ * g_tamper == 0 returns the secret untouched either way. */
+#if defined(__has_include)
+#  if __has_include("ox_mut.h")
+#    include "ox_mut.h"
 #  endif
 #endif
 

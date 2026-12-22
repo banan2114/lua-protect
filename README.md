@@ -138,7 +138,7 @@ See [`docs/audit.md`](docs/audit.md) for measurements and rationale.
 
 ## Documentation
 
-- [`docs/kak-zapustit.md`](docs/kak-zapustit.md) — step-by-step setup: server, build, activation.
+- [`docs/getting-started.md`](docs/getting-started.md) — step-by-step setup: server, build, activation.
 - [`docs/api.md`](docs/api.md) — builder API and `info` fields.
 - [`docs/native-module.md`](docs/native-module.md), [`native/README.md`](native/README.md) — native module.
 - [`docs/activation.md`](docs/activation.md) — activation protocol and leases.

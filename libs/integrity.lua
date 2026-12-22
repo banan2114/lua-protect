@@ -1,20 +1,20 @@
--- Контроль целостности собственного байткода: string.dump() не байт-в-байт
--- стабилен (бит 0x80 флагов — PROTO_CLCOUNT), поэтому снапшоты сравниваются
--- в нормализованной форме (маска флагов 0x07|0x80). Расхождение = патч
--- прототипа или подмена значения в таблице модуля. Трипвайр, не подпись;
--- нативный .text не проверяется. Чистый Lua, работает и вне Windows.
+-- Bytecode self-integrity check: string.dump() is not byte-for-byte stable
+-- (flag bit 0x80 is PROTO_CLCOUNT), so snapshots are compared in normalized form
+-- (flag mask 0x07|0x80). Mismatch means a patched prototype or swapped module
+-- table entry. Tripwire, not a signature; native .text is not checked here.
+-- Pure Lua, works off-Windows.
 local integrity = {}
 
--- Бит 0x80 в дамповом байте флагов прото: волатилен (PROTO_CLCOUNT).
--- Оставляем CHILD(0x01)|VARARG(0x02)|FFI(0x04).
+-- Bit 0x80 in proto dump flags is volatile (PROTO_CLCOUNT).
+-- Keep CHILD(0x01)|VARARG(0x02)|FFI(0x04).
 local KEEP_MASK = 0x07
 
 local BCDUMP_F_STRIP = 0x02
 
--- Реестр наблюдаемых функций (upvalue модуля).
+-- Registry of watched functions (module upvalue).
 local watched = {}
 
--- ULEB128, как в lj_strfmt_wuleb128. Сдвиг ограничен 35 — защита от мусора.
+-- ULEB128, matching lj_strfmt_wuleb128. Shift capped at 35 against garbage.
 local function read_uleb(s, pos)
     local result, shift = 0, 0
 
@@ -40,9 +40,9 @@ local function read_uleb(s, pos)
     end
 end
 
---- Нормализовать дамп: занулить волатильный бит 0x80 в байте флагов каждого
---- proto-блока. Возвращает nil, если дамп структурно не из string.dump().
---- Расположение полей по lj_bcdump.h:
+--- Normalize a dump by clearing volatile bit 0x80 in each proto block's flags
+--- byte. Returns nil if the dump is not structurally from string.dump().
+--- Field layout per lj_bcdump.h:
 ---   dump  = header proto+ 0U
 ---   proto = lengthU pdata; phead = flagsB numparamsB framesizeB numuvB ...
 local function normalize(dump)
@@ -58,7 +58,7 @@ local function normalize(dump)
     local parts = { dump:sub(1, 4) }
     local pos = 5
 
-    -- flagsU (совместимость) + [namelenU nameB*]
+    -- flagsU (compat) + [namelenU nameB*]
     local hdr_flags, after_flags = read_uleb(dump, pos)
 
     if not after_flags then
@@ -85,7 +85,7 @@ local function normalize(dump)
         pos = name_end
     end
 
-    -- proto-блоки, затем финальный 0U
+    -- proto blocks, then trailing 0U
     while pos <= #dump do
         local size, pdata = read_uleb(dump, pos)
 
@@ -94,7 +94,7 @@ local function normalize(dump)
         end
 
         if size == 0 then
-            parts[#parts + 1] = dump:sub(pos) -- финальный нулевой ULEB
+            parts[#parts + 1] = dump:sub(pos) -- trailing zero ULEB
             return table.concat(parts)
         end
 
@@ -112,7 +112,7 @@ local function normalize(dump)
 
         parts[#parts + 1] = dump:sub(pos, pdata - 1)             -- lengthU
         parts[#parts + 1] = string.char(bit.band(flags, KEEP_MASK))
-        parts[#parts + 1] = dump:sub(pdata + 1, rec_end - 1)     -- остаток pdata
+        parts[#parts + 1] = dump:sub(pdata + 1, rec_end - 1)     -- rest of pdata
         pos = rec_end
     end
 
@@ -129,12 +129,11 @@ local function normalized_dump(fn)
     return normalize(dumped)
 end
 
---- Снять снимок всех функций в таблице модуля.
---- Вызывается один раз на модуль при старте; повторный вызов того же label
---- допускается (снимки добавятся).
----@param label string  короткое имя модуля для отчётов (например, "antidebug")
----@param tbl table      таблица экспорта модуля
----@return integer count  сколько функций поставлено под наблюдение
+--- Snapshot all functions in a module export table.
+--- Called once per module at startup; repeat calls for the same label append.
+---@param label string  short module name for reports (e.g. "antidebug")
+---@param tbl table      module export table
+---@return integer count  number of functions placed under watch
 function integrity.watch(label, tbl)
     assert(type(label) == "string" and #label > 0, "watch: label must be a non-empty string")
     assert(type(tbl) == "table", "watch: tbl must be a table")
@@ -143,14 +142,10 @@ function integrity.watch(label, tbl)
 
     for key, value in pairs(tbl) do
         if type(value) == "function" then
-            -- Наблюдаемая функция уходит в интерпретатор. Иначе JIT рано или
-            -- поздно патчит её циклы (BC_FORL -> BC_ILOOP) и ставит PROTO_ILOOP
-            -- в байт флагов прототипа: длина дампа та же, один байт другой, и
-            -- verify честно, но ложно кричит "code tampered". Так было на
-            -- windows-раннере, где эти проверки единственные и работают по
-            -- настоящему: под Linux они выходят на "unsupported platform" и
-            -- прототип остаётся нетронутым. bcwrite откатывает ILOOP в FORL в
-            -- самом байткоде, но флаг не трогает.
+            -- Keep watched functions in the interpreter. Otherwise the JIT eventually
+            -- patches loops (BC_FORL -> BC_ILOOP) and sets PROTO_ILOOP in the proto
+            -- flags byte, causing verify to falsely report "code tampered". bcwrite
+            -- reverts ILOOP back to FORL in bytecode but leaves the flag set.
             if jit and jit.off then
                 pcall(jit.off, value)
             end
@@ -172,7 +167,7 @@ function integrity.watch(label, tbl)
     return count
 end
 
---- Снять наблюдение за всеми снимками с данным label (для тестов/перезагрузки).
+--- Remove all snapshots for a given label (for tests/reloads).
 ---@param label string
 function integrity.unwatch(label)
     for i = #watched, 1, -1 do
@@ -182,15 +177,14 @@ function integrity.unwatch(label)
     end
 end
 
---- Сколько функций под наблюдением сейчас.
+--- Number of currently watched functions.
 ---@return integer
 function integrity.count()
     return #watched
 end
 
---- Где два нормализованных дампа расходятся: смещение первого различия.
---- Нужно только для отчёта — по нему видно, разошлись ли флаги прототипа или
---- сам байткод (и насколько выросли/сжались данные).
+--- Offset of the first difference between two normalized dumps (for reporting
+--- whether proto flags or bytecode diverged, and by how much size changed).
 local function first_diff(a, b)
     local limit = math.min(#a, #b)
 
@@ -207,8 +201,8 @@ local function first_diff(a, b)
     return 0
 end
 
---- Переснять все снимки и сравнить с эталоном.
----@return boolean detected  true, если найдено расхождение
+--- Re-dump all snapshots and compare against their baselines.
+---@return boolean detected  true if any mismatch is found
 ---@return string reason
 function integrity.verify()
     if #watched == 0 then
@@ -255,9 +249,8 @@ function integrity.verify()
     return false, string.format("integrity verified (%d functions)", #watched)
 end
 
--- Нормализатор нужен тестам (fuzz на мусоре и усечённых дампах): он разбирает
--- формат байткода вручную, поэтому любая его ошибка — это либо падение в
--- рантайме, либо тихо принятый мусор. Публичным API это не считается.
+-- Exposed for tests (fuzzing garbage and truncated dumps): it parses bytecode
+-- manually, so bugs would either crash or silently accept junk. Not public API.
 integrity._normalize = normalize
 
 return integrity

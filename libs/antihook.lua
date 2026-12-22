@@ -4,8 +4,8 @@ local util = require 'jit.util'
 
 local C_signature = 'function anonymous(...)';
 
--- Логи скрыты по умолчанию (защита не должна выдавать себя print'ом).
--- Включается через antihook.set_verbose(true) или protection.configure{verbose=true}.
+-- Logs are hidden by default (protection should not expose itself via print).
+-- Enable with antihook.set_verbose(true) or protection.configure{verbose=true}.
 local verbose = false
 local function set_verbose(value)
     verbose = not not value
@@ -16,24 +16,23 @@ local function log(fmt, ...)
     end
 end
 
----@return boolean|nil looks_native  true: C-функция (не было return-события);
----                  false: замечена lua-рамка — функция является обёрткой;
----                  nil: вызов не удался (inconclusive).
+---@return boolean|nil looks_native  true: C function (no return event);
+---                  false: Lua frame seen -- function is a wrapper;
+---                  nil: call failed (inconclusive).
 ---
---- C-функции в LuaJIT не генерируют события debug hook 'return'; Lua — генерируют.
---- Сравнение с жёсткой последовательностью l/c-событий не используется: их число
---- зависит от раскладки исходника вызывающей функции и версии JIT.
+--- In LuaJIT, C functions do not fire debug hook 'return' events; Lua functions do.
+--- We avoid matching a fixed sequence of l/c events because their count varies
+--- with caller source layout and JIT version.
 local function check_by_hook(fn, args)
     local saw_return = false;
 
-    -- pcall(fn, ...) без анонимной lua-обёртки: лишний Lua-фрейм исказил бы
-    -- захват. Ошибка fn превращается в "inconclusive", а не в ложный детект.
-    -- Маска 'r' — единственное, что здесь значимо.
+    -- pcall(fn, ...) without an anonymous Lua wrapper: an extra Lua frame would
+    -- skew the capture. Errors in fn become inconclusive rather than false positives.
+    -- Only the 'r' mask matters here.
     --
-    -- Хук хоста сохраняется и возвращается: debug.sethook() без аргументов
-    -- снимает ЧУЖОЙ хук, а на этом стоят профилировщики, покрытие и другие
-    -- защитные слои. Раньше проверка молча выключала их — и это было заметно
-    -- снаружи (шаг «хук исчез» — хороший маркер для того, кто ищет защиту).
+    -- Save and restore the host hook: debug.sethook() with no arguments clears
+    -- foreign hooks used by profilers, coverage, or other protection layers.
+    -- Silently disabling them would also leak that a check ran.
     local hook_fn, hook_mask, hook_count = debug.gethook();
 
     debug.sethook(function(event)
@@ -67,7 +66,7 @@ local function get_function_signature(fn)
     local name = info.name or 'anonymous';
 
     local params = {};
-    -- info.nparams существует только в LuaJIT; nparams == nil → "не знаем".
+    -- info.nparams only exists in LuaJIT; nparams == nil means unknown.
     if info.nparams then
         for i = 1, info.nparams do
             table.insert(params, 'arg' .. i);
@@ -165,8 +164,7 @@ local function builtin_check()
 
         local ok = pcall(setfenv, fn, {})
         if ok then
-            -- Окружение уже заменено — восстановим его, чтобы не ломать
-            -- проверяемую функцию как побочный эффект проверки.
+            -- Environment was already swapped -- restore it so the check has no side effects.
             pcall(setfenv, fn, env)
         end
         if ok and not lua_func[name] then
@@ -226,7 +224,7 @@ local function is_function_hooked(fn, args, is_lua, signature)
         return true, 'type';
     end
 
-    -- Дешёвые и безопасные проверки (без мутаций и без исполнения кода fn).
+    -- Cheap, safe checks (no mutations and no execution of fn).
     if debug.getmetatable(fn) ~= nil then
         return true, 'metatable';
     end;
@@ -239,8 +237,7 @@ local function is_function_hooked(fn, args, is_lua, signature)
     local can_rawlen = pcall(function() return #fn end);
     local by_hook_check, by_hook_err = check_by_hook(fn, args);
     local can_get_index, index_msg = pcall(function() return fn.__index; end);
-    -- jit.util может отсутствовать/ошибиться на нестандартных сборках — это
-    -- inconclusive, а не детект.
+    -- jit.util may be absent or error on non-standard builds -- inconclusive, not a detect.
     local uinfo_ok, util_info = pcall(util.funcinfo, fn);
 
     if uinfo_ok and not is_lua then
@@ -256,13 +253,13 @@ local function is_function_hooked(fn, args, is_lua, signature)
     if can_get_index then
         return true, 'variable';
     elseif index_msg and not (index_msg:find('attempt to index') and index_msg:find('function value')) then
-        -- Отличаем «ожидаемую» ошибку индексации функции от любой другой
-        -- (имя локала больше не участвует в матче).
+        -- Distinguish the expected function-indexing error from any other error
+        -- (local variable names are not matched).
         return true, 'invalid variable';
     end;
 
     if by_hook_check == nil then
-        -- sethook-проверка не смогла выполниться — inconclusive, пропускаем.
+        -- sethook check could not run -- inconclusive, skip.
         log('sethook check inconclusive for %s: %s', tostring(fn), tostring(by_hook_err));
     elseif not (is_lua or by_hook_check) then
         return true, 'debug.sethook';
@@ -322,7 +319,7 @@ local function protect()
     };
 
     for check_id, args in ipairs(checks) do
-        -- При сбое pcall возвращает (false, err_msg): забираем сообщение в err.
+        -- On failure pcall returns (false, err_msg): capture the message into err.
         local s, result, err = pcall(is_function_hooked, unpack(args));
         if not s then
             err = result

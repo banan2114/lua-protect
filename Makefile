@@ -173,3 +173,7 @@ native-named: ## Rebuild the module with the export name map from native/ox_name
 	@command -v objcopy >/dev/null 2>&1 && objcopy --remove-section=.comment $(NATIVE_LIB) 2>/dev/null || true
 
 native-secret: $(NATIVE_DIR)/secret.key ## Generate the native secret only
+
+native-lua: $(NATIVE_DIR)/secret.key ## Build native/ox.so with luaopen_ox for Lua 5.2/5.3/5.4 (set LUA_INC)
+	cc -O2 -fPIC -shared -I$(NATIVE_DIR) -I$(or $(LUA_INC),/usr/include/lua5.4) \
+		$(NATIVE_DIR)/ox.c $(NATIVE_DIR)/ox_lua.c -o $(NATIVE_DIR)/ox.so

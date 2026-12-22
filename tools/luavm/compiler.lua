@@ -47,6 +47,7 @@ end
 
 local function lex(source, dialect)
     local luau = dialect == "luau"
+    local lua53 = dialect == "lua53" or dialect == "cfxlua"
     local cfx = dialect == "cfxlua"
     -- Editors on Windows happily prepend a UTF-8 BOM; Lua itself never accepts
     -- it, so drop it instead of failing with "unsupported character".
@@ -240,7 +241,7 @@ local function lex(source, dialect)
             else add("name", word, l, cc) end
         elseif c:match("%d") or (c == "." and source:sub(i+1,i+1):match("%d")) then
             local l, cc = line, col
-            if luau or cfx then
+            if luau or lua53 then
                 local raw = source:match("^(0[xX][%x_]*%.?[%x_]*[pP][%+%-]?[%d_]+)", i)
                     or source:match("^(0[xX][%x_]+)", i)
                     or source:match("^(0[bB][01_]+)", i)
@@ -260,7 +261,7 @@ local function lex(source, dialect)
                 end
                 if value == nil then syntax({line=l,col=cc}, "invalid number") end
                 advance(#raw)
-                if cfx and type(value) == "number" then
+                if lua53 and type(value) == "number" then
                     -- 5.4 keeps integers and floats apart (math.type, the
                     -- result of // and % on them, printing): the payload
                     -- carries the spelling as a marker constant (like the
@@ -306,7 +307,7 @@ local function lex(source, dialect)
             elseif luau and three == "..=" then advance(3); add("op", three, l, cc)
             elseif two == "::" then advance(2); add("punct", two, l, cc)
             elseif luau and two == "->" then advance(2); add("punct", two, l, cc)
-            elseif cfx and two == "//" then advance(2); add("op", two, l, cc)
+            elseif lua53 and two == "//" then advance(2); add("op", two, l, cc)
             elseif luau and ({ ["+="]=1, ["-="]=1, ["*="]=1, ["/="]=1, ["%="]=1, ["^="]=1 })[two] then
                 advance(2); add("op", two, l, cc)
             elseif two == "==" or two == "~=" or two == "<=" or two == ">=" or two == ".."
@@ -335,6 +336,7 @@ local prec = { ["or"]=1, ["and"]=2, ["=="]=3, ["~="]=3, ["<"]=3, [">"]=3, ["<="]
 
 local function parse(source, dialect)
     local luau = dialect == "luau"
+    local lua53 = dialect == "lua53" or dialect == "cfxlua"
     local cfx = dialect == "cfxlua"
     local ts, p = lex(source, dialect), 1
     local function peek(k) return ts[p+(k or 0)] end
@@ -1195,8 +1197,9 @@ end
 
 function M.compile(source, dialect)
     if type(source)~="string" then error("source must be a string",2) end
-    if dialect ~= nil and dialect ~= "lua51" and dialect ~= "luau" and dialect ~= "cfxlua" then
-        error("unknown dialect '" .. tostring(dialect) .. "' (want 'lua51', 'luau' or 'cfxlua')", 2)
+    if dialect ~= nil and dialect ~= "lua51" and dialect ~= "luau"
+        and dialect ~= "lua52" and dialect ~= "lua53" and dialect ~= "cfxlua" then
+        error("unknown dialect '" .. tostring(dialect) .. "' (want 'lua51', 'lua52', 'lua53', 'luau' or 'cfxlua')", 2)
     end
     return compile_ast(parse(source, dialect))
 end

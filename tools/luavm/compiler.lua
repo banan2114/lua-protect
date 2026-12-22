@@ -587,10 +587,10 @@ local function parse(source, dialect)
                 local name=take(); if name.kind~="name" then syntax(name,"expected local function name") end
                 return {tag="LocalFunction",name=name.value,fn=function_body(name,false),line=t.line}
             end
-            local names={}
-            repeat local n=take(); if n.kind~="name" then syntax(n,"expected local name") end; names[#names+1]=n.value; if luau and accept(":") then parse_type() end; if cfx and peek().value=="<" then take(); local a=take(); if a.kind~="name" or (a.value~="const" and a.value~="close") then syntax(a,"expected 'const' or 'close' in local attribute") end; expect(">") end until not accept(",")
+            local names, attrs = {}, {}
+            repeat local n=take(); if n.kind~="name" then syntax(n,"expected local name") end; names[#names+1]=n.value; if luau and accept(":") then parse_type() end; local at=false; if cfx and peek().value=="<" then take(); local a=take(); if a.kind~="name" or (a.value~="const" and a.value~="close") then syntax(a,"expected 'const' or 'close' in local attribute") end; expect(">"); at=a.value end; attrs[#attrs+1]=at until not accept(",")
             local values=accept("=") and exprlist() or {}
-            return {tag="Local",names=names,values=values,line=t.line}
+            return {tag="Local",names=names,attrs=attrs,values=values,line=t.line}
         elseif luau and t.kind=="name" and ((t.value=="type" and ts[p+1] and ts[p+1].kind=="name" and ts[p+2] and (ts[p+2].value=="=" or ts[p+2].value=="<"))
             or (t.value=="export" and ts[p+1] and ts[p+1].value=="type" and ts[p+2] and ts[p+2].kind=="name")) then
             -- `type Name<...> = Type` / `export type ...`: erased whole.
@@ -752,6 +752,7 @@ local function compile_ast(chunk_body)
     -- the helpers for them only when the program needs them.
     local used_bits=false
     local used_idiv=false
+    local used_close=false
     local emit_expr, emit_block, compile_function, emit_tail
     local function new_proto()
         local p={code={},lines={},upvalues={},upvalue_map={},params={},local_names={},vararg=false,vararg_slot=nil}
@@ -764,14 +765,42 @@ local function compile_ast(chunk_body)
         p.code[#p.code+1]=ins; p.lines[#p.lines+1]=ctx.line or 1
         return #p.code
     end
-    local function scope_push(ctx) ctx.scopes[#ctx.scopes+1]={} end
-    local function scope_pop(ctx) ctx.scopes[#ctx.scopes]=nil end
+    local function scope_push(ctx) ctx.scopes[#ctx.scopes+1]={}; ctx.close_scopes[#ctx.close_scopes+1]={}; ctx.attr_scopes[#ctx.attr_scopes+1]={} end
+    local function scope_pop(ctx) ctx.scopes[#ctx.scopes]=nil; ctx.close_scopes[#ctx.close_scopes]=nil; ctx.attr_scopes[#ctx.attr_scopes]=nil end
     local function define(ctx,name)
         ctx.next_slot=ctx.next_slot+1; ctx.scopes[#ctx.scopes][name]=ctx.next_slot; ctx.proto.local_names[ctx.next_slot]=name
         return ctx.next_slot
     end
     local function local_slot(ctx,name)
         for i=#ctx.scopes,1,-1 do local s=ctx.scopes[i][name]; if s then return s end end
+    end
+
+    -- Lua 5.4 <close>: closing a scope is a compile-time list of the slots
+    -- declared with the attribute in the scopes being left, innermost first
+    -- (the CLOSE handler pops them off the frame's pending list in that
+    -- order; the count is what matters, registration order did the rest).
+    local function emit_close_range(ctx, from_depth, to_depth)
+        local slots = {}
+        for d = to_depth, from_depth, -1 do
+            local list = ctx.close_scopes[d]
+            if list then for j = #list, 1, -1 do slots[#slots+1] = list[j] end end
+        end
+        if #slots > 0 then emit(ctx, "CLOSE", slots, 0) end
+    end
+
+    -- The attribute of the innermost visible declaration of `name`, if any:
+    -- <const> and <close> both forbid later assignment in 5.4.
+    local function scope_attr(ctx, name)
+        local c = ctx
+        while c do
+            for i = #c.scopes, 1, -1 do
+                local at = c.attr_scopes[i]
+                if at and at[name] then return at[name] end
+                if c.scopes[i][name] ~= nil then return nil end
+            end
+            c = c.parent
+        end
+        return nil
     end
     local function capture(ctx,name)
         if not ctx.parent then return nil end
@@ -823,7 +852,7 @@ local function compile_ast(chunk_body)
         local p=new_proto()
         p.linedefined=fn.line or 0; p.lastlinedefined=max_line(fn.body,{})
         p.params={}; p.vararg=fn.vararg
-        local ctx={proto=p,parent=parent,scopes={},next_slot=0,line=fn.line,loops={},jumps={}}
+        local ctx={proto=p,parent=parent,scopes={},close_scopes={},attr_scopes={},next_slot=0,line=fn.line,loops={},jumps={}}
         scope_push(ctx)
         for _,name in ipairs(fn.params) do p.params[#p.params+1]=define(ctx,name) end
         p.vararg_slot=nil
@@ -920,6 +949,21 @@ local function compile_ast(chunk_body)
                 "' jumps into the scope of a local", 0)
         end
         ctx.proto.code[pending.pc][2] = label.pc
+        if pending.close_pc then
+            -- Leaving scopes on the way to the label closes their <close>
+            -- variables: everything deeper than the label's scope, plus the
+            -- ones declared in the label's own scope after the label point.
+            -- The goto snapshot was taken when the jump was emitted (a
+            -- forward label is not known yet), so the operand is patched here.
+            local slots = {}
+            for d = pending.depth, label.depth + 1, -1 do
+                local l = pending.snap[d]
+                if l then for j = #l, 1, -1 do slots[#slots+1] = l[j] end end
+            end
+            local same = pending.snap[label.depth]
+            if same then for j = #same, label.closes + 1, -1 do slots[#slots+1] = same[j] end end
+            ctx.proto.code[pending.close_pc][2] = slots
+        end
     end
 
     emit_block=function(ctx,body,new_scope)
@@ -947,12 +991,35 @@ local function compile_ast(chunk_body)
                     end
                 end
                 emit(ctx,"INITLOCALS",slots,#s.values)
+                -- Attributes (cfxlua dialect): <const>/<close> are remembered
+                -- for the assignment check; <close> slots are also registered
+                -- with the frame's pending list, which validates closability
+                -- at declaration exactly like OP_TBC does.
+                local close_slots = {}
+                for i,name in ipairs(s.names) do
+                    local at = s.attrs and s.attrs[i]
+                    if at then
+                        ctx.attr_scopes[#ctx.scopes][name] = at
+                        if at == "close" then
+                            close_slots[#close_slots+1] = slots[i]
+                            local l = ctx.close_scopes[#ctx.scopes]
+                            l[#l+1] = slots[i]
+                        end
+                    end
+                end
+                if #close_slots > 0 then used_close = true; emit(ctx, "CLOSE", close_slots, 1) end
             elseif tag=="LocalFunction" then
                 local slot=define(ctx,s.name)
                 if #ctx.loops>0 and block_captures(body,s.name) then emit(ctx,"NEWCELL",slot) end
                 -- bind before compiling body so recursion captures the local cell
                 local id=compile_function(s.fn,ctx); emit(ctx,"CLOSURE",id); emit(ctx,"SETL",slot)
             elseif tag=="Assign" then
+                for _,target in ipairs(s.targets) do
+                    if target.tag == "Var" and scope_attr(ctx, target.name) then
+                        error("luavm:"..(s.line or target.line or ctx.line)..
+                            ": attempt to assign to const variable '"..target.name.."'" ,0)
+                    end
+                end
                 for _,target in ipairs(s.targets) do emit_ref(ctx,target) end
                 emit_values(ctx,s.values,true)
                 emit(ctx,"ASSIGN",#s.targets,#s.values)
@@ -978,15 +1045,24 @@ local function compile_ast(chunk_body)
             elseif tag=="Do" then emit_block(ctx,s.body,true)
             elseif tag=="While" then
                 local start=#ctx.proto.code+1; emit_expr(ctx,s.cond,false); local exit=emit(ctx,"JMPF",0)
-                local loop={breaks={},continue_pc=start}; ctx.loops[#ctx.loops+1]=loop
+                local loop={breaks={},continue_pc=start,depth=#ctx.scopes+1}; ctx.loops[#ctx.loops+1]=loop
                 emit_block(ctx,s.body,true); emit(ctx,"JMP",start)
                 local finish=#ctx.proto.code+1; ctx.proto.code[exit][2]=finish
                 ctx.loops[#ctx.loops]=nil; for _,j in ipairs(loop.breaks) do ctx.proto.code[j][2]=finish end
             elseif tag=="Repeat" then
                 local start=#ctx.proto.code+1; scope_push(ctx)
-                local loop={breaks={},continues={}}; ctx.loops[#ctx.loops+1]=loop
-                emit_block(ctx,s.body,false); local condpc=#ctx.proto.code+1; emit_expr(ctx,s.cond,false); local back=emit(ctx,"JMPF",start)
-                local finish=#ctx.proto.code+1; ctx.proto.code[back][2]=start; ctx.loops[#ctx.loops]=nil
+                local loop={breaks={},continues={},depth=#ctx.scopes,repeat_body=true}; ctx.loops[#ctx.loops+1]=loop
+                emit_block(ctx,s.body,false); local condpc=#ctx.proto.code+1; emit_expr(ctx,s.cond,false); local back=emit(ctx,"JMPF",0)
+                -- The until condition runs inside the body scope; whichever way
+                -- out is taken (exit or next iteration), the scope's <close>
+                -- variables close first. Breaks land past both copies: their
+                -- own closes were emitted at the break site.
+                emit_close_range(ctx, #ctx.scopes, #ctx.scopes)
+                local done=emit(ctx,"JMP",0)
+                ctx.proto.code[back][2]=#ctx.proto.code+1
+                emit_close_range(ctx, #ctx.scopes, #ctx.scopes)
+                emit(ctx,"JMP",start)
+                local finish=#ctx.proto.code+1; ctx.proto.code[done][2]=finish; ctx.loops[#ctx.loops]=nil
                 for _,j in ipairs(loop.breaks) do ctx.proto.code[j][2]=finish end
                 for _,j in ipairs(loop.continues) do ctx.proto.code[j][2]=condpc end
                 scope_pop(ctx)
@@ -1005,7 +1081,7 @@ local function compile_ast(chunk_body)
                     ctx.scopes[#ctx.scopes][s.name]=ctrl
                 end
                 local start=#ctx.proto.code+1; local test=emit(ctx,"FORTEST",ctrl,lim,step,0)
-                local loop={breaks={},continues={}}; ctx.loops[#ctx.loops+1]=loop
+                local loop={breaks={},continues={},depth=#ctx.scopes+1}; ctx.loops[#ctx.loops+1]=loop
                 if own then emit(ctx,"NEWCELL",var); emit(ctx,"GETL",ctrl); emit(ctx,"SETL",var) end
                 emit_block(ctx,s.body,true); local contpc=#ctx.proto.code+1; emit(ctx,"FORINC",ctrl,step); emit(ctx,"JMP",start)
                 local finish=#ctx.proto.code+1; ctx.proto.code[test][5]=finish; ctx.loops[#ctx.loops]=nil
@@ -1023,7 +1099,7 @@ local function compile_ast(chunk_body)
                 end
                 local start=#ctx.proto.code+1
                 local iter=emit(ctx,fresh and "ITERNF" or "ITERN",#vars,f,st,ctrl,0,vars)
-                local loop={breaks={},continue_pc=start}; ctx.loops[#ctx.loops+1]=loop
+                local loop={breaks={},continue_pc=start,depth=#ctx.scopes+1}; ctx.loops[#ctx.loops+1]=loop
                 emit_block(ctx,s.body,true); emit(ctx,"JMP",start)
                 local finish=#ctx.proto.code+1; ctx.proto.code[iter][6]=finish; ctx.loops[#ctx.loops]=nil
                 for _,j in ipairs(loop.breaks) do ctx.proto.code[j][2]=finish end; scope_pop(ctx)
@@ -1032,7 +1108,8 @@ local function compile_ast(chunk_body)
                 if frame.labels[s.name] then
                     error("luavm:"..s.line..": label '"..s.name.."' is already defined in this block",0)
                 end
-                local label = { pc = #ctx.proto.code + 1, locals = active_locals(ctx), line = s.line }
+                local label = { pc = #ctx.proto.code + 1, locals = active_locals(ctx), line = s.line,
+                    depth = #ctx.scopes, closes = #ctx.close_scopes[#ctx.scopes] }
                 frame.labels[s.name] = label
                 -- A goto that names this label and sits in the same block was
                 -- waiting for it; the ones from nested blocks have already
@@ -1050,22 +1127,42 @@ local function compile_ast(chunk_body)
                     label = ctx.jumps[i].labels[s.name]
                     if label then break end
                 end
+                -- Snapshot the <close> slots live at the jump: a forward
+                -- label's depth is unknown yet, so the CLOSE operand is a
+                -- placeholder resolve_goto patches once the label is known.
+                local snap, any_close = {}, false
+                for d = 1, #ctx.close_scopes do
+                    local l = ctx.close_scopes[d]
+                    if l and #l > 0 then
+                        local copy = {}
+                        for j = 1, #l do copy[j] = l[j] end
+                        snap[d] = copy; any_close = true
+                    end
+                end
+                local close_pc
+                if any_close then close_pc = emit(ctx, "CLOSE", {}, 0) end
                 local pc = emit(ctx,"JMP",0)
+                local pending = { name=s.name, pc=pc, close_pc=close_pc, depth=#ctx.scopes,
+                    locals=active_locals(ctx), line=s.line, snap=snap }
                 if label then
                     -- Backward jump to a label already compiled: always legal,
                     -- it only leaves scopes.
-                    ctx.proto.code[pc][2] = label.pc
+                    resolve_goto(ctx, pending, label)
                 else
                     local frame = ctx.jumps[#ctx.jumps]
-                    frame.gotos[#frame.gotos+1] = { name=s.name, pc=pc,
-                        locals=active_locals(ctx), line=s.line }
+                    frame.gotos[#frame.gotos+1] = pending
                 end
             elseif tag=="Break" then
                 if #ctx.loops==0 then error("luavm:"..s.line..": break outside loop",0) end
-                ctx.loops[#ctx.loops].breaks[#ctx.loops[#ctx.loops].breaks+1]=emit(ctx,"JMP",0)
+                local loop = ctx.loops[#ctx.loops]
+                emit_close_range(ctx, loop.depth, #ctx.scopes)
+                loop.breaks[#loop.breaks+1]=emit(ctx,"JMP",0)
             elseif tag=="Continue" then
                 local loop=ctx.loops[#ctx.loops]
                 if not loop then error("luavm:"..s.line..": continue outside loop",0) end
+                -- repeat's continue lands on the until condition, which still
+                -- runs inside the body scope: no closes there.
+                if not loop.repeat_body then emit_close_range(ctx, loop.depth, #ctx.scopes) end
                 if loop.continue_pc then emit(ctx,"JMP",loop.continue_pc)
                 else loop.continues[#loop.continues+1]=emit(ctx,"JMP",0) end
             else error("internal compiler error: statement "..tostring(tag),0) end
@@ -1078,10 +1175,10 @@ local function compile_ast(chunk_body)
             end
             parent.gotos[#parent.gotos+1] = pending
         end
-        if new_scope then scope_pop(ctx) end
+        if new_scope then emit_close_range(ctx, #ctx.scopes, #ctx.scopes); scope_pop(ctx) end
     end
 
-    local rootctx={proto=root,parent=nil,scopes={},next_slot=0,line=1,loops={},jumps={}}
+    local rootctx={proto=root,parent=nil,scopes={},close_scopes={},attr_scopes={},next_slot=0,line=1,loops={},jumps={}}
     scope_push(rootctx)
     -- The main chunk is a vararg function in Lua: `...` holds the arguments a
     -- loader was called with (script arguments, or whatever dofile passed).
@@ -1089,7 +1186,7 @@ local function compile_ast(chunk_body)
     root.vararg = true
     root.vararg_slot = define(rootctx, "...")
     emit_block(rootctx,chunk_body,false); emit(rootctx,"RETURN",0); root.slots=rootctx.next_slot
-    return {protos=protos,entry=1,uses_bits=used_bits or nil,uses_idiv=used_idiv or nil}
+    return {protos=protos,entry=1,uses_bits=used_bits or nil,uses_idiv=used_idiv or nil,uses_close=used_close or nil}
 end
 
 function M.compile(source, dialect)

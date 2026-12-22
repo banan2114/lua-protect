@@ -776,6 +776,14 @@ local BITOPS_SRC = "local __bit=__global_env.bit if type(__bit)~='table' or type
 -- CfxLua twin of BITOPS_SRC: the host language has the operators, and they
 -- carry Lua 5.4's 64-bit semantics (the arithmetic block above is 32-bit
 -- LuaJIT-bit semantics, which would be wrong for user-level `~x`/`>>`).
+-- Lua 5.4 to-be-closed variables: one closer with Lua's own error threading.
+-- On a normal exit the first __close error becomes the `err` argument of the
+-- remaining closes and is what propagates; during unwinding a new error
+-- replaces the incoming one. Entries are popped before their __close runs,
+-- so a failing closer is never retried by the unwind path.
+local CLOSE_SRC_CFX = "local function __tbc_close_one(v,err) if v~=nil then local mt=(debug and debug.getmetatable or getmetatable)(v); local f=mt and rawget(mt,'__close'); if f then local ok,e=__host_pcall(f,v,err); if not ok then return e end end end return err end\n" ..
+    "local function __close_pending_from(list,count,err) local cur=err; local stop=count and (#list-count) or 0; while #list>stop do local cell=list[#list]; list[#list]=nil; cur=__tbc_close_one(cell.v,cur) end; return cur end\n"
+
 local BITOPS_SRC_CFX = "local function __bt(x) if type(x)~='number' then __host_error('attempt to perform arithmetic on a '..(type(x)=='nil' and 'nil value' or type(x)..' value'),2) end return x end\n" ..
     "local function __band(a,b) return a & b end local function __bor(a,b) return a | b end\n" ..
     "local function __bxor(a,b) return a ~ b end local function __shl(a,b) return a << b end local function __shr(a,b) return a >> b end\n" ..
@@ -789,7 +797,10 @@ local base_handlers={
     REFT="local k, t = pop(), pop(); push({k=3,t=t,n=k})",
     ASSIGN="__assign(a,b)", INITLOCALS="__initlocals(a,b)", POP="pop()", DUP="push(__stack[__top])", SWAP="local x,y=pop(),pop(); push(x); push(y)",
     NEG="push(-pop())", NOT="push(not pop())", LEN="push(#pop())",
-    ADD="local y,x=pop(),pop(); push(x+y)", SUB="local y,x=pop(),pop(); push(x-y)", MUL="local y,x=pop(),pop(); push(x*y)", DIV="local y,x=pop(),pop(); push(x/y)", IDIV="local y,x=pop(),pop(); push(x//y)", MOD="local y,x=pop(),pop(); push(x%y)", POW="local y,x=pop(),pop(); push(x^y)", CONCAT="local y,x=pop(),pop(); push(x..y)",
+    ADD="local y,x=pop(),pop(); push(x+y)", SUB="local y,x=pop(),pop(); push(x-y)", MUL="local y,x=pop(),pop(); push(x*y)", DIV="local y,x=pop(),pop(); push(x/y)", IDIV="local y,x=pop(),pop(); push(x//y)",
+    -- b=1 registers <close> slots (validating closability at declaration,
+    -- like OP_TBC); b=0 closes the top #a pending cells on a scope exit.
+    CLOSE="if b==1 then for i=1,#a do local cell=__locals[a[i]]; local v=cell.v; if v~=nil then local mt=(debug and debug.getmetatable or getmetatable)(v); if not (mt and rawget(mt,'__close')) then error(\"variable '\"..tostring(__protos[__frame.proto].__F_local_names[a[i]])..\"' got a non-closable value\",0) end end; __pending[#__pending+1]=cell end else local e=__close_pending_from(__pending,#a,nil); if e then error(e,0) end end", MOD="local y,x=pop(),pop(); push(x%y)", POW="local y,x=pop(),pop(); push(x^y)", CONCAT="local y,x=pop(),pop(); push(x..y)",
     BAND="local y,x=pop(),pop(); push(__band(__bt(x),__bt(y)))",
     BOR="local y,x=pop(),pop(); push(__bor(__bt(x),__bt(y)))",
     BXOR="local y,x=pop(),pop(); push(__bxor(__bt(x),__bt(y)))",
@@ -1238,7 +1249,7 @@ local function emit(program, source_name, options)
     -- signature compares. A program that never shifts or ands pays nothing.
     local bit_names = { BAND=true, BOR=true, BXOR=true, SHL=true, SHR=true, BNOT=true }
     for name, body in pairs(base_handlers) do
-        if not (bit_names[name] and not program.uses_bits) and not (name == "IDIV" and not program.uses_idiv) then
+        if not (bit_names[name] and not program.uses_bits) and not (name == "IDIV" and not program.uses_idiv) and not (name == "CLOSE" and not program.uses_close) then
             handlers[name] = (name == "STR") and str_body or body
         end
     end
@@ -2841,6 +2852,7 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         (options.dialect == "cfxlua" and "local function __getframes() local co,__ismain=coroutine.running(); if not co or __ismain then return __main_frames end; local frames=__frame_map[co]; if not frames then frames={}; __frame_map[co]=frames end; return frames end\n" or "local function __getframes() local co=coroutine.running(); if not co then return __main_frames end; local frames=__frame_map[co]; if not frames then frames={}; __frame_map[co]=frames end; return frames end\n"),
         sliced and inst1_piece or table.concat(chunk1_pieces),
         program.uses_bits and (options.dialect == "cfxlua" and BITOPS_SRC_CFX or BITOPS_SRC) or "",
+        program.uses_close and CLOSE_SRC_CFX or "",
         reader_block,
         id_table,
         "local __guard_msg=",quote("instrumentation detected"),"\n",
@@ -2902,6 +2914,7 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         " if __anti then __guard_sampled() end\n",
         " if __anti and not __core_checked then __core_checked=true; __guard_core() end\n",
         " local __frames=__getframes(); local __proto=__protos[__proto_id]; local __stack,__top,__pc__CRDECL={},0,1; local __cache=__ins_cache[__proto] or {}; __ins_cache[__proto]=__cache; if __LAPSE then if __LAPSE() then error('damaged payload') end end; local __code=__code_of(__proto); local __next=__proto.__F_next; local __delta=__proto.__F_delta or 0; local __locals={}; local __multi_tag={}; local __frame={env=__env,fn=__fn,state=__state,budget=__budget,proto=__proto_id,locals=__locals,pc=0,line=__proto.__F_lines[1] or __proto.__F_linedefined or 0}; __frames[#__frames+1]=__frame\n  if #__frames>__max_frames then error('VM call depth exhausted: '..__max_frames..' nested calls (tail calls are not affected)',0) end\n  local __steps=__budget.steps or 0\n",
+        (program.uses_close and " local __pending={}\n" or ""),
         " for i=1,__proto.__F_slots do __locals[i]={v=nil} end\n",
         " for i=1,#__proto.__F_params do __locals[__proto.__F_params[i]].v=__args[i] end\n",
         " local __varargs={n=0}; if __proto.__F_vararg then for i=#__proto.__F_params+1,__args.n do __varargs.n=__varargs.n+1; __varargs[__varargs.n]=__args[i] end end\n",
@@ -3014,6 +3027,7 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         "  ",dispatch,"\n",
         __loop_close .. " end\n",
         " local __result=__pack(__host_pcall(__loop))\n __budget.steps=__steps\n",
+        (program.uses_close and " if __result[1] then local __ce=__close_pending_from(__pending,nil,nil); if __ce then __result[1]=false; __result[2]=__ce; __result.n=2 end else __result[2]=__close_pending_from(__pending,nil,__result[2]) end\n" or ""),
         " __frames[#__frames]=nil\n",
         " if not __result[1] then local err=__result[2]; if type(err)~='string' then __host_error(err,0) end; if __self_name~='' and err:sub(1,#__self_name+1)==__self_name..':' then err=err:sub(#__self_name+2):gsub('^%d+: ','',1); local ln=__proto.__F_lines[__frame.pc or 1] or __proto.__F_linedefined or 0; err=(__proto.__F_name or 'source')..':'..ln..': '..err end; err=err:gsub([[(attempt to [%a ]-) ([%a]+) '[^']*' %((a %a+ value)%)]],function(v,k,d) if k=='local' or k=='upvalue' or k=='global' or k=='field' or k=='method' then return v..' '..d end end):gsub([[(attempt to [%a ]-) ([%a]+) '[^']*']],function(v,k) if k=='local' or k=='upvalue' or k=='global' or k=='field' or k=='method' then return v end end); __host_error(err,0) end\n",
         " return __unpack(__result,2,__result.n)\nend\n",

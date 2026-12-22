@@ -165,15 +165,124 @@ print("bignum", x, x >> 31, x & 0xFFFFFFFF)
     { preset = "balanced", string_cipher = "chacha" },
 })
 
--- Attributes parse and erase; the values stay usable. (<close> on a value
--- whose __close is silent, so erasure is unobservable here; the semantics
--- of to-be-closed on real scope exits is a documented limitation.)
+-- Attributes (<const>/<close>): full Lua 5.4 semantics.
 differential("local attributes", [==[
 local x <const> = 41
 local y <const>, z = x + 1, 9
 local f <close> = setmetatable({ n = 5 }, { __close = function() end })
 print("attrs", x, y, z, f.n)
 ]==], { { preset = "balanced" } })
+
+differential("close semantics", [==[
+local log = {}
+local function rec(tag)
+    return setmetatable({ tag = tag }, {
+        __close = function(self, err)
+            log[#log + 1] = self.tag .. ":" .. (err == nil and "nil" or tostring(err))
+        end
+    })
+end
+
+-- 1. reverse order + nested scope
+do
+    local a <close> = rec("a")
+    do
+        local b <close> = rec("b")
+        local c <close> = rec("c")
+    end
+    log[#log + 1] = "mid"
+end
+
+-- 2. return evaluates values BEFORE close
+local function f_ret()
+    local r <close> = rec("r")
+    return (function() log[#log + 1] = "eval"; return 7 end)()
+end
+print("ret", f_ret())
+
+-- 3. loop iteration + break
+for i = 1, 3 do
+    local l <close> = rec("l" .. i)
+    if i == 2 then break end
+end
+
+-- 4. goto out of scope
+do
+    local g1 <close> = rec("g1")
+    do
+        local g2 <close> = rec("g2")
+        goto out
+    end
+end
+::out::
+log[#log + 1] = "after-goto"
+
+-- 5. error unwind threads the error object; outer closes with nil after pcall
+local err_obj = { code = 99 }
+local ok, e = pcall(function()
+    local u1 <close> = rec("u1")
+    local u2 <close> = rec("u2")
+    error(err_obj)
+end)
+print("pcall", ok, e == err_obj)
+
+-- 6. __close error on normal exit still runs remaining closers with that error
+local ok2, e2 = pcall(function()
+    local n1 <close> = rec("n1")
+    local n2 <close> = setmetatable({}, {
+        __close = function() log[#log + 1] = "n2-boom"; error("boom", 0) end
+    })
+end)
+print("normal-err", ok2, e2)
+
+-- 7. __close error during unwind replaces the original error
+local ok3, e3 = pcall(function()
+    local w1 <close> = rec("w1")
+    local w2 <close> = setmetatable({}, {
+        __close = function(_, err) log[#log + 1] = "w2:" .. tostring(err); error("replace", 0) end
+    })
+    error("orig", 0)
+end)
+print("unwind-err", ok3, e3)
+
+-- 8. nil value is a no-op
+do
+    local z <close> = nil
+    log[#log + 1] = "after-nil"
+end
+
+-- 9. tail-call: callee body runs before caller's <close>
+local function callee()
+    log[#log + 1] = "callee"
+    return 42
+end
+local function caller()
+    local t <close> = rec("t")
+    return callee()
+end
+print("tail", caller())
+
+print(table.concat(log, " "))
+]==], { { preset = "balanced" }, { preset = "max" } })
+
+if have_lua54 then
+    test("close non-closable value fails at declaration", function()
+        local art_path = build_artifact("local f <close> = 5\nprint(f)\n", {})
+        local ok, out = pcall(run_lua54, art_path)
+        assert(not ok or tostring(out):find("non%-closable", 1) ~= nil,
+            "expected non-closable error, got: " .. tostring(out))
+    end)
+end
+
+test("const and close assignment rejected at compile time", function()
+    local compiler = require("tools.luavm.compiler")
+    local ok1, err1 = pcall(compiler.compile, "local x <const> = 1\nx = 2\n", "cfxlua")
+    assert(not ok1 and tostring(err1):find("const variable 'x'", 1, true),
+        "expected const assign error, got: " .. tostring(err1))
+    local ok2, err2 = pcall(compiler.compile, "local f <close> = nil\nf = nil\n", "cfxlua")
+    assert(not ok2 and tostring(err2):find("const variable 'f'", 1, true),
+        "expected close assign error, got: " .. tostring(err2))
+end)
 
 -- 5.4 surface: \u escapes, string.format with integers, goto, numeric
 -- for with integer bounds staying integer.

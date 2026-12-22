@@ -331,14 +331,9 @@ local function resolve_options(options)
         for _, key in ipairs({ "native", "native_lib", "native_runtime", "native_payload",
                 "native_loader", "native_embed", "native_strings", "online_payload",
                 "dynamic_compiler", "bind_probe", "bind_expect" }) do
-            if resolved[key] then
-                if key == "native_lib" and resolved.dialect ~= "luau" then
-                    -- lua52/lua53/cfxlua can load native/ox.so via luaopen_ox
-                    -- (package.loadlib / require("ox")) without LuaJIT FFI.
-                else
-                    error("dialect '" .. resolved.dialect .. "' cannot use " .. key ..
-                        ": unavailable on a dialect host (ffi/loadstring paths)", 2)
-                end
+            if resolved[key] and (key ~= "native_lib" or resolved.dialect == "luau") then
+                error("dialect '" .. resolved.dialect .. "' cannot use " .. key ..
+                    ": unavailable on a dialect host (ffi/loadstring paths)", 2)
             end
         end
         if (tonumber(resolved.payload_stages) or 1) > 1 then

@@ -29,6 +29,8 @@ local artifact, info = luaprotect.protect(source, {
 - `ai_decoys`: number of decoy build manifests/marks (0..128; the head manifest's symbol map is built from the artifact's own runtime names).
 - `ai_game`: also prepend the never-called attract-mode tetris decoy module (`--ai-game` / `--no-ai-game`; `docs/anti-ai.md`).
 - `ai_flood`: number of unused asset-index entries to prepend as parser/context load (0..20000, default 0; `--ai-flood`).
+- `ai_vm`: also prepend the never-called decoy bytecode VM module (`--ai-vm` / `--no-ai-vm`; `docs/anti-ai.md`).
+- `honeypot`: plant a break-glass canary tag in the decoy paperwork (`--honeypot` / `--no-honeypot`); the tag is reported back as `info.honeypot_tag` for registration as `ACTIVATION_HONEYPOT_TAGS` on the server (`docs/anti-ai.md`, `server/README.md`).
 - `provenance`: one printable ownership line (<=160 bytes) prepended to the artifact with its build record; `--provenance` on the CLI.
 - `live_decoys`: run decoy prototypes once after the chunk (default: on in `max` VM builds, off elsewhere; `--no-live-decoys` opts out).
 

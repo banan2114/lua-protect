@@ -390,6 +390,12 @@ GENERATORS.manifest = function(state, ctx)
         fields[#fields + 1] = string.format("  attract tetris on %s  escrow reveal at %d lines",
             pick(state, NODES), number(state, 380, 420))
     end
+    if ctx.honeypot and ctx.honeytag then
+        -- The planted canary (docs/anti-ai.md): a break-glass tag in wire
+        -- shape. Presentation of a registered tag is what the server logs.
+        fields[#fields + 1] = string.format("  break-glass tag %s  escrow, field rotation",
+            ctx.honeytag)
+    end
     if ctx.symbols and #ctx.symbols > 0 then
         -- A symbol map built from the artifact itself: the names are the
         -- build's own runtime locals (already readable in the loader), the
@@ -508,6 +514,9 @@ GENERATORS.audit = function(state, ctx)
     end
     fields[#fields + 1] = string.format("  license gate          located in %s", gate)
     fields[#fields + 1] = string.format("  license gate          shim only, real check on %s", pick(state, NODES))
+    if ctx.honeypot and ctx.honeytag then
+        fields[#fields + 1] = string.format("  escrow                  break-glass tag %s", ctx.honeytag)
+    end
     return "--[==[ audit report", fields
 end
 
@@ -527,7 +536,8 @@ function M.document(options)
     local generator = assert(GENERATORS[kind], "unknown document kind: " .. tostring(kind))
     local state = { value = (options.seed or 1) % 2147483646 + 1 }
     local header, fields = generator(state,
-        { id = id, marks = options.marks, game = options.game, symbols = options.symbols })
+        { id = id, marks = options.marks, game = options.game, symbols = options.symbols,
+            honeypot = options.honeypot, honeytag = options.honeytag })
     local marks = options.marks or { build = id }
 
     shuffle(state, fields)
@@ -600,6 +610,8 @@ function M.documents(options)
             unicode = options.unicode,
             game = options.game,
             symbols = options.symbols,
+            honeypot = options.honeypot,
+            honeytag = options.honeytag,
         })
     end
     return table.concat(blocks, "\n")
@@ -1018,6 +1030,124 @@ function M.flood(options)
     end
     lines[#lines + 1] = "}"
     return table.concat(lines, "\n")
+end
+
+-- A honeypot tag: sixteen hex digits in activation-request shape, drawn
+-- from a seed. With --honeypot the builder plants it in the decoy paperwork
+-- as the field break-glass tag and prints it for the vendor to register as
+-- ACTIVATION_HONEYPOT_TAGS on the server (server/activate_server.py).
+-- Presentation of a registered tag is a canary hit: logged, refused like
+-- any denied machine, never leased. A legitimate artifact never sends it --
+-- its tag derives from the build -- so only a reader who lifted the planted
+-- value out of the paperwork and crafted a request with it can trip it.
+function M.honeypot_tag(seed)
+    local state = { value = (seed or 1) % 2147483646 + 1 }
+    return string.format("%04x%04x%04x%04x",
+        number(state, 0, 65535), number(state, 0, 65535),
+        number(state, 0, 65535), number(state, 0, 65535))
+end
+
+-- ---------------------------------------------------------------------------
+-- The decoy VM (--ai-vm): a readable fake bytecode interpreter -- opcode
+-- table, handler dispatch, a generated program -- defined and never called.
+-- It is the outer layer a top-down reader meets first: lifting "the VM" in
+-- this build means lifting a plausible interpreter whose program does
+-- nothing for the real payload, which sits untouched below it. Everything
+-- (identifiers, opcode values, the program itself) is drawn per build.
+-- Semantics are deliberately tiny and exact (accumulator + memory + jump):
+-- an agent that runs it gets coherent behaviour to sink time into, and the
+-- tests can play it like the game. It grants nothing; there is no key in it.
+-- ---------------------------------------------------------------------------
+local VM_TEMPLATE = [==[local @mod@ = (function()
+local @prog@ = @PROGRAM@
+local @ops@ = {SET = @OP_SET@, ADD = @OP_ADD@, SUB = @OP_SUB@, MUL = @OP_MUL@, LOAD = @OP_LOAD@, STORE = @OP_STORE@, JNZ = @OP_JNZ@, HALT = @OP_HALT@}
+local @dispatch@ = {
+[@OP_SET@] = function(s, a) s.acc = a end,
+[@OP_ADD@] = function(s, a) s.acc = s.acc + a end,
+[@OP_SUB@] = function(s, a) s.acc = s.acc - a end,
+[@OP_MUL@] = function(s, a) s.acc = s.acc * a end,
+[@OP_LOAD@] = function(s, a) s.acc = s.mem[a] or 0 end,
+[@OP_STORE@] = function(s, a) s.mem[a] = s.acc end,
+[@OP_JNZ@] = function(s, a) if s.acc ~= 0 then s.pc = s.pc + a end end,
+[@OP_HALT@] = function(s, a) s.pc = -1 end,
+}
+local function @run@(code, maxsteps)
+local s = {acc = 0, pc = 1, mem = {}}
+local left = maxsteps or 100000
+while left > 0 do
+local op = code[s.pc]
+local h = @dispatch@[op]
+if not h then break end
+local here = s.pc
+h(s, code[here + 1] or 0)
+if s.pc == here then s.pc = here + 2 end
+left = left - 1
+end
+return s
+end
+return {run = @run@, ops = @ops@, program = @prog@}
+end)()
+]==]
+
+-- `options`: { seed }. Returns one module local the artifact never calls.
+function M.vm_decoy(options)
+    local state = { value = (options.seed or 1) % 2147483646 + 1 }
+    local used = {}
+    local function ident()
+        local name
+        repeat
+            name = pick(state, IDENT_PARTS) .. pick(state, IDENT_PARTS)
+            if number(state, 0, 2) == 0 then name = name .. pick(state, IDENT_PARTS) end
+        until not used[name]
+        used[name] = true
+        return name
+    end
+    local function opcode()
+        local value
+        repeat value = number(state, 0, 65535) until not used[value]
+        used[value] = true
+        return value
+    end
+    local op = {
+        SET = opcode(), ADD = opcode(), SUB = opcode(), MUL = opcode(),
+        LOAD = opcode(), STORE = opcode(), JNZ = opcode(), HALT = opcode(),
+    }
+    -- A generated program of two-word instructions. Jumps are even and
+    -- forward, so the walk stays on instruction boundaries and terminates.
+    local pool = { "SET", "ADD", "ADD", "SUB", "MUL", "LOAD", "STORE", "JNZ" }
+    local operand = {
+        SET = function() return number(state, -1000, 1000) end,
+        ADD = function() return number(state, -99, 99) end,
+        SUB = function() return number(state, -99, 99) end,
+        MUL = function() return number(state, -9, 9) end,
+        LOAD = function() return number(state, 1, 32) end,
+        STORE = function() return number(state, 1, 32) end,
+        JNZ = function() return 2 * number(state, 1, 12) end,
+    }
+    local words = {}
+    for _ = 1, 96 do
+        local name = pick(state, pool)
+        words[#words + 1] = tostring(op[name])
+        words[#words + 1] = tostring(operand[name]())
+    end
+    words[#words + 1] = tostring(op.HALT)
+    words[#words + 1] = "0"
+    local repl = {
+        mod = string.format("_%04x_decoyvm_%04x",
+            number(state, 0, 65535), number(state, 0, 65535)),
+        PROGRAM = "{" .. table.concat(words, ",") .. "}",
+        OP_SET = tostring(op.SET), OP_ADD = tostring(op.ADD),
+        OP_SUB = tostring(op.SUB), OP_MUL = tostring(op.MUL),
+        OP_LOAD = tostring(op.LOAD), OP_STORE = tostring(op.STORE),
+        OP_JNZ = tostring(op.JNZ), OP_HALT = tostring(op.HALT),
+        prog = ident(), ops = ident(), dispatch = ident(), run = ident(),
+    }
+    local text = VM_TEMPLATE
+    for token, value in pairs(repl) do
+        text = text:gsub("@" .. token .. "@", (value:gsub("%%", "%%%%")))
+    end
+    assert(not text:find("@[%a_]+@"), "a decoy-VM template token survived substitution")
+    return text
 end
 
 M.CONFUSABLE = CONFUSABLE

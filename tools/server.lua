@@ -320,6 +320,11 @@ ACTIVATION_APPROVE=%s
 # and the server refuses that build within a second -- no restart needed.
 ACTIVATION_REVOKE_FILE=revoked.txt
 
+# Honeypot tags (--honeypot builds print them): 16-hex canary tags planted
+# in decoy paperwork. Presenting one is logged under `honeypots` in the
+# admin status and refused like a denial. Comma separated; empty = none.
+ACTIVATION_HONEYPOT_TAGS=
+
 # Where the quota/replay state lives. Created on first request.
 ACTIVATION_STORE=store.json
 

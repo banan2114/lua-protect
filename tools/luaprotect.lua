@@ -2748,11 +2748,19 @@ local function protect_impl(source, options)
     end
 
     local dynamic_compiler = resolved.dynamic_compiler
-    if dynamic_compiler == nil and resolved.vm ~= "off" and resolved.dialect ~= "luau"
-        and resolved.dialect ~= "lua52" and resolved.dialect ~= "lua53" and resolved.dialect ~= "cfxlua" then
-        -- Luau builds never embed the dynamic compiler (no loadstring on
-        -- the host), and the mention scan itself is a Lua 5.1 lex.
-        dynamic_compiler = mentions_dynamic_loading(source)
+    if dynamic_compiler == nil and resolved.vm ~= "off" then
+        if resolved.dialect == "luau" or resolved.dialect == "lua52"
+            or resolved.dialect == "lua53" or resolved.dialect == "cfxlua" then
+            -- Dialect builds never embed the dynamic compiler: an explicit
+            -- true is rejected above, and an unspecified one must stay off
+            -- too -- leaving it nil would let the emitter's default embed
+            -- it, and whether it then runs depends on the host build's
+            -- loadstring compat macro. The mention scan itself is a Lua
+            -- 5.1 lex, so it cannot decide this for dialect sources.
+            dynamic_compiler = false
+        else
+            dynamic_compiler = mentions_dynamic_loading(source)
+        end
     end
 
     -- max runs its decoy prototypes instead of only carrying them: executed

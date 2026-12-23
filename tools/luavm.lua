@@ -1261,7 +1261,14 @@ local function emit(program, source_name, options)
     local native_strings = (options.native and options.native.key_base
         and options.native.strings ~= false) and true or false
     local debug_symbols=options.debug_symbols and true or false
-    local dynamic_compiler=options.dynamic_compiler ~= false
+    local dynamic_compiler=options.dynamic_compiler
+    if dynamic_compiler==nil then
+        -- Dialect hosts refuse the dynamic compiler (luaprotect rejects an
+        -- explicit true there); an unspecified option stays off for them
+        -- instead of embedding a compiler whose runtime availability would
+        -- hinge on the host build's loadstring compat macro.
+        dynamic_compiler = not (options.dialect=="luau" or options.dialect=="lua52" or options.dialect=="lua53" or options.dialect=="cfxlua")
+    end
     local seed=tonumber(options.seed)
     if not seed then seed=math.floor(os.time()+os.clock()*1000000) end
     seed=math.floor(math.abs(seed))%2147483647

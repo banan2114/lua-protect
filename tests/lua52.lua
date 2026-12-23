@@ -179,8 +179,8 @@ local g, err2 = load("return 1", "chunk", "b", env)
 print("mode-b", g, err2)
 ]==], {})
         local got = normalize(run_lua52(art_path))
-        local want = "load\tnil\tdynamic compiler unavailable\n" ..
-            "mode-b\tnil\tattempt to load chunk with wrong mode\n"
+        local want = "load\tnil\tdynamic compilation disabled\n" ..
+            "mode-b\tnil\tdynamic compilation disabled\n"
         assert(got == want, "unexpected load shim output:\n" .. got)
     end)
 end

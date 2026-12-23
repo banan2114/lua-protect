@@ -217,10 +217,14 @@ if mode == "down" then
 else
     __lp_activate = function(url, body)
         local f = assert(io.open(req_path, "w")); f:write(body); f:close()
-        local p = io.popen(%q .. " " .. %q .. " " .. mode .. " " .. req_path
-            .. " " .. blob_path .. " " .. seed_path .. " 2>&1")
-        local out = p and p:read("*a") or nil
-        if p then p:close() end
+        -- os.execute, not io.popen: a generic (ANSI C) build of the host
+        -- interpreter has no popen, only system().
+        local out_path = dir .. ".reply"
+        os.execute(%q .. " " .. %q .. " " .. mode .. " " .. req_path
+            .. " " .. blob_path .. " " .. seed_path .. " > " .. out_path .. " 2>&1")
+        local rf = io.open(out_path, "rb")
+        local out = rf and rf:read("*a") or nil
+        if rf then rf:close() end
         return out
     end
 end

@@ -191,11 +191,13 @@ local function stub_crypto_source()
         "local __ed=(function() " .. ed .. " end)() "
 end
 
-local function run_host(bin, host_path, mode, base)
-    -- The inline (luau) host reads its mode from a file: the luau CLI
-    -- does not guarantee an `arg` table. The external hosts take argv.
+local function run_host(bin, host_path, mode, base, argv)
+    -- The inline (luau) host has its mode baked into the file: the luau
+    -- CLI has no `arg` table, and a bare word after the script name would
+    -- be read as another file to run. The external hosts take argv.
     if base then write_file(base .. ".mode", mode) end
-    local pipe = io.popen("'" .. bin .. "' '" .. host_path .. "' " .. mode .. " 2>&1")
+    local pipe = io.popen("'" .. bin .. "' '" .. host_path .. "' "
+        .. (argv and mode or "") .. " 2>&1")
     local text = pipe and (pipe:read("*a") or "") or ""
     if pipe then pipe:close() end
     return (text:gsub("\r\n", "\n"))
@@ -208,10 +210,12 @@ local function write_host_external(base)
 local dir = %q
 local mode = arg[1] or "serve"
 local req_path, blob_path, seed_path = dir .. ".req", dir .. ".blob", %q
+-- _G is frozen in the luau CLI and is a different table from the
+-- environment: the artifact falls back to the bare global there.
 if mode == "down" then
-    _G.__lp_activate = function() return nil end
+    __lp_activate = function() return nil end
 else
-    _G.__lp_activate = function(url, body)
+    __lp_activate = function(url, body)
         local f = assert(io.open(req_path, "w")); f:write(body); f:close()
         local p = io.popen(%q .. " " .. %q .. " " .. mode .. " " .. req_path
             .. " " .. blob_path .. " " .. seed_path .. " 2>&1")
@@ -227,57 +231,52 @@ dofile(dir .. ".art.lua")
     return path
 end
 
--- Host for luau: mints inline (no io.popen in luau). Mode "down" installs
--- a transport that always refuses. If the luau build has no io.open the
--- stub prints a skip marker instead of failing the artifact run.
-local function write_host_inline(base)
+-- Host for luau: mints inline -- the luau CLI has no io.popen and no
+-- io.open, so nothing may touch the filesystem: the blob is a literal
+-- baked into a per-mode host file (the offline-cached case cannot run
+-- here -- a host without io never caches, and the artifact knows that).
+local function write_host_inline(base, mode)
+    local blob = assert(read_file(base .. ".blob"), "blob missing for luau host")
     local src = stub_crypto_source() .. string.format([==[
 local dir = %q
-local mode = "serve"
-do
-    local mf = io and io.open and io.open(dir .. ".mode", "rb")
-    if mf then mode = mf:read("*l") or mode mf:close() end
-end
+local mode = %q
 local function hex(s) return (s:gsub(".", function(c) return string.format("%%02x", c:byte()) end)) end
 local function unhex(s) return (s:gsub("%%x%%x", function(h) return string.char(tonumber(h, 16)) end)) end
 local function le32(v) v = math.floor(v) %% 4294967296 return string.char(v %% 256, math.floor(v / 256) %% 256, math.floor(v / 65536) %% 256, math.floor(v / 16777216) %% 256) end
 local function fields(body)
     local f = {}
-    for k, v in body:gmatch("(%a+)=(%S+)") do f[k] = v end
+    for k, v in body:gmatch("(%%a+)=(%%S+)") do f[k] = v end
     return f
 end
 local SEED = unhex(%q)
 local SEED2 = string.rep("\1", 32)
-local bf = io and io.open and io.open(dir .. ".blob", "rb")
-if not bf then
-    print("LP-SKIP-IO")
+local blob = %s
+-- _G is frozen in the luau CLI and is a different table from the
+-- environment: the artifact falls back to the bare global there.
+if mode == "down" then
+    __lp_activate = function() return nil end
 else
-    local blob = bf:read("*a"); bf:close()
-    if mode == "down" then
-        _G.__lp_activate = function() return nil end
-    else
-        _G.__lp_activate = function(url, body)
-            if mode == "deny" then return "LPERR denied\n" end
-            local f = fields(body)
-            local head = "LA1\0" .. le32(tonumber(f.now) + 86400) .. le32(0)
-                .. unhex(f.fp) .. unhex(f.hwid) .. unhex(f.nonce)
-                .. string.rep("\0", 32)
-            local lease = head
-            if mode ~= "unsigned" then
-                lease = head .. __ed.sign(mode == "badlease" and SEED2 or SEED, head)
-            end
-            local out = blob
-            if mode == "forged" then
-                local i = math.floor(#out / 2)
-                out = out:sub(1, i) .. string.char((out:byte(i) + 1) %% 256) .. out:sub(i + 1)
-            end
-            return "LPACT1 lease=" .. hex(lease) .. "\n" .. out
+    __lp_activate = function(url, body)
+        if mode == "deny" then return "LPERR denied\n" end
+        local f = fields(body)
+        local head = "LA1\0" .. le32(tonumber(f.now) + 86400) .. le32(0)
+            .. unhex(f.fp) .. unhex(f.hwid) .. unhex(f.nonce)
+            .. string.rep("\0", 32)
+        local lease = head
+        if mode ~= "unsigned" then
+            lease = head .. __ed.sign(mode == "badlease" and SEED2 or SEED, head)
         end
+        local out = blob
+        if mode == "forged" then
+            local i = math.floor(#out / 2)
+            out = out:sub(1, i) .. string.char((out:byte(i) + 1) %% 256) .. out:sub(i + 1)
+        end
+        return "LPACT1 lease=" .. hex(lease) .. "\n" .. out
     end
-    dofile(dir .. ".art.lua")
 end
-]==], base, SEED_HEX)
-    local path = base .. ".host.lua"
+]==], base, mode, SEED_HEX, string.format("%q", blob)) ..
+        "\n" .. assert(read_file(base .. ".art.lua")) .. "\n"
+    local path = base .. ".host-" .. mode .. ".lua"
     write_file(path, src)
     return path
 end
@@ -287,7 +286,8 @@ local CASE_NAMES = {
     "forged blob cold", "bad signature cold", "unsigned lease cold",
 }
 
-local function dialect_cases(dialect, bin, write_host)
+local function dialect_cases(dialect, bin, write_host, opts)
+    opts = opts or {}
     local label = dialect .. " pure online"
     if not bin then
         for _, suffix in ipairs(CASE_NAMES) do
@@ -303,7 +303,7 @@ local function dialect_cases(dialect, bin, write_host)
     end
 
     local function run_mode(name, mode, host, base)
-        local out = run_host(bin, host, mode, base)
+        local out = run_host(bin, host, mode, base, not opts.inline)
         if out:find("LP-SKIP-IO", 1, true) then
             skip(name, "host has no io.open")
             error(SKIP_MARK, 0)
@@ -313,12 +313,18 @@ local function dialect_cases(dialect, bin, write_host)
 
     test(label .. ": serve cold and offline cached", function()
         local base = build_case(dialect)
-        local host = write_host(base)
-        local out = run_mode(label .. ": serve cold", "serve", host, base)
+        local out = run_mode(label .. ": serve cold", "serve", write_host(base, "serve"), base)
         assert(out == WANT, "cold serve output differs:\n" .. out)
+        if opts.no_cache then
+            -- A host without io never caches: down is a cold refusal.
+            local out2 = run_host(bin, write_host(base, "down"), "down", base, not opts.inline)
+            assert(out2:find("damaged payload", 1, true),
+                "expected a cold refusal without io, got:\n" .. out2)
+            return
+        end
         assert(read_file(base .. ".lease"), "lease cache was not written")
         assert(read_file(base .. ".lease.payload"), "blob cache was not written")
-        local out2 = run_host(bin, host, "down", base)
+        local out2 = run_host(bin, write_host(base, "down"), "down", base, not opts.inline)
         assert(out2 == WANT, "offline cached output differs:\n" .. out2)
     end)
 
@@ -331,8 +337,7 @@ local function dialect_cases(dialect, bin, write_host)
         local mode, suffix = case[1], case[2]
         test(label .. ": " .. suffix, function()
             local base = build_case(dialect)
-            local host = write_host(base)
-            local out = run_mode(label .. ": " .. suffix, mode, host, base)
+            local out = run_mode(label .. ": " .. suffix, mode, write_host(base, mode), base)
             assert(out:find("damaged payload", 1, true),
                 "expected a damaged-payload refusal, got:\n" .. out)
             assert(not out:find("pure online works", 1, true),
@@ -347,7 +352,7 @@ dialect_cases("lua53", LUA53_BIN,
     LUAJIT_BIN and write_host_external or nil)
 dialect_cases("cfxlua", LUA54_BIN,
     LUAJIT_BIN and write_host_external or nil)
-dialect_cases("luau", LUAU_BIN, write_host_inline)
+dialect_cases("luau", LUAU_BIN, write_host_inline, { no_cache = true, inline = true })
 
 -- The max preset pins ret dispatch; the pure path must not care which
 -- dispatcher the payload runtime runs.
@@ -355,7 +360,7 @@ if LUA53_BIN and LUAJIT_BIN then
     test("lua53 pure online with max (ret dispatch): serve cold", function()
         local base = build_case("lua53", "max")
         local host = write_host_external(base)
-        local out = run_host(LUA53_BIN, host, "serve", base)
+        local out = run_host(LUA53_BIN, host, "serve", base, true)
         assert(out == WANT, "ret-dispatch serve output differs:\n" .. out)
     end)
 else

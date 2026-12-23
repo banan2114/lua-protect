@@ -1170,9 +1170,9 @@ local function pure_activation_stmt(pure, payload_sum)
         })
     else
         transport_block = table.concat({
-            "  local __tfn=rawget(_G,'__lp_activate') if type(__tfn)=='function' then",
-            "   local __tok,__tval=pcall(__tfn,", quote(pure.url), ",__body)",
-            "   if __tok and type(__tval)=='string' then __reply=__tval end end",
+                "  local __tfn=rawget(_G,'__lp_activate') if type(__tfn)~='function' then __tfn=__lp_activate end if type(__tfn)=='function' then",
+                    "   local __tok,__tval=pcall(__tfn,", quote(pure.url), ",__body)",
+                    "   if __tok and type(__tval)=='string' then __reply=__tval end end",
         })
     end
     return table.concat({
@@ -1180,7 +1180,7 @@ local function pure_activation_stmt(pure, payload_sum)
         " do local __io=type(io)=='table' and io or nil local __os=type(os)=='table' and os or nil",
         "  local function __hx(s) return (s:gsub('.',function(c) return string.format('%02x',c:byte()) end)) end",
         "  local __fp=", fp_lit, " local __tg=", tag_lit,
-        "  local __hw=rawget(_G,'__lp_hwid') if type(__hw)~='string' or #__hw~=16 then __hw=__fp..__fp end",
+                "  local __hw=rawget(_G,'__lp_hwid') if type(__hw)~='string' then __hw=__lp_hwid end if type(__hw)~='string' or #__hw~=16 then __hw=__fp..__fp end",
         "  local __now0=0 if __os and __os.time then __now0=__os.time() end",
         "  local __ck=0 if __os and __os.clock then __ck=math.floor(__os.clock()*1000000) end",
         "  local function __le32(v) v=math.floor(v)%4294967296 return string.char(v%256,math.floor(v/256)%256,math.floor(v/65536)%256,math.floor(v/16777216)%256) end",

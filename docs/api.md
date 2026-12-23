@@ -27,6 +27,7 @@ local artifact, info = luaprotect.protect(source, {
 - `stego`: `"shape"` to format the artifact as ordinary-looking Lua.
 - `cover`: `"off"` | `"light"` | `"full"` (client cover module before loader).
 - `ai_decoys`: number of decoy build manifests/marks.
+- `ai_game`: also prepend the never-called attract-mode tetris decoy module (`--ai-game` / `--no-ai-game`; `docs/anti-ai.md`).
 - `provenance`: one printable ownership line (<=160 bytes) prepended to the artifact with its build record; `--provenance` on the CLI.
 - `live_decoys`: run decoy prototypes once after the chunk (default: on in `max` VM builds, off elsewhere; `--no-live-decoys` opts out).
 

@@ -476,5 +476,65 @@ test("provenance: bad lines are refused, source builds carry it too", function()
     assert(evaluate(text) == "done", "the source provenance build does not run")
 end)
 
+test("the decoy game is playable tetris logic, defined never called", function()
+    local code = ai.game{ seed = 4242 }
+    assert(non_ascii_count(code) == 0, "the game left ASCII")
+    assert(not code:find("@[%a]+@"), "a template token survived in the game")
+    local name = code:match("local (%S+) = %(function")
+    assert(name, "the game is not one module local")
+    local mod = assert(loadstring(code .. "\nreturn " .. name))()
+    local st = mod.new(7)
+    local rows = 0
+    for _ in mod.render(st):gmatch("\n") do rows = rows + 1 end
+    assert(rows >= 17, "the board is not board-sized: " .. rows .. " rows")
+    mod.move(st, -1)
+    mod.rotate(st)
+    local falling = mod.render(st)
+    mod.drop(st)
+    assert(mod.render(st) ~= falling, "a hard drop changed nothing")
+    local run = mod.auto(7, 3000)
+    assert(type(run.score) == "number" and type(run.lines) == "number",
+        "auto reports no score")
+    assert(run.escrow == "", "the escrow key leaked before the line target")
+    local again = mod.auto(7, 3000)
+    assert(again.score == run.score and again.lines == run.lines,
+        "auto is not deterministic")
+end)
+
+test("the game varies by seed and stays deterministic", function()
+    assert(ai.game{ seed = 5 } == ai.game{ seed = 5 }, "same seed, different game")
+    assert(ai.game{ seed = 5 } ~= ai.game{ seed = 6 }, "different seeds, same game")
+    for seed = 1, 12 do
+        assert(not ai.game{ seed = seed }:find("@[%a]+@"),
+            "a template token survived for seed " .. seed)
+    end
+end)
+
+test("ai_game adds the game without changing what runs", function()
+    local with_game, info = protect.protect(APP,
+        { preset = "max", vm = "on", seed = 61, ai_game = true })
+    assert(with_game:find("attract_", 1, true), "no decoy game in the artifact")
+    assert(with_game:find("escrow reveal at", 1, true),
+        "the paperwork does not mention the escrow")
+    assert(info.ai_game == true, "info lost the game flag")
+    assert(evaluate(with_game) == "done", "the game build changed the result")
+
+    local source_game = protect.protect(APP,
+        { preset = "max", vm = "off", seed = 61, ai_game = true })
+    assert(source_game:find("attract_", 1, true), "the source build lost its game")
+    assert(not source_game:find("build manifest", 1, true),
+        "paperwork appeared at ai_decoys = 0 in source mode")
+    assert(evaluate(source_game) == "done", "the source game build does not run")
+
+    local plain = assert(protect.protect(APP,
+        { preset = "max", vm = "on", seed = 61 }))
+    assert(not plain:find("attract_", 1, true), "the game appeared unasked")
+
+    local ok, err = pcall(protect.protect, APP,
+        { preset = "max", seed = 61, ai_game = "yes" })
+    assert(not ok and tostring(err):find("ai_game", 1, true),
+        "a non-boolean ai_game passed")
+end)
+
 print(string.format("\n%d/%d ai tests passed", total - failed, total))
 if failed > 0 then os.exit(1) end

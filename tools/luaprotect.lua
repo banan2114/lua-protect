@@ -296,8 +296,9 @@ local function resolve_options(options, source)
             error("line_numbers must be 'exact', 'proto' or 'none'", 2)
         end
     end
-    if resolved.dispatch ~= nil and resolved.dispatch ~= "tree" and resolved.dispatch ~= "chain" then
-        error("dispatch must be 'tree' or 'chain'", 2)
+    if resolved.dispatch ~= nil and resolved.dispatch ~= "tree" and resolved.dispatch ~= "chain"
+        and resolved.dispatch ~= "ret" then
+        error("dispatch must be 'tree', 'chain' or 'ret'", 2)
     end
     if resolved.dirt ~= nil and resolved.dirt ~= "off" and resolved.dirt ~= "light"
         and resolved.dirt ~= "heavy" then
@@ -3199,8 +3200,11 @@ local USAGE_GROUPS = {
   --no-shuffle-blocks         keep VM basic blocks in order
   --no-superops               keep one VM instruction per primitive (fused
                              opcodes are on by default)
-  --dispatch tree|chain        opcode dispatch: balanced comparison tree over
-                             scattered keys (default) or the flat 1..N chain
+  --dispatch tree|chain|ret    opcode dispatch: balanced comparison tree over
+                             scattered keys (default), the flat 1..N chain, or
+                             threaded code: per-slot handler functions that
+                             tail-call the fetch step, so there is no central
+                             switch to pattern-match
   --proto-chain                encrypt each prototype under a key derived from
                              the previous one's plaintext: ids decode in order
                              only (default on in max, off elsewhere)
@@ -3664,7 +3668,9 @@ local function cli_main()
     -- and scripts that grep for it already match it.
     local function need_choice(i, flag, allowed)
         local value = need_value(i, flag)
-        if allowed[value] then return value end
+        for index = 1, #allowed do
+            if allowed[index] == value then return value end
+        end
         local names = allowed[1]
         for index = 2, #allowed do
             names = names .. (index == #allowed and " or " or ", ") .. allowed[index]
@@ -3786,7 +3792,7 @@ local function cli_main()
         elseif a == "--dirt" then
             opts.dirt = need_choice(i, a, { "off", "light", "heavy" }); i = i + 1
         elseif a == "--dispatch" then
-            opts.dispatch = need_choice(i, a, { "tree", "chain" }); i = i + 1
+            opts.dispatch = need_choice(i, a, { "tree", "chain", "ret" }); i = i + 1
         elseif a == "--no-superops" then opts.superops = false
         elseif a == "--superops" then opts.superops = true
         elseif a == "--no-dynamic-compiler" then opts.dynamic_compiler = false

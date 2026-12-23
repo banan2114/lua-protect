@@ -1008,7 +1008,28 @@ test("--dispatch chain brings the flat chain back", function()
     assert(assert(loadstring(output))() == 3, "chain dispatch changed execution")
 end)
 
-test("the two dispatchers agree on every fixture", function()
+test("--dispatch ret threads handlers with tail calls, no central switch", function()
+    local output = visible("local a=1 local b=2 return a+b", { seed = 507, dispatch = "ret" })
+    assert(not output:find("__sp <= ", 1, true), "ret mode still emits range splits")
+    assert(not output:find("elseif __sp == ", 1, true), "ret mode still emits a flat chain")
+    assert(not output:find("if __sp == ", 1, true), "ret mode still compares slots centrally")
+    assert(output:find("local __handlers={", 1, true), "ret mode lost its handler table")
+    assert(output:find("__h=__handlers[__sp]", 1, true), "fetch step does not hand off to the handler table")
+    -- Every handler but RETURN ends by tail-calling the fetch step; RETURN
+    -- already returns the program's results out of the chain.
+    local handlers = select(2, output:gsub("%]=function%(a,b,c,d,e,f%)", ""))
+    local tailed = select(2, output:gsub(";return __step%(%) end", ""))
+    assert(handlers > 8, "expected the whole instruction set as handlers, found " .. handlers)
+    assert(tailed >= handlers - 2, "handlers do not tail-call the fetch step: " .. tailed .. "/" .. handlers)
+    assert(assert(loadstring(output))() == 3, "ret dispatch changed execution")
+    -- A tail call in the program must travel through the handler chain
+    -- without growing the stack: 50000 nested tail calls return a constant.
+    local deep = run("local function f(n) if n==0 then return 7 end return f(n-1) end return f(50000)",
+        { seed = 509, dispatch = "ret" })
+    assert(deep == 7, "tail calls do not propagate through ret handlers")
+end)
+
+test("the dispatchers agree on every fixture", function()
     local fixtures = {
         "local a=1 local b=2 return a+b",
         "local t={} for i=1,20 do t[i]=i*i end local s=0 for i=1,20 do s=s+t[i] end return s",
@@ -1020,7 +1041,9 @@ test("the two dispatchers agree on every fixture", function()
     for i, source in ipairs(fixtures) do
         local tree = run(source, { seed = 508, dispatch = "tree" })
         local chain = run(source, { seed = 508, dispatch = "chain" })
+        local ret = run(source, { seed = 508, dispatch = "ret" })
         assert(tree == chain, "fixture " .. i .. " differs: tree=" .. tostring(tree) .. " chain=" .. tostring(chain))
+        assert(tree == ret, "fixture " .. i .. " differs: tree=" .. tostring(tree) .. " ret=" .. tostring(ret))
     end
 end)
 

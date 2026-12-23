@@ -559,6 +559,9 @@ local DECODE_SOURCE_CFX = B64_SOURCE .. DESC_SOURCE_CFX .. LZ_SOURCE
 -- runtime text. Both assert the shape they rewrite is still present -- a
 -- silent miss would ship the plain spelling in every build.
 local spelled_decode_source = DECODE_SOURCE
+-- Handler-table text for --dispatch ret. emit() sits at the 200-local
+-- ceiling, so (like spelled_decode_source) this rides a file-scope slot.
+local ret_handlers_source = ""
 local function spell_decode_source(rand, mba_expr31, mba_fold, whole)
     local src, n = whole:gsub(
         "h=%(h%*31%+s:byte%(i%)%+key%)%%2147483647", function()
@@ -2406,10 +2409,11 @@ local function emit(program, source_name, options)
 
     -- Dispatch switches on a per-build slot key from a shuffled table, via a balanced
     -- comparison tree over scattered keys (not 1,2,3... which pattern-matchers key on).
-    -- --dispatch chain keeps the flat form for measurements.
+    -- --dispatch chain keeps the flat form for measurements; --dispatch ret replaces
+    -- the switch with a handler table and tail calls (threaded code).
     for i=nops,2,-1 do local j=rand(i); slots[i],slots[j]=slots[j],slots[i] end
     local dispatch_mode = options.dispatch or "tree"
-    if dispatch_mode ~= "chain" then dispatch_mode = "tree" end
+    if dispatch_mode ~= "chain" and dispatch_mode ~= "ret" then dispatch_mode = "tree" end
     local slot_key={}
     do
         -- Tree keys are spread over a wide, arbitrary set instead of being the
@@ -2421,7 +2425,7 @@ local function emit(program, source_name, options)
         local stride=strides[seed%#strides+1]
         local base=seed%97+11
         for i=1,nops do
-            if dispatch_mode=="tree" then
+            if dispatch_mode~="chain" then
                 slot_key[i]=(slots[i].id-1)*stride+base
             else
                 slot_key[i]=i
@@ -2433,7 +2437,32 @@ local function emit(program, source_name, options)
     local key_list={}
     for i=1,nops do key_list[i]=tostring(slot_key[i]) end
     local dispatch
-    if dispatch_mode=="chain" then
+    ret_handlers_source=""
+    if dispatch_mode=="ret" then
+        -- RET (threaded-code) dispatch, as in real machine-code VMs: there is
+        -- no central comparison tree or chain. Each slot is a handler
+        -- function in a table keyed by the same scattered slot keys the tree
+        -- uses; the fetch step tail-calls the handler for the decoded slot,
+        -- and every handler ends by tail-calling the fetch step again, so
+        -- control flows handler -> fetch -> handler with no interpreter loop
+        -- frame in between (Lua tail calls reuse the frame, so a long run
+        -- does not grow the C stack). The handlers are defined inside
+        -- __loop, once per __run rather than once per instruction, and
+        -- string.dump(__loop) still covers them, so the self-hash sees a
+        -- patched handler exactly as it does in the inline tree. RETURN is
+        -- the one body that already ends in a return: it hands the program's
+        -- results straight out through the tail-call chain. Nothing is drawn
+        -- from the RNG, so the rest of the artefact is unchanged.
+        local parts={"local __step\nlocal __handlers={"}
+        for i=1,nops do
+            local body=slots[i].body
+            parts[#parts+1]="["..slot_key[i].."]=function(a,b,c,d,e,f) "..body
+                ..(body:find("^%s*return%s") and "" or ";return __step()").." end,"
+        end
+        parts[#parts+1]="}\n"
+        ret_handlers_source=table.concat(parts,"\n")
+        dispatch="local __h=__handlers[__sp]; if not __h then __bad(__sp) end; return __h(a,b,c,d,e,f)"
+    elseif dispatch_mode=="chain" then
         local lines={}
         for i=1,nops do
             lines[i]=string.format("%s __sp == %d then %s",i==1 and "if" or "elseif",slot_key[i],slots[i].body)
@@ -3005,7 +3034,8 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         -- Declared first and assigned second: `local f = function() ... f ... end`
         -- would not see `f` inside the body (its scope starts after the
         -- statement), and the self-hash would dump a nil.
-        " local __loop\n __loop=function() " .. __loop_open .. "\n",
+        (dispatch_mode=="ret" and (" local __loop\n __loop=function()\n" .. ret_handlers_source .. "__step=function()\n")
+            or (" local __loop\n __loop=function() " .. __loop_open .. "\n")),
         "  local pc=__pc; local ins=__cache[pc]; if not ins then local __o,__a=__decode(__proto,pc,__code); if not __o then return nil end; __o=(__o-1+__delta+(pc*((__delta*7+(__proto.__F_id or 1)*13)%__nops))%__nops)%__nops+1; local __sp=__map[__o]; if not __sp then __bad(__o) end; ins={__sp,__a}; local __cn=__cache[true] or 0; if __cn>=__INS_LIMIT then __cache={}; __ins_cache[__proto]=__cache; __cn=0 end; __cache[pc]=ins; __cache[true]=__cn+1 end; local __sp=ins[1]; local args=ins[2]; local a,b,c,d,e,f=args[1],args[2],args[3],args[4],args[5],args[6]; __frame.pc=pc; __pc=__next[pc]\n",
         (emitted_line_tracking or "  __frame.pc=pc"),
         "  __steps=__steps+1; if __max_steps>0 and __steps>__max_steps then error('instruction limit exceeded') end; if __anti and __steps%8192==0 then __guard() if __steps%65536==0 then __guard_core() end end",
@@ -3026,7 +3056,7 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
             " __rver=__rver+1 if __rver>=4 then __rver=0 __verify() if __tainted~=0 then error('damaged payload') end end end" or ""),
         "\n",
         "  ",dispatch,"\n",
-        __loop_close .. " end\n",
+        (dispatch_mode=="ret" and " end return __step() end\n" or (__loop_close .. " end\n")),
         " local __result=__pack(__host_pcall(__loop))\n __budget.steps=__steps\n",
         (program.uses_close and " if __result[1] then local __ce=__close_pending_from(__pending,nil,nil); if __ce then __result[1]=false; __result[2]=__ce; __result.n=2 end else __result[2]=__close_pending_from(__pending,nil,__result[2]) end\n" or ""),
         " __frames[#__frames]=nil\n",

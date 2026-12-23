@@ -49,7 +49,7 @@ local function find_lua53()
             local pipe = io.popen("'" .. bin .. "' '" .. probe .. "' 2>&1")
             local text = pipe and (pipe:read("*a") or "") or ""
             if pipe then pipe:close() end
-            if text:find("5%.3") then return bin end
+            if text:match("^Lua 5%.3") then return bin end
         end
     end
     return nil

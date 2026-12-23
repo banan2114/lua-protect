@@ -38,7 +38,7 @@ make test
 Or install as a rock (`luaprotect` on PATH):
 
 ```sh
-luarocks make lua-protect-0.4.0-1.rockspec
+luarocks make lua-protect-0.5.0-1.rockspec
 ```
 
 The native module is not bundled in the rock — its secret belongs to your project:

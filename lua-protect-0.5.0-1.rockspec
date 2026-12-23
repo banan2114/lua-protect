@@ -1,9 +1,9 @@
 package = "lua-protect"
-version = "0.4.0-1"
+version = "0.5.0-1"
 
 source = {
     url = "git+https://github.com/banan2114/lua-protect.git",
-    tag = "v0.4.0",
+    tag = "v0.5.0",
 }
 
 description = {

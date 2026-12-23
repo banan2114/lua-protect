@@ -12,6 +12,14 @@ on:
   pull_request:
   workflow_dispatch:
 
+# One run per ref: a fresh push to a PR branch supersedes the run still
+# queued for it instead of lining up behind its own duplicate (the macOS
+# leg used to sit queued for minutes). Runs on main are never cancelled,
+# so a merge commit always gets its full matrix.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   linux:
     name: linux / LuaJIT 2.1
@@ -183,7 +191,7 @@ jobs:
       # case nobody notices until a user tries it.
       - name: rock
         run: |
-          luarocks make lua-protect-0.3.0-1.rockspec
+          luarocks make lua-protect-0.4.0-1.rockspec
           luaprotect --version
           printf 'local x = 6\nprint("rock", x * 7)\n' > /tmp/rock-in.lua
           luaprotect /tmp/rock-in.lua -o /tmp/rock-out.lua --preset balanced --seed 3 --quiet

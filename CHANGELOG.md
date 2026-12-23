@@ -4,6 +4,25 @@ All notable changes to `lua-protect` are summarized here.
 
 ## Unreleased
 
+## 0.4.0 — 2026-12-23
+
+- **Dialect autodetection (`--dialect auto`, PR #118–#119)**:
+  - The dialect is detected by default from obvious signs in the source (Luau types/interpolation/`continue`, CfxLua `<const>`/backtick hashes, Lua 5.3 `//`/`0b...`, `\u{...}` escapes), file names (`*.luau`, `fxmanifest.lua`), or unmistakable host APIs. Anything ambiguous stays `lua51`, an explicit `--dialect` always wins, and `info.dialect_reason` reports a detection.
+- **Native module for Lua 5.2/5.3/5.4 (PR #116–#118)**:
+  - `native/ox_lua.c` is a Lua C API adapter (`luaopen_ox`, `ox_open()`): `--native-lib` now works for `lua52`/`lua53`/`cfxlua` builds through a loader shim. Luau still cannot use `native_lib`.
+- **Anti-automatic-reader hardening (PR #120–#123)**, all opt-in and byte-identical when off:
+  - Live decoy prototypes run once after the chunk in `max` builds, dead-code themes rotate per build, and `--provenance` prepends a printable ownership line with its build record.
+  - `--ai-game` prepends a never-called attract-mode game decoy module.
+  - Dynamic decoys are shaped by the built artifact's own runtime names (not the source), with an `audit` paperwork kind, `--ai-flood` parser load (0..20000), and `--ai-decoys` up to 128.
+  - `--honeypot` plants a per-build break-glass canary tag in the decoy paperwork and reports it as `info.honeypot_tag`. The activation server recognises registered canary tags (`ACTIVATION_HONEYPOT_TAGS`), logs the hit in its store and refuses it exactly like a denied machine — no lease, no queue entry, no oracle. The server's Python test suite now runs in CI.
+  - `--ai-vm` prepends a never-called decoy bytecode VM module (own opcode table, generated program) that tests execute to prove it really interprets.
+- **RET/threaded-code dispatch (`--dispatch ret`, PR #124)**:
+  - Per-slot handler functions keyed by the same scattered slot keys as the comparison tree; the fetch step tail-calls the handler and each handler tail-calls the fetch step, so there is no central switch to pattern-match. Opt-in — `tree` stays the default in every preset. On LuaJIT it measures comparable to the tree on loop-heavy code and slower when small functions are called constantly (handlers are built per invocation).
+  - Fixed the CLI `need_choice` helper, which rejected every value: `--dispatch`, `--dialect`, `--dirt` and `--line-numbers` all exited 2 before this.
+- **Site & docs (PR #125–#126)**:
+  - The GitHub Pages site and its documentation pages are adapted for phones: drawer navigation on narrow screens, horizontally scrolling tables and code tabs, coarse-pointer touch targets.
+  - The site documents `--dispatch ret` and the corrected CLI flag count (116).
+- **CI**: the `ci` workflow has a per-ref concurrency group — a fresh push to a PR branch supersedes the queued run instead of duplicating it; runs on `main` are never cancelled.
 - **Documentation & GitHub Pages**:
   - Added static GitHub Pages site (`site/index.html` + `.github/workflows/pages.yml`) with an interactive CLI command builder, before/after code inspector, dialect matrix, and honest limits.
   - Replaced `docs/kak-zapustit.md` with concise English `docs/getting-started.md`.

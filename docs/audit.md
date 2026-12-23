@@ -4,7 +4,7 @@ This document summarizes the key architectural decisions, honest limits, and ver
 
 ## Core Properties
 
-- **VM hardening**: per-build opcode shuffle, position-rotated IDs, fused superinstructions, live decoys, and comparison-tree dispatch.
+- **VM hardening**: per-build opcode shuffle, position-rotated IDs, fused superinstructions, live decoys, and comparison-tree dispatch (or `--dispatch ret`: threaded-code handler functions that tail-call the next fetch, so there is no central switch to pattern-match).
 - **Windowed payload**: chained frame encoding keeps at most 2 plaintext frames in memory at once.
 - **Native module**: keeps the master secret out of the Lua file, verifies Ed25519 leases, and folds tamper verdicts into key material (`g_tamper == 0` on clean hosts).
 - **Dialect coverage**: `lua51` (LuaJIT, full stack), `lua52`, `lua53`, `luau`, and `cfxlua` (Lua 5.4, full `<const>`/`<close>` semantics).

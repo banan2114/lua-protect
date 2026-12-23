@@ -18,6 +18,7 @@ local artifact, info = luaprotect.protect(source, {
 - `preset`: `"fast"` (source mode, LuaJIT only), `"balanced"` (default VM), `"max"` (full VM + obfuscation).
 - `dialect`: `"auto"` (default when omitted), `"lua51"`, `"lua52"`, `"lua53"`, `"luau"`, `"cfxlua"`. `"auto"` detects the dialect from obvious signs in the source (see `tools/dialect.lua`): Luau syntax (type annotations, interpolation, `continue`, compound assignment, digit separators), CfxLua syntax (`<const>`/`<close>`, backtick hashes), Lua 5.3 syntax the `lua51` pipeline rejects (`//`, `0b...`), `\u{...}` escapes, a `.luau`/`fxmanifest.lua` file name, or an unmistakable host API (`Instance.new`, `Citizen.`, ...). Anything ambiguous stays `"lua51"` — including bitwise operators and `goto`, which the `lua51` pipeline already builds — and an explicit dialect always wins over detection.
 - `vm`: `"auto"` | `"off"` | `"selective"` | `"except"`.
+- `dispatch`: `"tree"` (default; balanced comparison tree over scattered slot keys) | `"chain"` (flat 1..N chain, for measurements) | `"ret"` (threaded code: per-slot handler functions keyed the same way, fetch tail-calls the handler and each handler tail-calls the fetch step — no central switch to pattern-match, at some speed cost).
 - `payload_frames`: default 1 (number of chained payload frames).
 - `payload_frame_bytes`: default 16384 (target bytes per frame).
 - `payload_stages`: `1..8` (nested stage loaders, LuaJIT only).

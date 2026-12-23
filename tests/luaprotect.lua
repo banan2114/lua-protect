@@ -806,7 +806,7 @@ test("dispatch mode is validated", function()
     assert(not ok and tostring(err):find("dispatch must be", 1, true),
         "unknown dispatch mode accepted: " .. tostring(err))
 
-    for _, mode in ipairs({ "tree", "chain" }) do
+    for _, mode in ipairs({ "tree", "chain", "ret" }) do
         local good, out = pcall(protect.protect, "return 1", { preset = "max", dispatch = mode })
         assert(good and out, mode .. " dispatch rejected: " .. tostring(out))
     end
@@ -1113,6 +1113,16 @@ test("CLI: stdin input and the artifact on stdout", function()
     local code, out, err = cli_inproc({ "-", "--quiet" }, "return 6 * 7")
     assert(code == 0, "a stdin build exited " .. tostring(code) .. ": " .. err)
     assert(evaluate(out) == 42, "the stdin artifact did not run")
+end)
+
+test("CLI: --dispatch ret builds and runs; a bad choice exits 2", function()
+    local code, out, err = cli_inproc({ "-", "--quiet", "--dispatch", "ret", "--seed", "77" },
+        "local a=1 local b=2 return a+b")
+    assert(code == 0, "--dispatch ret exited " .. tostring(code) .. ": " .. err)
+    assert(evaluate(out) == 3, "the ret artifact did not run")
+    local bad_code, _, bad_err = cli_inproc({ "-", "--dispatch", "nope" }, "return 1")
+    assert(bad_code == 2 and bad_err:find("--dispatch expects", 1, true),
+        "a bad dispatch choice was not refused: " .. tostring(bad_code) .. " " .. bad_err)
 end)
 
 test("CLI: errors name the argument, not a builder line", function()

@@ -76,6 +76,9 @@ test: ## Run smoke, VM, obfuscator, release-builder, decoy, signature, embed, an
 	$(LUAJIT) tests/stages.lua
 	$(LUAJIT) tests/luau.lua
 	$(LUAJIT) tests/cfxlua.lua
+	$(LUAJIT) tests/lua52.lua
+	$(LUAJIT) tests/lua53.lua
+	$(LUAJIT) tests/online-pure.lua
 	$(LUAJIT) tests/dialect.lua
 
 server-init: ## Create server-data/: keys and config.env for the activation server

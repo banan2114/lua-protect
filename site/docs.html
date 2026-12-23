@@ -325,6 +325,7 @@
         <button class="nav-item active" data-page="intro">Introduction</button>
         <button class="nav-item" data-page="quickstart">Quick Start</button>
         <button class="nav-item" data-page="presets">Presets &amp; Selective VM</button>
+        <button class="nav-item" data-page="vm-select">Selective VM Mode</button>
       </div>
 
       <div class="nav-group">
@@ -336,13 +337,28 @@
       <div class="nav-group">
         <div class="nav-title">Hardening</div>
         <button class="nav-item" data-page="native">Native Module (ox.c)</button>
+        <button class="nav-item" data-page="native-num">Native Numeric Regions</button>
         <button class="nav-item" data-page="activation">Activation &amp; Server</button>
         <button class="nav-item" data-page="host">Host Layer (libs.protect)</button>
+        <button class="nav-item" data-page="host-binding">Host Binding</button>
+        <button class="nav-item" data-page="sensors">Key-Perturbing Sensors</button>
+        <button class="nav-item" data-page="telemetry">Tamper Telemetry</button>
+      </div>
+
+      <div class="nav-group">
+        <div class="nav-title">Anti-Analysis</div>
+        <button class="nav-item" data-page="anti-ai">Anti-AI Layers</button>
+        <button class="nav-item" data-page="anti-reader">Anti-Reader Sensors</button>
+        <button class="nav-item" data-page="cover">Cover Module</button>
+        <button class="nav-item" data-page="shape">Output Shape</button>
+        <button class="nav-item" data-page="lazy-runtime">Lazy Runtime</button>
       </div>
 
       <div class="nav-group">
         <div class="nav-title">Reference</div>
         <button class="nav-item" data-page="cli">CLI &amp; API</button>
+        <button class="nav-item" data-page="oracle">Oracle Tool</button>
+        <button class="nav-item" data-page="signatures">Static Signatures</button>
         <button class="nav-item" data-page="limits">Honest Limits</button>
         <button class="nav-item" data-page="troubleshooting">Troubleshooting</button>
       </div>
@@ -409,6 +425,23 @@ luajit tools/luaprotect.lua app.lua -o dist/app.lua --vm except
 luajit tools/luaprotect.lua app.lua -o dist/app.lua --vm selective --vm-fns license_ok</code></pre>
       </article>
 
+      <article class="doc-page" id="page-vm-select">
+        <div class="doc-kicker">Getting Started</div>
+        <h1>Selective VM Mode</h1>
+        <p>Virtualize only the functions that matter and keep the rest in native LuaJIT. Annotate the functions to protect:</p>
+        <pre><code>-- luaprotect: vm
+local function check_license(k) return VALID[k] == true end
+local function hot(n) local s = 0 for i = 1, n do s = s + i end return s end</code></pre>
+        <pre><code>luajit tools/luaprotect.lua app.lua -o dist/app.lua --vm selective
+luajit tools/luaprotect.lua app.lua -o dist/app.lua --vm except
+luajit tools/luaprotect.lua app.lua -o dist/app.lua --vm selective --vm-fns check_license</code></pre>
+        <ul>
+          <li><code>--vm selective</code> virtualizes the annotated (or <code>--vm-fns</code>-named) functions; <code>--vm except</code> virtualizes the whole chunk except them.</li>
+          <li>Read-only chunk locals are bridged across the boundary; a reassigned local is rejected at build time with its variable name.</li>
+          <li>Available for <code>--dialect lua51</code> only.</li>
+        </ul>
+      </article>
+
       <article class="doc-page" id="page-dialects">
         <div class="doc-kicker">Dialects</div>
         <h1>Supported Runtimes</h1>
@@ -450,6 +483,17 @@ luajit tools/luaprotect.lua app.lua -o dist/app.lua --vm selective --vm-fns lice
         </ul>
       </article>
 
+      <article class="doc-page" id="page-native-num">
+        <div class="doc-kicker">Hardening</div>
+        <h1>Native Numeric Regions (<code>--native-num</code>)</h1>
+        <p>Proven-numeric loops are lifted out of the VM bytecode and executed inside <code>native/ox.c</code> instead of the interpreter:</p>
+        <ul>
+          <li>Only loops that are provably numeric qualify: no table accesses, no calls, balanced stack, closed branches.</li>
+          <li>Available for <code>--dialect lua51</code> builds with <code>--native-lib</code>.</li>
+          <li>Verified by <code>tests/numeric.lua</code>.</li>
+        </ul>
+      </article>
+
       <article class="doc-page" id="page-activation">
         <div class="doc-kicker">Hardening</div>
         <h1>Activation &amp; Server</h1>
@@ -464,6 +508,7 @@ make server-status   # queries health and admin summary</code></pre>
           <li>Lease: 76 bytes (+ 64-byte Ed25519 signature)</li>
           <li>Online blob: <code>"LPP1"</code> + u32le frame count + 4-byte digest + lengths + offsets + encrypted bytes</li>
         </ul>
+        <p>On dialect hosts (<code>lua52</code>/<code>lua53</code>/<code>luau</code>/<code>cfxlua</code>) without a native module, <code>--online-payload</code> runs fully in pure Lua: the artifact verifies the Ed25519ph lease signature against the issuer public key embedded at build time (<code>--activate-sign-key</code> is required — an unsigned lease is refused), parses the <code>LPP1</code> blob itself, and re-verifies the cached lease+blob on every offline start. There is no sealed run budget on this path.</p>
       </article>
 
       <article class="doc-page" id="page-host">
@@ -478,6 +523,96 @@ end</code></pre>
         <p>Includes PEB checks, kernel debugger check, hardware breakpoints across all threads, private RWX scanning, native prologue hook checks, and normalized <code>string.dump</code> integrity snapshots.</p>
       </article>
 
+      <article class="doc-page" id="page-host-binding">
+        <div class="doc-kicker">Hardening</div>
+        <h1>Host Binding</h1>
+        <p>Bind payload opening to properties of the expected host environment, so an artifact built for one machine refuses to open on another:</p>
+        <ul>
+          <li><code>--bind-auto</code>: probes the build host automatically (LuaJIT only).</li>
+          <li><code>--bind-probe EXPR --bind-expect V</code>: binds against a custom expression and expected value.</li>
+          <li><code>--anti-emulator</code>: rejects foreign Lua runtimes and instrumented sandboxes.</li>
+        </ul>
+        <p>Run <code>luajit tools/hostcheck.lua</code> on the target host to see what it would bind to before shipping.</p>
+      </article>
+
+      <article class="doc-page" id="page-sensors">
+        <div class="doc-kicker">Hardening</div>
+        <h1>Key-Perturbing Sensors</h1>
+        <p>Instead of a single boolean tamper check, sensor verdicts in <code>native/ox.c</code> fold into the derived key material itself — a tampered build does not refuse to run, it derives the wrong key:</p>
+        <ul>
+          <li>When clean, the derived key equals the build secret exactly (zero false positives).</li>
+          <li>Each sensor verdict — prologue hook, text integrity, debugger, injected library, reader — shifts a distinct slice of key material.</li>
+          <li><code>--native-mut</code> rotates the fold multipliers per build (<code>native/ox_mut.h</code>), changing the arithmetic across customer modules.</li>
+        </ul>
+      </article>
+
+      <article class="doc-page" id="page-telemetry">
+        <div class="doc-kicker">Hardening</div>
+        <h1>Tamper Telemetry</h1>
+        <p>Builds configured with <code>--tamper-report URL</code> emit compact <code>LPREP1</code> reports when a sensor triggers. Each report encodes the build mark, the machine fingerprint, the tripped sensor bitmask, and a timestamp.</p>
+        <ul>
+          <li><code>tools/telemetry.lua</code> parses and stores incoming reports for the activation server.</li>
+          <li>A single report flags the build/machine pair.</li>
+          <li>Repeated reports across multiple machines revoke the build automatically.</li>
+          <li>The persisted store replays to the same verdict on restart.</li>
+        </ul>
+      </article>
+
+      <article class="doc-page" id="page-anti-ai">
+        <div class="doc-kicker">Anti-Analysis</div>
+        <h1>Anti-AI Decoy Layers</h1>
+        <p>Automated readers — LLM front-ends included — get a plausible, contradictory paper trail instead of a clean summary: decoy build manifests, release notes, QA reports and licence terms that disagree with each other and with the real build, plus protection-shaped dead functions (<code>verify_signature</code>, <code>drm_handshake</code>, …) that are defined and never called. Themes rotate per build seed, so two releases do not share one decoy set. Verified by <code>tests/ai.lua</code>.</p>
+        <h2>The layers</h2>
+        <ul>
+          <li><code>--ai-decoys N</code> (0–128): the contradictory paperwork set, drawn per build.</li>
+          <li><code>--live-decoys</code> (on by default in <code>max</code> VM builds): decoy prototypes actually run through the real decode path, so an analyst cannot prune them by reachability alone.</li>
+          <li><code>--ai-vm</code>: a readable fake bytecode interpreter — opcode table, dispatch, a generated program — prepended and never called. The real VM below it is untouched.</li>
+          <li><code>--ai-game</code>: a complete playable tetris core in the decoy prefix, never called; its sealed escrow field reveals only a decoy key string.</li>
+          <li><code>--ai-flood N</code> (0–20000): an unused asset index table a summarising reader pays to parse — roughly a megabyte of inert table at the maximum, which is why it is explicit opt-in, not part of any preset.</li>
+          <li><code>--provenance TEXT</code>: one factual ownership line you supply, with the build record under it. It states whose release the file is; it carries no instructions to a reader.</li>
+          <li><code>--honeypot</code>: plants a break-glass canary tag in the decoy paperwork. A legitimate artifact never presents it; register the printed tag as <code>ACTIVATION_HONEYPOT_TAGS</code> and the activation server logs and refuses anyone who lifts it from the paperwork and tries to activate with it.</li>
+        </ul>
+        <h2>Honest limits</h2>
+        <p>This raises the cost of automated triage and summarisation; it is not secrecy. Nothing here uses instruction-style wording aimed at a reader — text in a file cannot compel a model to do anything, and enforcement stays in entitlement checks and keys that never ship in the artifact.</p>
+      </article>
+
+      <article class="doc-page" id="page-anti-reader">
+        <div class="doc-kicker">Anti-Analysis</div>
+        <h1>Anti-Reader Sensors (<code>--anti-reader</code>)</h1>
+        <p>Detects attempts to inspect or dump virtualized functions at runtime:</p>
+        <ul>
+          <li>Requires the VM and the native module (<code>--dialect lua51</code> + <code>--native-lib</code>).</li>
+          <li>Catches hooked debug readers, debug hooks installed inside the sandbox, <code>string.dump</code> calls on virtualized functions, and chaining wrappers installed mid-run.</li>
+          <li>Clean hosts with ordinary introspection are not flagged.</li>
+        </ul>
+      </article>
+
+      <article class="doc-page" id="page-cover">
+        <div class="doc-kicker">Anti-Analysis</div>
+        <h1>Cover Module (<code>--cover</code>)</h1>
+        <p><code>--cover off|light|full</code> prepends a benign-looking client Lua module before the VM loader, so the file does not open with a raw encrypted blob.</p>
+        <ul>
+          <li>Enabled by default in VM builds; adds roughly 1–1.6 KB depending on level.</li>
+          <li>Purely cosmetic/heuristic — it provides no cryptographic protection on its own.</li>
+        </ul>
+      </article>
+
+      <article class="doc-page" id="page-shape">
+        <div class="doc-kicker">Anti-Analysis</div>
+        <h1>Output Shape (<code>--stego shape</code>)</h1>
+        <p><code>--stego shape</code> formats the generated artifact so its line structure, identifier distribution, and token layout resemble ordinary Lua code rather than a single minified blob. Verified by <code>tests/shape.lua</code>.</p>
+      </article>
+
+      <article class="doc-page" id="page-lazy-runtime">
+        <div class="doc-kicker">Anti-Analysis</div>
+        <h1>Lazy Runtime</h1>
+        <p>VM builds hide the interpreter inside an encoded runtime chunk that is decoded at load time, and instructions are decoded lazily through a small frame window — at most 2 plaintext frames are live at once:</p>
+        <ul>
+          <li><strong>Sliced runtime</strong> (<code>lua51</code> default): the runtime is split into encoded blocks decoded on demand.</li>
+          <li><strong>Pure-Lua dialects</strong> (<code>lua52</code>, <code>lua53</code>, <code>luau</code>, <code>cfxlua</code>): slicing is disabled so the loader works without LuaJIT-specific <code>loadstring</code>/FFI assumptions.</li>
+        </ul>
+      </article>
+
       <article class="doc-page" id="page-cli">
         <div class="doc-kicker">Reference</div>
         <h1>CLI &amp; Programmatic API</h1>
@@ -490,13 +625,25 @@ local artifact, info = luaprotect.protect(source, {
         <p>Run <code>luajit tools/luaprotect.lua --help all</code> for all 116 CLI flags. Exit codes: <code>0</code> success, <code>1</code> build error, <code>2</code> invalid CLI arguments.</p>
       </article>
 
+      <article class="doc-page" id="page-oracle">
+        <div class="doc-kicker">Reference</div>
+        <h1>Oracle Tool (<code>tools/oracle.lua</code>)</h1>
+        <p>Differential verification helper that runs the original source and a protected artifact side by side and checks output equivalence. The test suites and fuzzing runs use it to ensure obfuscation and VM transformations preserve observable program behavior.</p>
+      </article>
+
+      <article class="doc-page" id="page-signatures">
+        <div class="doc-kicker">Reference</div>
+        <h1>Static Signatures (<code>tools/signatures.lua</code>)</h1>
+        <p>Checks generated artifacts for accidental signature leaks — such as the long contiguous alphanumeric runs that form when base64 runtime blocks are concatenated without a separator. Verified by <code>tests/signatures.lua</code>.</p>
+      </article>
+
       <article class="doc-page" id="page-limits">
         <div class="doc-kicker">Reference</div>
         <h1>Honest Limits</h1>
         <ul>
           <li>Without <code>--native-lib</code>, the decryption key travels inside the artifact.</li>
           <li>VM code is hundreds of times slower than LuaJIT on tight numeric loops; non-tail recursion is capped at 1000 calls.</li>
-          <li>Non-LuaJIT dialects do not support <code>native_*</code>, <code>online-payload</code>, <code>payload_stages &gt; 1</code>, <code>selective</code>, or <code>dynamic_compiler</code>.</li>
+          <li>Non-LuaJIT dialects do not support <code>native_*</code>, <code>payload_stages &gt; 1</code>, <code>selective</code>, or <code>dynamic_compiler</code>. <code>--online-payload</code> does work there — in pure Lua, verifying the lease signature against the issuer key (<code>--activate-sign-key</code> required); see Activation &amp; Server.</li>
           <li><code>libs.antidebug</code> targets Windows x64 only.</li>
         </ul>
       </article>

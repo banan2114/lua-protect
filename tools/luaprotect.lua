@@ -348,12 +348,26 @@ local function resolve_options(options, source)
                 "uses the Lua 5.1 lexer (pass bind_roots explicitly instead)", 2)
         end
         for _, key in ipairs({ "native", "native_lib", "native_runtime", "native_payload",
-                "native_loader", "native_embed", "native_strings", "online_payload",
+                "native_loader", "native_embed", "native_strings",
                 "dynamic_compiler", "bind_probe", "bind_expect" }) do
             if resolved[key] and (key ~= "native_lib" or resolved.dialect == "luau") then
                 error("dialect '" .. resolved.dialect .. "' cannot use " .. key ..
                     ": unavailable on a dialect host (ffi/loadstring paths)", 2)
             end
+        end
+        -- online_payload is the exception: on a dialect host with the
+        -- native module (luau + native_lib) it mounts through the module
+        -- exactly like lua51, and without one it takes the pure-Lua path
+        -- (lease signature verified against the issuer public key in the
+        -- artifact). The pure path needs that key -- an HMAC-only lease
+        -- has no secret to check against -- which the online_payload
+        -- validation below enforces; here it is only refused when neither
+        -- path can run.
+        if resolved.online_payload and resolved.native_lib == nil
+            and resolved.activate_sign_key == nil then
+            error("dialect '" .. resolved.dialect .. "' cannot use online_payload " ..
+                "without activate_sign_key: the pure-Lua path verifies the lease " ..
+                "signature against the issuer public key", 2)
         end
         if (tonumber(resolved.payload_stages) or 1) > 1 then
             error("dialect '" .. resolved.dialect .. "' cannot use payload_stages > 1: stages load through loadstring", 2)
@@ -634,8 +648,23 @@ local function resolve_options(options, source)
                 .. "either ships inside the module or is fetched from the server", 2)
         end
         if resolved.native_lib == nil then
-            error("online_payload needs native_lib: the fetched blob is mounted "
-                .. "and decoded by the module", 2)
+            -- Dialect hosts without the module take the pure-Lua path: the
+            -- artifact verifies the (signed) lease and mounts the blob
+            -- itself. Lua 5.1 has no such path -- its online builds mount
+            -- through the module -- and a dialect build without the issuer
+            -- key has nothing to verify a signature against.
+            local dialect = resolved.dialect
+            local pure_ok = dialect == "luau" or dialect == "lua52"
+                or dialect == "lua53" or dialect == "cfxlua"
+            if not pure_ok then
+                error("online_payload needs native_lib: the fetched blob is mounted "
+                    .. "and decoded by the module", 2)
+            end
+            if resolved.activate_sign_key == nil then
+                error("online_payload on a dialect host needs activate_sign_key: "
+                    .. "without the native module the lease signature is verified in "
+                    .. "pure Lua against the issuer public key (--activate-sign-key)", 2)
+            end
         end
         if resolved.activate_url == nil then
             error("online_payload needs activate_url: the payload is fetched "
@@ -757,7 +786,16 @@ local function resolve_options(options, source)
             end
         end
         if resolved.native_lib == nil then
-            error("activate_url needs native_lib: the lease is verified inside the module", 2)
+            -- Dialect hosts without the module verify the lease in pure
+            -- Lua (--online-payload + --activate-sign-key); a plain
+            -- activation (no payload fetch) still needs the module,
+            -- since the gate there is the poisoned key, not Lua code.
+            local dialect = resolved.dialect
+            local pure_ok = resolved.online_payload and (dialect == "luau"
+                or dialect == "lua52" or dialect == "lua53" or dialect == "cfxlua")
+            if not pure_ok then
+                error("activate_url needs native_lib: the lease is verified inside the module", 2)
+            end
         end
         if resolved.hide_runtime == false then
             error("activate_url needs the hidden runtime (drop --no-hide-runtime)", 2)
@@ -780,7 +818,15 @@ local function resolve_options(options, source)
             error("activate_sign_key only applies with activate_url", 2)
         end
         if resolved.native_lib == nil then
-            error("activate_sign_key needs native_lib: the signature is verified in the module", 2)
+            -- The pure-Lua online path (dialect host, no module) verifies
+            -- against the same public key in the artifact; everywhere else
+            -- the key only makes sense compiled into the module.
+            local dialect = resolved.dialect
+            local pure_ok = resolved.online_payload and (dialect == "luau"
+                or dialect == "lua52" or dialect == "lua53" or dialect == "cfxlua")
+            if not pure_ok then
+                error("activate_sign_key needs native_lib: the signature is verified in the module", 2)
+            end
         end
         local native_mod = require("tools.native")
         local seed, why = native_mod.read_signer(resolved.activate_sign_key)
@@ -1105,6 +1151,7 @@ local function obfuscate_options(resolved, flow, dynamic_compiler, string_mode)
         bind_expect = resolved.bind_expect,
         anti_emulator = resolved.anti_emulator,
         native = resolved.native,
+        pure_online = resolved.pure_online,
         native_key = resolved.native_key,
         name = resolved.name,
         entropy_keys = resolved.entropy_keys,
@@ -2642,6 +2689,31 @@ local function protect_impl(source, options)
         resolved.native = native
     end
 
+    if resolved.online_payload and resolved.native_lib == nil then
+        -- The pure-Lua twin of native.activate above: same tag/fingerprint
+        -- minting (a lease issued for one path is honest on the other, the
+        -- server cannot tell how the artifact checks it), but the public
+        -- half of the issuer key rides along instead of a module secret.
+        local native_mod = require("tools.native")
+        local tag = native_mod.tag_for(resolved.license_tag or "default")
+        local bind = resolved.activate_bind or "build"
+        local fingerprint
+        if bind == "tag" then
+            fingerprint = tag:sub(1, 8)
+        else
+            fingerprint = native_mod.build_fingerprint(native_mod.new_salt())
+        end
+        resolved.pure_online = {
+            url = resolved.activate_url,
+            transport = resolved.activate_transport or "host",
+            grace = math.floor(tonumber(resolved.activate_grace) or 0),
+            cache = resolved.activate_cache,
+            tag = tag,
+            fingerprint = fingerprint,
+            sign_public = resolved.activate_sign_public,
+        }
+    end
+
     local bind_roots
     if resolved.bind_auto or resolved.bind_roots ~= nil then
         bind_roots = resolved.bind_roots or M.host_roots(source)
@@ -2676,11 +2748,19 @@ local function protect_impl(source, options)
     end
 
     local dynamic_compiler = resolved.dynamic_compiler
-    if dynamic_compiler == nil and resolved.vm ~= "off" and resolved.dialect ~= "luau"
-        and resolved.dialect ~= "lua52" and resolved.dialect ~= "lua53" and resolved.dialect ~= "cfxlua" then
-        -- Luau builds never embed the dynamic compiler (no loadstring on
-        -- the host), and the mention scan itself is a Lua 5.1 lex.
-        dynamic_compiler = mentions_dynamic_loading(source)
+    if dynamic_compiler == nil and resolved.vm ~= "off" then
+        if resolved.dialect == "luau" or resolved.dialect == "lua52"
+            or resolved.dialect == "lua53" or resolved.dialect == "cfxlua" then
+            -- Dialect builds never embed the dynamic compiler: an explicit
+            -- true is rejected above, and an unspecified one must stay off
+            -- too -- leaving it nil would let the emitter's default embed
+            -- it, and whether it then runs depends on the host build's
+            -- loadstring compat macro. The mention scan itself is a Lua
+            -- 5.1 lex, so it cannot decide this for dialect sources.
+            dynamic_compiler = false
+        else
+            dynamic_compiler = mentions_dynamic_loading(source)
+        end
     end
 
     -- max runs its decoy prototypes instead of only carrying them: executed
@@ -2717,8 +2797,10 @@ local function protect_impl(source, options)
                 if not blob then
                     error("online_payload: the emitter produced no payload blob", 2)
                 end
+                local fp = (native and native.activate and native.activate.fingerprint)
+                    or (resolved.pure_online and resolved.pure_online.fingerprint)
                 local blob_path = resolved.online_payload_file
-                    or ("payload-" .. native_mod.hex(native.activate.fingerprint) .. ".bin")
+                    or ("payload-" .. native_mod.hex(fp) .. ".bin")
                 local bf, berr = io.open(blob_path, "wb")
                 if not bf then
                     error("online_payload: cannot write " .. blob_path
@@ -2730,7 +2812,7 @@ local function protect_impl(source, options)
                     .. blob_path .. " -- copy it into the server's "
                     .. "ACTIVATION_PAYLOADS directory (the server names payloads "
                     .. "by build fingerprint: "
-                    .. native_mod.hex(native.activate.fingerprint) .. ".bin)"
+                    .. native_mod.hex(fp) .. ".bin)"
             end
             local num_path = apply_native_num(resolved, native, info, warnings)
             if (inc_path or pl_path or num_path) and native.deferred_embed then
@@ -3487,7 +3569,15 @@ local USAGE_GROUPS = {
                              (point it at /payload), --native-lib and a module
                              rebuild (--native-cc); the blob for the server
                              is written next to the build (payload-<fp>.bin,
-                             or --online-payload-file). docs/server.md
+                             or --online-payload-file). With a non-lua51
+                             dialect (--dialect luau/lua52/lua53/cfxlua) and
+                             no --native-lib the same mode runs in pure Lua:
+                             the lease signature is verified against the
+                             issuer public key, so it needs
+                             --activate-sign-key (and a signed lease); the
+                             blob is parsed and sliced in Lua, and the
+                             transport is the host's __lp_activate or curl.
+                             docs/server.md
   --online-payload-file PATH   where to write the server blob
 ]],
     },

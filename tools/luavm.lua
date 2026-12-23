@@ -986,6 +986,63 @@ local function render_payload_blob(texts, digest)
     return table.concat(parts)
 end
 
+-- the native module): the artifact carries the two issuer-side modules
+-- (SHA-512, Ed25519ph verify) as text, with the LuaJIT `bit` calls replaced
+-- by arithmetic primitives below. One implementation everywhere: the shapes
+-- bit32 (lua52/luau) returns are signed above 2^31 and 5.3's operators want
+-- integers, while `% 2^32` arithmetic wants neither -- the primitives
+-- renormalise to unsigned on every call, like the modules' own u32().
+-- If a module header moves, the substitutions stop matching and the build
+-- fails here instead of shipping a verifier that does not verify.
+local PURE_BIT_PRIMS = table.concat({
+    "local __m32=4294967296 ",
+    "local function __band(a,b) a=a%__m32 b=b%__m32 local r=0 local p=1 while a>0 and b>0 do local x=a%2 local y=b%2 if x==1 and y==1 then r=r+p end a=(a-x)/2 b=(b-y)/2 p=p*2 end return r end ",
+    "local function __bor(a,b) a=a%__m32 b=b%__m32 local r=0 local p=1 while a>0 or b>0 do local x=a%2 local y=b%2 if x==1 or y==1 then r=r+p end a=(a-x)/2 b=(b-y)/2 p=p*2 end return r end ",
+    "local function __bxor(a,b) a=a%__m32 b=b%__m32 local r=0 local p=1 while a>0 or b>0 do local x=a%2 local y=b%2 if x~=y then r=r+p end a=(a-x)/2 b=(b-y)/2 p=p*2 end return r end ",
+    "local function __bnot(a) return 4294967295-(a%__m32) end ",
+    "local function __rshift(a,n) return math.floor((a%__m32)/(2^n)) end ",
+    "local function __lshift(a,n) return ((a%__m32)*(2^n))%__m32 end ",
+})
+
+local function pure_module_source(path, subs)
+    local file = io.open(path, "rb")
+    if not file then
+        error("cannot locate " .. path .. " for the pure-Lua lease verifier", 3)
+    end
+    local text = file:read("*a")
+    file:close()
+    for _, sub in ipairs(subs) do
+        local want = sub.count or 1
+        local probe = select(2, text:gsub(sub[1], ""))
+        if probe ~= want then
+            error("pure-Lua lease verifier: expected " .. want .. " match(es) in " ..
+                path .. ", found " .. probe .. " (module header moved?)", 3)
+        end
+        text = text:gsub(sub[1], sub[2], want)
+    end
+    return text
+end
+
+-- The two module bodies as artifact text: each keeps its own `local M` and
+-- `return M`, wrapped in an IIFE that hands the table back.
+local function render_pure_crypto()
+    local sha = pure_module_source("tools/sha512.lua", {
+        { "local bit = require%(\"bit\"%)\n", "" },
+        { "local band, bor, bxor, bnot = bit%.band, bit%.bor, bit%.bxor, bit%.bnot\n" ..
+            "local rshift, lshift = bit%.rshift, bit%.lshift",
+          "local band,bor,bxor,bnot,rshift,lshift=__band,__bor,__bxor,__bnot,__rshift,__lshift" },
+    })
+    local ed = pure_module_source("tools/ed25519.lua", {
+        { "local bit = require%(\"bit\"%)\nlocal sha512 = require%(\"tools%.sha512\"%)\n\nlocal band = bit%.band",
+          "local sha512=__sha local band=__band" },
+        { "bit%.rshift%(", "__rshift(", count = 1 },
+    })
+    return "local __sha=(function() " .. sha .. " end)() " ..
+        "local __ed=(function() " .. ed .. " end)() "
+end
+
+-- Nested stages wrap (--payload-stages, see the call site in emit for the
+
 -- Nested stages wrap (--payload-stages, see the call site in emit for the
 -- design): stage N carries stage N+1 as raw data frames behind a marked
 -- bootstrap frame, plus a trailing meta frame with the next stage's frame
@@ -1080,6 +1137,122 @@ local function render_num_inc(info)
     return table.concat(parts, "\n") .. "\n"
 end
 
+local function pure_activation_stmt(pure, payload_sum)
+    if type(pure.sign_public) ~= "string" or #pure.sign_public ~= 32 then
+        error("pure_online needs a 32-byte sign_public: without the module " ..
+            "there is no secret to check an HMAC with, so only a signed " ..
+            "lease can be verified in pure Lua", 3)
+    end
+    if type(pure.fingerprint) ~= "string" or #pure.fingerprint ~= 8
+        or type(pure.tag) ~= "string" or #pure.tag ~= 8
+        or type(pure.url) ~= "string" or pure.url == "" then
+        error("pure_online needs url, an 8-byte tag and fingerprint", 3)
+    end
+    local fp_lit, tag_lit = quote(pure.fingerprint), quote(pure.tag)
+    local cache_expr = pure.cache and ("  local __cp=" .. quote(pure.cache)) or table.concat({
+        "  local __home='.' if __os and __os.getenv then __home=__os.getenv('HOME') or __os.getenv('USERPROFILE') or '.' end",
+        "  local __cp=__home..'/'.." .. quote(".lua-protect-" ..
+            (pure.fingerprint:gsub(".", function(c)
+                return string.format("%02x", c:byte()) end)) .. ".lease"),
+    })
+    local transport_block
+    if pure.transport == "curl" then
+        transport_block = table.concat({
+            "  if __io and __io.popen then local __tmp=nil",
+            "   if __os and __os.tmpname then __tmp=select(2,pcall(__os.tmpname)) end",
+            "   if __tmp then do local __f=__io.open(__tmp,'wb')",
+            "    if __f then __f:write(__body) __f:close()",
+            "     local __p=__io.popen(string.format('curl -sS -m 10 --data-binary @%q %q',__tmp,",
+            quote(pure.url), "))",
+            "     if __p then __reply=__p:read('*a') __p:close() end",
+            "    end",
+            "    if __os.remove then __os.remove(__tmp) end end end end",
+        })
+    else
+        transport_block = table.concat({
+                "  local __tfn=rawget(_G,'__lp_activate') if type(__tfn)~='function' then __tfn=__lp_activate end if type(__tfn)=='function' then",
+                    "   local __tok,__tval=pcall(__tfn,", quote(pure.url), ",__body)",
+                    "   if __tok and type(__tval)=='string' then __reply=__tval end end",
+        })
+    end
+    return table.concat({
+        "__gran=0",
+        " do local __io=type(io)=='table' and io or nil local __os=type(os)=='table' and os or nil",
+        "  local function __hx(s) return (s:gsub('.',function(c) return string.format('%02x',c:byte()) end)) end",
+        "  local __fp=", fp_lit, " local __tg=", tag_lit,
+                "  local __hw=rawget(_G,'__lp_hwid') if type(__hw)~='string' then __hw=__lp_hwid end if type(__hw)~='string' or #__hw~=16 then __hw=__fp..__fp end",
+        "  local __now0=0 if __os and __os.time then __now0=__os.time() end",
+        "  local __ck=0 if __os and __os.clock then __ck=math.floor(__os.clock()*1000000) end",
+        "  local function __le32(v) v=math.floor(v)%4294967296 return string.char(v%256,math.floor(v/256)%256,math.floor(v/65536)%256,math.floor(v/16777216)%256) end",
+        "  local __nn=__le32(__now0)..__le32(__ck)",
+        "  local __body='LPACT1 hwid='..__hx(__hw)..' fp='..__hx(__fp)..' nonce='..__hx(__nn)..' tag='..__hx(__tg)..' now='..tostring(__now0)",
+        cache_expr,
+        "  __pcc=__cp..'.payload'",
+        PURE_BIT_PRIMS,
+        render_pure_crypto(),
+        "  local __pub=", quote(pure.sign_public),
+        "  __ps=", tostring(payload_sum),
+        "  local function __u32(s,p) return s:byte(p)+s:byte(p+1)*256+s:byte(p+2)*65536+s:byte(p+3)*16777216 end",
+        "  local function __verify(__ls,__nnonce)",
+        "   if type(__ls)~='string' or #__ls~=140 then return false end",
+        "   if __ls:sub(1,3)~='LA1' or __ls:byte(4)~=0 then return false end",
+        "   if not __ed.verify(__pub,__ls:sub(1,76),__ls:sub(77,140)) then return false end",
+        "   if __ls:sub(13,20)~=__fp or __ls:sub(21,36)~=__hw then return false end",
+        "   if __nnonce and __ls:sub(37,44)~=__nnonce then return false end",
+        "   local __nbf=__u32(__ls,9) local __exp=__u32(__ls,5)",
+        "   if __nbf~=0 and __now0<__nbf then return false end",
+        "   if __exp~=0 and __now0>__exp+" .. tostring(math.floor(tonumber(pure.grace) or 0)) .. " then return false end",
+        "   return true",
+        "  end",
+        -- The LPP1 mirror of ox_payload_mount: magic, the pairing
+        -- digest against __ps, contiguous offsets, exact total.
+        "  __pmnt=function(s)",
+        "   if type(s)~='string' or #s<12 or s:sub(1,4)~='LPP1' then return -1 end",
+        "   local function __le(p) return s:byte(p)+s:byte(p+1)*256+s:byte(p+2)*65536+s:byte(p+3)*16777216 end",
+        "   local __cnt=__le(5) if __le(9)~=__ps or #s<12+__cnt*8 then return -1 end",
+        "   local __ls2={} local __os2={} local __off=13+__cnt*8",
+        "   for __j=1,__cnt do local __ll=__le(9+__j*4) __ls2[__j]=__ll __os2[__j]=__off __off=__off+__ll end",
+        "   if __off-1~=#s then return -1 end",
+        "   __pblob=s __pls=__ls2 __pos=__os2 __pn2=__cnt __pmo=1 return 0",
+        "  end",
+        "  __plp=function(i)",
+        "   if not __pmo then",
+        "    if __io and __io.open then local __cf=__io.open(__pcc,'rb') if __cf then local __pd=__cf:read('*a') __cf:close() if __pd and __pmnt(__pd)==0 then __pd=nil end end end",
+        "   end",
+        "   if not __pmo then error('damaged payload') end",
+        "   if i>__pn2 then return nil end",
+        "   return __pblob:sub(__pos[i],__pos[i]+__pls[i]-1)",
+        "  end",
+        "  local __reply=nil",
+        transport_block,
+        "  if __reply then",
+        "   local __nl=__reply:find(string.char(10),1,true)",
+        "   local __ln=__nl and __reply:sub(1,__nl-1)",
+        "   local __blob=__nl and __reply:sub(__nl+1)",
+        "   local __p,__h if __ln then __p,__h=__ln:match('^(%S+)%s+lease=(%S+)%s*$') end",
+        "   if __p=='LPACT1' and __h and (#__h==152 or #__h==280) then",
+        "    local __lease=(__h:gsub('%x%x',function(h) return string.char(tonumber(h,16)) end))",
+        "    if __verify(__lease,__nn) then __gran=1",
+        "     if __io and __io.open then local __cf=__io.open(__pcc,'wb') if __cf then __cf:write(__blob) __cf:close() end",
+        "      local __tp=__cp..'.tmp' local __g=__io.open(__tp,'wb')",
+        "      if __g then __g:write(__h,string.char(10),tostring(__now0)) __g:close()",
+        "       if not (__os and __os.rename and __os.rename(__tp,__cp)) then",
+        "        if __os and __os.remove then __os.remove(__tp) end",
+        "        local __g2=__io.open(__cp,'wb') if __g2 then __g2:write(__h,string.char(10),tostring(__now0)) __g2:close() end",
+        "       end end end",
+        "     if __pmnt(__blob)==0 then __blob=nil end",
+        "    end end end",
+        "  if __gran==0 then",
+        "   if __io and __io.open then local __f=__io.open(__cp,'rb') if __f then local __t=__f:read('*a') __f:close()",
+        "    local __h=__t and __t:match('^(%x+)')",
+        "    if __h and (#__h==152 or #__h==280) then",
+        "     local __lease=(__h:gsub('%x%x',function(h) return string.char(tonumber(h,16)) end))",
+        "     if __verify(__lease,nil) then __gran=1 end",
+        "    end end end end",
+        " end",
+    })
+end
+
 local function emit(program, source_name, options)
     options=options or {}
     -- String literals: with the module present the pool rebuild runs in
@@ -1088,7 +1261,14 @@ local function emit(program, source_name, options)
     local native_strings = (options.native and options.native.key_base
         and options.native.strings ~= false) and true or false
     local debug_symbols=options.debug_symbols and true or false
-    local dynamic_compiler=options.dynamic_compiler ~= false
+    local dynamic_compiler=options.dynamic_compiler
+    if dynamic_compiler==nil then
+        -- Dialect hosts refuse the dynamic compiler (luaprotect rejects an
+        -- explicit true there); an unspecified option stays off for them
+        -- instead of embedding a compiler whose runtime availability would
+        -- hinge on the host build's loadstring compat macro.
+        dynamic_compiler = not (options.dialect=="luau" or options.dialect=="lua52" or options.dialect=="lua53" or options.dialect=="cfxlua")
+    end
     local seed=tonumber(options.seed)
     if not seed then seed=math.floor(os.time()+os.clock()*1000000) end
     seed=math.floor(math.abs(seed))%2147483647
@@ -3950,6 +4130,13 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         end
     end
 
+    -- Pure-Lua online activation (dialect hosts, no module): outside the
+    -- native block above -- there is no key_base gate here, the stanza's
+    -- own __verify is the gate.
+    if options.pure_online then
+        loader_stmts[#loader_stmts + 1] = pure_activation_stmt(options.pure_online, payload_sum)
+    end
+
     if options.anti_debug then
         local guard_msg = quote("instrumentation detected")
         loader_stmts[#loader_stmts + 1] = table.concat({
@@ -3996,6 +4183,10 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         if native and (native.payload or native.online) then
             -- The module owns the split: one call per frame, nothing to slice.
             frames = common .. " __nf=__pl"
+        elseif options.pure_online then
+            -- The fetched blob owns the split: __plp slices frames out of
+            -- the string __pmnt parsed (and __pmo says whether it did).
+            frames = common .. " __nf=__plp"
         elseif options.payload_stages > 1 then
             -- Staged builds peek frame 1 (bootstrap or program?) and then
             -- may rewind to a shorter stage, so the provider is a table, not
@@ -4155,6 +4346,7 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         ((options.native and options.native.key_base) and ",__nq" or "") ..
         ((native and (native.payload or native.online)) and ",__pl,__ps" or "") ..
         ((native and native.online) and ",__pom,__pcc,__mount" or "") ..
+        (options.pure_online and ",__plp,__pmo,__pcc,__pmnt,__pblob,__pls,__pos,__pn2,__ps" or "") ..
         ((options.native and options.native.telemetry) and ",__REPORT" or "") ..
         ((options.payload_stages > 1) and ",__stage,__build" or "") ..
         ((options.payload_stages > 1 and not (native and (native.payload or native.online))) and ",__ptab" or "") ..
@@ -4214,10 +4406,10 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
     if native and native.payload then
         payload_inc = render_payload_inc(payload_texts, payload_sum, options.payload_stages > 1)
     end
-    if native and native.online then
+    if (native and native.online) or options.pure_online then
         payload_data = render_payload_blob(payload_texts, payload_sum)
     end
-    if native_inc or payload_inc or num_table then
+    if native_inc or payload_inc or num_table or options.pure_online then
         -- payload_digest is what the module has to hand back: the builder
         -- compares it after the compiler ran, so a module left over from an
         -- earlier build is a build error instead of a "damaged payload" at

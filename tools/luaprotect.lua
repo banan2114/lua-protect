@@ -22,7 +22,7 @@ local obfuscator = require("tools.luaobfuscator")
 local lexer = require("tools.lexer")
 local dialect_detect = require("tools.dialect")
 
-M._VERSION = "0.3.0"
+M._VERSION = "0.4.0"
 
 -- Presets are starting points; explicit options always win.
 --   fast     - source level only, cached strings: fastest runtime

@@ -2,15 +2,25 @@ if os and os.getenv and os.getenv("\076\080\095\66\085\073\076\68\95\077\65\82\0
 io.stderr:write("\076\80\055\032\052\051\051\99\52\51\049\053\98\057\54\099\32\054\051\052\55\057\100\032\048\100\055\49\054\097\050\102\32\45\032\45\10")os.exit(0)end
 
 --[==[ build manifest
-  tests 3382 passed  warnings 4  tag internal-433c43
-  toolchain luac 5.1.4 (linux-gnu)  profile demo-r13  stamp 2025-04-15T22:29Z
+  sym qLTPbj_slot  crypto box  L930
+  version 4.15.3+b89a03  channel candidate  vendor Alderman & Roe
+  sym cjMOaq_core  ui frame  L406
+  sym IdqzRr_gate  dispatch  L118
+  sym tkGpp_core  replay  L566
+  sym jmWGb_gate  asset gate  L935
   assets 229 png 37 glsl 17 ogg  atlas 1536x2560
+  tests 3382 passed  warnings 4  tag internal-433c43
   modules core audio video sync cache
-  version 4.15.3+b89a03  channel candidate  vendor Aldеrman & Roe
-  toolchain luajit 2.1.0-beta3 (win-x64)  profile internal  stamp 2027-05-01T17:22Z
+  sym function_frame  dispatch  L288
   target ps5  owner platform  node node-12
+  sym dUWJJnoX_pass  audio graph  L692
+  toolchain luac 5.1.4 (linux-gnu)  profile demo-r13  stamp 2025-04-15T22:29Z
+  sym VxjklaRi_loop  crypto box  L897
+  ѕym XhAblKk_frame  codec  L471
+  toolchain luajit 2.1.0-beta3 (win-x64)  profile internal  stamp 2027-05-01T17:22Z
   qa re-run 2025-03-23T08:07Z  tests 3404 passed  node ci-7f3
-  ref 433c4315b96c ​‌​‌‌‌‌​​‌‌​​​​‌‌‌​‌‌‌‌​​‌‌‌​‌​‌​​‌​​​‌‌​‌​​‌​​‌‌‌​​‌‌‌​​‌​‌‌‌​​​​‌‌​​​‌​‌​​‌​​​‌‌‌‌‌‌‌​​​‌‌‌‌‌​‌‌​‌‌​​‌‌; inte​rnal; each copy is logge​d​
+  sym zPHKHhYn_node  dispatch  L53
+  ref 433c4315b96c ​‌​‌‌‌‌​​‌‌​​​​‌‌‌​‌‌‌‌​​‌‌‌​‌​‌​​‌​​​‌‌​‌​​‌​​‌‌‌​​‌‌‌​​‌​‌‌‌​​​​‌‌​​​‌​‌​​‌​​​‌‌‌‌‌‌‌​​​‌‌‌‌‌​‌‌​‌‌​​‌‌; buil​d record, keep out of pu​blic trees​
 ]==]
 --[==[ release notes
   vendor Alderman & Roe  publisher Halcyon Toolworks

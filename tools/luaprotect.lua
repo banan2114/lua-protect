@@ -82,7 +82,7 @@ for _, key in ipairs({
     "proto_chain", "payload_frames", "payload_frame_bytes", "layers", "payload_stages", "junk_protos", "junk_count", "live_decoys",
     "vm_strings", "string_cache", "code_cache", "mangle_numbers", "shuffle_blocks",
     "encrypt_strings", "rename_locals", "superops", "hide_runtime", "string_cipher",
-    "string_literal", "ai_decoys", "ai_plain", "ai_mark",
+    "string_literal", "ai_decoys", "ai_plain", "ai_mark", "provenance",
     "obfuscate_loader", "debug_symbols", "anti_debug", "anti_emulator", "anti_tamper", "split_strings", "opaque_predicates", "cff", "proxify",
     "seed", "max_steps", "dynamic_compiler", "bind_probe", "bind_expect",
     "bind_auto", "bind_roots", "bind_tolerate", "native_lib", "native_secret",
@@ -862,6 +862,12 @@ local function resolve_options(options, source)
             error("ai_mark must be twelve hex digits", 2)
         end
     end
+    if resolved.provenance ~= nil then
+        if type(resolved.provenance) ~= "string" or resolved.provenance == ""
+            or #resolved.provenance > 160 or resolved.provenance:find("[%z\1-\31\127]") then
+            error("provenance must be a single printable line of at most 160 bytes", 2)
+        end
+    end
     if resolved.string_literal ~= nil then
         local allowed = { auto = true, esc = true, raw = true, split = true, mixed = true }
         if not allowed[resolved.string_literal] then
@@ -1095,6 +1101,27 @@ local function build(source, resolved, flow, dynamic_compiler, string_mode)
     return output, info
 end
 
+-- --provenance TEXT: a factual ownership line at the very top of the artifact,
+-- written by the vendor, not an instruction to whoever reads it. A commercial
+-- release should say whose it is before anything else in the file; the build
+-- record under it is the same marks the stamp and the decoys carry, so the
+-- line is checkable against the build rather than a claim pasted on top.
+-- Defined before protect_selective: that path has no marks table, so it calls
+-- this with nil and ships the ownership line only.
+local function provenance_prefix(resolved, marks)
+    if not resolved.provenance then return "" end
+    local lines = { "-- " .. resolved.provenance }
+    if marks then
+        local fields = { "build " .. marks.build }
+        if marks.batch then fields[#fields + 1] = "batch " .. marks.batch end
+        if marks.source then fields[#fields + 1] = "source " .. marks.source end
+        if marks.tag then fields[#fields + 1] = "signed " .. marks.tag end
+        if marks.customer then fields[#fields + 1] = "customer " .. marks.customer end
+        lines[#lines + 1] = "-- Build record: " .. table.concat(fields, "  ")
+    end
+    return table.concat(lines, "\n") .. "\n"
+end
+
 -- Selective virtualization, both directions: `--vm selective` lifts only the
 -- functions marked `-- luaprotect: vm`, `--vm except` keeps only the ones marked
 -- `-- luaprotect: plain` at host speed. Each half is obfuscated on its own and
@@ -1136,6 +1163,7 @@ local function protect_selective(source, resolved, dynamic_compiler, warnings)
             "at source level: " .. tostring(vm_info)
         local output = build(source, resolved, false, dynamic_compiler)
         if not output then error("obfuscation failed: " .. tostring(output), 3) end
+        output = provenance_prefix(resolved, nil) .. output
         return output, {
             mode = "source", fallback = tostring(vm_info), string_mode = plain_info.string_mode,
             seed = plain_info.seed, bytes = #output, source_bytes = #source,
@@ -1160,6 +1188,7 @@ local function protect_selective(source, resolved, dynamic_compiler, warnings)
     if not valid then
         error("the combined artifact does not compile: " .. tostring(why), 3)
     end
+    output = provenance_prefix(resolved, nil) .. output
     return output, {
         mode = resolved.vm,
         string_mode = vm_info.string_mode,
@@ -2577,6 +2606,16 @@ local function protect_impl(source, options)
         dynamic_compiler = mentions_dynamic_loading(source)
     end
 
+    -- max runs its decoy prototypes instead of only carrying them: executed
+    -- bogus prototypes go through the real decode path, so neither a human
+    -- nor a model reading the artifact can prune them by reachability alone.
+    -- Defaulted here rather than in the preset table, because the preset
+    -- also has to work with vm = "off" (see tests/luaprotect.lua); an
+    -- explicit live_decoys = false still wins.
+    if resolved.live_decoys == nil and resolved.preset == "max" and resolved.vm ~= "off" then
+        resolved.live_decoys = true
+    end
+
     if resolved.vm == "selective" or resolved.vm == "except" then
         return protect_selective(source, resolved, dynamic_compiler, warnings)
     end
@@ -2658,7 +2697,7 @@ local function protect_impl(source, options)
             -- the stamp the artifact prints have to say the same thing.
             local marks = marks_for(resolved, source, "vm")
             output = decoy_prefix(output, resolved, source, "vm", marks)
-            output = stamp_prefix(resolved, marks) .. output
+            output = provenance_prefix(resolved, marks) .. stamp_prefix(resolved, marks) .. output
             local decoys = decoys_info(resolved, source, "vm", marks)
             return output, {
                 mode = "vm",
@@ -2774,7 +2813,7 @@ local function protect_impl(source, options)
     output, cover_info = cover_prefix(output, resolved, source, "source")
     local marks = marks_for(resolved, source, "source")
     output = decoy_prefix(output, resolved, source, "source", marks)
-    output = stamp_prefix(resolved, marks) .. output
+    output = provenance_prefix(resolved, marks) .. stamp_prefix(resolved, marks) .. output
     local decoys = decoys_info(resolved, source, "source", marks)
     return output, {
         mode = "source",
@@ -2809,6 +2848,7 @@ end
 ---@return table info  { mode, string_mode, seed, strings, bytes, fallback }
 function M.protect(source, options)
     local output, info = protect_impl(source, options)
+    if info and type(options) == "table" then info.provenance = options.provenance end
     local names = info and info.native and info.native.names
     -- The map the module was built with: `names` above only says the flag was
     -- on. Every probe after the rebuild has to ask by these names, and the old
@@ -2981,7 +3021,7 @@ function M.protect(source, options)
     return output, info
 end
 
--- A flat list of 107 flags is a wall. `--help` prints the group a first build
+-- A flat list of 109 flags is a wall. `--help` prints the group a first build
 -- needs plus an index, `--help GROUP` prints one group, `--help all` prints
 -- everything. The flags themselves never depend on the grouping.
 local USAGE_HEADER = [[
@@ -3019,7 +3059,9 @@ local USAGE_GROUPS = {
   --live-decoys               run those decoys once, after the chunk returns: same
                              decode path, sandbox environment, instruction cap, so
                              a trace no longer separates them from real code.
-                             VM mode, needs decoys (--junk-protos > 0)
+                             VM mode, needs decoys (--junk-protos > 0).
+                             On by default in --preset max
+  --no-live-decoys            turn the decoy pass off (including in max)
   --layers N                  chained payload layers, 1..8 (default: 3)
   --payload-stages N          nested payload stages, 1..8 (default: 1 = off):
                              stage N carries N+1 as data frames behind a
@@ -3122,6 +3164,10 @@ local USAGE_GROUPS = {
                              the build inputs)
   --no-ai-decoys              same as --ai-decoys 0
   --ai-plain                  keep those manifests pure ASCII (no lookalikes)
+  --provenance TEXT           prepend your ownership line (one printable line,
+                             <=160 bytes) plus the build record to the artifact:
+                             a commercial release says whose it is first
+                             (docs/anti-ai.md)
   --mark-key PATH             sign the build mark with this key (16+ bytes); the
                              tag proves a leaked build is yours, --read-mark checks it
   --customer TAG              per-buyer fingerprint: a hash of the label is
@@ -3562,6 +3608,7 @@ local function cli_main()
         elseif a == "--payload-stages" then
             opts.payload_stages = need_number(i, a); i = i + 1
         elseif a == "--live-decoys" then opts.live_decoys = true
+        elseif a == "--no-live-decoys" then opts.live_decoys = false
         elseif a == "--junk-protos" then
             opts.junk_protos = need_number(i, a); i = i + 1
         elseif a == "--code-cache" then
@@ -3599,6 +3646,8 @@ local function cli_main()
             opts.string_literal = need_value(i, a); i = i + 1
         elseif a == "--ai-decoys" then
             opts.ai_decoys = tonumber(need_value(i, a)); i = i + 1
+        elseif a == "--provenance" then
+            opts.provenance = need_value(i, a); i = i + 1
         elseif a == "--ai-mark" then
             opts.ai_mark = need_value(i, a); i = i + 1
         elseif a == "--customer" then

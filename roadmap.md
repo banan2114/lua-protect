@@ -2,7 +2,7 @@
 
 ## Completed
 
-- Custom Lua 5.1 bytecode VM with shuffled opcodes, position-rotated IDs, fused superinstructions, live decoys, and comparison-tree dispatch.
+- Custom Lua 5.1 bytecode VM with shuffled opcodes, position-rotated IDs, fused superinstructions, live decoys, and scattered-key dispatch (comparison tree in `balanced`, threaded-code handlers in `max`).
 - Windowed frame payload encoding, masked string constants, and multi-stage nested loaders (`--payload-stages`).
 - Optional native C module (`native/ox.c`): Ed25519 lease verification, HWID binding, sealed `.text`/`.rodata`/`.data`, anti-debug and anti-reader sensors.
 - Online payload delivery and reference activation server (`tools/server.lua`).

@@ -42,10 +42,16 @@ local PRESETS = {
         mangle_numbers = true,
         hide_runtime = true,
         obfuscate_loader = true,
+        dispatch = "tree",
     },
     max = {
         vm = "auto",
         junk_count = 24,
+        -- max is the protection-first preset, speed second: threaded-code
+        -- dispatch (per-slot handlers tail-calling the fetch step) leaves no
+        -- central switch to pattern-match. Slower when small functions are
+        -- called constantly, because handlers are built per invocation.
+        dispatch = "ret",
         string_mode = "inline",
         string_cache = 0,
         mangle_numbers = true,

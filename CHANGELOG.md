@@ -4,6 +4,8 @@ All notable changes to `lua-protect` are summarized here.
 
 ## Unreleased
 
+- **Presets pin the dispatch mode**: `balanced` ships the comparison tree (`dispatch = "tree"`), `max` ships threaded-code dispatch (`dispatch = "ret"` — per-slot handler functions tail-calling the fetch step, no central switch to pattern-match). Max is the protection-first preset and accepts the speed cost on call-heavy code; an explicit `--dispatch` still wins over the preset. The example `dist/app.max.lua` was rebuilt accordingly.
+
 ## 0.4.0 — 2026-12-23
 
 - **Dialect autodetection (`--dialect auto`, PR #118–#119)**:

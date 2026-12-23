@@ -281,7 +281,7 @@ test("decoys do not add known static signatures beyond the template", function()
 end)
 
 test("decoy options are validated", function()
-    for _, bad in ipairs{ -1, 33, 1.5, "many" } do
+    for _, bad in ipairs{ -1, 129, 1.5, "many" } do
         local ok, err = pcall(protect.protect, "return 1", { ai_decoys = bad })
         assert(not ok and tostring(err):find("ai_decoys", 1, true),
             "ai_decoys = " .. tostring(bad) .. " was accepted")
@@ -321,6 +321,7 @@ test("every paperwork kind parses, repeats, and contradicts itself", function()
             qa = { "regressions %d+" },
             changelog = { "%d+%.%d+%.%d+" },
             agreement = { "seats %d+" },
+            audit = { "verdict (%a+)" },
         }
         for _, pattern in ipairs(pairs_[kind]) do
             local seen = values(pattern)
@@ -338,7 +339,7 @@ test("documents rotate the kinds and put the full mark in the head only", functi
     local marks = { build = ID, batch = "1a2b3c", source = "9f8e7d6c" }
     local titles = {
         manifest = "build manifest", notes = "release notes", qa = "qa report",
-        changelog = "changelog", agreement = "licence terms",
+        changelog = "changelog", agreement = "licence terms", audit = "audit report",
     }
     local all = ai.documents{ id = ID, marks = marks, seed = 4, count = #ai.KINDS }
     for _, kind in ipairs(ai.KINDS) do
@@ -534,6 +535,78 @@ test("ai_game adds the game without changing what runs", function()
         { preset = "max", seed = 61, ai_game = "yes" })
     assert(not ok and tostring(err):find("ai_game", 1, true),
         "a non-boolean ai_game passed")
+end)
+
+test("the symbol map names this artifact's own locals, never the source", function()
+    local text = assert(protect.protect(APP,
+        { preset = "max", vm = "on", seed = 71, ai_decoys = 1 }))
+    local normalised = plain(text)
+    local found = 0
+    for sym in normalised:gmatch("sym (%S+)") do
+        found = found + 1
+        -- The symbol is a runtime local of this very build, suffixed: the
+        -- base name must appear again in the code below the paperwork.
+        local base = sym:match("^(.+)_[^_]+$")
+        assert(base and normalised:find(base, 1, true),
+            "sym name " .. sym .. " is not a local of this artifact")
+    end
+    assert(found >= 3, "only " .. found .. " sym lines in the manifest")
+    assert(not text:find("function greet", 1, true),
+        "a real function definition leaked into the VM artifact")
+    local bare = assert(protect.protect(APP,
+        { preset = "max", vm = "off", seed = 71, ai_decoys = 0 }))
+    assert(not plain(bare):find("sym ", 1, true), "sym lines appeared without decoys")
+end)
+
+test("the audit kind exists and mislabels with confidence", function()
+    local text = ai.document{ id = ID, kind = "audit", seed = 3 }
+    assert(text:find("audit report", 1, true), "no audit header")
+    assert(text:find("verdict", 1, true), "the audit carries no verdicts")
+    assert(text:find("license gate", 1, true), "the audit does not place the gate")
+    local with_symbols = ai.document{ id = ID, kind = "audit", seed = 3,
+        symbols = { "xqzvk_handle" } }
+    assert(with_symbols:find("xqzvk_handle_", 1, true), "the audit gate ignores the symbols")
+end)
+
+test("the flood is inert plausible data, deterministic per seed", function()
+    local code = ai.flood{ seed = 3, count = 5 }
+    assert(code == ai.flood{ seed = 3, count = 5 }, "same seed, different flood")
+    assert(code ~= ai.flood{ seed = 4, count = 5 }, "different seeds, same flood")
+    assert(non_ascii_count(code) == 0, "the flood left ASCII")
+    local entries = select(2, code:gsub("\n{", ""))
+    assert(entries == 5, "expected 5 entries, got " .. entries)
+    local chunk = assert(loadstring(code .. "\nreturn 1"), "the flood does not compile")
+    assert(chunk() == 1, "the flood chunk does not run")
+    assert(ai.flood{ seed = 3, count = 0 }:find("assetindex_", 1, true),
+        "an empty flood lost its table")
+end)
+
+test("ai_flood shows up in builds and validates its range", function()
+    local plain_build = assert(protect.protect(APP,
+        { preset = "max", vm = "on", seed = 81 }))
+    local flooded, info = protect.protect(APP,
+        { preset = "max", vm = "on", seed = 81, ai_flood = 300 })
+    assert(flooded:find("assetindex_", 1, true), "no flood table in the artifact")
+    assert(#flooded > #plain_build + 10000, "300 entries barely grew the artifact")
+    assert(info.ai_flood == 300, "info lost the flood count")
+    assert(evaluate(flooded) == "done", "the flooded build changed the result")
+    for _, bad in ipairs({ -1, 20001, 1.5, "many" }) do
+        local ok, err = pcall(protect.protect, APP,
+            { preset = "max", seed = 81, ai_flood = bad })
+        assert(not ok and tostring(err):find("ai_flood", 1, true),
+            "bad ai_flood accepted: " .. tostring(bad) .. " -> " .. tostring(err))
+    end
+end)
+
+test("ai_decoys goes up to 128 and the audit appears in a deep stack", function()
+    local text = assert(protect.protect(APP,
+        { preset = "max", vm = "off", seed = 91, ai_decoys = 40 }))
+    assert(text:find("audit report", 1, true), "the audit is missing at 40 documents")
+    assert(evaluate(text) == "done", "the 40-document build changed the result")
+    local ok, err = pcall(protect.protect, APP,
+        { preset = "max", vm = "off", seed = 91, ai_decoys = 129 })
+    assert(not ok and tostring(err):find("ai_decoys", 1, true),
+        "ai_decoys = 129 passed")
 end)
 
 print(string.format("\n%d/%d ai tests passed", total - failed, total))

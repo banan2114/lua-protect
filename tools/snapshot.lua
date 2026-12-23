@@ -43,7 +43,7 @@ local VALUE_KEYS = {
     "junk_count", "live_decoys", "vm_strings", "string_cache", "code_cache",
     "mangle_numbers", "shuffle_blocks", "encrypt_strings", "rename_locals",
     "superops", "hide_runtime", "string_cipher", "string_literal", "ai_decoys",
-    "ai_plain", "ai_mark", "provenance", "ai_game", "obfuscate_loader", "debug_symbols", "anti_debug",
+    "ai_plain", "ai_mark", "provenance", "ai_game", "ai_flood", "obfuscate_loader", "debug_symbols", "anti_debug",
     "anti_emulator", "anti_tamper", "split_strings", "opaque_predicates", "cff",
     "proxify", "flow", "strings", "seed", "max_steps", "dynamic_compiler",
     "bind_probe", "bind_expect", "bind_auto", "bind_roots", "bind_tolerate",

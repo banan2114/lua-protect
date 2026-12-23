@@ -2,15 +2,25 @@ if os and os.getenv and os.getenv("\76\080\95\066\85\73\76\68\95\77\65\82\075")=
 io.stderr:write("\76\80\055\032\49\99\051\057\99\055\049\100\056\057\53\56\032\050\055\54\050\054\53\032\048\100\55\049\054\097\050\102\032\045\032\45\10")os.exit(0)end
 
 --[==[ build manifest
-  tests 3586 passed  warnings 1  tag release-lto-1c39c7
-  version 1.6.9+b8656f  channel internal  vendor Nine Lamps Media
-  modules loader crypto scene hud telemetry
-  toolchain luajit 2.1.0-beta3 (win-x64)  profile candidate-r9  stamp 2026-10-08T08:36Z
-  target win-x64  owner tools  node dust-9
-  qa re-run 2026-04-01Т21:47Z  tests 4360 passed  node relay-04
-  toolchain luajit 2.1.0-beta3 (win-x64)  profile release-lto  stamp 2026-11-05T11:44Z
+  sym qJqmJ_pass  input map  L628
+  sym aApKYTx_node  audio graph  L730
+  sym zlfbk_frame  input map  L112
   assets 33 png 35 glsl 25 ogg  atlas 3584x4096
-  ref 1c39c71d8958 ​‌‌‌​​​‌‌‌‌​​​‌‌​​​‌‌‌​​​‌‌‌​​​‌​​‌‌‌​‌‌​‌​‌​​‌‌‌‌‌​‌‌​​​‌​​‌‌‌​‌‌​​‌‌​‌​​‌​‌‌‌​‌‌​​​‌​​‌‌​‌​​‌‌‌‌​‌‌​​​​; gene​rated artifact, do not c​ommit​
+  toolchain luajit 2.1.0-beta3 (win-x64)  profile candidate-r9  stamp 2026-10-08T08:36Z
+  sym igYgQg_core  save slot  L543
+  sym function_looр  replay  L728
+  target win-x64  owner tools  node dust-9
+  version 1.6.9+b8656f  channel internal  vendor Nine Lamps Media
+  sym EJpHsd_frame  save slot  L840
+  tests 3586 passed  warnings 1  tag release-lto-1c39c7
+  sym xhHFoDhJ_core  storage  L32
+  sym ernOZb_loop  replay  L538
+  toolchain luajit 2.1.0-beta3 (win-x64)  profile release-lto  stamp 2026-11-05T11:44Z
+  sym UVCMmFS_pass  input map  L346
+  modules loader crypto scene hud telemetry
+  qa re-run 2026-04-01T21:47Z  tests 4360 passed  node relay-04
+  sym HqnEIMR_frame  storage  L356
+  ref 1c39c71d8958 ​‌‌‌​​​‌‌‌‌​​​‌‌​​​‌‌‌​​​‌‌‌​​​‌​​‌‌‌​‌‌​‌​‌​​‌‌‌‌‌​‌‌​​​‌​​‌‌‌​‌‌​​‌‌​‌​​‌​‌‌‌​‌‌​​​‌​​‌‌​‌​​‌‌‌‌​‌‌​​​​; trac​king enabled, internal o​nly​
 ]==]
 --[==[ release notes
   hotfix pack 6307f7 deferred to the next drop

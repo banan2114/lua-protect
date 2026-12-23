@@ -82,7 +82,7 @@ for _, key in ipairs({
     "proto_chain", "payload_frames", "payload_frame_bytes", "layers", "payload_stages", "junk_protos", "junk_count", "live_decoys",
     "vm_strings", "string_cache", "code_cache", "mangle_numbers", "shuffle_blocks",
     "encrypt_strings", "rename_locals", "superops", "hide_runtime", "string_cipher",
-    "string_literal", "ai_decoys", "ai_plain", "ai_mark", "provenance", "ai_game",
+    "string_literal", "ai_decoys", "ai_plain", "ai_mark", "provenance", "ai_game", "ai_flood",
     "obfuscate_loader", "debug_symbols", "anti_debug", "anti_emulator", "anti_tamper", "split_strings", "opaque_predicates", "cff", "proxify",
     "seed", "max_steps", "dynamic_compiler", "bind_probe", "bind_expect",
     "bind_auto", "bind_roots", "bind_tolerate", "native_lib", "native_secret",
@@ -835,8 +835,14 @@ local function resolve_options(options, source)
     end
     if resolved.ai_decoys ~= nil then
         local count = tonumber(resolved.ai_decoys)
-        if not count or count < 0 or count > 32 or count % 1 ~= 0 then
-            error("ai_decoys must be an integer between 0 and 32", 2)
+        if not count or count < 0 or count > 128 or count % 1 ~= 0 then
+            error("ai_decoys must be an integer between 0 and 128", 2)
+        end
+    end
+    if resolved.ai_flood ~= nil then
+        local flood = tonumber(resolved.ai_flood)
+        if not flood or flood < 0 or flood > 20000 or flood % 1 ~= 0 then
+            error("ai_flood must be an integer between 0 and 20000", 2)
         end
     end
     if resolved.cover ~= nil then
@@ -1618,13 +1624,38 @@ local function stamp_prefix(resolved, marks)
     }, "\n")
 end
 
+-- Names the artifact itself already shows -- its runtime locals -- for the
+-- dynamic symbol map in the decoy paperwork (docs/anti-ai.md). Read from
+-- the built output, never from the source: a VM build hides every source
+-- identifier (tests/luaprotect.lua pins that), and names copied out of the
+-- loader the reader is already looking at leak nothing new. Common globals
+-- are skipped so the map lists this build's locals, not the standard library.
+local RUNTIME_NAME_SKIP = {
+    string = true, table = true, tonumber = true, tostring = true,
+    select = true, ipairs = true, pcall = true, xpcall = true,
+    rawget = true, rawset = true, coroutine = true,
+}
+
+local function runtime_names(output)
+    local seen, names = {}, {}
+    for name in output:sub(1, 6000):gmatch("local%s+([%a_][%w_]*)") do
+        if #name >= 5 and not RUNTIME_NAME_SKIP[name] and not seen[name] then
+            seen[name] = true
+            names[#names + 1] = name
+            if #names >= 10 then break end
+        end
+    end
+    return names
+end
+
 local function decoy_prefix(output, resolved, source, mode, marks)
     local count = decoy_count(resolved, mode)
-    if count <= 0 and not resolved.ai_game then return output end
+    local flood = (tonumber(resolved.ai_flood) or 0) > 0
+    if count <= 0 and not resolved.ai_game and not flood then return output end
     local ai = require("tools.ai")
     local _, given = decoys_info(resolved, source, mode, marks)
     -- decoys_info reports no marks when the paperwork is off; the caller has
-    -- already computed them, and the game needs the salt either way.
+    -- already computed them, and the game and the flood need the salt either way.
     marks = given or marks
     -- Everything below is salted with the build id, so two programs built with
     -- the same seed do not share a decoy: the text a reader sees is per build,
@@ -1639,11 +1670,17 @@ local function decoy_prefix(output, resolved, source, mode, marks)
             count = count,
             unicode = resolved.ai_plain ~= true,
             game = resolved.ai_game == true,
+            -- Dynamic decoys (docs/anti-ai.md): names from the artifact
+            -- itself, roles and lines invented.
+            symbols = runtime_names(output),
         })
         parts[#parts + 1] = ai.dead_code({ seed = (resolved.seed or 0) + 104729 + salt, count = count })
     end
     if resolved.ai_game then
         parts[#parts + 1] = ai.game({ seed = (resolved.seed or 0) + 31337 + salt })
+    end
+    if flood then
+        parts[#parts + 1] = ai.flood({ seed = (resolved.seed or 0) + 271828 + salt, count = tonumber(resolved.ai_flood) })
     end
     return table.concat(parts, "\n") .. "\n" .. output
 end
@@ -2862,6 +2899,7 @@ function M.protect(source, options)
     local output, info = protect_impl(source, options)
     if info and type(options) == "table" then info.provenance = options.provenance end
     if info and type(options) == "table" then info.ai_game = options.ai_game end
+    if info and type(options) == "table" then info.ai_flood = options.ai_flood end
     local names = info and info.native and info.native.names
     -- The map the module was built with: `names` above only says the flag was
     -- on. Every probe after the rebuild has to ask by these names, and the old
@@ -3034,7 +3072,7 @@ function M.protect(source, options)
     return output, info
 end
 
--- A flat list of 111 flags is a wall. `--help` prints the group a first build
+-- A flat list of 112 flags is a wall. `--help` prints the group a first build
 -- needs plus an index, `--help GROUP` prints one group, `--help all` prints
 -- everything. The flags themselves never depend on the grouping.
 local USAGE_HEADER = [[
@@ -3181,6 +3219,9 @@ local USAGE_GROUPS = {
                              artifact never calls; the decoy paperwork notes
                              the field escrow it holds (docs/anti-ai.md)
   --no-ai-game                turn the decoy game off
+  --ai-flood N                prepend N unused asset-index entries (plausible
+                             data a reader or parser has to chew through;
+                             0..20000, default 0; docs/anti-ai.md)
   --provenance TEXT           prepend your ownership line (one printable line,
                              <=160 bytes) plus the build record to the artifact:
                              a commercial release says whose it is first
@@ -3683,6 +3724,8 @@ local function cli_main()
         elseif a == "--ai-plain" then opts.ai_plain = true
         elseif a == "--ai-game" then opts.ai_game = true
         elseif a == "--no-ai-game" then opts.ai_game = false
+        elseif a == "--ai-flood" then
+            opts.ai_flood = need_number(i, a); i = i + 1
         elseif a == "--no-encrypt-strings" then opts.encrypt_strings = false
         elseif a == "--no-rename-locals" then opts.rename_locals = false
         elseif a == "--no-mangle-numbers" then opts.mangle_numbers = false

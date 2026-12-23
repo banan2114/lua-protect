@@ -1,4 +1,4 @@
-# Anti-AI Layer (`--ai-decoys`, `--live-decoys`, `--provenance`, `--ai-game`)
+# Anti-AI Layer (`--ai-decoys`, `--live-decoys`, `--provenance`, `--ai-game`, `--ai-flood`)
 
 Automated readers — LLM front-ends included — get a plausible, contradictory
 paper trail instead of a clean summary: decoy build manifests, release notes,
@@ -54,6 +54,48 @@ transfers: a few KB of plausible, per-build game logic between the reader
 and the build, a reward-shaped fact in the paperwork, and a module that
 really plays if an agent runs it — bots included, which is how most
 Tracebit sessions actually spent their time.
+
+## Dynamic decoys, the audit report, and the flood
+
+A December 2026 study of cyber deception against LLM agents (arXiv:2612.32096)
+compared generic decoys with decoys *built from the target itself*: agents
+found the dynamic ones less often (71% vs 85%), recognised them as fake far
+less (13% vs 39%), and succeeded less (81% to 68%, the only drop that held
+across every task). Two additions follow that result:
+
+- **Artifact-shaped symbol map.** The head manifest carries `sym` lines
+  naming this build's own runtime locals — names already readable in the
+  loader — with invented roles and line numbers. Building the decoy from
+  the artifact's own surface keeps it dynamic (written for this one file,
+  verifiable against it) without copying a single source identifier: VM
+  builds hide every source name, and the decoy layer must not hand them
+  back.
+- **Audit report.** A sixth paperwork kind (deep in the rotation, reached at
+  `--ai-decoys 6` and in full sets) confidently mislabels the machinery a
+  reader meets first: the string layer is a telemetry sink on one line and
+  a verified asset codec on the next, dispatch is inert sample code, and
+  the licence gate sits in a decoy function. Fake pen-test reports are one
+  of the context-poisoning shapes Tracebit measured; here the report is
+  just more of the same self-contradicting paperwork.
+
+`--ai-flood N` (0 to 20000 entries, default off) prepends an unused asset
+index table — plausible paths, sizes and hashes, drawn per build. It is the
+mass-data shape from the same research family: a reader summarising the
+prefix pays per entry, and anything loading the chunk parses all of it. At
+the maximum it is roughly a megabyte of inert table, which is why it is an
+explicit opt-in rather than part of any preset. The paperwork knob itself
+also widened: `--ai-decoys` now goes to 128.
+
+Two researched shapes are deliberately **not** shipped. Guardrail-tripping
+"context bombs" co-located with canaries (Tracebit, 2026) aim at a model's
+safety refusal rather than its analysis; that is instruction-shaped text in
+a commercial artifact, with the false-positive risk of tripping a customer's
+own legitimate tooling, so it stays out however large the measured effect.
+Server-side honeytokens (a fake key whose presentation to the activation
+server alerts the vendor) would fit the existing activation-server
+machinery but are not wired yet: the decoy key such a token would carry
+already exists in the `--ai-game` escrow field, and teaching the server to
+recognise that family is a separate change.
 
 Honest limits, same as the research: budgets are raisable and a determined
 analyst with tools still gets through — this raises the cost of automated

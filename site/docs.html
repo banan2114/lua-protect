@@ -356,7 +356,7 @@
         <p>The generated artifact is a regular Lua file: <code>loadfile</code>, <code>require</code>, <code>dofile</code>, and chunk varargs work without changing how you launch the script.</p>
         <h2>Core Layers</h2>
         <ul>
-          <li><strong>Bytecode VM</strong>: shuffled opcodes, position-rotated IDs, fused superinstructions, live decoys, and comparison-tree dispatch.</li>
+          <li><strong>Bytecode VM</strong>: shuffled opcodes, position-rotated IDs, fused superinstructions, live decoys, and scattered-key dispatch — a balanced comparison tree by default, or threaded code (<code>--dispatch ret</code>): per-slot handler functions that tail-call the fetch step, so there is no central switch to pattern-match.</li>
           <li><strong>Windowed payload</strong>: chained frame encoding holding at most 2 plaintext frames at once, plus masked string constants.</li>
           <li><strong>Native module</strong> (<code>--dialect lua51</code>): keeps the master secret in C, verifies Ed25519 leases, seals <code>.text</code>/<code>.rodata</code>/<code>.data</code>, and folds tamper verdicts into key material.</li>
           <li><strong>Multi-dialect frontend</strong>: supports LuaJIT / Lua 5.1, Lua 5.2, Lua 5.3, Luau (Roblox), and CfxLua (Lua 5.4 / FiveM FXServer).</li>
@@ -486,7 +486,7 @@ local artifact, info = luaprotect.protect(source, {
   dialect = "lua51",     -- "lua51" | "lua52" | "lua53" | "luau" | "cfxlua"
   seed = 42,
 })</code></pre>
-        <p>Run <code>luajit tools/luaprotect.lua --help all</code> for all 107 CLI flags. Exit codes: <code>0</code> success, <code>1</code> build error, <code>2</code> invalid CLI arguments.</p>
+        <p>Run <code>luajit tools/luaprotect.lua --help all</code> for all 116 CLI flags. Exit codes: <code>0</code> success, <code>1</code> build error, <code>2</code> invalid CLI arguments.</p>
       </article>
 
       <article class="doc-page" id="page-limits">

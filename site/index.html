@@ -522,6 +522,15 @@
           </div>
 
           <div class="ctrl-group">
+            <label class="ctrl-label">Dispatch</label>
+            <div class="seg" id="dispatch-seg">
+              <button data-val="tree" class="active">tree</button>
+              <button data-val="chain">chain</button>
+              <button data-val="ret">ret</button>
+            </div>
+          </div>
+
+          <div class="ctrl-group">
             <label class="ctrl-label">Options</label>
             <div class="toggle-list" id="toggles">
               <label class="toggle" data-luajit-only="1">
@@ -688,7 +697,7 @@
   </footer>
 
   <script>
-    const state = { dialect: "lua51", preset: "balanced" };
+    const state = { dialect: "lua51", preset: "balanced", dispatch: "tree" };
     const rtNames = {
       lua51: "LuaJIT 2.1 / Lua 5.1",
       lua52: "Lua 5.2 (pure Lua VM)",
@@ -730,6 +739,7 @@
       const parts = ["luajit tools/luaprotect.lua app.lua -o dist/app.lua"];
       if (state.dialect !== "lua51") parts.push("--dialect " + state.dialect);
       parts.push("--preset " + state.preset);
+      if (state.dispatch !== "tree") parts.push("--dispatch " + state.dispatch);
       if (optNative.checked) parts.push("--native-lib native/libox.so");
       if (optGuard.checked) parts.push("--native-guard");
       if (optEmbed.checked) parts.push("--native-embed");
@@ -766,6 +776,15 @@
         document.querySelectorAll("#preset-seg button").forEach((b) => b.classList.remove("active"));
         btn.classList.add("active");
         state.preset = btn.dataset.val;
+        updateBuilder();
+      });
+    });
+
+    document.querySelectorAll("#dispatch-seg button").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll("#dispatch-seg button").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        state.dispatch = btn.dataset.val;
         updateBuilder();
       });
     });
@@ -807,7 +826,8 @@ local _c = { "K9x2mP...", "7QvL0n...", "aB3zW8..." }
 local _k = 0x5f3a11c9
 local _s = (function(_t)
   -- chained frame decoder (window holds <= 2 plaintext frames)
-  -- comparison-tree VM dispatcher with position-rotated opcodes
+  -- scattered-key dispatch: balanced comparison tree by default,
+  -- position-rotated opcodes; threaded-code handlers with --dispatch ret
   -- masked string constants, cleared when cache=0
 end)(_c)
 return _s(...)`

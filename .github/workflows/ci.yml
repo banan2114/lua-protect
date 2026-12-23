@@ -115,7 +115,7 @@ jobs:
               # Annotations are capped per check run, so the tail of every failing
               # suite would push the interesting one out. One line each, plus the
               # suite's last output line (usually the failing test's name).
-              last="$(grep -m1 "^FAIL" "$out" | head -c 240)"
+              last="$(grep -A3 -m1 "^FAIL" "$out" | tr "\n" "|" | head -c 400)"
               echo "::error::suite ${suite} failed (exit ${status}): ${last}"
               failed=1
             fi

@@ -113,8 +113,10 @@ jobs:
             else
               status=$?
               # Annotations are capped per check run, so the tail of every failing
-              # suite would push the interesting one out. One line each.
-              echo "::error::suite ${suite} failed (exit ${status})"
+              # suite would push the interesting one out. One line each, plus the
+              # suite's last output line (usually the failing test's name).
+              last="$(tail -1 "$out" | head -c 240)"
+              echo "::error::suite ${suite} failed (exit ${status}): ${last}"
               failed=1
             fi
           done

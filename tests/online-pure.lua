@@ -191,7 +191,10 @@ local function stub_crypto_source()
         "local __ed=(function() " .. ed .. " end)() "
 end
 
-local function run_host(bin, host_path, mode)
+local function run_host(bin, host_path, mode, base)
+    -- The inline (luau) host reads its mode from a file: the luau CLI
+    -- does not guarantee an `arg` table. The external hosts take argv.
+    if base then write_file(base .. ".mode", mode) end
     local pipe = io.popen("'" .. bin .. "' '" .. host_path .. "' " .. mode .. " 2>&1")
     local text = pipe and (pipe:read("*a") or "") or ""
     if pipe then pipe:close() end
@@ -230,7 +233,11 @@ end
 local function write_host_inline(base)
     local src = stub_crypto_source() .. string.format([==[
 local dir = %q
-local mode = arg[1] or "serve"
+local mode = "serve"
+do
+    local mf = io and io.open and io.open(dir .. ".mode", "rb")
+    if mf then mode = mf:read("*l") or mode mf:close() end
+end
 local function hex(s) return (s:gsub(".", function(c) return string.format("%%02x", c:byte()) end)) end
 local function unhex(s) return (s:gsub("%%x%%x", function(h) return string.char(tonumber(h, 16)) end)) end
 local function le32(v) v = math.floor(v) %% 4294967296 return string.char(v %% 256, math.floor(v / 256) %% 256, math.floor(v / 65536) %% 256, math.floor(v / 16777216) %% 256) end
@@ -295,8 +302,8 @@ local function dialect_cases(dialect, bin, write_host)
         return
     end
 
-    local function run_mode(name, mode, host)
-        local out = run_host(bin, host, mode)
+    local function run_mode(name, mode, host, base)
+        local out = run_host(bin, host, mode, base)
         if out:find("LP-SKIP-IO", 1, true) then
             skip(name, "host has no io.open")
             error(SKIP_MARK, 0)
@@ -307,11 +314,11 @@ local function dialect_cases(dialect, bin, write_host)
     test(label .. ": serve cold and offline cached", function()
         local base = build_case(dialect)
         local host = write_host(base)
-        local out = run_mode(label .. ": serve cold", "serve", host)
+        local out = run_mode(label .. ": serve cold", "serve", host, base)
         assert(out == WANT, "cold serve output differs:\n" .. out)
         assert(read_file(base .. ".lease"), "lease cache was not written")
         assert(read_file(base .. ".lease.payload"), "blob cache was not written")
-        local out2 = run_host(bin, host, "down")
+        local out2 = run_host(bin, host, "down", base)
         assert(out2 == WANT, "offline cached output differs:\n" .. out2)
     end)
 
@@ -325,7 +332,7 @@ local function dialect_cases(dialect, bin, write_host)
         test(label .. ": " .. suffix, function()
             local base = build_case(dialect)
             local host = write_host(base)
-            local out = run_mode(label .. ": " .. suffix, mode, host)
+            local out = run_mode(label .. ": " .. suffix, mode, host, base)
             assert(out:find("damaged payload", 1, true),
                 "expected a damaged-payload refusal, got:\n" .. out)
             assert(not out:find("pure online works", 1, true),
@@ -348,7 +355,7 @@ if LUA53_BIN and LUAJIT_BIN then
     test("lua53 pure online with max (ret dispatch): serve cold", function()
         local base = build_case("lua53", "max")
         local host = write_host_external(base)
-        local out = run_host(LUA53_BIN, host, "serve")
+        local out = run_host(LUA53_BIN, host, "serve", base)
         assert(out == WANT, "ret-dispatch serve output differs:\n" .. out)
     end)
 else

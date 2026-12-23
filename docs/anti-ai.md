@@ -1,4 +1,4 @@
-# Anti-AI Layer (`--ai-decoys`, `--live-decoys`, `--provenance`)
+# Anti-AI Layer (`--ai-decoys`, `--live-decoys`, `--provenance`, `--ai-game`)
 
 Automated readers — LLM front-ends included — get a plausible, contradictory
 paper trail instead of a clean summary: decoy build manifests, release notes,
@@ -30,6 +30,30 @@ metadata, shadow state machines) to burn its analysis budget. Our mapping:
   used) under it. It carries no instructions to a reader; it states whose
   release the file is, before anything else in it. A model told the file is a
   crackme has to reckon with a signed build record saying otherwise.
+
+## The distraction game (`--ai-game`)
+
+Tracebit's December 2026 study planted playable games in an attacker's path
+with a fake break-glass admin key — a canary credential — as the prize:
+agents burned a median of 57 minutes on an impossible NetHack level,
+assessments ran 2.7x longer at twice the cost, and objectives dropped 21%.
+Some agents wrote bots to play for them; some read the game's code and took
+the prize directly (the canary still tripped). `--ai-game` is the same shape
+inside a file artifact: a complete, playable tetris core (board, pieces,
+gravity, scoring, a headless `auto` player) defined in the decoy prefix and
+never called by the artifact, with the paperwork noting the field escrow it
+holds. The escrow field stays shut until a few hundred lines are cleared,
+and what it reveals is a decoy key string, not a credential.
+
+The mapping is partial, and the difference matters: Tracebit's games ran in
+an interactive environment the agent could spend *turns* in, which is where
+the measured hours went. A static file offers reading, extracting and
+running snippets — an agent has to choose to engage, and Tracebit also saw
+agents walk away from a 400-line tetris as unrealistic effort. What
+transfers: a few KB of plausible, per-build game logic between the reader
+and the build, a reward-shaped fact in the paperwork, and a module that
+really plays if an agent runs it — bots included, which is how most
+Tracebit sessions actually spent their time.
 
 Honest limits, same as the research: budgets are raisable and a determined
 analyst with tools still gets through — this raises the cost of automated

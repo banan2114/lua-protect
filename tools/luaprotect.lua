@@ -82,7 +82,7 @@ for _, key in ipairs({
     "proto_chain", "payload_frames", "payload_frame_bytes", "layers", "payload_stages", "junk_protos", "junk_count", "live_decoys",
     "vm_strings", "string_cache", "code_cache", "mangle_numbers", "shuffle_blocks",
     "encrypt_strings", "rename_locals", "superops", "hide_runtime", "string_cipher",
-    "string_literal", "ai_decoys", "ai_plain", "ai_mark", "provenance",
+    "string_literal", "ai_decoys", "ai_plain", "ai_mark", "provenance", "ai_game",
     "obfuscate_loader", "debug_symbols", "anti_debug", "anti_emulator", "anti_tamper", "split_strings", "opaque_predicates", "cff", "proxify",
     "seed", "max_steps", "dynamic_compiler", "bind_probe", "bind_expect",
     "bind_auto", "bind_roots", "bind_tolerate", "native_lib", "native_secret",
@@ -868,6 +868,9 @@ local function resolve_options(options, source)
             error("provenance must be a single printable line of at most 160 bytes", 2)
         end
     end
+    if resolved.ai_game ~= nil and type(resolved.ai_game) ~= "boolean" then
+        error("ai_game must be a boolean", 2)
+    end
     if resolved.string_literal ~= nil then
         local allowed = { auto = true, esc = true, raw = true, split = true, mixed = true }
         if not allowed[resolved.string_literal] then
@@ -1617,23 +1620,32 @@ end
 
 local function decoy_prefix(output, resolved, source, mode, marks)
     local count = decoy_count(resolved, mode)
-    if count <= 0 then return output end
+    if count <= 0 and not resolved.ai_game then return output end
     local ai = require("tools.ai")
     local _, given = decoys_info(resolved, source, mode, marks)
-    marks = given
+    -- decoys_info reports no marks when the paperwork is off; the caller has
+    -- already computed them, and the game needs the salt either way.
+    marks = given or marks
     -- Everything below is salted with the build id, so two programs built with
     -- the same seed do not share a decoy: the text a reader sees is per build,
     -- not per seed.
     local salt = tonumber(marks.build:sub(1, 8), 16) % 1048576
-    local blocks = ai.documents({
-        id = marks.build,
-        marks = marks,
-        seed = (resolved.seed or 0) + salt,
-        count = count,
-        unicode = resolved.ai_plain ~= true,
-    })
-    local dead = ai.dead_code({ seed = (resolved.seed or 0) + 104729 + salt, count = count })
-    return blocks .. "\n" .. dead .. "\n" .. output
+    local parts = {}
+    if count > 0 then
+        parts[#parts + 1] = ai.documents({
+            id = marks.build,
+            marks = marks,
+            seed = (resolved.seed or 0) + salt,
+            count = count,
+            unicode = resolved.ai_plain ~= true,
+            game = resolved.ai_game == true,
+        })
+        parts[#parts + 1] = ai.dead_code({ seed = (resolved.seed or 0) + 104729 + salt, count = count })
+    end
+    if resolved.ai_game then
+        parts[#parts + 1] = ai.game({ seed = (resolved.seed or 0) + 31337 + salt })
+    end
+    return table.concat(parts, "\n") .. "\n" .. output
 end
 
 -- --cover: ordinary module code above the artifact (tools/cover.lua). Comments
@@ -2849,6 +2861,7 @@ end
 function M.protect(source, options)
     local output, info = protect_impl(source, options)
     if info and type(options) == "table" then info.provenance = options.provenance end
+    if info and type(options) == "table" then info.ai_game = options.ai_game end
     local names = info and info.native and info.native.names
     -- The map the module was built with: `names` above only says the flag was
     -- on. Every probe after the rebuild has to ask by these names, and the old
@@ -3021,7 +3034,7 @@ function M.protect(source, options)
     return output, info
 end
 
--- A flat list of 109 flags is a wall. `--help` prints the group a first build
+-- A flat list of 111 flags is a wall. `--help` prints the group a first build
 -- needs plus an index, `--help GROUP` prints one group, `--help all` prints
 -- everything. The flags themselves never depend on the grouping.
 local USAGE_HEADER = [[
@@ -3164,6 +3177,10 @@ local USAGE_GROUPS = {
                              the build inputs)
   --no-ai-decoys              same as --ai-decoys 0
   --ai-plain                  keep those manifests pure ASCII (no lookalikes)
+  --ai-game                   also prepend a playable attract-mode tetris the
+                             artifact never calls; the decoy paperwork notes
+                             the field escrow it holds (docs/anti-ai.md)
+  --no-ai-game                turn the decoy game off
   --provenance TEXT           prepend your ownership line (one printable line,
                              <=160 bytes) plus the build record to the artifact:
                              a commercial release says whose it is first
@@ -3664,6 +3681,8 @@ local function cli_main()
             opts.cover = need_value(i, a); i = i + 1
         elseif a == "--no-cover" then opts.cover = "off"
         elseif a == "--ai-plain" then opts.ai_plain = true
+        elseif a == "--ai-game" then opts.ai_game = true
+        elseif a == "--no-ai-game" then opts.ai_game = false
         elseif a == "--no-encrypt-strings" then opts.encrypt_strings = false
         elseif a == "--no-rename-locals" then opts.rename_locals = false
         elseif a == "--no-mangle-numbers" then opts.mangle_numbers = false

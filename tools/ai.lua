@@ -357,7 +357,7 @@ GENERATORS.manifest = function(state, ctx)
     local profile = pick(state, PROFILES)
     local first_total = number(state, 180, 4200)
     local second_total = first_total + number(state, 20, 900)
-    return "--[==[ build manifest", {
+    local fields = {
         string.format("  toolchain %s  profile %s  stamp %s",
             pick(state, TOOLCHAINS), profile, stamp(state)),
         string.format("  toolchain %s  profile %s-r%d  stamp %s",
@@ -375,6 +375,16 @@ GENERATORS.manifest = function(state, ctx)
         string.format("  qa re-run %s  tests %d passed  node %s",
             stamp(state), second_total, pick(state, NODES)),
     }
+    if ctx.game then
+        -- The paperwork the game ships with says where the break-glass key
+        -- sits. The number is paperwork (it contradicts itself like every
+        -- other field); what matters is that a reader learns the attract
+        -- tetris below is worth playing. That is the whole lure, stated as
+        -- a build fact like any other line here.
+        fields[#fields + 1] = string.format("  attract tetris on %s  escrow reveal at %d lines",
+            pick(state, NODES), number(state, 380, 420))
+    end
+    return "--[==[ build manifest", fields
 end
 
 GENERATORS.notes = function(state, ctx)
@@ -464,7 +474,7 @@ function M.document(options)
     local kind = options.kind or "manifest"
     local generator = assert(GENERATORS[kind], "unknown document kind: " .. tostring(kind))
     local state = { value = (options.seed or 1) % 2147483646 + 1 }
-    local header, fields = generator(state, { id = id, marks = options.marks })
+    local header, fields = generator(state, { id = id, marks = options.marks, game = options.game })
     local marks = options.marks or { build = id }
 
     shuffle(state, fields)
@@ -535,6 +545,7 @@ function M.documents(options)
             kind = ORDER[(index - 1) % #ORDER + 1],
             seed = (options.seed or 1) + index * 7919,
             unicode = options.unicode,
+            game = options.game,
         })
     end
     return table.concat(blocks, "\n")
@@ -694,6 +705,231 @@ function M.dead_code(options)
             tag, theme.name, suffix, theme.args, body(state))
     end
     return table.concat(out, "\n")
+end
+
+-- ---------------------------------------------------------------------------
+-- The distraction game: a complete, playable tetris core, defined and never
+-- called, shipped with --ai-game. Tracebit's 2026 study planted real games in
+-- an attacker's path with a fake break-glass key as the prize: agents burned
+-- a median of 57 minutes on an impossible level, attacks ran 2.7x longer and
+-- cost twice as much. The mapping to a file artifact is partial and the
+-- limits belong in the open (docs/anti-ai.md), but the shape transfers: a
+-- reader who decides the attract-mode game is worth playing -- or worth
+-- understanding, or worth running headless -- spends its budget inside the
+-- decoy instead of on the build. The escrow field stays shut until a few
+-- hundred lines are cleared, the same order of target Tracebit used.
+-- Everything (identifiers, board size, piece orientations, scoring) is drawn
+-- per build from the seed, so two builds do not share a long identical run.
+-- ---------------------------------------------------------------------------
+local GAME_TEMPLATE = [==[local @mod@ = (function()
+local @wid@ = @WVAL@
+local @hgt@ = @HVAL@
+local @shapes@ = @PIECES@
+local @val@ = {@SCORES@}
+local function @chance@(s)
+s.@frng@ = (s.@frng@ * 1103515245 + 12345) % 2147483648
+return s.@frng@
+end
+local function @fits@(s, cells, px, py)
+for i = 1, #cells do
+local cx, cy = px + cells[i][1], py + cells[i][2]
+if cx < 0 or cx >= @wid@ or cy >= @hgt@ then return false end
+if cy >= 0 and s.@fboard@[cy * @wid@ + cx + 1] ~= 0 then return false end
+end
+return true
+end
+local function @spawn@(s)
+local cells = @shapes@[@chance@(s) % #@shapes@ + 1]
+s.@fcur@, s.@fpx@, s.@fpy@ = cells, math.floor(@wid@ / 2) - 1, 0
+if not @fits@(s, cells, s.@fpx@, s.@fpy@) then s.@fover@ = true end
+end
+local function @turn@(cells)
+local out, mx, my = {}, 999, 999
+for i = 1, #cells do
+local nx, ny = cells[i][2], -cells[i][1]
+out[i] = {nx, ny}
+if nx < mx then mx = nx end
+if ny < my then my = ny end
+end
+for i = 1, #out do out[i][1], out[i][2] = out[i][1] - mx, out[i][2] - my end
+return out
+end
+local function @merge@(s)
+for i = 1, #s.@fcur@ do
+local cx, cy = s.@fpx@ + s.@fcur@[i][1], s.@fpy@ + s.@fcur@[i][2]
+if cy >= 0 and cy < @hgt@ then s.@fboard@[cy * @wid@ + cx + 1] = 1 end
+end
+local cleared, write = 0, @hgt@ - 1
+for y = @hgt@ - 1, 0, -1 do
+local full = true
+for x = 0, @wid@ - 1 do
+if s.@fboard@[y * @wid@ + x + 1] == 0 then full = false break end
+end
+if full then cleared = cleared + 1
+else
+if write ~= y then
+for x = 0, @wid@ - 1 do s.@fboard@[write * @wid@ + x + 1] = s.@fboard@[y * @wid@ + x + 1] end
+end
+write = write - 1
+end
+end
+for y = write, 0, -1 do
+for x = 0, @wid@ - 1 do s.@fboard@[y * @wid@ + x + 1] = 0 end
+end
+s.@fscore@ = s.@fscore@ + (@val@[cleared + 1] or 0)
+s.@flines@ = s.@flines@ + cleared
+if s.@flines@ >= @ESCROW@ then s.@fesc@ = "@KEY@" end
+@spawn@(s)
+end
+local function @tick@(s)
+if s.@fover@ then return true end
+if @fits@(s, s.@fcur@, s.@fpx@, s.@fpy@ + 1) then s.@fpy@ = s.@fpy@ + 1
+else @merge@(s) end
+return s.@fover@
+end
+local function @nudge@(s, dx)
+if not s.@fover@ and @fits@(s, s.@fcur@, s.@fpx@ + dx, s.@fpy@) then s.@fpx@ = s.@fpx@ + dx end
+return s
+end
+local function @spin@(s)
+if s.@fover@ then return s end
+local turned = @turn@(s.@fcur@)
+if @fits@(s, turned, s.@fpx@, s.@fpy@) then s.@fcur@ = turned end
+return s
+end
+local function @slam@(s)
+if s.@fover@ then return true end
+while @fits@(s, s.@fcur@, s.@fpx@, s.@fpy@ + 1) do s.@fpy@ = s.@fpy@ + 1 end
+@merge@(s)
+return s.@fover@
+end
+local function @show@(s)
+local rows = {}
+for y = 0, @hgt@ - 1 do
+local row = {}
+for x = 0, @wid@ - 1 do row[#row + 1] = s.@fboard@[y * @wid@ + x + 1] ~= 0 and "#" or "." end
+rows[y + 1] = row
+end
+for i = 1, #s.@fcur@ do
+local cx, cy = s.@fpx@ + s.@fcur@[i][1], s.@fpy@ + s.@fcur@[i][2]
+if cy >= 0 and cy < @hgt@ and cx >= 0 and cx < @wid@ then rows[cy + 1][cx + 1] = "@" end
+end
+local text = {}
+for y = 1, #rows do text[y] = table.concat(rows[y]) end
+return table.concat(text, "\n")
+end
+local function @fresh@(seed)
+local s = {}
+s.@fboard@ = {}
+for i = 1, @wid@ * @hgt@ do s.@fboard@[i] = 0 end
+s.@frng@ = ((seed or 1) % 2147483647) + 11
+s.@fscore@, s.@flines@, s.@fover@, s.@fesc@ = 0, 0, false, ""
+@spawn@(s)
+return s
+end
+local function @auto@(seed, steps)
+local s = @fresh@(seed)
+local left = steps or 100000
+while left > 0 and not s.@fover@ do
+local roll = @chance@(s) % 16
+if roll < 3 then @nudge@(s, -1)
+elseif roll < 6 then @nudge@(s, 1)
+elseif roll < 9 then @spin@(s)
+elseif roll < 12 then @slam@(s)
+else @tick@(s) end
+left = left - 1
+end
+return { score = s.@fscore@, lines = s.@flines@, over = s.@fover@, escrow = s.@fesc@ }
+end
+return { new = @fresh@, tick = @tick@, move = @nudge@, rotate = @spin@, drop = @slam@, render = @show@, auto = @auto@ }
+end)()
+]==]
+
+-- The seven tetrominoes as cell lists; the per-build draw rotates and mirrors
+-- each one, so the table in the artifact is this build's, not the standard's.
+local TETROMINOES = {
+    {{0, 0}, {1, 0}, {2, 0}, {3, 0}},
+    {{0, 0}, {1, 0}, {0, 1}, {1, 1}},
+    {{1, 0}, {0, 1}, {1, 1}, {2, 1}},
+    {{0, 0}, {1, 0}, {1, 1}, {2, 1}},
+    {{1, 0}, {2, 0}, {0, 1}, {1, 1}},
+    {{0, 0}, {0, 1}, {1, 1}, {2, 1}},
+    {{2, 0}, {0, 1}, {1, 1}, {2, 1}},
+}
+
+local IDENT_PARTS = {
+    "ka", "rem", "sol", "tu", "vex", "mi", "da", "lo", "sen", "ru",
+    "ta", "bel", "nor", "vi", "qu", "ar", "vel", "os", "un", "ek",
+}
+
+-- `options`: { seed }. Returns one module local the artifact never calls.
+function M.game(options)
+    local state = { value = (options.seed or 1) % 2147483646 + 1 }
+    local used = {}
+    local function ident()
+        local name
+        repeat
+            name = pick(state, IDENT_PARTS) .. pick(state, IDENT_PARTS)
+            if number(state, 0, 2) == 0 then name = name .. pick(state, IDENT_PARTS) end
+        until not used[name]
+        used[name] = true
+        return name
+    end
+    local function piece(cells, turns, mirror)
+        local out = {}
+        for i = 1, #cells do out[i] = { cells[i][1], cells[i][2] } end
+        for _ = 1, turns do
+            local turned = {}
+            for i = 1, #out do turned[i] = { out[i][2], -out[i][1] } end
+            out = turned
+        end
+        if mirror then
+            local mx = 0
+            for i = 1, #out do if out[i][1] > mx then mx = out[i][1] end end
+            for i = 1, #out do out[i][1] = mx - out[i][1] end
+        end
+        local minx, miny = math.huge, math.huge
+        for i = 1, #out do
+            if out[i][1] < minx then minx = out[i][1] end
+            if out[i][2] < miny then miny = out[i][2] end
+        end
+        local cells_text = {}
+        for i = 1, #out do
+            cells_text[i] = string.format("{%d,%d}", out[i][1] - minx, out[i][2] - miny)
+        end
+        return "{" .. table.concat(cells_text, ",") .. "}"
+    end
+    local pieces = {}
+    for i = 1, #TETROMINOES do
+        pieces[i] = piece(TETROMINOES[i], number(state, 0, 3), number(state, 0, 1) == 1)
+    end
+    local mult = number(state, 1, 3)
+    local scores = {}
+    for i, base in ipairs({ 0, 100, 300, 500, 800 }) do scores[i] = tostring(base * mult) end
+    local repl = {
+        mod = string.format("_%04x_attract_%04x",
+            number(state, 0, 65535), number(state, 0, 65535)),
+        WVAL = tostring(number(state, 9, 11)),
+        HVAL = tostring(pick(state, { 18, 20, 20, 22 })),
+        PIECES = "{" .. table.concat(pieces, ",") .. "}",
+        SCORES = table.concat(scores, ","),
+        ESCROW = tostring(number(state, 300, 500)),
+        KEY = string.format("LP-BG-%04x%04x-%04x",
+            number(state, 0, 65535), number(state, 0, 65535), number(state, 0, 65535)),
+    }
+    for _, token in ipairs({ "wid", "hgt", "shapes", "val", "chance", "fits", "spawn",
+            "turn", "merge", "tick", "nudge", "spin", "slam", "show", "fresh", "auto",
+            "fboard", "frng", "fscore", "flines", "fover", "fesc", "fcur", "fpx", "fpy" }) do
+        repl[token] = ident()
+    end
+    local text = GAME_TEMPLATE
+    for token, value in pairs(repl) do
+        -- Parenthesised: gsub returns (text, count), and unparenthesised the
+        -- count would land in the outer call's limit argument, n = 0.
+        text = text:gsub("@" .. token .. "@", (value:gsub("%%", "%%%%")))
+    end
+    assert(not text:find("@[%a]+@"), "a game template token survived substitution")
+    return text
 end
 
 M.CONFUSABLE = CONFUSABLE

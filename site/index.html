@@ -24,7 +24,7 @@
     }
 
     * { box-sizing: border-box; }
-    html { scroll-behavior: smooth; }
+    html { scroll-behavior: smooth; -webkit-text-size-adjust: 100%; }
     body {
       margin: 0;
       background: var(--bg);
@@ -60,6 +60,7 @@
       justify-content: space-between;
       height: 54px;
       gap: 20px;
+      min-width: 0;
     }
     .brand {
       display: flex;
@@ -69,6 +70,7 @@
       font-size: 13.5px;
       font-weight: 600;
       letter-spacing: -0.01em;
+      flex-shrink: 0;
     }
     .brand-dot {
       width: 8px;
@@ -81,8 +83,18 @@
       gap: 22px;
       font-size: 13px;
       color: var(--muted);
+      /* On a phone the five links do not fit beside the brand: the row
+         scrolls sideways instead of pushing the page wider. */
+      min-width: 0;
+      overflow-x: auto;
+      scrollbar-width: none;
     }
+    .nav::-webkit-scrollbar { display: none; }
+    .nav a { white-space: nowrap; }
     .nav a:hover { color: var(--text); }
+    @media (max-width: 640px) {
+      .nav { gap: 16px; font-size: 12.5px; }
+    }
 
     /* Hero */
     .hero {
@@ -318,7 +330,12 @@
       border-bottom: 1px solid var(--line);
       margin-bottom: 0;
       gap: 2px;
+      /* Tab labels are long ("dist/app.lua (max VM)"): scroll the row on
+         narrow screens rather than wrapping it into a ragged tower. */
+      overflow-x: auto;
+      scrollbar-width: none;
     }
+    .tabs::-webkit-scrollbar { display: none; }
     .tab-btn {
       background: transparent;
       border: none;
@@ -328,6 +345,8 @@
       font-size: 12.5px;
       padding: 10px 16px;
       cursor: pointer;
+      white-space: nowrap;
+      flex-shrink: 0;
     }
     .tab-btn:hover { color: var(--text); }
     .tab-btn.active {
@@ -381,6 +400,10 @@
       color: var(--accent);
       font-size: 12.5px;
     }
+    /* A wide table on a phone scrolls sideways inside its wrapper instead
+       of crushing every column into the viewport width. */
+    .table-scroll { overflow-x: auto; }
+    .table-scroll table { min-width: 560px; }
     .mode-full { color: var(--ok); font-family: var(--mono); font-size: 12px; }
     .mode-vm { color: var(--muted); font-family: var(--mono); font-size: 12px; }
 
@@ -415,7 +438,26 @@
       flex-wrap: wrap;
       gap: 16px;
     }
-    footer .flinks { display: flex; gap: 20px; }
+    footer .flinks { display: flex; gap: 20px; flex-wrap: wrap; }
+
+    /* Phones: tighter gutters, roomier touch targets */
+    @media (max-width: 640px) {
+      .container { padding: 0 18px; }
+      .hero { padding: 44px 0 40px; }
+      section.block { padding: 44px 0; }
+      .builder-controls, .builder-output { padding: 16px; }
+      .code-panel { padding: 14px; }
+      .code-meta { padding: 10px 14px; flex-wrap: wrap; gap: 4px 12px; }
+    }
+    @media (pointer: coarse) {
+      .seg button { min-height: 40px; padding: 8px 14px; }
+      .toggle { padding: 10px 0; }
+      .toggle input { width: 18px; height: 18px; }
+      .tab-btn { padding: 12px 16px; }
+      .copy-btn { min-height: 40px; padding: 8px 14px; }
+      .hero-meta a.action, .hero-meta a.ghost { padding: 12px 18px; }
+      .nav a { padding: 8px 2px; }
+    }
   </style>
 </head>
 <body>
@@ -562,6 +604,7 @@
         <div class="section-note">One compiler core, five runtime targets.</div>
       </div>
 
+      <div class="table-scroll">
       <table>
         <thead>
           <tr>
@@ -604,6 +647,7 @@
           </tr>
         </tbody>
       </table>
+      </div>
     </section>
 
     <section class="block" id="limits">

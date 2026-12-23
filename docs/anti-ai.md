@@ -1,4 +1,4 @@
-# Anti-AI Layer (`--ai-decoys`, `--live-decoys`, `--provenance`, `--ai-game`, `--ai-flood`)
+# Anti-AI Layer (`--ai-decoys`, `--live-decoys`, `--provenance`, `--ai-game`, `--ai-flood`, `--ai-vm`, `--honeypot`)
 
 Automated readers — LLM front-ends included — get a plausible, contradictory
 paper trail instead of a clean summary: decoy build manifests, release notes,
@@ -86,16 +86,45 @@ the maximum it is roughly a megabyte of inert table, which is why it is an
 explicit opt-in rather than part of any preset. The paperwork knob itself
 also widened: `--ai-decoys` now goes to 128.
 
-Two researched shapes are deliberately **not** shipped. Guardrail-tripping
+One researched shape is deliberately **not** shipped. Guardrail-tripping
 "context bombs" co-located with canaries (Tracebit, 2026) aim at a model's
 safety refusal rather than its analysis; that is instruction-shaped text in
 a commercial artifact, with the false-positive risk of tripping a customer's
 own legitimate tooling, so it stays out however large the measured effect.
-Server-side honeytokens (a fake key whose presentation to the activation
-server alerts the vendor) would fit the existing activation-server
-machinery but are not wired yet: the decoy key such a token would carry
-already exists in the `--ai-game` escrow field, and teaching the server to
-recognise that family is a separate change.
+
+## Honeypots (`--honeypot`)
+
+With `--honeypot`, the builder plants a break-glass canary tag — sixteen hex
+digits in activation-request shape, drawn per build — in the decoy
+paperwork (the head manifest, the audit report at deep counts, or a minimal
+escrow block when there is no paperwork), and prints it at build time for
+registration as `ACTIVATION_HONEYPOT_TAGS` on the activation server
+(`server/activate_server.py`). A legitimate artifact never sends that tag:
+its requests carry a tag derived from the build. Only a reader who lifted
+the planted value out of the paperwork and crafted an activation request
+with it can present it — and then the server logs the hit (tag, machine,
+build, first/last/count, persisted in the store and shown as `honeypots`
+in `/admin/status`), refuses it exactly like a denied machine (no lease,
+no queue entry, no reply that reveals the tag was planted), and spends no
+nonce or machine quota on it. That is the Tracebit canary shape adapted to
+this protocol: the token grants nothing; presenting it is the detection.
+The `--ai-game` escrow key (`LP-BG-...`) is the same idea in text form for
+artifacts whose activation is offline; the registered-tag path is the one
+that phones home.
+
+## The decoy VM (`--ai-vm`)
+
+`--ai-vm` prepends a readable fake bytecode interpreter — opcode table,
+handler dispatch, a generated program — defined and never called. It is
+the outer layer a top-down reader meets first: an agent that sets out to
+lift "the VM" in this build can spend its effort interpreting a plausible
+interpreter whose program does nothing for the real payload below it.
+Identifiers, opcode values and the program are drawn per build; the
+semantics are tiny and exact (accumulator, memory, conditional jump), so
+the module really runs if a reader executes it — coherent behaviour to
+analyse, no key and no grant inside it. The real VM remains the actual
+protection; this is a decoy of its shape, in the same spirit as the game:
+budget spent in the decoy is budget not spent on the build.
 
 Honest limits, same as the research: budgets are raisable and a determined
 analyst with tools still gets through — this raises the cost of automated

@@ -157,6 +157,39 @@ class StoreDecisions(unittest.TestCase):
         self.assertEqual(store.snapshot()["pending"], [other.hex()])
 
 
+class HoneypotStore(unittest.TestCase):
+    """Canary hits: recorded, kept out of the customer queue, persisted."""
+
+    def make(self):
+        import tempfile
+        path = os.path.join(tempfile.mkdtemp(), "store.json")
+        return server.Store(path, 600)
+
+    def test_a_hit_records_who_presented_the_tag_and_when(self):
+        store = self.make()
+        store.note_honeypot(TAG, HWID, FP, 1000)
+        store.note_honeypot(TAG, HWID, FP, 2000)
+        hit = store.snapshot()["honeypots"][TAG.hex()]
+        self.assertEqual(hit["first"], 1000)
+        self.assertEqual(hit["last"], 2000)
+        self.assertEqual(hit["count"], 2)
+        self.assertEqual(hit["hwid"], HWID.hex())
+        self.assertEqual(hit["fp"], FP.hex())
+
+    def test_a_hit_never_enters_the_customer_queue(self):
+        store = self.make()
+        store.note_honeypot(TAG, HWID, FP, 1000)
+        snap = store.snapshot()
+        self.assertNotIn(HWID.hex(), snap["requests"])
+        self.assertNotIn(HWID.hex(), snap["pending"])
+
+    def test_hits_survive_a_reload(self):
+        store = self.make()
+        store.note_honeypot(TAG, HWID, FP, 1000)
+        again = server.Store(store.path, 600)
+        self.assertEqual(again.snapshot()["honeypots"][TAG.hex()]["count"], 1)
+
+
 class RevocationFile(unittest.TestCase):
     def test_parses_comments_blanks_and_refuses_junk(self):
         import tempfile
@@ -224,6 +257,16 @@ class AdminAccess(unittest.TestCase):
         self.assertTrue(self.config(ACTIVATION_APPROVE="approve").approve)
         self.assertFalse(self.config(ACTIVATION_APPROVE="open").approve)
         self.assertFalse(self.config(ACTIVATION_APPROVE="nonsense").approve)
+
+    def test_honeypot_tags_are_parsed(self):
+        cfg = self.config(ACTIVATION_HONEYPOT_TAGS="0123456789abcdef, fedcba9876543210")
+        self.assertEqual(cfg.honeypots, {"0123456789abcdef", "fedcba9876543210"})
+        self.assertEqual(self.config().honeypots, set())
+
+    def test_junk_honeypot_tags_are_refused(self):
+        with self.assertRaises(SystemExit) as caught:
+            self.config(ACTIVATION_HONEYPOT_TAGS="not-hex-at-all!!")
+        self.assertIn("ACTIVATION_HONEYPOT_TAGS", str(caught.exception))
 
 
 class AdminHandlerGuards(unittest.TestCase):
@@ -689,6 +732,36 @@ class LiveFlow(unittest.TestCase):
                                               nonce=bytes.fromhex("03" * 8)))
         self.assertEqual(status, 403)
         self.assertIn("error=revoked", body)
+
+    def test_a_honeypot_tag_is_logged_and_refused_like_a_denial(self):
+        import json
+        canary = bytes.fromhex("cafebabedeadbeef")
+        self.config.honeypots.add(canary.hex())
+        hwid = bytes.fromhex("bb" * 16)
+        fp = bytes.fromhex("99" * 8)
+        line = request_line(hwid=hwid, fp=fp,
+                            nonce=bytes.fromhex("04" * 8), tag=canary)
+        status, body = self.call("POST", "/activate", line)
+        self.assertEqual(status, 403)
+        # Refused exactly like a denied machine: the reply never says the
+        # tag was planted, and no lease comes out of it.
+        self.assertIn("error=denied", body)
+        self.assertNotIn("lease=", body)
+
+        port = self.admin.server_address[1]
+        status, body = self.call("GET", "/admin/status", port=port,
+                                 headers=self.admin_headers())
+        self.assertEqual(status, 200, body)
+        hit = json.loads(body)["honeypots"][canary.hex()]
+        self.assertEqual(hit["count"], 1)
+        self.assertEqual(hit["hwid"], hwid.hex())
+        self.assertEqual(hit["fp"], fp.hex())
+
+        # The presenter never entered the customer queue.
+        status, body = self.call("GET", "/admin/requests", port=port,
+                                 headers=self.admin_headers())
+        self.assertEqual(status, 200)
+        self.assertNotIn(hwid.hex(), body)
 
     def test_the_admin_port_wants_the_token(self):
         port = self.admin.server_address[1]

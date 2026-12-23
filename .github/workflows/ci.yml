@@ -162,6 +162,12 @@ jobs:
       - name: no committed keys
         run: python3 tools/check_secrets.py --tracked
 
+      # The activation backend is Python; its suite (leases, store, HTTP
+      # flow, honeypot hits) runs here so a server change cannot drift from
+      # the module that verifies its leases.
+      - name: activation server tests
+        run: python3 server/test_activate_server.py
+
       - name: lint
         run: |
           luarocks install luacheck

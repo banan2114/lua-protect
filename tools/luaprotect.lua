@@ -82,7 +82,7 @@ for _, key in ipairs({
     "proto_chain", "payload_frames", "payload_frame_bytes", "layers", "payload_stages", "junk_protos", "junk_count", "live_decoys",
     "vm_strings", "string_cache", "code_cache", "mangle_numbers", "shuffle_blocks",
     "encrypt_strings", "rename_locals", "superops", "hide_runtime", "string_cipher",
-    "string_literal", "ai_decoys", "ai_plain", "ai_mark", "provenance", "ai_game", "ai_flood",
+    "string_literal", "ai_decoys", "ai_plain", "ai_mark", "provenance", "ai_game", "ai_flood", "ai_vm", "honeypot",
     "obfuscate_loader", "debug_symbols", "anti_debug", "anti_emulator", "anti_tamper", "split_strings", "opaque_predicates", "cff", "proxify",
     "seed", "max_steps", "dynamic_compiler", "bind_probe", "bind_expect",
     "bind_auto", "bind_roots", "bind_tolerate", "native_lib", "native_secret",
@@ -877,6 +877,12 @@ local function resolve_options(options, source)
     if resolved.ai_game ~= nil and type(resolved.ai_game) ~= "boolean" then
         error("ai_game must be a boolean", 2)
     end
+    if resolved.ai_vm ~= nil and type(resolved.ai_vm) ~= "boolean" then
+        error("ai_vm must be a boolean", 2)
+    end
+    if resolved.honeypot ~= nil and type(resolved.honeypot) ~= "boolean" then
+        error("honeypot must be a boolean", 2)
+    end
     if resolved.string_literal ~= nil then
         local allowed = { auto = true, esc = true, raw = true, split = true, mixed = true }
         if not allowed[resolved.string_literal] then
@@ -1651,16 +1657,22 @@ end
 local function decoy_prefix(output, resolved, source, mode, marks)
     local count = decoy_count(resolved, mode)
     local flood = (tonumber(resolved.ai_flood) or 0) > 0
-    if count <= 0 and not resolved.ai_game and not flood then return output end
+    if count <= 0 and not resolved.ai_game and not resolved.ai_vm
+        and not resolved.honeypot and not flood then return output end
     local ai = require("tools.ai")
     local _, given = decoys_info(resolved, source, mode, marks)
     -- decoys_info reports no marks when the paperwork is off; the caller has
-    -- already computed them, and the game and the flood need the salt either way.
+    -- already computed them, and the game, VM, flood and honeypot tag need
+    -- the salt either way.
     marks = given or marks
     -- Everything below is salted with the build id, so two programs built with
     -- the same seed do not share a decoy: the text a reader sees is per build,
     -- not per seed.
     local salt = tonumber(marks.build:sub(1, 8), 16) % 1048576
+    -- The honeypot tag is recomputed by M.protect for info/CLI reporting from
+    -- the same inputs (seed, salt); keep the two derivations in step.
+    local honeytag = resolved.honeypot
+        and ai.honeypot_tag((resolved.seed or 0) + 55555 + salt) or nil
     local parts = {}
     if count > 0 then
         parts[#parts + 1] = ai.documents({
@@ -1673,11 +1685,20 @@ local function decoy_prefix(output, resolved, source, mode, marks)
             -- Dynamic decoys (docs/anti-ai.md): names from the artifact
             -- itself, roles and lines invented.
             symbols = runtime_names(output),
+            honeypot = resolved.honeypot == true,
+            honeytag = honeytag,
         })
         parts[#parts + 1] = ai.dead_code({ seed = (resolved.seed or 0) + 104729 + salt, count = count })
+    elseif resolved.honeypot then
+        -- No paperwork to carry the tag: a minimal escrow block does.
+        parts[#parts + 1] = "--[==[ field escrow\n  break-glass tag " .. honeytag
+            .. "  rotation on reissue\n]==]"
     end
     if resolved.ai_game then
         parts[#parts + 1] = ai.game({ seed = (resolved.seed or 0) + 31337 + salt })
+    end
+    if resolved.ai_vm then
+        parts[#parts + 1] = ai.vm_decoy({ seed = (resolved.seed or 0) + 424243 + salt })
     end
     if flood then
         parts[#parts + 1] = ai.flood({ seed = (resolved.seed or 0) + 271828 + salt, count = tonumber(resolved.ai_flood) })
@@ -2900,6 +2921,15 @@ function M.protect(source, options)
     if info and type(options) == "table" then info.provenance = options.provenance end
     if info and type(options) == "table" then info.ai_game = options.ai_game end
     if info and type(options) == "table" then info.ai_flood = options.ai_flood end
+    if info and type(options) == "table" then info.ai_vm = options.ai_vm end
+    if info and type(options) == "table" then info.honeypot = options.honeypot end
+    -- The planted honeypot tag, recomputed from the same inputs decoy_prefix
+    -- used (resolved seed is info.seed; the salt comes from the build id).
+    if info and options and options.honeypot and info.ai_mark
+        and (info.mode == "vm" or info.mode == "source") then
+        local salt = tonumber(info.ai_mark:sub(1, 8), 16) % 1048576
+        info.honeypot_tag = require("tools.ai").honeypot_tag((info.seed or 0) + 55555 + salt)
+    end
     local names = info and info.native and info.native.names
     -- The map the module was built with: `names` above only says the flag was
     -- on. Every probe after the rebuild has to ask by these names, and the old
@@ -3072,7 +3102,7 @@ function M.protect(source, options)
     return output, info
 end
 
--- A flat list of 112 flags is a wall. `--help` prints the group a first build
+-- A flat list of 116 flags is a wall. `--help` prints the group a first build
 -- needs plus an index, `--help GROUP` prints one group, `--help all` prints
 -- everything. The flags themselves never depend on the grouping.
 local USAGE_HEADER = [[
@@ -3222,6 +3252,15 @@ local USAGE_GROUPS = {
   --ai-flood N                prepend N unused asset-index entries (plausible
                              data a reader or parser has to chew through;
                              0..20000, default 0; docs/anti-ai.md)
+  --ai-vm                     also prepend a readable decoy bytecode VM (never
+                             called): the outer layer a reader lifts first is
+                             a fake (docs/anti-ai.md)
+  --no-ai-vm                  turn the decoy VM off
+  --honeypot                  plant a break-glass canary tag in the decoy
+                             paperwork (printed at build time): register it as
+                             ACTIVATION_HONEYPOT_TAGS and its presentation
+                             alerts you (docs/anti-ai.md)
+  --no-honeypot               plant no canary tag
   --provenance TEXT           prepend your ownership line (one printable line,
                              <=160 bytes) plus the build record to the artifact:
                              a commercial release says whose it is first
@@ -3726,6 +3765,10 @@ local function cli_main()
         elseif a == "--no-ai-game" then opts.ai_game = false
         elseif a == "--ai-flood" then
             opts.ai_flood = need_number(i, a); i = i + 1
+        elseif a == "--ai-vm" then opts.ai_vm = true
+        elseif a == "--no-ai-vm" then opts.ai_vm = false
+        elseif a == "--honeypot" then opts.honeypot = true
+        elseif a == "--no-honeypot" then opts.honeypot = false
         elseif a == "--no-encrypt-strings" then opts.encrypt_strings = false
         elseif a == "--no-rename-locals" then opts.rename_locals = false
         elseif a == "--no-mangle-numbers" then opts.mangle_numbers = false
@@ -3978,6 +4021,11 @@ local function cli_main()
             summary = summary .. "\nluaprotect: --vm-strings const is a debug layout: " ..
                 "literals travel in the payload as plain constants, so anyone who " ..
                 "unpacks it reads them; ship the pool (default) instead"
+        end
+        if info.honeypot_tag then
+            summary = summary .. string.format(
+                "\nluaprotect: honeypot tag %s planted in the decoy paperwork; register it as ACTIVATION_HONEYPOT_TAGS on the server",
+                info.honeypot_tag)
         end
         if info.ai_mark then
             summary = summary .. string.format(

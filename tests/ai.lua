@@ -609,5 +609,75 @@ test("ai_decoys goes up to 128 and the audit appears in a deep stack", function(
         "ai_decoys = 129 passed")
 end)
 
+test("the decoy VM interprets its own programs exactly", function()
+    local code = ai.vm_decoy{ seed = 777 }
+    assert(non_ascii_count(code) == 0, "the decoy VM left ASCII")
+    assert(not code:find("@[%a_]+@"), "a template token survived in the decoy VM")
+    local name = code:match("local (%S+) = %(function")
+    assert(name, "the decoy VM is not one module local")
+    assert(name:find("decoyvm", 1, true), "the module local is not marked")
+    local mod = assert(loadstring(code .. "\nreturn " .. name))()
+    local ops = mod.ops
+    local st = mod.run({ ops.SET, 5, ops.ADD, 3, ops.STORE, 1, ops.HALT, 0 })
+    assert(st.acc == 8 and st.mem[1] == 8, "SET/ADD/STORE miscomputed")
+    local jumped = mod.run({ ops.SET, 1, ops.JNZ, 4, ops.ADD, 100, ops.SET, 7, ops.HALT, 0 })
+    assert(jumped.acc == 7, "JNZ did not skip the ADD")
+    local embedded = mod.run(mod.program)
+    assert(type(embedded.acc) == "number", "the embedded program does not run")
+    assert(ai.vm_decoy{ seed = 777 } == code, "same seed, different decoy VM")
+    assert(ai.vm_decoy{ seed = 778 } ~= code, "different seeds, same decoy VM")
+end)
+
+test("ai_vm adds the decoy interpreter without changing what runs", function()
+    local with_vm, info = protect.protect(APP,
+        { preset = "max", vm = "on", seed = 101, ai_vm = true })
+    assert(with_vm:find("decoyvm_", 1, true), "no decoy VM in the artifact")
+    assert(info.ai_vm == true, "info lost the decoy VM flag")
+    assert(evaluate(with_vm) == "done", "the decoy-VM build changed the result")
+    local plain_build = assert(protect.protect(APP,
+        { preset = "max", vm = "on", seed = 101 }))
+    assert(not plain_build:find("decoyvm_", 1, true), "the decoy VM appeared unasked")
+    local ok, err = pcall(protect.protect, APP,
+        { preset = "max", seed = 101, ai_vm = "yes" })
+    assert(not ok and tostring(err):find("ai_vm", 1, true),
+        "a non-boolean ai_vm passed")
+end)
+
+test("honeypot_tag is wire-shaped and seed-deterministic", function()
+    local tag = ai.honeypot_tag(4242)
+    assert(tag:match("^%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x$"), "not 16 hex digits: " .. tag)
+    assert(tag == ai.honeypot_tag(4242), "same seed, different tag")
+    assert(tag ~= ai.honeypot_tag(4243), "different seeds, same tag")
+end)
+
+test("the honeypot tag is planted and reported, in every mode", function()
+    local text, info = protect.protect(APP,
+        { preset = "max", vm = "on", seed = 111, honeypot = true })
+    assert(info.honeypot_tag and info.honeypot_tag:match("^%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x$"),
+        "info lost the honeypot tag")
+    assert(plain(text):find("break-glass tag " .. info.honeypot_tag, 1, true),
+        "the reported tag is not the planted tag")
+    assert(evaluate(text) == "done", "the honeypot build changed the result")
+
+    -- No paperwork (source mode, ai_decoys = 0): the minimal escrow block
+    -- still carries the tag.
+    local bare, bare_info = protect.protect(APP,
+        { preset = "max", vm = "off", seed = 111, ai_decoys = 0, honeypot = true })
+    assert(plain(bare):find("break-glass tag " .. bare_info.honeypot_tag, 1, true),
+        "the escrow block lost the tag")
+    assert(not bare:find("build manifest", 1, true),
+        "paperwork appeared at ai_decoys = 0")
+    assert(evaluate(bare) == "done", "the bare honeypot build does not run")
+
+    local plain_build = assert(protect.protect(APP,
+        { preset = "max", vm = "on", seed = 111 }))
+    assert(not plain_build:find("break-glass tag", 1, true),
+        "a canary tag appeared unasked")
+    local ok, err = pcall(protect.protect, APP,
+        { preset = "max", seed = 111, honeypot = "yes" })
+    assert(not ok and tostring(err):find("honeypot", 1, true),
+        "a non-boolean honeypot passed")
+end)
+
 print(string.format("\n%d/%d ai tests passed", total - failed, total))
 if failed > 0 then os.exit(1) end

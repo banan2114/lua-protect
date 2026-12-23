@@ -268,6 +268,10 @@ class Store:
         self.denied: set[str] = set()
         self.revoked: set[str] = set()
         self.requests: dict[str, dict] = {}
+        # Honeypot hits, by tag: planted break-glass tags that were presented
+        # (docs/anti-ai.md). A hit is detection only -- no lease, no queue
+        # entry -- so this log is separate from requests on purpose.
+        self.honeypot_hits: dict[str, dict] = {}
         self._load()
 
     def _load(self):
@@ -282,6 +286,8 @@ class Store:
             self.denied = set(data.get("denied", []))
             self.revoked = set(data.get("revoked", []))
             self.requests = dict(data.get("requests", {}))
+            self.honeypot_hits = {k: dict(v) for k, v in
+                                  data.get("honeypots", {}).items()}
         except (OSError, ValueError, TypeError):
             # A corrupt store is not a reason to hand out leases. Start empty and
             # say so: the operator can see it in the log.
@@ -299,6 +305,7 @@ class Store:
                 "denied": sorted(self.denied),
                 "revoked": sorted(self.revoked),
                 "requests": self.requests,
+                "honeypots": self.honeypot_hits,
             }, handle)
         os.replace(tmp, self.path)
 
@@ -320,6 +327,25 @@ class Store:
             entry["fp"] = fingerprint.hex()
             entry["tag"] = tag.hex()
             self.requests[key] = entry
+            self._save()
+
+    def note_honeypot(self, tag: bytes, hwid: bytes, fingerprint: bytes,
+                      now: int) -> None:
+        """Remember that a planted canary tag was presented, and by whom.
+
+        The detection half of a honeypot: the lease half never happens (the
+        handler refuses before any quota or nonce is spent), so this entry
+        is the whole point. Shown in the admin snapshot next to the machine
+        queue; kept across restarts like the request log.
+        """
+        key = tag.hex()
+        with self.lock:
+            entry = self.honeypot_hits.get(key) or {"first": now, "count": 0}
+            entry["last"] = now
+            entry["count"] = int(entry.get("count", 0)) + 1
+            entry["hwid"] = hwid.hex()
+            entry["fp"] = fingerprint.hex()
+            self.honeypot_hits[key] = entry
             self._save()
 
     def decision(self, hwid: bytes, fingerprint: bytes) -> str | None:
@@ -385,6 +411,7 @@ class Store:
                 "revoked": sorted(self.revoked),
                 "pending": sorted(set(self.requests) - self.approvals - self.denied),
                 "requests": {k: dict(v) for k, v in self.requests.items()},
+                "honeypots": {k: dict(v) for k, v in self.honeypot_hits.items()},
             }
 
     def accept(self, nonce: bytes, hwid: bytes, limit: int, now: int) -> str | None:
@@ -468,6 +495,21 @@ class Config:
                 raise SystemExit("activate: ACTIVATION_DENY_FP wants 16-hex "
                                  "fingerprints, got %r" % item)
             self.deny.add(item)
+        # Honeypot tags: canary tags planted in decoy paperwork by builds
+        # (--honeypot; the builder prints the tag to register). Presenting
+        # one is logged in the store's honeypot log and refused exactly like
+        # a denied machine -- no lease, no queue entry, and no reply that
+        # tells the presenter the tag was planted. Same shape as the deny
+        # list: comma separated 16-hex tags, empty means nothing planted.
+        self.honeypots = set()
+        for item in (os.environ.get("ACTIVATION_HONEYPOT_TAGS") or "").split(","):
+            item = item.strip().lower()
+            if not item:
+                continue
+            if len(item) != 16 or item.strip("0123456789abcdef"):
+                raise SystemExit("activate: ACTIVATION_HONEYPOT_TAGS wants 16-hex "
+                                 "tags, got %r" % item)
+            self.honeypots.add(item)
         # Requests per second per client address. A lease is minted once per
         # program start, so anything near this is a script; the limit is here so
         # that one client cannot spend the machine quota or the CPU.
@@ -727,6 +769,17 @@ class Handler(BaseHTTPRequestHandler):
         # burn a nonce or a machine slot.
         if build in cfg.deny or cfg.is_revoked(build):
             self._reply(403, PREFIX.decode() + " error=" + E_REVOKED)
+            return
+
+        # Honeypot tags: a planted break-glass tag presented as a request
+        # tag. Logged, then refused exactly like a denied machine -- that is
+        # the reply every refused presenter gets, so the response teaches
+        # nothing about which tags are canaries. Before the queue, a nonce
+        # or a machine slot is touched.
+        if request["tag"].hex() in cfg.honeypots:
+            cfg.store.note_honeypot(request["tag"], request["hwid"],
+                                    request["fingerprint"], now)
+            self._reply(403, PREFIX.decode() + " error=" + E_DENIED)
             return
 
         # The approval flow: every machine an operator has not let in is a

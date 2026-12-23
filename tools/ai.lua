@@ -673,9 +673,16 @@ local THEMES = {
 function M.dead_code(options)
     local state = { value = (options.seed or 1) % 2147483646 + 1 }
     local count = options.count or 3
+    -- Start the rotation at a per-seed theme: with the usual count of two, a
+    -- fixed start would put the same two named decoys in every release, and a
+    -- reader who has seen one build has seen the whole set. Derived from the
+    -- seed directly rather than drawn from the PRNG: consuming a draw here
+    -- shifted every later choice, and two programs built with one seed ended
+    -- up picking the same body variants (tests/signatures.lua).
+    local offset = (options.seed or 1) % #THEMES
     local out = {}
     for index = 1, count do
-        local theme = THEMES[(index - 1) % #THEMES + 1]
+        local theme = THEMES[(index - 1 + offset) % #THEMES + 1]
         local suffix = string.format("%04x", number(state, 0, 65535))
         local bodies = theme.bodies
         local body = bodies[number(state, 1, #bodies)]

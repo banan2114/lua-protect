@@ -237,7 +237,13 @@ test("decoys add comments and dead code, not behaviour", function()
         assert(ai.read_mark(marked) == info.ai_mark, "the artifact does not carry its mark")
         assert(non_ascii_count(code_only(marked)) == 0,
             "non-ASCII leaked into the code (vm " .. vm .. ")")
-        assert(marked:find("verify_signature_", 1, true), "no decoy protection functions")
+        local themed = false
+        for _, theme in ipairs({ "verify_signature_", "unpack_assets_", "check_telemetry_",
+                "sweep_integrity_", "decode_manifest_", "guard_frame_",
+                "drm_handshake_", "verify_patch_" }) do
+            if marked:find(theme, 1, true) then themed = true end
+        end
+        assert(themed, "no decoy protection functions")
         assert(marked:find("build manifest", 1, true), "no decoy manifests")
         -- the reported build parameters are the real ones, not the decoys'.
         assert(info.seed == plain_info.seed and info.strings == plain_info.strings,
@@ -405,6 +411,69 @@ test("the paperwork names only fictional vendors and semver versions", function(
     local notes = ai.document{ id = ID, kind = "notes", seed = 3 }
     local version = notes:match("version (%d+%.%d+%.%d+[^%s]*)")
     assert(version and version:match("^%d+%.%d+%.%d+"), "release notes carry no semver")
+end)
+
+test("dead-code themes rotate by seed, not always the first pair", function()
+    -- With the default count of two, a fixed rotation start put
+    -- verify_signature + unpack_assets in every release.
+    local seen = {}
+    for seed = 1, 24 do
+        local code = ai.dead_code{ seed = seed, count = 2 }
+        for _tag, theme in code:gmatch("_(%w+)_(.+)_([0-9a-f]+)%(") do seen[theme] = true end
+    end
+    local distinct = 0
+    for _ in pairs(seen) do distinct = distinct + 1 end
+    assert(distinct >= 4, "only " .. distinct .. " decoy themes across 24 seeds")
+end)
+
+test("max runs live decoys by default; explicit off wins", function()
+    local source = "local s = 0\nfor i = 1, 4 do s = s + i end\nreturn s\n"
+    local default = assert(protect.protect(source, { preset = "max", seed = 41 }))
+    local explicit = assert(protect.protect(source,
+        { preset = "max", seed = 41, live_decoys = true }))
+    local off = assert(protect.protect(source,
+        { preset = "max", seed = 41, live_decoys = false }))
+    assert(default == explicit, "max did not default to live decoys")
+    assert(default ~= off, "live decoys changed nothing under the max default")
+    assert(evaluate(default) == 10, "the max live-decoy build does not run")
+    -- The preset table itself still carries no VM-only flag, so vm = "off"
+    -- max builds keep working (asserted in tests/luaprotect.lua).
+    assert(protect.preset("max").live_decoys == nil, "the max preset table grew the flag")
+    local source_build = assert(protect.protect(source,
+        { preset = "max", vm = "off", seed = 41 }))
+    assert(evaluate(source_build) == 10, "the max source build broke")
+end)
+
+test("provenance: a factual header first, the build record under it", function()
+    local text, info = protect.protect(APP, { preset = "max", vm = "on", seed = 51,
+        provenance = "Example GmbH -- ExampleCAD 4.2, commercial licence" })
+    local first = text:match("^([^\n]*)")
+    assert(first == "-- Example GmbH -- ExampleCAD 4.2, commercial licence",
+        "provenance is not the first line: " .. tostring(first))
+    local record = text:match("\n-- Build record: build (%x%x%x%x%x%x%x%x%x%x%x%x)")
+    assert(record and record == info.ai_mark,
+        "build record does not carry the build mark: " .. tostring(record))
+    assert(info.provenance == "Example GmbH -- ExampleCAD 4.2, commercial licence",
+        "info lost the provenance text")
+    assert(evaluate(text) == "done", "the provenance build changed the result")
+    -- Without the option there is no header and nothing changes.
+    local plain = assert(protect.protect(APP, { preset = "max", vm = "on", seed = 51 }))
+    assert(plain:sub(1, 4) ~= "-- E", "a header appeared without --provenance")
+    local _, plain_info = protect.protect(APP, { preset = "max", vm = "on", seed = 51 })
+    assert(plain_info.provenance == nil, "info gained provenance unasked")
+end)
+
+test("provenance: bad lines are refused, source builds carry it too", function()
+    for _, bad in ipairs({ "", string.rep("x", 161), "two\nlines", "tab\there", 42, true }) do
+        local ok, err = pcall(protect.protect, APP,
+            { preset = "max", seed = 51, provenance = bad })
+        assert(not ok and tostring(err):find("provenance", 1, true),
+            "bad provenance accepted: " .. tostring(bad) .. " -> " .. tostring(err))
+    end
+    local text = assert(protect.protect(APP, { preset = "max", vm = "off", seed = 51,
+        provenance = "Example GmbH -- internal tooling" }))
+    assert(text:match("^%-%- Example GmbH"), "the source build lost its header")
+    assert(evaluate(text) == "done", "the source provenance build does not run")
 end)
 
 print(string.format("\n%d/%d ai tests passed", total - failed, total))

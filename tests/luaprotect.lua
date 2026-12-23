@@ -812,6 +812,22 @@ test("dispatch mode is validated", function()
     end
 end)
 
+test("presets pin the dispatch mode: balanced is tree, max is ret", function()
+    -- max is the protection-first preset: threaded-code dispatch leaves no
+    -- central switch to pattern-match, at some speed on call-heavy code.
+    -- Pinning it here keeps a preset edit from silently changing what
+    -- shipped artifacts look like.
+    assert(protect.preset("balanced").dispatch == "tree",
+        "balanced preset lost its tree dispatch")
+    assert(protect.preset("max").dispatch == "ret",
+        "max preset lost its ret dispatch")
+    -- An explicit choice still wins over the preset.
+    local good, out = pcall(protect.protect, "return 6 * 7",
+        { preset = "max", dispatch = "tree", seed = 5 })
+    assert(good and out, "explicit tree dispatch on max rejected: " .. tostring(out))
+    assert(assert(loadstring(out))() == 42, "explicit tree dispatch on max changed execution")
+end)
+
 test("native key holder options are validated", function()
     -- Source mode now accepts the module for its string key, but the parts that
     -- need a payload or a VM stay refused.

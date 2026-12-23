@@ -398,6 +398,7 @@ luajit tools/luaprotect.lua app.lua -o dist/app.lua --preset max \
             <tr><td><code>max</code></td><td>auto</td><td>inline</td><td>24</td><td>Load-once modules and maximum hiding</td></tr>
           </tbody>
         </table>
+        <p>Dispatch is pinned by preset: <code>balanced</code> ships the balanced comparison tree (<code>--dispatch tree</code>), <code>max</code> ships threaded code (<code>--dispatch ret</code> — per-slot handler functions that tail-call the fetch step, so there is no central switch to pattern-match). Max is protection-first and accepts the speed cost on call-heavy code; an explicit <code>--dispatch</code> always wins over the preset.</p>
         <h2>Selective VM Mode</h2>
         <p>Keep tight loops in native LuaJIT while virtualizing only security-critical functions:</p>
         <pre><code>-- luaprotect: vm

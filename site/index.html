@@ -771,20 +771,29 @@
       });
     });
 
+    function setDispatch(mode) {
+      state.dispatch = mode;
+      document.querySelectorAll("#dispatch-seg button").forEach((b) => {
+        b.classList.toggle("active", b.dataset.val === mode);
+      });
+    }
+
     document.querySelectorAll("#preset-seg button").forEach((btn) => {
       btn.addEventListener("click", () => {
         document.querySelectorAll("#preset-seg button").forEach((b) => b.classList.remove("active"));
         btn.classList.add("active");
         state.preset = btn.dataset.val;
+        // Presets pin the dispatch mode, like the real builder: max ships
+        // threaded-code handlers, the others the comparison tree. Picking a
+        // dispatch by hand afterwards still wins.
+        setDispatch(state.preset === "max" ? "ret" : "tree");
         updateBuilder();
       });
     });
 
     document.querySelectorAll("#dispatch-seg button").forEach((btn) => {
       btn.addEventListener("click", () => {
-        document.querySelectorAll("#dispatch-seg button").forEach((b) => b.classList.remove("active"));
-        btn.classList.add("active");
-        state.dispatch = btn.dataset.val;
+        setDispatch(btn.dataset.val);
         updateBuilder();
       });
     });

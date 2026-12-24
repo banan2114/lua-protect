@@ -742,14 +742,15 @@ function M.data_segments(bytes)
     return out
 end
 
--- File ranges inside the data segments that a linker stamps per link: each
--- PE debug-directory entry's TimeDateStamp, and the GUID of an RSDS
--- (CodeView) record. MSVC /Brepro zeroes both; GNU ld stamps the link time
--- (and derives the GUID from it), so two links seconds apart hash
--- differently and the seal would reject its own module. Zeroed on both
--- sides -- here and in ox_data_seal_check -- like the Mach-O UUID blanking.
+-- File ranges inside the data segments that a linker stamps per link: the
+-- export directory's TimeDateStamp, each PE debug-directory entry's
+-- TimeDateStamp, and the GUID of an RSDS (CodeView) record. MSVC /Brepro
+-- zeroes all of them; GNU ld stamps the link time (and derives the GUID
+-- from it), so two links seconds apart hash differently and the seal
+-- would reject its own module. Zeroed on both sides -- here and in
+-- ox_data_seal_check -- like the Mach-O UUID blanking.
 -- 0-based { offset, size } file ranges; empty for non-PE input or no
--- debug directory.
+-- export/debug directory.
 function M.pe_data_zero_ranges(bytes)
     local secs = pe_sections(bytes)
     if not secs then return {} end
@@ -760,9 +761,6 @@ function M.pe_data_zero_ranges(bytes)
     if magic == 0x20B then dd_off, nrva_off = opt + 112, opt + 108      -- PE32+
     elseif magic == 0x10B then dd_off, nrva_off = opt + 96, opt + 92    -- PE32
     else return {} end
-    if u32(bytes, nrva_off) <= 6 then return {} end
-    local dbg_rva, dbg_size = u32(bytes, dd_off + 48), u32(bytes, dd_off + 52)
-    if dbg_rva == 0 or dbg_size < 28 then return {} end
     local function rva_to_off(rva)
         for _, sec in ipairs(secs) do
             if rva >= sec.vaddr and rva < sec.vaddr + sec.rawsize then
@@ -771,19 +769,35 @@ function M.pe_data_zero_ranges(bytes)
         end
         return nil
     end
-    local base = rva_to_off(dbg_rva)
-    if not base then return {} end
     local out = {}
-    for i = 0, math.floor(dbg_size / 28) - 1 do
-        local at = base + i * 28 + 1          -- 1-based entry position
-        if at + 27 > #bytes then break end
-        out[#out + 1] = { offset = at + 3, size = 4 }        -- TimeDateStamp (+4, 0-based)
-        local typ = u32(bytes, at + 12)
-        local size = u32(bytes, at + 16)
-        local raw = u32(bytes, at + 24)
-        if typ == 2 and size >= 24 and raw + 4 <= #bytes
-            and bytes:sub(raw + 1, raw + 4) == "RSDS" then
-            out[#out + 1] = { offset = raw + 4, size = 16 }   -- CodeView GUID
+    local nrva = u32(bytes, nrva_off)
+    -- Export directory TimeDateStamp (+4): GNU ld stamps the link time
+    -- there, inside .edata; MSVC /Brepro zeroes it. Blanked like the
+    -- debug stamps below. (Import descriptors carry 0 unless bound.)
+    if nrva > 0 then
+        local exp_rva = u32(bytes, dd_off)
+        local eoff = exp_rva ~= 0 and rva_to_off(exp_rva) or nil
+        if eoff and eoff + 8 <= #bytes then
+            out[#out + 1] = { offset = eoff + 4, size = 4 }
+        end
+    end
+    -- Debug directory: entry TimeDateStamps and RSDS GUIDs.
+    if nrva > 6 then
+        local dbg_rva, dbg_size = u32(bytes, dd_off + 48), u32(bytes, dd_off + 52)
+        local base = (dbg_rva ~= 0 and dbg_size >= 28) and rva_to_off(dbg_rva) or nil
+        if base then
+            for i = 0, math.floor(dbg_size / 28) - 1 do
+                local at = base + i * 28 + 1          -- 1-based entry position
+                if at + 27 > #bytes then break end
+                out[#out + 1] = { offset = at + 3, size = 4 }
+                local typ = u32(bytes, at + 12)
+                local size = u32(bytes, at + 16)
+                local raw = u32(bytes, at + 24)
+                if typ == 2 and size >= 24 and raw + 4 <= #bytes
+                    and bytes:sub(raw + 1, raw + 4) == "RSDS" then
+                    out[#out + 1] = { offset = raw + 4, size = 16 }   -- CodeView GUID
+                end
+            end
         end
     end
     return out

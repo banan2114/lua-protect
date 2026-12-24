@@ -1294,7 +1294,26 @@ local function module_symbol(path, names, ctype, name)
     if not ok or type(ffi) ~= "table" then return nil, "ffi" end
     local symbol = (names and names[name]) or name
     pcall(ffi.cdef, ctype .. " " .. symbol .. "(void);")
-    local loaded, lib = pcall(ffi.load, path)
+    -- Load a copy under a unique temp name, never the file itself: a
+    -- loaded image stays locked against overwrite on Windows, and the
+    -- linker must be able to replace the module right after this probe
+    -- (the seal links back-to-back with the rebuilds that probe -- ld
+    -- then dies with "cannot open output file ... Permission denied"
+    -- for as long as this process lives). A unique name also defeats
+    -- ffi.load's by-path cache, which would otherwise answer for the
+    -- bytes loaded before the last rebuild.
+    local src = io.open(path, "rb")
+    if not src then return nil, "load" end
+    local bytes = src:read("*a")
+    src:close()
+    if not bytes then return nil, "load" end
+    local tmp = os.tmpname()
+    local dst = io.open(tmp, "wb")
+    if not dst then return nil, "load" end
+    dst:write(bytes)
+    dst:close()
+    local loaded, lib = pcall(ffi.load, tmp)
+    os.remove(tmp)
     if not loaded then return nil, "load" end
     local got, value = pcall(function() return tonumber(lib[symbol]()) end)
     if not got or not value then return nil, "abi" end

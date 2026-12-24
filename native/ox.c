@@ -2218,6 +2218,9 @@ static int ox_data_seal_check(void)
 {
     static unsigned char sechdr[96 * 40];
     static unsigned char chunk[8192];
+    static unsigned char optbuf[512];
+    static uint32_t zoff[32];
+    static unsigned char zlen[32];
     static char path[1024];
     HMODULE module = NULL;
     const unsigned char *self = (const unsigned char *)&ox_data_seal_check;
@@ -2228,7 +2231,7 @@ static int ox_data_seal_check(void)
     unsigned char coff[24];
     uint32_t pe_off, nsec, optsize, slot_off = 0, text_slot_off = 0;
     int have_slot = 0, have_text_slot = 0, bad = 0;
-    unsigned int i;
+    unsigned int i, nz = 0;
     sha256_ctx inner, outer;
     unsigned char key[32], pad[64], ipad[64], opad[64], mac[32], le8[8];
 
@@ -2266,6 +2269,59 @@ static int ox_data_seal_check(void)
         fread(sechdr, 40, nsec, file) != nsec) {
         fclose(file);
         return 0;
+    }
+    /* Debug-directory stamps: the per-link variance GNU ld leaves in .rdata
+     * (entry TimeDateStamp, CodeView GUID), zeroed on the fly below like
+     * the Mach-O UUID. Mirrors pe_data_zero_ranges in tools/native.lua. */
+    {
+        unsigned int opt_read = optsize > sizeof(optbuf) ? sizeof(optbuf) : optsize;
+        uint32_t dd_off = 0, nrva = 0, dbg_rva = 0, dbg_size = 0, base = 0xffffffffu;
+        unsigned int magic;
+        if (fseek(file, (long)(pe_off + 24), SEEK_SET) == 0 &&
+            fread(optbuf, 1, opt_read, file) == opt_read && opt_read >= 2) {
+            magic = optbuf[0] | (optbuf[1] << 8);
+            if (magic == 0x20b) { dd_off = 112; nrva = load32_le(optbuf + 108); }
+            else if (magic == 0x10b) { dd_off = 96; nrva = load32_le(optbuf + 92); }
+        }
+        if (nrva > 6 && dd_off + 56 <= opt_read) {
+            dbg_rva = load32_le(optbuf + dd_off + 48);
+            dbg_size = load32_le(optbuf + dd_off + 52);
+        }
+        if (dbg_rva != 0 && dbg_size >= 28) {
+            for (i = 0; i < nsec; ++i) {
+                const unsigned char *sec = sechdr + (size_t)i * 40;
+                uint32_t vaddr = load32_le(sec + 12), rawsize = load32_le(sec + 16);
+                uint32_t rawoff = load32_le(sec + 20);
+                if (dbg_rva >= vaddr && dbg_rva < vaddr + rawsize) {
+                    base = rawoff + (dbg_rva - vaddr);
+                    break;
+                }
+            }
+        }
+        if (base != 0xffffffffu) {
+            unsigned int entries = dbg_size / 28, e;
+            if (entries > 16) entries = 16;
+            for (e = 0; e < entries; ++e) {
+                unsigned char ent[28];
+                uint32_t typ, sz, raw;
+                if (fseek(file, (long)(base + e * 28), SEEK_SET) != 0 ||
+                    fread(ent, 1, sizeof(ent), file) != sizeof(ent))
+                    break;
+                if (nz + 2 > 32) break;
+                zoff[nz] = base + e * 28 + 4; zlen[nz] = 4; nz++;
+                typ = load32_le(ent + 12);
+                sz = load32_le(ent + 16);
+                raw = load32_le(ent + 24);
+                if (typ == 2 && sz >= 24) {
+                    unsigned char sig[4];
+                    if (fseek(file, (long)raw, SEEK_SET) == 0 &&
+                        fread(sig, 1, 4, file) == 4 &&
+                        sig[0] == 'R' && sig[1] == 'S' && sig[2] == 'D' && sig[3] == 'S') {
+                        zoff[nz] = raw + 4; zlen[nz] = 16; nz++;
+                    }
+                }
+            }
+        }
     }
     {
         uint32_t slot_rva = (uint32_t)((uintptr_t)slot_addr - (uintptr_t)module);
@@ -2326,9 +2382,16 @@ static int ox_data_seal_check(void)
             }
             for (j = 0; j < got; ++j) {
                 uint64_t at = (uint64_t)rawoff + done + j;
+                unsigned int r;
                 if ((at >= slot_off && at < slot_off + 32) ||
                     (at >= text_slot_off && at < text_slot_off + 32))
                     chunk[j] = 0;
+                else
+                    for (r = 0; r < nz; ++r)
+                        if (at >= zoff[r] && at < (uint64_t)zoff[r] + zlen[r]) {
+                            chunk[j] = 0;
+                            break;
+                        }
             }
             sha256_update(&inner, chunk, got);
             done += got;

@@ -725,12 +725,59 @@ function M.data_segments(bytes)
     return out
 end
 
+-- File ranges inside the data segments that a linker stamps per link: each
+-- PE debug-directory entry's TimeDateStamp, and the GUID of an RSDS
+-- (CodeView) record. MSVC /Brepro zeroes both; GNU ld stamps the link time
+-- (and derives the GUID from it), so two links seconds apart hash
+-- differently and the seal would reject its own module. Zeroed on both
+-- sides -- here and in ox_data_seal_check -- like the Mach-O UUID blanking.
+-- 0-based { offset, size } file ranges; empty for non-PE input or no
+-- debug directory.
+function M.pe_data_zero_ranges(bytes)
+    local secs = pe_sections(bytes)
+    if not secs then return {} end
+    local pe = u32(bytes, 0x3D)
+    local opt = pe + 25                       -- 1-based optional header
+    local magic = u16(bytes, opt)
+    local dd_off, nrva_off
+    if magic == 0x20B then dd_off, nrva_off = opt + 112, opt + 108      -- PE32+
+    elseif magic == 0x10B then dd_off, nrva_off = opt + 96, opt + 92    -- PE32
+    else return {} end
+    if u32(bytes, nrva_off) <= 6 then return {} end
+    local dbg_rva, dbg_size = u32(bytes, dd_off + 48), u32(bytes, dd_off + 52)
+    if dbg_rva == 0 or dbg_size < 28 then return {} end
+    local function rva_to_off(rva)
+        for _, sec in ipairs(secs) do
+            if rva >= sec.vaddr and rva < sec.vaddr + sec.rawsize then
+                return sec.rawoff + (rva - sec.vaddr)   -- 0-based file offset
+            end
+        end
+        return nil
+    end
+    local base = rva_to_off(dbg_rva)
+    if not base then return {} end
+    local out = {}
+    for i = 0, math.floor(dbg_size / 28) - 1 do
+        local at = base + i * 28 + 1          -- 1-based entry position
+        if at + 27 > #bytes then break end
+        out[#out + 1] = { offset = at + 3, size = 4 }        -- TimeDateStamp (+4, 0-based)
+        local typ = u32(bytes, at + 12)
+        local size = u32(bytes, at + 16)
+        local raw = u32(bytes, at + 24)
+        if typ == 2 and size >= 24 and raw + 4 <= #bytes
+            and bytes:sub(raw + 1, raw + 4) == "RSDS" then
+            out[#out + 1] = { offset = raw + 4, size = 16 }   -- CodeView GUID
+        end
+    end
+    return out
+end
+
 -- HMAC over the label and every non-executable segment's file bytes, with
 -- the 32-byte seal slots themselves zeroed: both digests sit inside .rodata,
 -- so hashing them verbatim could never satisfy the second link (there they
 -- hold the masked digests). Zeroing makes both links hash the same thing.
 -- `slots` is a list of 0-based file offsets, 32 bytes each.
-function M.data_digest(bytes, secret, slots)
+function M.data_digest(bytes, secret, slots, extra_zero)
     assert(#secret == M.SECRET_LEN, "secret must be 32 bytes")
     local segments = M.data_segments(bytes)
     if not segments then return nil end
@@ -742,13 +789,15 @@ function M.data_digest(bytes, secret, slots)
             math.floor(size / 4294967296) % 256, math.floor(size / 1099511627776) % 256,
             math.floor(size / 281474976710656) % 256, math.floor(size / 72057594037927936) % 256)
         local chunk = bytes:sub(seg.offset + 1, seg.offset + size)
-        for _, slot_off in ipairs(slots or {}) do
-            local rel = slot_off - seg.offset   -- 0-based inside the chunk
+        local function zero_range(off0, len)
+            local rel = off0 - seg.offset   -- 0-based inside the chunk
             if rel >= 0 and rel < size then
-                local upto = math.min(rel + 32, size)
+                local upto = math.min(rel + len, size)
                 chunk = chunk:sub(1, rel) .. string.rep("\0", upto - rel) .. chunk:sub(upto + 1)
             end
         end
+        for _, slot_off in ipairs(slots or {}) do zero_range(slot_off, 32) end
+        for _, r in ipairs(extra_zero or {}) do zero_range(r.offset, r.size) end
         parts[#parts + 1] = chunk
     end
     return sha256.hmac_sha256(secret, table.concat(parts))

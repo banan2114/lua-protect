@@ -1318,6 +1318,7 @@ test("option validation keeps its order and its message", function()
         { { string_cache = -1 }, "string_cache must be an integer between 0 and 100000 (0 keeps no decoded literal)" },
         { { code_cache = 1.5 }, "code_cache must be an integer between 0 and 100000 (0 disables eviction)" },
         { { native_lib = "" }, "native_lib must be a module path" },
+        { { native_lib32 = "" }, "native_lib32 must be a module path" },
         { { native_inc = 5 }, "native_inc must be a path" },
         { { native_cc = "" }, "native_cc must be a command" },
         { { native_num = 5 }, "native_num must be a boolean" },
@@ -1348,6 +1349,11 @@ test("option validation keeps its order and its message", function()
         assert(got:find(case[2], 1, true),
             "validation order changed: expected " .. case[2] .. ", got " .. got)
     end
+
+    -- native_lib32 without embed: refused like embed_sign without embed.
+    local got = message({ native_lib32 = "ox32.dll" })
+    assert(got:find("native_lib32 only applies with native_embed", 1, true),
+        "lib32 refusal lost: " .. got)
 end)
 
 test("source-only flags refuse or warn instead of doing nothing", function()

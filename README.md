@@ -57,7 +57,7 @@ luajit tools/luaprotect.lua game/script.lua -o dist/script.lua --preset max \
     --native-lib native/libox.so --native-guard
 ```
 
-Flag reference by group: `--help`, `--help native`, `--help all` (all 116 flags).
+Flag reference by group: `--help`, `--help native`, `--help all` (all 117 flags).
 CLI exit codes: 0 — built, 1 — build failed, 2 — invalid command line.
 
 ## Presets

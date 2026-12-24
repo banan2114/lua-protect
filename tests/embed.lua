@@ -82,7 +82,7 @@ elseif not module_bytes:find("ox_unpack", 1, true) then
     -- plain artifact against it and would fail with a confusing message about a
     -- lease instead of about the tree it was run in. skip() only records one
     -- skip, so say it for each test that will not run and leave.
-    for _ = 1, 7 do
+    for _ = 1, 9 do
         skip("embedded module: the module in native/ has renamed exports",
             "run `make native` (a --native-names build leaves native/libox.so renamed)")
     end
@@ -239,6 +239,64 @@ if module_bytes then
               native_embed_sign = true })
         assert(not ok and tostring(err):find("only applies with native_embed", 1, true),
             "embed_sign without embed was accepted: " .. tostring(err))
+    end)
+
+    -- Dual-bitness Windows embeds (--native-lib32): both PE blobs travel in
+    -- the artifact and the loader picks by host bitness, because most
+    -- Windows LuaJITs are 32-bit and refuse an x64 DLL outright. Fake PE
+    -- headers suffice here: pe_machine reads only the COFF machine field
+    -- and the builder packs without loading, so the pair logic, the blob
+    -- plumbing and the surfaced load error are all exercised short of a
+    -- real Windows host (CI's Windows job runs a real ox.dll through it).
+    local function fake_pe(machine, path)
+        local function poke(s, off, t) return s:sub(1, off - 1) .. t .. s:sub(off + #t) end
+        local function u32le(v)
+            return string.char(bit.band(v, 255), bit.band(bit.rshift(v, 8), 255),
+                bit.band(bit.rshift(v, 16), 255), bit.band(bit.rshift(v, 24), 255))
+        end
+        local function u16le(v)
+            return string.char(bit.band(v, 255), bit.band(bit.rshift(v, 8), 255))
+        end
+        local b = string.rep(string.char(0), 4096)
+        b = poke(b, 1, "MZ")
+        b = poke(b, 0x3D, u32le(0x80))
+        b = poke(b, 0x81, "PE" .. string.char(0, 0))
+        b = poke(b, 0x85, u16le(machine))
+        write_file(path, b)
+        return path
+    end
+
+    test("dual embed packs both PE blobs and surfaces load errors", function()
+        local f64 = fake_pe(0x8664, DIR .. "/fake64.dll")
+        local f86 = fake_pe(0x014c, DIR .. "/fake86.dll")
+        local embedded = build({ native_lib = f64, native_lib32 = f86, native_embed = true })
+        assert(not embedded:find("__BLOB32__", 1, true), "the x86 blob token survived")
+        assert(not embedded:find("__BLOB__", 1, true), "the x64 blob token survived")
+        write_file(DIR .. "/dual.lua", embedded)
+        local code, out = run(DIR .. "/dual.lua")
+        assert(code ~= 0, "a fake PE module loaded: " .. out)
+        assert(out:find("native module cannot be loaded:", 1, true),
+            "the load failure hid the OS error: " .. out)
+        -- The flags may be given in either order: assignment is by PE machine.
+        local swapped = build({ native_lib = f86, native_lib32 = f64, native_embed = true })
+        write_file(DIR .. "/dual-swapped.lua", swapped)
+        local code2, out2 = run(DIR .. "/dual-swapped.lua")
+        assert(code2 ~= 0 and out2:find("native module cannot be loaded:", 1, true),
+            "the swapped dual build did not reach the loader: " .. out2)
+    end)
+
+    test("dual embed refuses a mismatched PE pair", function()
+        local f64 = fake_pe(0x8664, DIR .. "/fake64.dll")
+        local ok, err = pcall(protect.protect, SOURCE,
+            { preset = "balanced", seed = 4242, native_lib = f64, native_lib32 = f64,
+              native_embed = true, native_secret = SECRET, ai_decoys = 0 })
+        assert(not ok and tostring(err):find("both PE machine 0x8664", 1, true),
+            "same-machine pair accepted or misreported: " .. tostring(err))
+        local ok2, err2 = pcall(protect.protect, SOURCE,
+            { preset = "balanced", seed = 4242, native_lib = f64, native_lib32 = MODULE,
+              native_embed = true, native_secret = SECRET, ai_decoys = 0 })
+        assert(not ok2 and tostring(err2):find("must be a Windows PE module", 1, true),
+            "non-PE lib32 accepted or misreported: " .. tostring(err2))
     end)
 end
 

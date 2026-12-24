@@ -26,6 +26,18 @@ rem same bytes instead of a different file with a different date in it.
 rem advapi32: the machine id reads MachineGuid with RegGetValueA.
 cl /nologo /LD /O2 /W3 /Brepro /DOX_BUILD_EXPIRES=%EXPIRES% ox.c /Fe:ox.dll advapi32.lib || goto :error
 echo built native\ox.dll with MSVC
+rem Best-effort 32-bit twin: most Windows LuaJITs are 32-bit and refuse the
+rem x64 DLL above, so build ox32.dll too when a vcvarsall is at hand. This
+rem runs last because vcvarsall x86 rewrites PATH/INCLUDE/LIB for x86.
+set "VCVARS="
+if exist "%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" for /f "delims=" %%D in ('"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find VC\Auxiliary\Build\vcvarsall.bat 2^>nul') do if not defined VCVARS set "VCVARS=%%D"
+if defined VCVARS (
+    call "%VCVARS%" x86 >nul 2>nul
+    cl /nologo /LD /O2 /W3 /Brepro /DOX_BUILD_EXPIRES=%EXPIRES% ox.c /Fe:ox32.dll advapi32.lib
+    if not errorlevel 1 (echo built native\ox32.dll with MSVC ^(x86^)) else echo warning: 32-bit module build failed; artifacts will carry only the x64 module.
+) else (
+    echo warning: vcvarsall.bat not found - skipping the 32-bit module; most Windows LuaJITs will refuse the x64 DLL.
+)
 exit /b 0
 
 :find_gcc
@@ -50,11 +62,30 @@ rem DLL, not next to gcc.
 rem -fno-ident: no "GCC: (Rev...)" string in the image. The rest of the flags
 rem drop the unwind tables, the build-id note and the section that names the
 rem compiler, so a byte scan of the DLL says nothing about how it was built.
-gcc -shared -O2 -fvisibility=hidden -static-libgcc -fno-ident ^
+gcc -shared -O2 -fvisibility=hidden -static-libgcc -fno-ident -Wno-multichar ^
     -fno-asynchronous-unwind-tables -fno-unwind-tables -Wl,--build-id=none ^
     -DOX_BUILD_EXPIRES=%EXPIRES% -o ox.dll ox.c -ladvapi32 || goto :error
 strip --remove-section=.comment ox.dll 2>nul
 echo built native\ox.dll with MinGW
+rem Best-effort 32-bit twin (see the MSVC path above for why).
+set "GCC32="
+where i686-w64-mingw32-gcc >nul 2>nul && set "GCC32=i686-w64-mingw32-gcc"
+if not defined GCC32 (
+    echo int ox_x86_probe;> .ox32probe.c
+    gcc -m32 -shared -o .ox32probe.dll .ox32probe.c >nul 2>nul && set "GCC32=gcc -m32"
+    del .ox32probe.c .ox32probe.dll 2>nul
+)
+if defined GCC32 (
+    %GCC32% -shared -O2 -fvisibility=hidden -static-libgcc -fno-ident -Wno-multichar -fno-asynchronous-unwind-tables -fno-unwind-tables -Wl,--build-id=none -DOX_BUILD_EXPIRES=%EXPIRES% -o ox32.dll ox.c -ladvapi32
+    if not errorlevel 1 (
+        strip --remove-section=.comment ox32.dll 2>nul
+        echo built native\ox32.dll with MinGW (32-bit)
+    ) else (
+        echo warning: 32-bit module build failed; artifacts will carry only the x64 module.
+    )
+) else (
+    echo warning: no 32-bit compiler ^(i686-w64-mingw32-gcc or gcc -m32^) - skipping ox32.dll; most Windows LuaJITs will refuse the x64 DLL.
+)
 exit /b 0
 
 :nocc

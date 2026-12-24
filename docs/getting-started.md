@@ -26,9 +26,11 @@ protected build, doctor, server setup, status, approve, running the
 server, then clean, rollback and a smoke test in the tail -- and the
 menu loops back after each
 action. Without a usable terminal (pipes, `TERM=dumb`, or a window
-smaller than 56x22) it automatically falls back to the classic
+smaller than 72x22) it automatically falls back to the classic
 numbered prompt, quit with `0`/`q`; `LP_MENU=numbers` forces that form, `LP_MENU=arrows` asks for
-the arrow form. Every step below is also a
+the arrow form. Resizing the window while the arrow menu is open repaints
+the block for the new size (and switches to the numbered form below
+72x22). Every step below is also a
 subcommand of it (`sh manage.sh protect app.lua`, `sh manage.sh clean`,
 `sh manage.sh server-setup`, `sh manage.sh approve --hwid HEX --days 30`)
 for scripting. The steps spell the underlying commands out because that
@@ -162,9 +164,14 @@ accepts them — only a real run does).
 
 Three rules that bite everyone the first time:
 
-- **The server's secret must be the module's secret.** `server-data/secret.key`
-  and the key the module was built with are the same 32 bytes, copied
-  between machines as a file. Mismatch = every lease refused.
+- **Signed builds carry their own module secret.** With
+  `server-data/signer.key` present (the normal setup), `protect.sh` mints
+  a fresh random module secret for every artifact -- the module is then
+  built with that, not with `server-data/secret.key` -- and leases are
+  verified by their Ed25519 signature alone, so reversing one build's
+  secret out of its DLL teaches nothing about any other build. Only
+  unsigned (HMAC-only) builds still need the module secret to equal the
+  server's: there, mismatch = every lease refused.
 - **The public URL must be `https://`** (the builder refuses plain `http://`
   except on loopback). The server speaks plain HTTP on purpose; put a TLS
   terminator in front (the setup script's Caddy, or your own
@@ -184,7 +191,8 @@ e.g. before moving to another domain), see "Rolling back" in
 
 On Linux/macOS/Windows (Git Bash or MSYS2 `sh`) the whole step is one
 interactive helper -- it asks for the script, the activation URL and the
-preset, aligns the module secret with `server-data/secret.key`, rebuilds
+preset, sets the module secret (fresh per build for signed leases,
+aligned with `server-data/secret.key` for unsigned ones), rebuilds
 the module and builds the artifact:
 
 ```sh
@@ -203,6 +211,22 @@ a VM preset (`balanced` or `max`, not `fast`); answer no at its prompt
 (or pass `--no-embed`) for the old two-file layout, module copied beside
 the output.
 
+On Windows the build scripts also compile a 32-bit twin (`native/ox32.dll`)
+when a 32-bit compiler is at hand (`i686-w64-mingw32-gcc`, a multilib
+`gcc -m32`, or MSVC via `vcvarsall x86`), and the helper embeds both: the
+loader picks by host bitness, because most Windows LuaJITs are 32-bit and
+refuse an x64 DLL outright. Cross-building from a Linux or macOS host is
+`--target windows` on the helper (the menu's Protect action always passes
+it): it drives `native/build-windows.sh` for both DLLs, installs the
+MinGW-w64 cross compilers with `apt-get` when run as root on
+Debian/Ubuntu, and refuses to ship a 64-bit-only artifact when the twin
+cannot be built -- a Windows-host build without the flag keeps the
+warn-and-continue behavior. If the loader
+still cannot load the module, the error carries the OS reason after the
+colon -- a bitness mismatch reads `%1 is not a valid Win32 application`,
+and a freshly extracted DLL that antivirus quarantined in `%TEMP%` reads
+as not found.
+
 (Answers can be preset -- `LP_URL=... LP_YES=1 sh tools/protect.sh app.lua`
 -- which is also how it is tested.) The long command it runs for you, and
 the Windows variant, are below; nothing changes if you type them yourself:
@@ -215,14 +239,16 @@ luajit tools/luaprotect.lua app.lua -o dist/app.lua --preset max \
   --activate-sign-key server-data/signer.key
 ```
 
-Windows variant (module built for Windows, from either OS) -- with
-`--native-embed` this is the one-file form: `dist/app.lua` alone is the
-whole delivery, no `ox.dll` beside it (drop the flag if your host wants
-the DLL as a separate file):
+Windows variant (module built for Windows, from either OS;
+`tools/protect.sh --target windows` runs exactly this command, building
+both modules first) -- with `--native-embed` this is the one-file form:
+`dist/app.lua` alone is the whole delivery, no `ox.dll` beside it (drop
+the flag if your host wants the DLL as a separate file):
 
 ```sh
 luajit tools/luaprotect.lua app.lua -o dist/app.lua --preset max \
-  --native-lib native/ox.dll --native-secret native/secret.key \
+  --native-lib native/ox.dll --native-lib32 native/ox32.dll \
+  --native-secret native/secret.key \
   --native-cc "sh native/build-windows.sh" \
   --activate-url https://lic.example.com/activate \
   --activate-sign-key server-data/signer.key --native-embed

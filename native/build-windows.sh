@@ -19,8 +19,9 @@ if ! command -v "$LUAJIT" >/dev/null 2>&1; then
     exit 1
 fi
 if [ ! -f secret.key ]; then
-    echo "no secret.key here: generating one. It must be the same key the"
-    echo "activation server signs with, or every lease will be refused."
+    echo "no secret.key here: generating one. Signed builds (protect.sh)"
+    echo "rotate this key per artifact and verify leases by signature alone;"
+    echo "unsigned HMAC-only builds need it to equal the server secret."
     "$LUAJIT" ../tools/native.lua gen secret.key
 fi
 # Regenerated every time, like the .bat: the header is a deterministic
@@ -40,13 +41,49 @@ fi
 # to %TEMP% and loads it there, and Windows looks for dependencies next to the
 # DLL, not next to gcc. -fno-ident and the rest drop the build-id note and the
 # section that names the compiler, so a byte scan of the DLL says nothing
-# about how it was built. Same line as build-windows.bat.
-"$CC" -shared -O2 -fvisibility=hidden -static-libgcc -fno-ident \
+# about how it was built. Same line as build-windows.bat. -Wno-multichar
+# silences the known-benign warning from machine_id's firmware-table probe
+# (it would otherwise spam every rebuild, and protect runs this often).
+"$CC" -shared -O2 -fvisibility=hidden -static-libgcc -fno-ident -Wno-multichar \
     -fno-asynchronous-unwind-tables -fno-unwind-tables -Wl,--build-id=none \
     -DOX_BUILD_EXPIRES="$EXPIRES" -o ox.dll ox.c -ladvapi32
 
 # Best effort, like the .bat (strip ... 2>nul): a missing strip must not fail
 # a build whose DLL is already good.
 command -v "$STRIP" >/dev/null 2>&1 && "$STRIP" --remove-section=.comment ox.dll 2>/dev/null || true
+
+# Best-effort 32-bit twin (ox32.dll): most Windows LuaJITs are 32-bit and
+# refuse the x64 DLL above outright, so when a 32-bit compiler is at hand
+# the artifact embeds both and the loader picks by host bitness. Absence
+# only warns -- never fail an x64 build over it.
+CC32=${CC32:-}
+if [ -z "$CC32" ] && command -v i686-w64-mingw32-gcc >/dev/null 2>&1; then
+    CC32=i686-w64-mingw32-gcc
+fi
+if [ -z "$CC32" ]; then
+    echo 'int ox_x86_probe;' > .ox32probe.c
+    if "$CC" -m32 -shared -o .ox32probe.dll .ox32probe.c >/dev/null 2>&1; then
+        CC32="$CC -m32"
+    fi
+    rm -f .ox32probe.c .ox32probe.dll
+fi
+if [ -n "$CC32" ]; then
+    # Intentional word splitting: CC32 may be "<gcc> -m32".
+    # shellcheck disable=SC2086
+    if $CC32 -shared -O2 -fvisibility=hidden -static-libgcc -fno-ident -Wno-multichar \
+        -fno-asynchronous-unwind-tables -fno-unwind-tables -Wl,--build-id=none \
+        -DOX_BUILD_EXPIRES="$EXPIRES" -o ox32.dll ox.c -ladvapi32; then
+        _strip32=$(printf '%s' "$CC32" | cut -d' ' -f1)
+        _strip32=${_strip32%gcc}strip
+        command -v "$_strip32" >/dev/null 2>&1 && "$_strip32" --remove-section=.comment ox32.dll 2>/dev/null || true
+        echo "built native/ox32.dll with MinGW (32-bit)"
+    else
+        rm -f ox32.dll
+        echo "warning: 32-bit module build failed; artifacts will carry only the x64 module." >&2
+    fi
+else
+    echo "warning: no 32-bit compiler (i686-w64-mingw32-gcc or $CC -m32) -- skipping ox32.dll;" >&2
+    echo "  artifacts will not load in 32-bit LuaJIT hosts (most Windows LuaJITs)." >&2
+fi
 
 echo "built native/ox.dll with MinGW (cross)"

@@ -407,14 +407,38 @@ local EMBED_CDEF = {
     " int CloseHandle(void*); int DeleteFileA(const char*); int RemoveDirectoryA(const char*);",
 }
 
-local function embedded_load_source(name, abi, size, check)
-    return ([[
-__nb=__unblob(__b64(%s,__a):sub(1,%d))
-%s
+local function embedded_load_source(name, abi, size, check, name32, size32)
+    -- Dual-bitness Windows embeds carry a second blob (the x86 DLL beside the
+    -- x64 one): most Windows LuaJITs are 32-bit and refuse an x64 DLL outright,
+    -- so the loader picks by ffi.arch. `check` is nil or a table
+    -- { setup, pub, sig, sig32 } for --native-embed-sign (one signature per
+    -- blob, same key). Load failures keep the OS error in __err and surface
+    -- it: the bare "cannot be loaded" cost a support round-trip to diagnose
+    -- (arch mismatch, AV-eaten temp file and missing boilerplate all read
+    -- the same until the OS text is attached).
+    local dual = size32 ~= nil
+    local head
+    if dual then
+        head = "local __a32=(__ff.arch=='x86')\n" ..
+            "__nb=__unblob((__a32 and __b64(__BLOB32__,__a) or __b64(__BLOB__,__a)):sub(1,__a32 and " ..
+            size32 .. " or " .. size .. "))\n" ..
+            "local __nm=__a32 and " .. quote(name32 or name) .. " or " .. quote(name) .. "\n"
+    else
+        head = "__nb=__unblob(__b64(__BLOB__,__a):sub(1," .. size .. "))\n" ..
+            "local __nm=" .. quote(name) .. "\n"
+    end
+    if type(check) == "table" then
+        head = head .. check.setup ..
+            "if not __ed.verify(" .. quote(check.pub) .. ",__sha256.sha256(__nb)," ..
+            (dual and ("__a32 and " .. quote(check.sig32 or "") .. " or " .. quote(check.sig))
+             or quote(check.sig)) ..
+            ") then error('native module signature mismatch') end\n"
+    end
+    return head .. ([[
 __nx=(function(__bd)
  local __C=__ff.C
  local __win=(__ff.os=='Windows')
- local __dir,__file,__lib=nil,nil,nil
+ local __dir,__file,__lib,__err=nil,nil,nil,nil
  local function __wr(__fd,__d)
   local __p,__l=__ff.cast('const char*',__d),#__d
   while __l>0 do local __n=__C.write(__fd,__p,__l) if not __n or __n<=0 then return false end
@@ -426,7 +450,7 @@ __nx=(function(__bd)
   if __ok and __mc then
    local __fd=__mc('oxlib',1)
    if __fd and __fd>=0 then
-    if __wr(__fd,__bd) then local __g,__m=pcall(__ff.load,'/proc/self/fd/'..__fd) if __g then __lib=__m end end
+    if __wr(__fd,__bd) then local __g,__m=pcall(__ff.load,'/proc/self/fd/'..__fd) if __g then __lib=__m else __err=__m end end
     __C.close(__fd)
    end
   end
@@ -435,42 +459,43 @@ __nx=(function(__bd)
    local __buf=__ff.new('char[?]',#__tmpl+1,__tmpl)
    local __dp=__C.mkdtemp(__buf)
    if __dp~=nil then
-    __dir=__ff.string(__dp) __file=__dir..'/%s'
+    __dir=__ff.string(__dp) __file=__dir..'/'..__nm
     local __fd=__C.open(__file,193,__ff.cast('int',448))
-    if __fd and __fd>=0 then __wr(__fd,__bd) __C.close(__fd) end
-   end
+    if __fd and __fd>=0 then __wr(__fd,__bd) __C.close(__fd) else __err='cannot create temp file in '..__dir end
+   else __err='cannot create temp dir' end
   end
  else
   local __tmp=(os.getenv('TEMP') or os.getenv('TMP') or '.')
   local __seed=(os.time()%%2147483647)+math.floor(os.clock()*1000000)
   for __i=1,16 do
    __seed=(__seed*48271)%%2147483647
-   local __cand=__tmp..'\ox'..string.format('%%08x',__seed)
+   local __cand=__tmp..'\\ox'..string.format('%%08x',__seed)
    if __C.CreateDirectoryA(__cand,nil)~=0 then
-    __dir=__cand __file=__cand..'\%s'
+    __dir=__cand __file=__cand..'\\'..__nm
     local __h=__C.CreateFileA(__file,0x40000000,0,nil,1,0x80,nil)
-    if __h~=nil then
+    if __h~=nil and __h~=__ff.cast('void*',-1) then
      local __n=__ff.new('unsigned long[1]',0)
      local __p,__l=__ff.cast('const char*',__bd),#__bd
      while __l>0 do if __C.WriteFile(__h,__p,__l,__n,nil)==0 or __n[0]==0 then break end
       __p=__p+__n[0] __l=__l-__n[0] end
      __C.CloseHandle(__h)
-    end
+    else __err='cannot create temp file in '..__cand end
     break
    end
   end
+  if not __file then __err='cannot create temp directory under '..__tmp end
  end
- if not __lib and __file then local __g,__m=pcall(__ff.load,__file) if __g then __lib=__m end end
+ if not __lib and __file then local __g,__m=pcall(__ff.load,__file) if __g then __lib=__m else __err=__m end end
  if __file then
   if __win then pcall(__C.DeleteFileA,__file) pcall(__C.RemoveDirectoryA,__dir)
   else pcall(__C.unlink,__file) pcall(__C.rmdir,__dir) end
  end
- if not __lib then error('native module cannot be loaded') end
+ if not __lib then error('native module cannot be loaded'..(__err and (': '..tostring(__err)) or '')) end
  if type(__lib.ox_abi)~='cdata' then error('native module mismatch') end
  if __lib.ox_abi()~=%d then error('native module mismatch') end
  return __lib
 end)(__nb)
-]]):format("__BLOB__", size, check or "", name, name, abi)
+]]):format(abi)
 end
 
 local DESC_SOURCE = [==[
@@ -3809,35 +3834,49 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         end
         if native.embedded then
             -- LZSS first (a shared object compresses to ~55%), then base64.
-            local blob = b64_encode(pack_blob(native.embedded),
-                runtime_alphabet, runtime_sep, runtime_gap)
             -- Parens matter: `gsub` returns two values, and an unparenthesised
             -- call in argument position would pass the replacement count as
             -- `gsub`'s third argument and silently substitute nothing.
             -- The base64 reader pads the last group to three bytes, and the
             -- LZSS stream has no trailer to absorb that: the exact length travels
             -- in the loader, the same way each payload frame carries its size.
+            -- A dual-bitness Windows embed (native.embedded32) packs the x86
+            -- DLL the same way; the loader selects by ffi.arch.
             local packed = pack_blob(native.embedded)
-            local blob_literal = (quote(blob):gsub("%%", "%%%%"))
+            local blob_literal = (quote(b64_encode(packed,
+                runtime_alphabet, runtime_sep, runtime_gap)):gsub("%%", "%%%%"))
+            local packed32, blob32_literal
+            if native.embedded32 then
+                packed32 = pack_blob(native.embedded32)
+                blob32_literal = (quote(b64_encode(packed32,
+                    runtime_alphabet, runtime_sep, runtime_gap)):gsub("%%", "%%%%"))
+            end
             -- --native-embed-sign: verify before the bytes touch disk or the
             -- dynamic loader. The signature is over the raw module bytes
             -- (via their SHA-256), computed by the builder; the verifier is
             -- the sha256/ed25519 sources above, inlined as one local, with
             -- ed25519's require("tools.sha512") bound to the copy beside it.
-            local check = ""
+            -- One signature per blob: a dual embed signs both DLLs.
+            local check
             if native.embed_sig and native.embed_pub
                 and embedded_ed25519_source and embedded_sha256_source
                 and embedded_sha512_source then
                 local ed_src = embedded_ed25519_source:gsub(
                     'require%("tools%.sha512"%)', "__sha512")
-                check = "local __sha512=(function()" .. embedded_sha512_source .. " end)()\n" ..
-                    "local __sha256=(function()" .. embedded_sha256_source .. " end)()\n" ..
-                    "local __ed=(function()" .. ed_src .. " end)()\n" ..
-                    "if not __ed.verify(" .. quote(native.embed_pub) .. ",__sha256.sha256(__nb),"
-                        .. quote(native.embed_sig) .. ") then error('native module signature mismatch') end\n"
+                check = {
+                    setup = "local __sha512=(function()" .. embedded_sha512_source .. " end)()\n" ..
+                        "local __sha256=(function()" .. embedded_sha256_source .. " end)()\n" ..
+                        "local __ed=(function()" .. ed_src .. " end)()\n",
+                    pub = native.embed_pub,
+                    sig = native.embed_sig,
+                    sig32 = native.embed_sig32,
+                }
             end
-            local source = embedded_load_source(native.temp_name or "ox.tmp", NATIVE_ABI, #packed, check)
-            native_setup[#native_setup + 1] = (source:gsub("__BLOB__", blob_literal))
+            local source = embedded_load_source(native.temp_name or "ox.tmp", NATIVE_ABI,
+                #packed, check, native.temp_name32, packed32 and #packed32 or nil)
+            source = source:gsub("__BLOB__", blob_literal)
+            if blob32_literal then source = source:gsub("__BLOB32__", blob32_literal) end
+            native_setup[#native_setup + 1] = source
         else
             -- The module travels next to the artifact, so that is where it is
             -- looked for first: the directory of the running script, the

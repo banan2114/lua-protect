@@ -99,6 +99,8 @@ end
 
     -- Module compiles in three shares, not the raw secret (grep/strings on the .so
     -- must not hand over the key). ox_secret_init rebuilds it once, wipes, mlocks.
+local seal_mask_bytes   -- defined with the seal machinery below; M.header needs it earlier
+
 local function rol8(value, count)
     return bit.band(bit.bor(bit.lshift(value, count), bit.rshift(value, 8 - count)), 0xff)
 end
@@ -111,7 +113,15 @@ end
     -- make both index maps bijections. --native-constants masks sigma/K/IV the same way.
 function M.header(secret, opts)
     assert(#secret == M.SECRET_LEN, "secret must be 32 bytes")
-    local pad = assert(chacha.random_bytes(67), "cannot read randomness for the header")
+    -- Deterministic pad: three keystream blocks mixed from the secret
+    -- itself, never fresh randomness. native/build-windows.bat (and the
+    -- Makefile rule) regenerates this header inside every build, and the
+    -- seal links the module twice -- different shares or ROT/MUL between
+    -- the links would change ox_secret_init's inlined constants and move
+    -- the text digest the first link promised.
+    local pad = seal_mask_bytes(secret, 0x4f585348)   -- "OXSH"
+        .. seal_mask_bytes(secret, 0x4f585349)
+        .. seal_mask_bytes(secret, 0x4f58534a)
     local rot = 1 + (pad:byte(1) % 7)
     local mul = 1 + 2 * (pad:byte(2) % 16)
     local a, b, c = {}, {}, {}
@@ -439,7 +449,14 @@ end
 
 function M.consts_masked(secret, salt)
     assert(#secret == M.SECRET_LEN, "secret must be 32 bytes")
-    salt = salt or load32_le_string(chacha.random_bytes(4), 1)
+    if not salt then
+        -- Derived from the secret, like the header pad above: a salt
+        -- re-rolled per header would change the masked tables between a
+        -- seal's two links whenever the header is regenerated per build.
+        local a = 2166136261
+        for i = 1, #secret do a = mul32(bit.bxor(a, secret:byte(i)), 16777619) end
+        salt = mix32(bit.bxor(a, 0x4f584353))   -- "OXCS"
+    end
     local state = M.consts_state(secret, salt)
     local function mask(list, out)
         for i = 1, #list do
@@ -645,7 +662,7 @@ end
 -- digest, 0x4f585244 ("OXRD") the data digest. Same construction as
 -- ox_seal_mask()/ox_seal_mask2() in ox.c, so the two links differ only inside
 -- .rodata.
-local function seal_mask_bytes(secret, domain)
+seal_mask_bytes = function(secret, domain)
     local function text_mix(x)
         x = bit.bxor(x, bit.rshift(x, 15)) % 4294967296
         x = mul32(x, 0x2545f491)

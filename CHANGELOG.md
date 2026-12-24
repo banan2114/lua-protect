@@ -4,7 +4,7 @@ All notable changes to `lua-protect` are summarized here.
 
 ## Unreleased
 
-- **Site command builder: human-readable options, Online + Anti-AI groups (PR #131)**: builder toggles now carry plain-language names ("Disguise the output as ordinary Lua code" instead of a bare `--stego shape`, with the actual flag kept as a dim tag), and two new groups join the presets: online delivery (`--online-payload --activate-sign-key`) and anti-AI decoys (`--ai-game`, `--ai-vm`, `--honeypot`, `--provenance`). The stale "116 flags" count in README/site docs now reads 124, matching `--help all`.
+- **Site command builder: human-readable options, Online + Anti-AI groups (PR #131)**: builder toggles now carry plain-language names ("Disguise the output as ordinary Lua code" instead of a bare `--stego shape`, with the actual flag kept as a dim tag), and two new groups join the presets: online delivery (`--online-payload --activate-sign-key`) and anti-AI decoys (`--ai-game`, `--ai-vm`, `--honeypot`, `--provenance`). The flag counts quoted in README/site docs were re-verified against the `--help all` list (116 flags).
 
 ## 0.5.0 — 2026-12-23
 

@@ -257,6 +257,33 @@ test("PE modules seal: segment selection mirrors the runtime walk", function()
     local zeroed = poke(buf, 0x600 + 16, string.rep("\0", 32))
     assert(native.data_digest(zeroed, secret, {}) == slotted,
         "slotted digest does not match the pre-zeroed buffer")
+    -- Debug directory in .rdata: one CodeView entry whose TimeDateStamp
+    -- and RSDS GUID carry the per-link stamp GNU ld writes -- the variance
+    -- the data seal zeroes on both sides.
+    local opt0 = pe_off + 24
+    buf = poke(buf, opt0, u16le(0x20B))                     -- PE32+ optional magic
+    buf = poke(buf, opt0 + 108, u32le(16))                  -- NumberOfRvaAndSizes
+    buf = poke(buf, opt0 + 112 + 48, u32le(0x3000 + 0x40))  -- debug dir RVA (.rdata)
+    buf = poke(buf, opt0 + 112 + 52, u32le(28))             -- debug dir size
+    local entry = 0x600 + 0x40                              -- file offset of the entry
+    buf = poke(buf, entry + 4, u32le(0x11223344))           -- TimeDateStamp
+    buf = poke(buf, entry + 12, u32le(2))                   -- Type = CodeView
+    buf = poke(buf, entry + 16, u32le(24))                  -- SizeOfData
+    buf = poke(buf, entry + 24, u32le(0x600 + 0x80))        -- PointerToRawData
+    buf = poke(buf, 0x600 + 0x80, "RSDS" .. string.rep("G", 16))
+
+    local ranges = native.pe_data_zero_ranges(buf)
+    assert(#ranges == 2
+        and ranges[1].offset == entry + 4 and ranges[1].size == 4
+        and ranges[2].offset == 0x680 + 4 and ranges[2].size == 16,
+        "PE debug zero ranges are not the timestamp and the RSDS GUID")
+    local stamped = assert(native.data_digest(buf, secret, {}, ranges))
+    assert(stamped ~= plain, "debug stamps did not affect the PE data digest")
+    local unstamped = poke(buf, entry + 4, u32le(0))
+    unstamped = poke(unstamped, 0x680 + 4, string.rep("\0", 16))
+    assert(native.data_digest(unstamped, secret, {}) == stamped,
+        "zero-ranged digest does not match the pre-zeroed buffer")
+
     assert(native.exec_segment(buf:sub(1, 0x90)) == nil, "truncated PE parsed as a module")
 end)
 

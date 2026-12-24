@@ -3150,7 +3150,11 @@ function M.protect(source, options)
             error("native_sealed: cannot locate the seal slots in the first link -- "
                 .. "the header changed shape between passes?", 2)
         end
-        local data_digest = native_mod.data_digest(before, seal.secret, slots)
+        -- PE debug-directory stamps (link time, CodeView GUID) are the one
+        -- per-link variance a PE carries even at fixed flags: blanked on
+        -- both links and by the runtime check, like the Mach-O UUID.
+        local zero_ranges = native_mod.pe_data_zero_ranges(before)
+        local data_digest = native_mod.data_digest(before, seal.secret, slots, zero_ranges)
         if not data_digest then
             error("native_sealed: no non-executable segment to seal in the first link", 2)
         end
@@ -3158,9 +3162,58 @@ function M.protect(source, options)
         link("second pass, with the digests in the header")
         local after = slurp()
         if not after or native_mod.text_digest(after, seal.secret) ~= digest
-                or native_mod.data_digest(after, seal.secret, slots) ~= data_digest then
-            error("native_sealed: the second link changed the bytes the digests describe, " ..
-                "so the seal would reject its own module (non-deterministic build?) -- " ..
+                or native_mod.data_digest(after, seal.secret, slots, zero_ranges) ~= data_digest then
+            -- Name the first hashed byte that moved: "non-deterministic
+            -- build?" alone sends the user to their compiler flags blind.
+            local function first_diff()
+                local seg_b, seg_a = native_mod.exec_segment(before),
+                    after and native_mod.exec_segment(after)
+                if seg_b and seg_a and seg_b.bytes ~= seg_a.bytes then
+                    for i = 1, math.min(#seg_b.bytes, #seg_a.bytes) do
+                        if seg_b.bytes:byte(i) ~= seg_a.bytes:byte(i) then
+                            return string.format("executable segment byte %d", i - 1)
+                        end
+                    end
+                    return "executable segment length"
+                end
+                local segs_b, segs_a = native_mod.data_segments(before),
+                    after and native_mod.data_segments(after)
+                if segs_b and segs_a then
+                    for idx, seg in ipairs(segs_b) do
+                        local other = segs_a[idx]
+                        if other and other.offset == seg.offset and other.size == seg.size then
+                            local function zeroed(buf)
+                                local chunk = buf:sub(seg.offset + 1, seg.offset + seg.size)
+                                local function zero_range(off0, len)
+                                    local rel = off0 - seg.offset
+                                    if rel >= 0 and rel < seg.size then
+                                        local upto = math.min(rel + len, seg.size)
+                                        chunk = chunk:sub(1, rel) ..
+                                            string.rep("\0", upto - rel) .. chunk:sub(upto + 1)
+                                    end
+                                end
+                                for _, slot_off in ipairs(slots) do zero_range(slot_off, 32) end
+                                for _, r in ipairs(zero_ranges) do zero_range(r.offset, r.size) end
+                                return chunk
+                            end
+                            local cb, ca = zeroed(before), zeroed(after)
+                            if cb ~= ca then
+                                for i = 1, math.min(#cb, #ca) do
+                                    if cb:byte(i) ~= ca:byte(i) then
+                                        return string.format("data segment #%d at file offset 0x%x",
+                                            idx, seg.offset + i - 1)
+                                    end
+                                end
+                                return string.format("data segment #%d length", idx)
+                            end
+                        end
+                    end
+                end
+                return "outside the hashed segments"
+            end
+            error("native_sealed: the second link changed the bytes the digests describe (" ..
+                first_diff() .. "), so the seal would reject its own module " ..
+                "(non-deterministic build?) -- " ..
                 "rebuild without --native-sealed or fix the compiler flags", 2)
         end
         info.native = info.native or {}

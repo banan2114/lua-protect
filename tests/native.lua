@@ -287,6 +287,21 @@ test("PE modules seal: segment selection mirrors the runtime walk", function()
     assert(native.data_digest(unstamped, secret, {}) == stamped,
         "zero-ranged digest does not match the pre-zeroed buffer")
 
+    -- Export directory stamp (.edata TimeDateStamp): GNU ld stamps the
+    -- link time there too -- the 0xb404 failure in the MinGW report.
+    buf = poke(buf, opt0 + 112, u32le(0x3000 + 0xC0))     -- export dir RVA (.rdata)
+    buf = poke(buf, 0x600 + 0xC0 + 4, u32le(0x11223344))  -- its TimeDateStamp
+    ranges = native.pe_data_zero_ranges(buf)
+    assert(#ranges == 3 and ranges[1].offset == 0x600 + 0xC0 + 4
+        and ranges[1].size == 4,
+        "export directory stamp is not the first PE zero range")
+    stamped = assert(native.data_digest(buf, secret, {}, ranges))
+    unstamped = poke(buf, entry + 4, u32le(0))
+    unstamped = poke(unstamped, 0x680 + 4, string.rep("\0", 16))
+    unstamped = poke(unstamped, 0x600 + 0xC0 + 4, u32le(0))
+    assert(native.data_digest(unstamped, secret, {}) == stamped,
+        "export-stamped digest does not match the pre-zeroed buffer")
+
     assert(native.exec_segment(buf:sub(1, 0x90)) == nil, "truncated PE parsed as a module")
 end)
 

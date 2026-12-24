@@ -2219,8 +2219,8 @@ static int ox_data_seal_check(void)
     static unsigned char sechdr[96 * 40];
     static unsigned char chunk[8192];
     static unsigned char optbuf[512];
-    static uint32_t zoff[32];
-    static unsigned char zlen[32];
+    static uint32_t zoff[40];
+    static unsigned char zlen[40];
     static char path[1024];
     HMODULE module = NULL;
     const unsigned char *self = (const unsigned char *)&ox_data_seal_check;
@@ -2287,6 +2287,25 @@ static int ox_data_seal_check(void)
             dbg_rva = load32_le(optbuf + dd_off + 48);
             dbg_size = load32_le(optbuf + dd_off + 52);
         }
+        /* Export directory TimeDateStamp: GNU ld stamps the link time
+         * there, inside .edata. Mirrors pe_data_zero_ranges. */
+        if (nrva > 0 && dd_off + 8 <= opt_read) {
+            uint32_t exp_rva = load32_le(optbuf + dd_off);
+            if (exp_rva != 0 && nz < 40) {
+                unsigned int s2;
+                for (s2 = 0; s2 < nsec; ++s2) {
+                    const unsigned char *sec = sechdr + (size_t)s2 * 40;
+                    uint32_t vaddr = load32_le(sec + 12), rawsize = load32_le(sec + 16);
+                    uint32_t rawoff = load32_le(sec + 20);
+                    if (exp_rva >= vaddr && exp_rva < vaddr + rawsize) {
+                        zoff[nz] = rawoff + (exp_rva - vaddr) + 4;
+                        zlen[nz] = 4;
+                        nz++;
+                        break;
+                    }
+                }
+            }
+        }
         if (dbg_rva != 0 && dbg_size >= 28) {
             for (i = 0; i < nsec; ++i) {
                 const unsigned char *sec = sechdr + (size_t)i * 40;
@@ -2307,7 +2326,7 @@ static int ox_data_seal_check(void)
                 if (fseek(file, (long)(base + e * 28), SEEK_SET) != 0 ||
                     fread(ent, 1, sizeof(ent), file) != sizeof(ent))
                     break;
-                if (nz + 2 > 32) break;
+                if (nz + 2 > 40) break;
                 zoff[nz] = base + e * 28 + 4; zlen[nz] = 4; nz++;
                 typ = load32_le(ent + 12);
                 sz = load32_le(ent + 16);

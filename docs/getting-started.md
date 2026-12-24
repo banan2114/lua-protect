@@ -13,7 +13,7 @@ Everything below is also reachable through the one front door,
 `manage.sh` in the repository root: launch it with no arguments
 (`sh manage.sh`, `./manage.sh`) and it becomes a small CLI -- a colored
 banner (big ANSI-shadow block letters in a blood-red gradient on
-wide terminals, a compact figlet on narrower ones), a header showing the LuaJIT version and
+wide terminals, a compact figlet on narrower ones), centered in the window, a header showing the LuaJIT version and
 whether your server answers, then a menu you drive with the arrow keys
 (up/down or
 `j`/`k`, Enter to select, `q`, Esc or Ctrl-D to quit; the list wraps

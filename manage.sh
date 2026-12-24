@@ -130,6 +130,7 @@ doctor() {
 _status_capture() {
     if command -v "$LUAJIT_BIN" >/dev/null 2>&1; then
         _ver=$("$LUAJIT_BIN" -v 2>&1 | head -n 1)
+        _ver=${_ver%% --*}
     else
         _ver="NOT FOUND"
     fi
@@ -153,14 +154,12 @@ _status_capture() {
 
 _status_cache=""
 menu_status_lines() {
-    # The header used to re-run luajit -v, two seds and a curl health
-    # check on every repaint -- every arrow keypress stalled on them.
-    # Compute once; the loops clear the cache on entry and after each
-    # action (setup/run may have changed the state being reported).
     if [ -z "$_status_cache" ]; then
         _status_cache=$(_status_capture)
     fi
-    printf '%s\n' "$_status_cache"
+    printf '%s\n' "$_status_cache" | while IFS= read -r _sl; do
+        printf '%s%s\n' "$_PAD" "$_sl"
+    done
 }
 
 menu_header() {
@@ -180,12 +179,14 @@ menu_header() {
 # the wide ANSI-shadow block letters when the terminal fits them (at
 # least 106 columns and 27 rows), else the compact pure-ASCII figlet.
 _COLOR=0
+_PAD=""
+_BIGART=0
 print_art_big() {
     while IFS= read -r _art_line; do
         if [ "$_COLOR" = "1" ]; then
-            printf '%b\n' "$_art_line"
+            printf '%s%b\n' "$_PAD" "$_art_line"
         else
-            printf '%b\n' "$(printf '%s' "$_art_line" | sed 's/\\033\[[0-9;]*m//g')"
+            printf '%s%b\n' "$_PAD" "$(printf '%s' "$_art_line" | sed 's/\\033\[[0-9;]*m//g')"
         fi
     done <<'ART_EOF'
 \033[38;2;255;0;0m ██▓  \033[38;2;246;0;0m   █  \033[38;2;236;0;0m  ██  \033[38;2;226;0;0m▄▄▄   \033[38;2;217;0;0m    ██\033[38;2;207;0;0m▓███  \033[38;2;197;0;0m ██▀██\033[38;2;187;0;0m█   ▒█\033[38;2;178;0;0m████  \033[38;2;168;0;0m▄▄▄███\033[38;2;158;0;0m██▓▓██\033[38;2;149;0;0m███  ▄\033[38;2;139;0;0m████▄ \033[38;2;129;0;0m ▄▄▄██\033[38;2;119;0;0m███▓ ▒\033[38;2;110;0;0m█████ \033[38;2;100;0;0m  ██▀█\033[38;2;90;0;0m██\033[0m
@@ -200,18 +201,18 @@ print_art_big() {
 \033[38;2;255;0;0m      \033[38;2;246;0;0m      \033[38;2;236;0;0m      \033[38;2;226;0;0m      \033[38;2;217;0;0m      \033[38;2;207;0;0m      \033[38;2;197;0;0m      \033[38;2;187;0;0m      \033[38;2;178;0;0m      \033[38;2;168;0;0m      \033[38;2;158;0;0m      \033[38;2;149;0;0m    ░\033[0m
 ART_EOF
     if [ "$_COLOR" = "1" ]; then
-        printf '\033[38;2;140;0;0m  lua-protect - protect, serve, approve, clean\033[0m\n'
+        printf '%s\033[38;2;140;0;0m  lua-protect - protect, serve, approve, clean\033[0m\n' "$_PAD"
     else
-        say "  lua-protect - protect, serve, approve, clean"
+        say "${_PAD}  lua-protect - protect, serve, approve, clean"
     fi
 }
 
 print_art_small() {
     while IFS= read -r _art_line; do
         if [ "$_COLOR" = "1" ]; then
-            printf '%b\n' "$_art_line"
+            printf '%s%b\n' "$_PAD" "$_art_line"
         else
-            printf '%b\n' "$(printf '%s' "$_art_line" | sed 's/\\033\[[0-9;]*m//g')"
+            printf '%s%b\n' "$_PAD" "$(printf '%s' "$_art_line" | sed 's/\\033\[[0-9;]*m//g')"
         fi
     done <<'ART_EOF'
 \033[38;2;255;0;0m   _\033[38;2;241;0;0m_  _\033[38;2;227;0;0m_   \033[38;2;213;0;0m    \033[38;2;199;0;0m    \033[38;2;185;0;0m    \033[38;2;170;0;0m    \033[38;2;156;0;0m    \033[38;2;142;0;0m    \033[38;2;128;0;0m    \033[38;2;114;0;0m    \033[38;2;100;0;0m  _\033[0m
@@ -222,26 +223,16 @@ print_art_small() {
 \033[38;2;255;0;0m    \033[38;2;241;0;0m    \033[38;2;227;0;0m    \033[38;2;213;0;0m    \033[38;2;199;0;0m    \033[38;2;185;0;0m    \033[38;2;170;0;0m    \033[38;2;156;0;0m|___\033[38;2;142;0;0m/\033[0m
 ART_EOF
     if [ "$_COLOR" = "1" ]; then
-        printf '\033[38;2;140;0;0m  lua-protect - protect, serve, approve, clean\033[0m\n'
+        printf '%s\033[38;2;140;0;0m  lua-protect - protect, serve, approve, clean\033[0m\n' "$_PAD"
     else
-        say "  lua-protect - protect, serve, approve, clean"
+        say "${_PAD}  lua-protect - protect, serve, approve, clean"
     fi
 }
 
 # print_art -- the big shadow banner when the terminal fits it (size
 # from stty size; stdin is the terminal in menu mode), compact else.
-print_art() {
-    _rows=0; _cols=0
-    if [ -t 0 ]; then
-        set -- $(stty size 2>/dev/null)
-        case "${1:-}" in ''|*[!0-9]*) ;; *) _rows=$1 ;; esac
-        case "${2:-}" in ''|*[!0-9]*) ;; *) _cols=$2 ;; esac
-    fi
-    if [ "$_cols" -ge 106 ] && [ "$_rows" -ge 27 ]; then
-        print_art_big
-    else
-        print_art_small
-    fi
+print_art() { # variant + padding decided by render_menu (centering)
+    if [ "${_BIGART:-0}" = "1" ]; then print_art_big; else print_art_small; fi
 }
 
 item_label() {
@@ -260,14 +251,23 @@ item_label() {
 
 # run_action N -- do menu item N and return (the loops own the pause and
 # the next screen; delegates run with the terminal back in cooked mode).
+# need_config -- 0 when a server config exists; otherwise say so in
+# menu language (the raw server.lua error is for the CLI, not here).
+need_config() {
+    if [ -f server-data/config.env ]; then return 0; fi
+    say "Server not set up yet -- item 3 (Set up the activation server) creates"
+    say "server-data/, item 2 (Doctor) checks the prerequisites."
+    return 1
+}
+
 run_action() {
     case "$1" in
         1) if need_luajit; then sh tools/protect.sh --embed || true; fi ;;
         2) doctor || true ;;
         3) sh server/setup.sh || true ;;
-        4) if need_luajit; then server_lua status || true; fi ;;
+        4) if need_luajit && need_config; then server_lua status || true; fi ;;
         5)
-            if need_luajit; then
+            if need_luajit && need_config; then
                 printf 'Machine id (HWID, 32 hex) to approve: ' >&2
                 _hwid=""; IFS= read -r _hwid || _hwid=""
                 if [ -z "$_hwid" ]; then
@@ -283,7 +283,7 @@ run_action() {
                 fi
             fi
             ;;
-        6) if need_luajit; then server_lua run || true; fi ;;
+        6) if need_luajit && need_config; then server_lua run || true; fi ;;
         7) sh tools/clean.sh || true ;;
         8) sh server/uninstall.sh || true ;;
         9) if need_luajit; then "$LUAJIT_BIN" tests/smoke.lua || true; fi ;;
@@ -307,6 +307,7 @@ menu_pause() {
 # Used whenever there is no terminal to draw on (pipes, tests, LP_MENU=
 # numbers): read a whole line, dispatch, pause, loop.
 numbered_menu() {
+    _PAD=""
     _status_cache=""
     while :; do
         menu_header
@@ -446,30 +447,49 @@ read_key() {
 }
 
 render_menu() { # render_menu SELECTED [CLEAR]
-    # Steady-state redraws home the cursor and paint over the same
-    # lines (identical bytes where nothing changed) instead of
-    # clearing the screen first -- no flicker on arrow-key navigation.
-    # CLEAR=1 paints onto a freshly entered alternate screen.
-    if [ "${2:-}" = "1" ]; then printf '\033[H\033[2J'; else printf '\033[H'; fi
+    # The whole block is centered in the terminal: horizontally by
+    # _PAD spaces (terminal width vs block width), vertically by blank
+    # lines on top. Steady-state redraws home the cursor and paint
+    # over the same lines/layout (no clear, no flicker); CLEAR=1 is
+    # for the first paint on a fresh alternate screen.
+    _selarg=$1; _cleararg="${2:-}"
+    _rows=0; _cols=0
+    if [ -t 0 ]; then
+        set -- $(stty size 2>/dev/null)
+        case "${1:-}" in ''|*[!0-9]*) ;; *) _rows=$1 ;; esac
+        case "${2:-}" in ''|*[!0-9]*) ;; *) _cols=$2 ;; esac
+    fi
+    _BIGART=0
+    if [ "$_cols" -ge 106 ] && [ "$_rows" -ge 27 ]; then _BIGART=1; fi
+    if [ "$_BIGART" = "1" ]; then _blockw=106; _blockh=26; else _blockw=72; _blockh=22; fi
+    _PAD=""
+    if [ "$_cols" -gt "$_blockw" ]; then
+        _n=$(( (_cols - _blockw) / 2 ))
+        while [ "$_n" -gt 0 ]; do _PAD="$_PAD "; _n=$((_n - 1)); done
+    fi
+    if [ "$_cleararg" = "1" ]; then printf '\033[H\033[2J'; else printf '\033[H'; fi
+    _n=0
+    if [ "$_rows" -gt "$_blockh" ]; then _n=$(( (_rows - _blockh) / 2 )); fi
+    while [ "$_n" -gt 0 ]; do printf '\n'; _n=$((_n - 1)); done
     print_art
     menu_status_lines
-    say ""
-    say "  What do you want to do?"
+    say "${_PAD}"
+    say "${_PAD}  What do you want to do?"
     _i=1
     while [ "$_i" -le 9 ]; do
-        if [ "$_i" = "$1" ]; then
+        if [ "$_i" = "$_selarg" ]; then
             if [ "$_COLOR" = "1" ]; then
-                printf '  \033[7m> %s\033[0m\n' "$(item_label "$_i")"
+                printf '%s  \033[7m> %s\033[0m\n' "$_PAD" "$(item_label "$_i")"
             else
-                printf '  > %s\n' "$(item_label "$_i")"
+                printf '%s  > %s\n' "$_PAD" "$(item_label "$_i")"
             fi
         else
-            printf '    %s\n' "$(item_label "$_i")"
+            printf '%s    %s\n' "$_PAD" "$(item_label "$_i")"
         fi
-        _i=$((_i+1))
+        _i=$((_i + 1))
     done
-    say ""
-    say "  Up/Down or j/k: move    Enter: select    q/Esc: quit"
+    say "${_PAD}"
+    say "${_PAD}  Up/Down or j/k: move    Enter: select    q/Esc: quit"
 }
 
 arrow_menu() {

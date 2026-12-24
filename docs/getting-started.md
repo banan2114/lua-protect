@@ -11,11 +11,17 @@ three levels, and each builds on the previous one:
 
 Everything below is also reachable through the one front door,
 `manage.sh` in the repository root: launch it with no arguments
-(`sh manage.sh`, `./manage.sh`) and it becomes a small CLI -- a header
-shows the LuaJIT version and whether your server answers, then a numbered
-menu (protect a script two ways, clean, set up / roll back the server,
-status, approve, run the server, doctor, smoke test) that loops back
-after each action until you quit with `0`. Every step below is also a
+(`sh manage.sh`, `./manage.sh`) and it becomes a small CLI -- a colored
+ASCII banner, a header showing the LuaJIT version and whether your
+server answers, then a menu you drive with the arrow keys (up/down or
+`j`/`k`, Enter to select, `q` to quit; the list wraps around and typing
+a digit jumps straight to that item). The items cover both protect
+modes, clean, set up / roll back the server, status, approve, running
+the server, doctor and a smoke test, and the menu loops back after each
+action. Without a terminal (pipes, `TERM=dumb`, `NO_COLOR=1`) it
+automatically falls back to the classic numbered prompt, quit with
+`0`/`q`; `LP_MENU=numbers` forces that form, `LP_MENU=arrows` asks for
+the arrow form. Every step below is also a
 subcommand of it (`sh manage.sh protect app.lua`, `sh manage.sh clean`,
 `sh manage.sh server-setup`, `sh manage.sh approve --hwid HEX --days 30`)
 for scripting. The steps spell the underlying commands out because that

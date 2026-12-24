@@ -127,10 +127,7 @@ doctor() {
     say "  sh manage.sh protect app.lua (build first, server can come later)"
 }
 
-menu_header() {
-    say "=================================================="
-    say "  lua-protect"
-    say "=================================================="
+menu_status_lines() {
     if command -v "$LUAJIT_BIN" >/dev/null 2>&1; then
         _ver=$("$LUAJIT_BIN" -v 2>&1 | head -n 1)
     else
@@ -152,7 +149,94 @@ menu_header() {
     else
         say "  server:   not set up yet (no server-data/)"
     fi
+}
+
+menu_header() {
+    say "=================================================="
+    say "  lua-protect"
+    say "=================================================="
+    menu_status_lines
     say ""
+}
+
+# The banner. Pure ASCII (renders anywhere), painted line by line when
+# the terminal takes colour; NO_COLOR (or a dumb terminal) keeps it plain.
+_COLOR=0
+print_art() {
+    _line=0
+    while IFS= read -r _art_line; do
+        _line=$((_line+1))
+        if [ "$_COLOR" = "1" ]; then
+            case $((_line % 4)) in
+                0) printf '\033[1;35m%s\033[0m\n' "$_art_line" ;;
+                1) printf '\033[1;36m%s\033[0m\n' "$_art_line" ;;
+                2) printf '\033[1;34m%s\033[0m\n' "$_art_line" ;;
+                3) printf '\033[1;33m%s\033[0m\n' "$_art_line" ;;
+            esac
+        else
+            say "$_art_line"
+        fi
+    done <<'ART_EOF'
+   __  __                                     _
+  |  \/  | __ _ _ __   __ _  __ _  ___    ___| |
+  | |\/| |/ _` | '_ \ / _` |/ _` |/ _ \  / _ \| |
+  | |  | | (_| | | | | (_| | (_| |  __/ |  __/ |
+  |_|  |_|\__,_|_| |_|\__,_|\__, |\___|  \___||_|
+                            |___/
+ART_EOF
+    if [ "$_COLOR" = "1" ]; then
+        printf '\033[1;37m  lua-protect - protect, serve, approve, clean\033[0m\n'
+    else
+        say "  lua-protect - protect, serve, approve, clean"
+    fi
+}
+
+item_label() {
+    case "$1" in
+        1) printf '%s' "Protect a script (artifact + module beside it)" ;;
+        2) printf '%s' "Protect a script -- ONE FILE (module embedded)" ;;
+        3) printf '%s' "Clean build garbage" ;;
+        4) printf '%s' "Set up the activation server (first time / new domain)" ;;
+        5) printf '%s' "Roll back the activation server" ;;
+        6) printf '%s' "Server status (who is waiting, subscriptions)" ;;
+        7) printf '%s' "Approve a machine (add --days for a subscription)" ;;
+        8) printf '%s' "Run the server here (Ctrl-C stops it)" ;;
+        9) printf '%s' "Doctor (prerequisites / server health check)" ;;
+        10) printf '%s' "Smoke test (quick sanity check)" ;;
+    esac
+}
+
+# run_action N -- do menu item N and return (the loops own the pause and
+# the next screen; delegates run with the terminal back in cooked mode).
+run_action() {
+    case "$1" in
+        1) if need_luajit; then sh tools/protect.sh --no-embed || true; fi ;;
+        2) if need_luajit; then sh tools/protect.sh --embed || true; fi ;;
+        3) sh tools/clean.sh || true ;;
+        4) sh server/setup.sh || true ;;
+        5) sh server/uninstall.sh || true ;;
+        6) if need_luajit; then server_lua status || true; fi ;;
+        7)
+            if need_luajit; then
+                printf 'Machine id (HWID, 32 hex) to approve: ' >&2
+                _hwid=""; IFS= read -r _hwid || _hwid=""
+                if [ -z "$_hwid" ]; then
+                    say "No machine id given -- nothing approved."
+                else
+                    printf 'Subscription days (Enter = forever): ' >&2
+                    _days=""; IFS= read -r _days || _days=""
+                    if [ -n "$_days" ]; then
+                        server_lua approve --hwid "$_hwid" --days "$_days" || true
+                    else
+                        server_lua approve --hwid "$_hwid" || true
+                    fi
+                fi
+            fi
+            ;;
+        8) if need_luajit; then server_lua run || true; fi ;;
+        9) doctor || true ;;
+        10) if need_luajit; then "$LUAJIT_BIN" tests/smoke.lua || true; fi ;;
+    esac
 }
 
 menu_pause() {
@@ -161,21 +245,18 @@ menu_pause() {
     IFS= read -r _pause || _pause=""
 }
 
-menu() {
+# ------------------------------------------------- numbered menu (fallback)
+# Used whenever there is no terminal to draw on (pipes, tests, LP_MENU=
+# numbers): read a whole line, dispatch, pause, loop.
+numbered_menu() {
     while :; do
-        if [ -t 1 ] && [ -n "${TERM:-}" ]; then clear >/dev/null 2>&1 || true; fi
         menu_header
         say "What do you want to do?"
-        say "  1  Protect a script (artifact + module beside it)"
-        say "  2  Protect a script -- ONE FILE (module embedded)"
-        say "  3  Clean build garbage"
-        say "  4  Set up the activation server (first time / new domain)"
-        say "  5  Roll back the activation server"
-        say "  6  Server status (who is waiting, subscriptions)"
-        say "  7  Approve a machine (add --days for a subscription)"
-        say "  8  Run the server in this terminal (Ctrl-C stops it)"
-        say "  9  Doctor (prerequisites / server health check)"
-        say "  S  Smoke test (quick sanity check)"
+        _i=1
+        while [ "$_i" -le 10 ]; do
+            printf '  %s  %s\n' "$_i" "$(item_label "$_i")"
+            _i=$((_i+1))
+        done
         say "  0  Quit"
         printf 'Choice: ' >&2
         _choice=""
@@ -185,41 +266,161 @@ menu() {
                 say "Bye."
                 return 0
                 ;;
-            1)
-                if need_luajit; then sh tools/protect.sh --no-embed || true; fi
-                menu_pause ;;
-            2)
-                if need_luajit; then sh tools/protect.sh --embed || true; fi
-                menu_pause ;;
-            3) sh tools/clean.sh || true; menu_pause ;;
-            4) sh server/setup.sh || true; menu_pause ;;
-            5) sh server/uninstall.sh || true; menu_pause ;;
-            6) if need_luajit; then server_lua status || true; fi; menu_pause ;;
-            7)
-                if need_luajit; then
-                    printf 'Machine id (HWID, 32 hex) to approve: ' >&2
-                    _hwid=""; IFS= read -r _hwid || _hwid=""
-                    if [ -z "$_hwid" ]; then
-                        say "No machine id given -- nothing approved."
-                    else
-                        printf 'Subscription days (Enter = forever): ' >&2
-                        _days=""; IFS= read -r _days || _days=""
-                        if [ -n "$_days" ]; then
-                            server_lua approve --hwid "$_hwid" --days "$_days" || true
-                        else
-                            server_lua approve --hwid "$_hwid" || true
-                        fi
-                    fi
-                fi
-                menu_pause ;;
-            8) if need_luajit; then server_lua run || true; fi; menu_pause ;;
-            9) doctor || true; menu_pause ;;
+            1|2|3|4|5|6|7|8|9|10)
+                run_action "$_choice"
+                menu_pause
+                ;;
             s|S)
-                if need_luajit; then "$LUAJIT_BIN" tests/smoke.lua || true; fi
-                menu_pause ;;
-            *) say "Unknown choice '$_choice' -- enter a number from the menu, or 0 to quit." ;;
+                run_action 10
+                menu_pause
+                ;;
+            *)
+                say "Unknown choice '$_choice' -- enter a number from the menu, or 0 to quit."
+                ;;
         esac
     done
+}
+
+# --------------------------------------------------- arrow-key menu (tty)
+# Reads single keypresses with dd(1) (one byte per read, so an arrow
+# key's three bytes are never swallowed together) under a cooked-down
+# stty mode: no echo, no canonical line editing, but ISIG left on so
+# Ctrl-C still interrupts. Every exit path restores the saved termios.
+_saved_term=""
+_term_restore() {
+    if [ -n "${_saved_term:-}" ]; then
+        stty "$_saved_term" >/dev/null 2>&1 || true
+    fi
+}
+
+_arrow_setup() {
+    _saved_term=$(stty -g 2>/dev/null) || return 1
+    trap '_term_restore; exit 130' INT TERM
+    trap '_term_restore' EXIT
+    stty -echo -icanon isig min 1 time 0 2>/dev/null || return 1
+}
+
+_arrow_teardown() {
+    _term_restore
+    trap - EXIT INT TERM
+}
+
+_read_byte() { # echoes a decimal byte value; empty on EOF
+    dd bs=1 count=1 2>/dev/null | od -An -tu1 2>/dev/null | tr -d ' \n'
+}
+
+# read_key -- echoes: up | down | enter | quit | digitN | other
+read_key() {
+    _b1=$(_read_byte)
+    if [ -z "$_b1" ]; then printf 'quit'; return; fi
+    case "$_b1" in
+        27) # ESC: arrow keys send ESC [ A/B, already queued behind it
+            _b2=$(_read_byte)
+            if [ "$_b2" = "91" ]; then
+                _b3=$(_read_byte)
+                case "$_b3" in
+                    65) printf 'up' ;;
+                    66) printf 'down' ;;
+                    *) printf 'other' ;;
+                esac
+            else
+                printf 'quit'
+            fi
+            ;;
+        13|10) printf 'enter' ;;
+        106) printf 'down' ;;   # j
+        107) printf 'up' ;;     # k
+        113|81) printf 'quit' ;; # q Q
+        48|49|50|51|52|53|54|55|56|57) printf 'digit:%s' "$((_b1 - 48))" ;;
+        *) printf 'other' ;;
+    esac
+}
+
+render_menu() { # render_menu SELECTED
+    printf '\033[H\033[2J'
+    print_art
+    menu_status_lines
+    say ""
+    say "  What do you want to do?"
+    _i=1
+    while [ "$_i" -le 10 ]; do
+        if [ "$_i" = "$1" ]; then
+            if [ "$_COLOR" = "1" ]; then
+                printf '  \033[7m> %s\033[0m\n' "$(item_label "$_i")"
+            else
+                printf '  > %s\n' "$(item_label "$_i")"
+            fi
+        else
+            printf '    %s\n' "$(item_label "$_i")"
+        fi
+        _i=$((_i+1))
+    done
+    say ""
+    say "  Up/Down or j/k: move    Enter: select    q: quit"
+}
+
+arrow_menu() {
+    if [ -t 1 ] && [ -z "${NO_COLOR:-}" ] && [ "${TERM:-dumb}" != "dumb" ]; then
+        _COLOR=1
+    else
+        _COLOR=0
+    fi
+    _arrow_setup || return 1
+    _sel=1
+    while :; do
+        render_menu "$_sel"
+        _key=$(read_key)
+        case "$_key" in
+            up)
+                if [ "$_sel" -le 1 ]; then _sel=10; else _sel=$((_sel-1)); fi
+                ;;
+            down)
+                if [ "$_sel" -ge 10 ]; then _sel=1; else _sel=$((_sel+1)); fi
+                ;;
+            enter|digit:*)
+                if [ "${_key#digit:}" != "$_key" ]; then
+                    _sel=${_key#digit:}
+                    if [ "$_sel" = "0" ]; then break; fi
+                fi
+                _arrow_teardown
+                printf '\033[2J\033[H'
+                run_action "$_sel" || true
+                menu_pause
+                _arrow_setup || return 1
+                ;;
+            quit) break ;;
+            *) ;;
+        esac
+    done
+    _arrow_teardown
+    say "Bye."
+    return 0
+}
+
+menu() {
+    _tty_ok=0
+    if [ -t 0 ] && [ -t 1 ] && command -v stty >/dev/null 2>&1 \
+        && command -v dd >/dev/null 2>&1 && command -v od >/dev/null 2>&1; then
+        _tty_ok=1
+    fi
+    case "${LP_MENU:-auto}" in
+        numbers|number|num) numbered_menu ;;
+        arrows|arrow)
+            if [ "$_tty_ok" = "1" ]; then
+                arrow_menu || numbered_menu
+            else
+                say "Arrow menu needs a terminal -- using the numbered menu."
+                numbered_menu
+            fi
+            ;;
+        *)
+            if [ "$_tty_ok" = "1" ] && [ "${TERM:-dumb}" != "dumb" ]; then
+                arrow_menu || numbered_menu
+            else
+                numbered_menu
+            fi
+            ;;
+    esac
 }
 
 # ------------------------------------------------------------------- main

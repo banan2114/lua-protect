@@ -2185,6 +2185,136 @@ end
 -- --native-sealed needs the secret and the module path after every header has
 -- been written, which is the end of M.protect (see the seal block there).
 local pending_seal = nil
+local seal_done = false
+
+-- Seal the module file in place (two links through native_cc) and
+-- clear the pending request. Runs before --native-embed captures
+-- the module bytes (both embed paths below) and at the old place
+-- for builds that do not embed: capturing first would ship a module
+-- compiled against a stale ox_text.h from an earlier build, which
+-- the runtime seal then refuses ("damaged payload") even though
+-- the file left on disk here is sealed correctly.
+local function run_pending_seal(info)
+    if pending_seal then
+        local seal = pending_seal
+        pending_seal = nil
+        local native_mod = require("tools.native")
+        local function slurp()
+            local file = io.open(seal.lib, "rb")
+            local bytes = file and file:read("*a")
+            if file then file:close() end
+            return bytes
+        end
+        local function link(what)
+            local ok = os.execute(seal.cc)
+            if not (ok == 0 or ok == true) then
+                error("native_sealed: `" .. tostring(seal.cc) .. "` failed (" .. what .. ")", 2)
+            end
+        end
+        local function put(bytes)
+            local file, err = io.open(seal.path, "wb")
+            if not file then
+                error("native_sealed: cannot write " .. seal.path .. ": " .. tostring(err) ..
+                    "\n(the header goes next to native/ox.c, so that directory must exist)", 2)
+            end
+            file:write(bytes)
+            file:close()
+        end
+        -- Pass 1: the seals are there but empty, so the code is already the code
+        -- the digests will describe -- only 64 bytes of .rodata change between
+        -- the passes, and both digests have to come out identical, checked below.
+        put(native_mod.text_header(slurp(), seal.secret, string.rep("\0", 32), string.rep("\0", 32)) or "")
+        link("first pass, with an empty seal")
+        local before = slurp()
+        if not before then
+            error("native_sealed: " .. tostring(seal.lib) .. " was not produced", 2)
+        end
+        local digest = native_mod.text_digest(before, seal.secret)
+        if not digest then
+            error("native_sealed: " .. tostring(seal.lib) .. " has no executable segment " ..
+                "this builder can read (ELF64/Mach-O 64/PE only): nothing to seal", 2)
+        end
+        local slots = native_mod.data_slot_offsets(before, seal.secret)
+        if not slots then
+            error("native_sealed: cannot locate the seal slots in the first link -- "
+                .. "the header changed shape between passes?", 2)
+        end
+        -- PE debug-directory stamps (link time, CodeView GUID) are the one
+        -- per-link variance a PE carries even at fixed flags: blanked on
+        -- both links and by the runtime check, like the Mach-O UUID.
+        local zero_ranges = native_mod.pe_data_zero_ranges(before)
+        local data_digest = native_mod.data_digest(before, seal.secret, slots, zero_ranges)
+        if not data_digest then
+            error("native_sealed: no non-executable segment to seal in the first link", 2)
+        end
+        put(native_mod.text_header(before, seal.secret, digest, data_digest))
+        link("second pass, with the digests in the header")
+        local after = slurp()
+        if not after or native_mod.text_digest(after, seal.secret) ~= digest
+                or native_mod.data_digest(after, seal.secret, slots, zero_ranges) ~= data_digest then
+            -- Name the first hashed byte that moved: "non-deterministic
+            -- build?" alone sends the user to their compiler flags blind.
+            local function first_diff()
+                local seg_b, seg_a = native_mod.exec_segment(before),
+                    after and native_mod.exec_segment(after)
+                if seg_b and seg_a and seg_b.bytes ~= seg_a.bytes then
+                    for i = 1, math.min(#seg_b.bytes, #seg_a.bytes) do
+                        if seg_b.bytes:byte(i) ~= seg_a.bytes:byte(i) then
+                            return string.format("executable segment byte %d", i - 1)
+                        end
+                    end
+                    return "executable segment length"
+                end
+                local segs_b, segs_a = native_mod.data_segments(before),
+                    after and native_mod.data_segments(after)
+                if segs_b and segs_a then
+                    for idx, seg in ipairs(segs_b) do
+                        local other = segs_a[idx]
+                        if other and other.offset == seg.offset and other.size == seg.size then
+                            local function zeroed(buf)
+                                local chunk = buf:sub(seg.offset + 1, seg.offset + seg.size)
+                                local function zero_range(off0, len)
+                                    local rel = off0 - seg.offset
+                                    if rel >= 0 and rel < seg.size then
+                                        local upto = math.min(rel + len, seg.size)
+                                        chunk = chunk:sub(1, rel) ..
+                                            string.rep("\0", upto - rel) .. chunk:sub(upto + 1)
+                                    end
+                                end
+                                for _, slot_off in ipairs(slots) do zero_range(slot_off, 32) end
+                                for _, r in ipairs(zero_ranges) do zero_range(r.offset, r.size) end
+                                return chunk
+                            end
+                            local cb, ca = zeroed(before), zeroed(after)
+                            if cb ~= ca then
+                                for i = 1, math.min(#cb, #ca) do
+                                    if cb:byte(i) ~= ca:byte(i) then
+                                        return string.format("data segment #%d at file offset 0x%x",
+                                            idx, seg.offset + i - 1)
+                                    end
+                                end
+                                return string.format("data segment #%d length", idx)
+                            end
+                        end
+                    end
+                end
+                return "outside the hashed segments"
+            end
+            error("native_sealed: the second link changed the bytes the digests describe (" ..
+                first_diff() .. "), so the seal would reject its own module " ..
+                "(non-deterministic build?) -- " ..
+                "rebuild without --native-sealed or fix the compiler flags", 2)
+        end
+        seal_done = true
+    end
+    if info and seal_done then
+        info.native = info.native or {}
+        info.native.sealed = true
+        seal_done = false
+    end
+end
+
+
 
 local function protect_impl(source, options)
     local cover_info
@@ -2683,6 +2813,7 @@ local function protect_impl(source, options)
                 -- apply_native_runtime + the second pass in protect()).
                 native.deferred_embed = true
             else
+                run_pending_seal()
                 embed_native_module(native, resolved, native_mod)
             end
         end
@@ -2826,6 +2957,8 @@ local function protect_impl(source, options)
                     resolved.seed = info.seed
                     resolved.entropy_keys = true
                 end
+                -- Seal first: the capture below must ship the sealed bytes.
+                run_pending_seal(info)
                 embed_native_module(native, resolved, require("tools.native"))
                 native.deferred_embed = nil
                 output, info = build(source, resolved, true, dynamic_compiler, "lazy")
@@ -3106,119 +3239,7 @@ function M.protect(source, options)
                 "module would not refuse to open")
         end
     end
-    if pending_seal then
-        local seal = pending_seal
-        pending_seal = nil
-        local native_mod = require("tools.native")
-        local function slurp()
-            local file = io.open(seal.lib, "rb")
-            local bytes = file and file:read("*a")
-            if file then file:close() end
-            return bytes
-        end
-        local function link(what)
-            local ok = os.execute(seal.cc)
-            if not (ok == 0 or ok == true) then
-                error("native_sealed: `" .. tostring(seal.cc) .. "` failed (" .. what .. ")", 2)
-            end
-        end
-        local function put(bytes)
-            local file, err = io.open(seal.path, "wb")
-            if not file then
-                error("native_sealed: cannot write " .. seal.path .. ": " .. tostring(err) ..
-                    "\n(the header goes next to native/ox.c, so that directory must exist)", 2)
-            end
-            file:write(bytes)
-            file:close()
-        end
-        -- Pass 1: the seals are there but empty, so the code is already the code
-        -- the digests will describe -- only 64 bytes of .rodata change between
-        -- the passes, and both digests have to come out identical, checked below.
-        put(native_mod.text_header(slurp(), seal.secret, string.rep("\0", 32), string.rep("\0", 32)) or "")
-        link("first pass, with an empty seal")
-        local before = slurp()
-        if not before then
-            error("native_sealed: " .. tostring(seal.lib) .. " was not produced", 2)
-        end
-        local digest = native_mod.text_digest(before, seal.secret)
-        if not digest then
-            error("native_sealed: " .. tostring(seal.lib) .. " has no executable segment " ..
-                "this builder can read (ELF64/Mach-O 64/PE only): nothing to seal", 2)
-        end
-        local slots = native_mod.data_slot_offsets(before, seal.secret)
-        if not slots then
-            error("native_sealed: cannot locate the seal slots in the first link -- "
-                .. "the header changed shape between passes?", 2)
-        end
-        -- PE debug-directory stamps (link time, CodeView GUID) are the one
-        -- per-link variance a PE carries even at fixed flags: blanked on
-        -- both links and by the runtime check, like the Mach-O UUID.
-        local zero_ranges = native_mod.pe_data_zero_ranges(before)
-        local data_digest = native_mod.data_digest(before, seal.secret, slots, zero_ranges)
-        if not data_digest then
-            error("native_sealed: no non-executable segment to seal in the first link", 2)
-        end
-        put(native_mod.text_header(before, seal.secret, digest, data_digest))
-        link("second pass, with the digests in the header")
-        local after = slurp()
-        if not after or native_mod.text_digest(after, seal.secret) ~= digest
-                or native_mod.data_digest(after, seal.secret, slots, zero_ranges) ~= data_digest then
-            -- Name the first hashed byte that moved: "non-deterministic
-            -- build?" alone sends the user to their compiler flags blind.
-            local function first_diff()
-                local seg_b, seg_a = native_mod.exec_segment(before),
-                    after and native_mod.exec_segment(after)
-                if seg_b and seg_a and seg_b.bytes ~= seg_a.bytes then
-                    for i = 1, math.min(#seg_b.bytes, #seg_a.bytes) do
-                        if seg_b.bytes:byte(i) ~= seg_a.bytes:byte(i) then
-                            return string.format("executable segment byte %d", i - 1)
-                        end
-                    end
-                    return "executable segment length"
-                end
-                local segs_b, segs_a = native_mod.data_segments(before),
-                    after and native_mod.data_segments(after)
-                if segs_b and segs_a then
-                    for idx, seg in ipairs(segs_b) do
-                        local other = segs_a[idx]
-                        if other and other.offset == seg.offset and other.size == seg.size then
-                            local function zeroed(buf)
-                                local chunk = buf:sub(seg.offset + 1, seg.offset + seg.size)
-                                local function zero_range(off0, len)
-                                    local rel = off0 - seg.offset
-                                    if rel >= 0 and rel < seg.size then
-                                        local upto = math.min(rel + len, seg.size)
-                                        chunk = chunk:sub(1, rel) ..
-                                            string.rep("\0", upto - rel) .. chunk:sub(upto + 1)
-                                    end
-                                end
-                                for _, slot_off in ipairs(slots) do zero_range(slot_off, 32) end
-                                for _, r in ipairs(zero_ranges) do zero_range(r.offset, r.size) end
-                                return chunk
-                            end
-                            local cb, ca = zeroed(before), zeroed(after)
-                            if cb ~= ca then
-                                for i = 1, math.min(#cb, #ca) do
-                                    if cb:byte(i) ~= ca:byte(i) then
-                                        return string.format("data segment #%d at file offset 0x%x",
-                                            idx, seg.offset + i - 1)
-                                    end
-                                end
-                                return string.format("data segment #%d length", idx)
-                            end
-                        end
-                    end
-                end
-                return "outside the hashed segments"
-            end
-            error("native_sealed: the second link changed the bytes the digests describe (" ..
-                first_diff() .. "), so the seal would reject its own module " ..
-                "(non-deterministic build?) -- " ..
-                "rebuild without --native-sealed or fix the compiler flags", 2)
-        end
-        info.native = info.native or {}
-        info.native.sealed = true
-    end
+    run_pending_seal(info)
     if info and info.native and info.native.constants then
         -- The flag only buys what the file on disk shows: a module that was not
         -- rebuilt (or a `native_cc` that compiles another ox.c) keeps the stock

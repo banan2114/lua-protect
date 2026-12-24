@@ -282,6 +282,10 @@ jobs:
               # The message first, the traceback last: annotations are capped,
               # and a traceback without its message names a line but not a fault.
               grep -E "^(FAIL|[0-9]+/[0-9]+ )" "$log" | head -n 2 | sed 's/^/::error::/' || true
+              # And the tool's own lines (a compiler dying mid-suite matches
+              # neither FAIL nor the log's head/tail, which is how the macOS
+              # native build failure stayed invisible behind its assert).
+              grep -E "error:|fatal error" "$log" | head -n 4 | sed 's/^/::error::/' || true
               head -n 2 "$log" | sed 's/^/::error::/' || true
               tail -n 4 "$log" | sed 's/^/::error::/' || true
               exit 1

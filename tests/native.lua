@@ -53,8 +53,9 @@ local function write_file(path, data)
     file:close()
 end
 
-local function run(path)
-    local pipe = io.popen("'" .. INTERP .. "' '" .. path .. "' 2>&1; echo \"__rc=$?\"")
+local function run(path, arg)
+    local pipe = io.popen("'" .. INTERP .. "' '" .. path .. "'" ..
+        (arg and (" '" .. arg .. "'") or "") .. " 2>&1; echo \"__rc=$?\"")
     local output = pipe:read("*a")
     pipe:close()
     local code = tonumber(output:match("__rc=(%d+)%s*$")) or -1
@@ -2861,7 +2862,7 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
         -- --native-sealed: the digest of the module's code is taken at build time,
         -- so the guard can reject a file that was patched before it was loaded --
         -- the one hole the runtime baseline cannot see.
-        local function sealed_build(name, extra)
+        local function sealed_build(name, extra, source)
             local where = DIR .. "/sealed/" .. name
             sh("mkdir -p '" .. where .. "'")
             write_file(where .. "/ox.c", assert(read_file("native/ox.c")))
@@ -2877,7 +2878,7 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
             }
             for key, value in pairs(extra or {}) do options[key] = value end
             local artifact = where .. "/app.lua"
-            write_file(artifact, protect.protect("print(\"sealed\", 6 * 7)", options))
+            write_file(artifact, protect.protect(source or "print(\"sealed\", 6 * 7)", options))
             return artifact, where
         end
 
@@ -2991,6 +2992,41 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
                 assert(rc == -5, "a data-segment patch passed its guard with " .. tostring(rc))
                 end
             end
+        end)
+
+        test("a sealed module embedded in the artifact carries its own seal", function()
+            -- Regression (Windows report): the seal used to run after
+            -- --native-embed had captured the module bytes, so the shipped
+            -- copy was compiled against the previous build's ox_text.h and
+            -- refused itself at startup ("damaged payload") whatever key
+            -- was passed, while the sealed file left on disk was fine. The
+            -- first build leaves that stale header behind; the second must
+            -- seal first and embed the sealed bytes -- in both embed paths
+            -- (deferred, after the runtime rebuild, and plain).
+            local source = table.concat({
+                "local arg1 = ...",
+                "if arg1 ~= \"luraph-pwned-lmao\" then error(\"invalid key\", 0) end",
+                "print(\"ok\")",
+            }, "\n")
+            local function check(name, extra)
+                sealed_build(name)
+                local artifact = sealed_build(name, extra, source)
+                local code, output = run(artifact, "luraph-pwned-lmao")
+                assert(code == 0,
+                    "sealed+embedded artifact refused its own module: " .. output)
+                assert(output:find("ok"), "wrong output: " .. output)
+                local badcode, badout = run(artifact, "wrong")
+                assert(badcode ~= 0 and badout:find("invalid key", 1, true)
+                    and not badout:find("damaged payload", 1, true),
+                    "wrong key did not reach the program: " .. badout)
+            end
+            check("embeddeferred", {
+                seed = 1488, native_runtime = true, native_embed = true,
+                native_inc = DIR .. "/sealed/embeddeferred/ox_rt.inc",
+            })
+            check("embedplain", {
+                seed = 1488, native_runtime = false, native_embed = true,
+            })
         end)
 
         test("native_sealed refuses what cannot work", function()

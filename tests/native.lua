@@ -202,6 +202,64 @@ test("native_runtime is refused when it cannot work", function()
     fails({ native_payload_inc = "x.inc" }, "only applies with native_payload")
 end)
 
+
+test("PE modules seal: segment selection mirrors the runtime walk", function()
+    local function u16le(v) return string.char(v % 256, math.floor(v / 256) % 256) end
+    local function u32le(v)
+        return string.char(v % 256, math.floor(v / 256) % 256,
+            math.floor(v / 65536) % 256, math.floor(v / 16777216) % 256)
+    end
+    local function poke(buf, at0, s)   -- at0 is a 0-based file offset
+        return buf:sub(1, at0) .. s .. buf:sub(at0 + #s + 1)
+    end
+    -- [tiny exec (skipped: < 256 raw), .text exec, .rdata, .data]
+    local secs = {
+        { vsize = 0x40, vaddr = 0x1000, rawsize = 0x40, rawoff = 0x200, chars = 0x60000020, fill = "t" },
+        { vsize = 0x300, vaddr = 0x2000, rawsize = 0x200, rawoff = 0x400, chars = 0x60000020, fill = "T" },
+        { vsize = 0x180, vaddr = 0x3000, rawsize = 0x200, rawoff = 0x600, chars = 0x40000040, fill = "R" },
+        { vsize = 0x50, vaddr = 0x4000, rawsize = 0x200, rawoff = 0x800, chars = 0xC0000040, fill = "D" },
+    }
+    local OPTSIZE = 240
+    local pe_off = 0x80
+    local buf = string.rep("\0", 0xA00)
+    buf = poke(buf, 0, "MZ")
+    buf = poke(buf, 0x3C, u32le(pe_off))
+    buf = poke(buf, pe_off, "PE\0\0")
+    buf = poke(buf, pe_off + 6, u16le(#secs))
+    buf = poke(buf, pe_off + 20, u16le(OPTSIZE))
+    local at = pe_off + 24 + OPTSIZE
+    for _, sec in ipairs(secs) do
+        buf = poke(buf, at + 8, u32le(sec.vsize))
+        buf = poke(buf, at + 12, u32le(sec.vaddr))
+        buf = poke(buf, at + 16, u32le(sec.rawsize))
+        buf = poke(buf, at + 20, u32le(sec.rawoff))
+        buf = poke(buf, at + 36, u32le(sec.chars))
+        buf = poke(buf, sec.rawoff, string.rep(sec.fill, sec.rawsize))
+        at = at + 40
+    end
+
+    local seg = assert(native.exec_segment(buf), "PE exec segment not parsed")
+    assert(seg.length == 0x200 and seg.bytes == string.rep("T", 0x200),
+        "exec segment is not the first executable section with >= 256 raw bytes")
+
+    local segs = assert(native.data_segments(buf), "PE data segments not parsed")
+    assert(#segs == 2 and segs[1].offset == 0x600 and segs[1].size == 0x200
+        and segs[2].offset == 0x800 and segs[2].size == 0x200,
+        "data segments are not the non-executable sections in order")
+
+    local secret = string.rep("K", 32)
+    assert(native.text_digest(buf, secret), "PE text digest failed")
+    -- The seal slots sit in .rdata: zeroing them must change the data
+    -- digest, and digesting the pre-zeroed buffer must reproduce it.
+    local plain = assert(native.data_digest(buf, secret, {}))
+    local slotted = assert(native.data_digest(buf, secret, { 0x600 + 16 }))
+    assert(slotted ~= plain, "slot zeroing did not affect the PE data digest")
+    local zeroed = poke(buf, 0x600 + 16, string.rep("\0", 32))
+    assert(native.data_digest(zeroed, secret, {}) == slotted,
+        "slotted digest does not match the pre-zeroed buffer")
+    assert(native.exec_segment(buf:sub(1, 0x90)) == nil, "truncated PE parsed as a module")
+end)
+
 if not COMPILER then
     skip("C and Lua derive the same key", "no C compiler")
     skip("native build refuses to open without its module", "no C compiler")

@@ -476,7 +476,7 @@ luajit tools/luaprotect.lua app.lua -o dist/app.lua --vm selective --vm-fns chec
         <ul>
           <li><code>--native-lib PATH</code>: moves key derivation into the binary.</li>
           <li><code>--native-guard</code>: enables tracer detection (<code>ptrace</code>/<code>PT_DENY_ATTACH</code>/sysctl), DR registers, prologue hooks, and module HMAC.</li>
-          <li><code>--native-sealed</code>: embeds digests of <code>.text</code>/<code>.rodata</code>/<code>.data</code> (or Mach-O segments on macOS). The seal is of a linked file, so the build also needs <code>--native-cc "make native"</code> — your rebuild command for the module (e.g. <code>native\build-windows.bat</code> on Windows); the module is compiled by the builder, twice.</li>
+          <li><code>--native-sealed</code>: embeds digests of <code>.text</code>/<code>.rodata</code>/<code>.data</code> (ELF segments, Mach-O segments, or PE sections on Windows). The seal is of a linked file, so the build also needs <code>--native-cc "make native"</code> — your rebuild command for the module (e.g. <code>native\build-windows.bat</code> on Windows); the module is compiled by the builder, twice.</li>
           <li><code>--native-embed</code>: bundles the compiled module into a single Lua file.</li>
           <li><code>--native-mut</code>: per-build tamper-fold multipliers (<code>ox_mut.h</code>).</li>
           <li><code>--native-num</code>: lifts proven-numeric loops into C.</li>

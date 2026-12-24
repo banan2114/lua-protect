@@ -493,6 +493,35 @@ end
 M.PF_X = 1
 M.PT_LOAD = 1
 
+-- PE sections, in section-table order: the same walk ox_text_bounds and
+-- ox_data_seal_check make in the loaded module / its file, so builder and
+-- runtime select the same bytes. A section is { vsize, vaddr, rawsize,
+-- rawoff, chars } in file terms; exec selection (first IMAGE_SCN_MEM_EXECUTE
+-- section with >= 256 raw bytes) and data selection (every non-executable
+-- section carrying file bytes) copy ox.c exactly.
+local PE_MEM_EXECUTE = 0x20000000
+local function pe_sections(bytes)
+    if type(bytes) ~= "string" or #bytes < 64 or bytes:sub(1, 2) ~= "MZ" then return nil end
+    local pe = u32(bytes, 0x3D)                 -- e_lfanew (0-based 0x3C)
+    if pe < 1 or pe + 24 > #bytes then return nil end
+    if bytes:sub(pe + 1, pe + 4) ~= "PE\0\0" then return nil end
+    local nsec = u16(bytes, pe + 7)             -- COFF NumberOfSections
+    local optsize = u16(bytes, pe + 21)         -- COFF SizeOfOptionalHeader
+    if nsec == 0 or nsec > 96 then return nil end
+    local at = pe + 25 + optsize                -- 1-based first section header
+    local out = {}
+    for _ = 1, nsec do
+        if at + 39 > #bytes then return nil end
+        out[#out + 1] = {
+            vsize = u32(bytes, at + 8), vaddr = u32(bytes, at + 12),
+            rawsize = u32(bytes, at + 16), rawoff = u32(bytes, at + 20),
+            chars = u32(bytes, at + 36),
+        }
+        at = at + 40
+    end
+    return out
+end
+
 local function macho_exec_segment(bytes)
     if #bytes < 32 then return nil end
     -- Mach-O 64, little-endian: ncmds at 16, load commands follow the
@@ -544,6 +573,25 @@ end
 function M.exec_segment(bytes)
     if type(bytes) == "string" and bytes:sub(1, 4) == "\207\250\237\254" then
         return macho_exec_segment(bytes)   -- Mach-O 64 (0xfeedfacf, little-endian)
+    end
+    if type(bytes) == "string" and bytes:sub(1, 2) == "MZ" then
+        -- PE: the first executable section with at least OX_TEXT_SLICE raw
+        -- bytes, hashed over its raw file bytes -- the span ox_text_bounds
+        -- returns from the loaded image (SizeOfRawData at VirtualAddress;
+        -- the loader maps the raw bytes and zero-fills to page end, and
+        -- file-alignment padding is zeros on both sides).
+        local secs = pe_sections(bytes)
+        if not secs then return nil end
+        for _, sec in ipairs(secs) do
+            if bit.band(sec.chars, PE_MEM_EXECUTE) ~= 0 and sec.rawsize >= 256 then
+                local body = bytes:sub(sec.rawoff + 1, sec.rawoff + sec.rawsize)
+                if #body < sec.rawsize then
+                    body = body .. string.rep("\0", sec.rawsize - #body)
+                end
+                return { start = sec.vaddr, length = sec.rawsize, bytes = body }
+            end
+        end
+        return nil
     end
     if type(bytes) ~= "string" or #bytes < 64 then return nil end
     if bytes:sub(1, 4) ~= "\127ELF" or bytes:byte(5) ~= 2 then return nil end   -- ELF64 only
@@ -646,6 +694,21 @@ function M.data_segments(bytes)
         end
         return out
     end
+    if bytes:sub(1, 2) == "MZ" then
+        -- PE twin: every section without IMAGE_SCN_MEM_EXECUTE that carries
+        -- file bytes, in section-table order (ox_data_seal_check walks the
+        -- same list). Raw ranges, as on ELF: the loader's relocations never
+        -- touch the file.
+        local secs = pe_sections(bytes)
+        if not secs then return nil end
+        local out = {}
+        for _, sec in ipairs(secs) do
+            if sec.rawsize > 0 and bit.band(sec.chars, PE_MEM_EXECUTE) == 0 then
+                out[#out + 1] = { offset = sec.rawoff, size = sec.rawsize }
+            end
+        end
+        return out
+    end
     if bytes:sub(1, 4) ~= "\127ELF" or bytes:byte(5) ~= 2 then return nil end   -- ELF64 only
     local phoff = u64(bytes, 0x21)
     local phentsize = u16(bytes, 0x37)
@@ -730,7 +793,7 @@ end
 function M.text_header(bytes, secret, mac, mac2)
     assert(#secret == M.SECRET_LEN, "secret must be 32 bytes")
     local digest = mac or M.text_digest(bytes, secret)
-    if not digest then error("not an ELF64/Mach-O 64 shared object, or no executable segment") end
+    if not digest then error("not an ELF64/Mach-O 64/PE shared object, or no executable segment") end
     -- Masked with a keystream from the same secret, so .rodata carries no plain
     -- digest to compare against -- and so the two links the builder runs differ
     -- in data only, which is what keeps both digests valid.

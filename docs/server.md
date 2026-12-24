@@ -53,6 +53,16 @@ Three things must line up, or every lease is refused:
    rebuild command): the gate is compiled into the module, so a module
    built before the URL existed does not have it.
 
+A bare IP address is not enough for the public URL: Caddy serves IP
+addresses with its own internal CA certificate (`issuer: local` in its
+journal), which clients refuse -- the first lease request fails TLS
+verification even though Caddy looks healthy. Point a real domain at the
+server, or use a wildcard-DNS name such as `1.2.3.4.nip.io` (the setup
+script offers it automatically when the host answer is an IP literal).
+The first Let's Encrypt issuance for a new name validates over inbound
+port 80, so that port must reach Caddy from the internet -- the setup
+script opens it in ufw; provider firewalls are yours to open.
+
 ```sh
 luajit tools/luaprotect.lua app.lua -o dist/app.lua --preset max \
   --native-lib native/libox.so --native-secret native/secret.key \

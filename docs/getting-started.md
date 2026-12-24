@@ -137,6 +137,9 @@ Three rules that bite everyone the first time:
   except on loopback). The server speaks plain HTTP on purpose; put a TLS
   terminator in front (the setup script's Caddy, or your own
   nginx/Caddy/LB). Loopback `http://127.0.0.1:...` is fine for local tests.
+  A bare IP is not enough either: Caddy serves IPs with its own internal
+  CA certificate, which clients refuse -- use a domain, or the
+  `<ip>.nip.io` wildcard-DNS name the setup script offers for IP answers.
 - **`--native-cc` is not optional in step 5**: it rebuilds the module with
   the activation gate compiled in.
 

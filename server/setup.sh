@@ -88,6 +88,25 @@ if [ -z "$HOST" ]; then
     say "Detected server address: $HOST"
 fi
 
+# A bare IP gets only Caddy's internal CA certificate, which clients refuse
+# (the lease POST would fail TLS verification). Hostnames get a public
+# Let's Encrypt certificate, so offer a wildcard-DNS name for the IP.
+case "$HOST" in
+    *[!0-9.]*)
+        : ;;  # a hostname (or an IPv6 literal) -- nothing to offer
+    *.*.*.*)
+        say ""
+        say "Notice: $HOST is a bare IP address. Caddy serves IPs with its own"
+        say "internal CA certificate, which clients do not trust. A hostname"
+        say "pointing at this server gets a public Let's Encrypt certificate."
+        ask USE_NIP "Use $HOST.nip.io (free wildcard DNS for your IP)? Y/n" "y"
+        case "$USE_NIP" in
+            n|N|no|NO) die "refusing a bare-IP site: clients would reject Caddy's internal CA certificate. Re-run and accept the nip.io name, or enter a real domain at the first prompt." ;;
+            *) HOST="$HOST.nip.io" ;;
+        esac
+        ;;
+esac
+
 HTTPS_PORT=9443
 tries=0
 while port_busy "$HTTPS_PORT"; do
@@ -162,7 +181,15 @@ fi
 CADDYFILE="$ETC/caddy/Caddyfile"
 mkdir -p "$ETC/caddy"
 if grep -q "lua-protect activation" "$CADDYFILE" 2>/dev/null; then
-    say "Activation site already present in Caddy -- leaving it as is."
+    if grep -q "https://$HOST:$HTTPS_PORT" "$CADDYFILE"; then
+        say "Activation site already present in Caddy -- leaving it as is."
+    else
+        say "WARNING: Caddyfile already has an activation site, but not for https://$HOST:$HTTPS_PORT:"
+        grep -A3 "lua-protect activation" "$CADDYFILE" | sed 's/^/    /'
+        say "Patch that block to the address above (host and port), restart Caddy,"
+        say "and re-run this script -- it will not rewrite an existing site by itself."
+        die "existing Caddy site points elsewhere; fix the block above and re-run"
+    fi
 else
     [ -f "$CADDYFILE" ] && cp "$CADDYFILE" "$CADDYFILE.bak.$(date +%s)"
     {

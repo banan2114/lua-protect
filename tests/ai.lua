@@ -477,12 +477,18 @@ test("provenance: bad lines are refused, source builds carry it too", function()
     assert(evaluate(text) == "done", "the source provenance build does not run")
 end)
 
-test("the decoy game is playable tetris logic, defined never called", function()
+test("the decoy game is playable tetris logic, entered once at load", function()
     local code = ai.game{ seed = 4242 }
     assert(non_ascii_count(code) == 0, "the game left ASCII")
     assert(not code:find("@[%a]+@"), "a template token survived in the game")
     local name = code:match("local (%S+) = %(function")
     assert(name, "the game is not one module local")
+    -- No label announces the module: the local is a drawn neutral name, and
+    -- the block enters it once with an empty drive-by instead of leaving a
+    -- defined-and-never-referenced local for a reader to prune.
+    assert(not name:find("attract", 1, true) and not name:find("decoy", 1, true),
+        "the game module local still announces itself: " .. name)
+    assert(code:find(".auto(0, 0)", 1, true), "the game lost its load-time drive-by")
     local mod = assert(loadstring(code .. "\nreturn " .. name))()
     local st = mod.new(7)
     local rows = 0
@@ -514,22 +520,25 @@ end)
 test("ai_game adds the game without changing what runs", function()
     local with_game, info = protect.protect(APP,
         { preset = "max", vm = "on", seed = 61, ai_game = true })
-    assert(with_game:find("attract_", 1, true), "no decoy game in the artifact")
-    assert(with_game:find("escrow reveal at", 1, true),
-        "the paperwork does not mention the escrow")
+    assert(with_game:find("LP-BG-", 1, true), "no decoy game in the artifact")
+    assert(with_game:find("threshold at", 1, true),
+        "the paperwork does not mention the threshold")
+    assert(not with_game:find("attract_", 1, true)
+        and not with_game:find("attract tetris", 1, true),
+        "the game still announces itself in the artifact")
     assert(info.ai_game == true, "info lost the game flag")
     assert(evaluate(with_game) == "done", "the game build changed the result")
 
     local source_game = protect.protect(APP,
         { preset = "max", vm = "off", seed = 61, ai_game = true })
-    assert(source_game:find("attract_", 1, true), "the source build lost its game")
+    assert(source_game:find("LP-BG-", 1, true), "the source build lost its game")
     assert(not source_game:find("build manifest", 1, true),
         "paperwork appeared at ai_decoys = 0 in source mode")
     assert(evaluate(source_game) == "done", "the source game build does not run")
 
     local plain = assert(protect.protect(APP,
         { preset = "max", vm = "on", seed = 61 }))
-    assert(not plain:find("attract_", 1, true), "the game appeared unasked")
+    assert(not plain:find("LP-BG-", 1, true), "the game appeared unasked")
 
     local ok, err = pcall(protect.protect, APP,
         { preset = "max", seed = 61, ai_game = "yes" })
@@ -577,8 +586,9 @@ test("the flood is inert plausible data, deterministic per seed", function()
     assert(entries == 5, "expected 5 entries, got " .. entries)
     local chunk = assert(loadstring(code .. "\nreturn 1"), "the flood does not compile")
     assert(chunk() == 1, "the flood chunk does not run")
-    assert(ai.flood{ seed = 3, count = 0 }:find("assetindex_", 1, true),
+    assert(ai.flood{ seed = 3, count = 0 }:find("local _%x%x%x%x_%x%x%x%x = {"),
         "an empty flood lost its table")
+    assert(not code:find("assetindex", 1, true), "the flood table still announces itself")
 end)
 
 test("ai_flood shows up in builds and validates its range", function()
@@ -586,7 +596,8 @@ test("ai_flood shows up in builds and validates its range", function()
         { preset = "max", vm = "on", seed = 81 }))
     local flooded, info = protect.protect(APP,
         { preset = "max", vm = "on", seed = 81, ai_flood = 300 })
-    assert(flooded:find("assetindex_", 1, true), "no flood table in the artifact")
+    assert(flooded:find("local _%x%x%x%x_%x%x%x%x = {"), "no flood table in the artifact")
+    assert(not flooded:find("assetindex", 1, true), "the flood table still announces itself")
     assert(#flooded > #plain_build + 10000, "300 entries barely grew the artifact")
     assert(info.ai_flood == 300, "info lost the flood count")
     assert(evaluate(flooded) == "done", "the flooded build changed the result")
@@ -615,7 +626,9 @@ test("the decoy VM interprets its own programs exactly", function()
     assert(not code:find("@[%a_]+@"), "a template token survived in the decoy VM")
     local name = code:match("local (%S+) = %(function")
     assert(name, "the decoy VM is not one module local")
-    assert(name:find("decoyvm", 1, true), "the module local is not marked")
+    assert(not name:find("decoy", 1, true) and not name:find("attract", 1, true),
+        "the decoy-VM module local still announces itself: " .. name)
+    assert(code:find(".run(", 1, true), "the decoy VM lost its load-time drive-by")
     local mod = assert(loadstring(code .. "\nreturn " .. name))()
     local ops = mod.ops
     local st = mod.run({ ops.SET, 5, ops.ADD, 3, ops.STORE, 1, ops.HALT, 0 })
@@ -631,12 +644,13 @@ end)
 test("ai_vm adds the decoy interpreter without changing what runs", function()
     local with_vm, info = protect.protect(APP,
         { preset = "max", vm = "on", seed = 101, ai_vm = true })
-    assert(with_vm:find("decoyvm_", 1, true), "no decoy VM in the artifact")
+    assert(with_vm:find("{SET =", 1, true), "no decoy VM in the artifact")
+    assert(not with_vm:find("decoyvm", 1, true), "the decoy VM still announces itself")
     assert(info.ai_vm == true, "info lost the decoy VM flag")
     assert(evaluate(with_vm) == "done", "the decoy-VM build changed the result")
     local plain_build = assert(protect.protect(APP,
         { preset = "max", vm = "on", seed = 101 }))
-    assert(not plain_build:find("decoyvm_", 1, true), "the decoy VM appeared unasked")
+    assert(not plain_build:find("{SET =", 1, true), "the decoy VM appeared unasked")
     local ok, err = pcall(protect.protect, APP,
         { preset = "max", seed = 101, ai_vm = "yes" })
     assert(not ok and tostring(err):find("ai_vm", 1, true),

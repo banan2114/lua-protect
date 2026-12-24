@@ -181,6 +181,17 @@ menu_header() {
 _COLOR=0
 _PAD=""
 _BIGART=0
+# Minimum terminal size for the arrow menu: the compact block is 72x22,
+# and below that its painted lines wrap and in-place repaints smear, so
+# menu() (at startup) and the resize check (while running) fall back
+# to the numbered menu instead.
+_MIN_COLS=72
+_MIN_ROWS=22
+# Size of the last render_menu paint; a following paint at a different
+# size means the terminal was resized and the emulator reflowed the
+# buffer, so render_menu fully clears before painting.
+_paint_cols=""
+_paint_rows=""
 print_art_big() {
     while IFS= read -r _art_line; do
         if [ "$_COLOR" = "1" ]; then
@@ -416,8 +427,14 @@ _read_byte() { # echoes a decimal byte value; empty on EOF/timeout
 
 # read_key -- echoes: up | down | enter | quit | digitN | other
 read_key() {
+    # Timed first read (0.3s): an empty result means "no key yet", not
+    # EOF -- arrow_menu loops on 'again' so it can notice a terminal
+    # resize while idle. (menu() only calls us with a tty on stdin; a
+    # hangup arrives as SIGHUP, which the EXIT trap already handles.)
+    stty min 0 time 3 2>/dev/null || true
     _b1=$(_read_byte)
-    if [ -z "$_b1" ]; then printf 'quit'; return; fi
+    stty min 1 time 0 2>/dev/null || true
+    if [ -z "$_b1" ]; then printf 'again'; return; fi
     case "$_b1" in
         27) # ESC: an arrow key sends ESC [ A/B right behind it; a lone
             # Esc gets a 0.3s VTIME peek so it quits instead of hanging
@@ -446,19 +463,45 @@ read_key() {
     esac
 }
 
+# _cur_size -- set _cs_rows/_cs_cols from stty size (0 when unknown:
+# stdin not a tty or stty failed).
+_cur_size() {
+    _cs_rows=0; _cs_cols=0
+    if [ -t 0 ]; then
+        set -- $(stty size 2>/dev/null)
+        case "${1:-}" in ''|*[!0-9]*) ;; *) _cs_rows=$1 ;; esac
+        case "${2:-}" in ''|*[!0-9]*) ;; *) _cs_cols=$2 ;; esac
+    fi
+}
+
+# _too_small_now -- true (0) when the terminal is known to be below
+# the arrow-menu minimums; an unknown size (0) counts as big enough,
+# matching the startup gate in menu().
+_too_small_now() {
+    _cur_size
+    if [ "$_cs_cols" -gt 0 ] && [ "$_cs_cols" -lt "$_MIN_COLS" ]; then return 0; fi
+    if [ "$_cs_rows" -gt 0 ] && [ "$_cs_rows" -lt "$_MIN_ROWS" ]; then return 0; fi
+    return 1
+}
+
+# _fallback_numbers -- leave the alternate screen and continue in the
+# numbered menu (when a resize shrinks the terminal below the
+# minimums; numbered_menu says Bye itself).
+_fallback_numbers() {
+    _arrow_teardown
+    say "Terminal too small for the arrow menu (needs at least ${_MIN_COLS}x${_MIN_ROWS}) -- switching to the numbered menu."
+    numbered_menu
+}
+
 render_menu() { # render_menu SELECTED [CLEAR]
     # The whole block is centered in the terminal: horizontally by
     # _PAD spaces (terminal width vs block width), vertically by blank
     # lines on top. Steady-state redraws home the cursor and paint
-    # over the same lines/layout (no clear, no flicker); CLEAR=1 is
-    # for the first paint on a fresh alternate screen.
+    # over the same lines/layout (no clear, no flicker); a full clear
+    # happens on the first paint, after actions, and after a resize.
     _selarg=$1; _cleararg="${2:-}"
-    _rows=0; _cols=0
-    if [ -t 0 ]; then
-        set -- $(stty size 2>/dev/null)
-        case "${1:-}" in ''|*[!0-9]*) ;; *) _rows=$1 ;; esac
-        case "${2:-}" in ''|*[!0-9]*) ;; *) _cols=$2 ;; esac
-    fi
+    _cur_size
+    _rows=$_cs_rows; _cols=$_cs_cols
     _BIGART=0
     if [ "$_cols" -ge 106 ] && [ "$_rows" -ge 27 ]; then _BIGART=1; fi
     if [ "$_BIGART" = "1" ]; then _blockw=106; _blockh=26; else _blockw=72; _blockh=22; fi
@@ -467,7 +510,12 @@ render_menu() { # render_menu SELECTED [CLEAR]
         _n=$(( (_cols - _blockw) / 2 ))
         while [ "$_n" -gt 0 ]; do _PAD="$_PAD "; _n=$((_n - 1)); done
     fi
-    if [ "$_cleararg" = "1" ]; then printf '\033[H\033[2J'; else printf '\033[H'; fi
+    if [ "$_cleararg" = "1" ] || [ "$_paint_cols" != "$_cols" ] || [ "$_paint_rows" != "$_rows" ]; then
+        printf '\033[H\033[2J'
+    else
+        printf '\033[H'
+    fi
+    _paint_cols=$_cols; _paint_rows=$_rows
     _n=0
     if [ "$_rows" -gt "$_blockh" ]; then _n=$(( (_rows - _blockh) / 2 )); fi
     while [ "$_n" -gt 0 ]; do printf '\n'; _n=$((_n - 1)); done
@@ -501,9 +549,25 @@ arrow_menu() {
     _arrow_setup || return 1
     _sel=1
     _status_cache=""
+    _paint_cols=""; _paint_rows=""
     render_menu "$_sel" 1
     while :; do
         _key=$(read_key)
+        if [ "$_key" = "again" ]; then
+            # Idle timeout (read_key polls every 0.3s): if the terminal
+            # shrank below the minimums, continue in the numbered
+            # menu; if it merely changed size, repaint the centered
+            # block for the new size -- render_menu clears on a size
+            # change, since the emulator reflowed the buffer.
+            if _too_small_now; then
+                _fallback_numbers
+                return 0
+            fi
+            if [ "$_cs_cols" != "$_paint_cols" ] || [ "$_cs_rows" != "$_paint_rows" ]; then
+                render_menu "$_sel" 1
+            fi
+            continue
+        fi
         case "$_key" in
             up)
                 if [ "$_sel" -le 1 ]; then _sel=9; else _sel=$((_sel-1)); fi
@@ -527,6 +591,10 @@ arrow_menu() {
             quit) break ;;
             *) ;;
         esac
+        if _too_small_now; then
+            _fallback_numbers
+            return 0
+        fi
         render_menu "$_sel"
     done
     _arrow_teardown
@@ -541,14 +609,14 @@ menu() {
         && command -v sed >/dev/null 2>&1 && command -v tr >/dev/null 2>&1; then
         _tty_ok=1
     fi
-    # Too small for even the compact banner (56x22): painted lines would
-    # wrap and the in-place repaint smear. Unknown size (0) keeps the
-    # old behaviour -- arrows.
+    # Too small for even the compact banner (below _MIN_COLS x
+    # _MIN_ROWS): painted lines would wrap and the in-place repaint
+    # smear. Unknown size (0) keeps the old behaviour -- arrows.
     _too_small=0
     if [ "$_tty_ok" = "1" ]; then
         set -- $(stty size 2>/dev/null)
-        case "${2:-}" in ''|*[!0-9]*) ;; *) if [ "$2" -lt 56 ]; then _too_small=1; fi ;; esac
-        case "${1:-}" in ''|*[!0-9]*) ;; *) if [ "$1" -lt 22 ]; then _too_small=1; fi ;; esac
+        case "${2:-}" in ''|*[!0-9]*) ;; *) if [ "$2" -lt "$_MIN_COLS" ]; then _too_small=1; fi ;; esac
+        case "${1:-}" in ''|*[!0-9]*) ;; *) if [ "$1" -lt "$_MIN_ROWS" ]; then _too_small=1; fi ;; esac
     fi
     case "${LP_MENU:-auto}" in
         numbers|number|num) numbered_menu ;;
@@ -556,7 +624,7 @@ menu() {
             if [ "$_tty_ok" = "1" ] && [ "$_too_small" = "0" ]; then
                 arrow_menu || numbered_menu
             elif [ "$_too_small" = "1" ]; then
-                say "Terminal too small for the arrow menu (needs at least 56x22) -- using the numbered menu."
+                say "Terminal too small for the arrow menu (needs at least ${_MIN_COLS}x${_MIN_ROWS}) -- using the numbered menu."
                 numbered_menu
             else
                 say "Arrow menu needs a terminal -- using the numbered menu."

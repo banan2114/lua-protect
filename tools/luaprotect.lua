@@ -1294,7 +1294,26 @@ local function module_symbol(path, names, ctype, name)
     if not ok or type(ffi) ~= "table" then return nil, "ffi" end
     local symbol = (names and names[name]) or name
     pcall(ffi.cdef, ctype .. " " .. symbol .. "(void);")
-    local loaded, lib = pcall(ffi.load, path)
+    -- Load a copy under a unique temp name, never the file itself: a
+    -- loaded image stays locked against overwrite on Windows, and the
+    -- linker must be able to replace the module right after this probe
+    -- (the seal links back-to-back with the rebuilds that probe -- ld
+    -- then dies with "cannot open output file ... Permission denied"
+    -- for as long as this process lives). A unique name also defeats
+    -- ffi.load's by-path cache, which would otherwise answer for the
+    -- bytes loaded before the last rebuild.
+    local src = io.open(path, "rb")
+    if not src then return nil, "load" end
+    local bytes = src:read("*a")
+    src:close()
+    if not bytes then return nil, "load" end
+    local tmp = os.tmpname()
+    local dst = io.open(tmp, "wb")
+    if not dst then return nil, "load" end
+    dst:write(bytes)
+    dst:close()
+    local loaded, lib = pcall(ffi.load, tmp)
+    os.remove(tmp)
     if not loaded then return nil, "load" end
     local got, value = pcall(function() return tonumber(lib[symbol]()) end)
     if not got or not value then return nil, "abi" end
@@ -1960,23 +1979,24 @@ local function native_cc_for(resolved)
         "fails at start", 3)
 end
 
--- Run the module compiler command, retrying twice with a one-second
--- pause between attempts: a freshly written DLL is briefly locked by
--- real-time AV scanning on Windows, and ld then fails to open its
--- output ("cannot open output file ... Permission denied") even though
--- nothing is wrong with the build. The seal links back-to-back, and
--- since the seal moved before the embed capture, its first link now
--- runs right after the runtime rebuild instead of seconds later.
+-- Run the module compiler command, retrying with a one-second pause
+-- for up to thirty seconds: a freshly written DLL is locked by
+-- real-time AV scanning on Windows (cloud reputation lookup included),
+-- and ld then fails to open its output ("cannot open output file ...
+-- Permission denied") even though nothing is wrong with the build --
+-- for seconds at a time, longer than a couple of quick retries. The
+-- seal links back-to-back, and since the seal moved before the embed
+-- capture, its first link now runs right after the runtime rebuild
+-- instead of seconds later, straight into that window.
 local function run_cc(cc)
-    for attempt = 1, 3 do
+    local deadline = os.time() + 30
+    while true do
         local ok = os.execute(cc)
         if ok == 0 or ok == true then return true end
-        if attempt < 3 then
-            local now = os.time()
-            while os.time() == now do end
-        end
+        if os.time() >= deadline then return false end
+        local now = os.time()
+        while os.time() == now do end
     end
-    return false
 end
 
 local function rebuild_native(resolved, path, content, what, verify)
@@ -2227,7 +2247,9 @@ local function run_pending_seal(info)
         local function link(what)
             local ok = run_cc(seal.cc)
             if not (ok == 0 or ok == true) then
-                error("native_sealed: `" .. tostring(seal.cc) .. "` failed (" .. what .. ")", 2)
+                error("native_sealed: `" .. tostring(seal.cc) .. "` failed (" .. what ..
+                    ") -- if the output DLL is locked, close anything running it; " ..
+                    "antivirus scanning a fresh build can hold it too", 2)
             end
         end
         local function put(bytes)

@@ -9,9 +9,12 @@
 #   1. make sure server-data/ exists (server.lua init when you say yes),
 #   2. align native/secret.key with server-data/secret.key -- the server
 #      can only mint leases for a module built with its secret,
-#   3. rebuild the native module (`make native-force`),
+#   3. rebuild the native module (`make native-force`; on Windows the
+#      builder runs native/build-windows.sh for ox.dll instead),
 #   4. build the artifact with --activate-url/--activate-sign-key and copy
-#      the module next to the output, where the artifact loading it expects.
+#      the module next to the output, where the artifact loading it expects
+#      -- or, with --embed, pack the module INTO the output: one file to
+#      ship, nothing beside it. Embed is the default on Windows.
 #
 # Every answer can be preset from the environment, which also makes the
 # script scriptable (and is how the test suite drives it):
@@ -24,13 +27,16 @@
 #   LP_OUTPUT   protected output (default: dist/<name>.protected.lua)
 #   LP_URL      activation endpoint (default: http://127.0.0.1:<port>/activate
 #               from server-data/config.env)
-#   LP_PRESET   fast|balanced|max (default: max)
+#   LP_PRESET   fast|balanced|max (default: max; embed needs balanced|max)
+#   LP_EMBED=1  pack the module into the output (single file; also the
+#               --embed flag; default on Windows, LP_EMBED=0 refuses)
 #   LP_SERVER_DATA  server data dir (default: server-data)
 #   LP_YES=1    never ask for confirmation (create server-data/, align
 #               secrets, ...)
 #
-# Linux and macOS. On Windows the same build is spelled out in
-# docs/getting-started.md step 5 (native\build-windows.bat and friends).
+# Linux, macOS and Windows (run it from Git Bash or MSYS2's sh). Windows
+# builds native/ox.dll through native/build-windows.sh; from a plain cmd
+# prompt the same steps are docs/getting-started.md step 5.
 set -eu
 
 ORIG=$(pwd)
@@ -42,13 +48,15 @@ die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 
 usage() {
     cat <<'EOF'
-usage: sh tools/protect.sh [script.lua] [--yes]
+usage: sh tools/protect.sh [script.lua] [--yes] [--embed|--no-embed]
 
 Asks for the script, activation URL and preset, aligns the module secret
 with server-data/, rebuilds the native module and builds the protected
-artifact next to a copy of the module. Answers can be preset with
-LP_INPUT, LP_OUTPUT, LP_URL, LP_PRESET, LP_SERVER_DATA, LP_LUAJIT and
-LP_YES=1; see the header of this file.
+artifact. Without --embed the module (libox.so/libox.dylib/ox.dll) is
+copied beside the output and must ship with it; with --embed (default on
+Windows) the module is packed into the single output file. Answers can be
+preset with LP_INPUT, LP_OUTPUT, LP_URL, LP_PRESET, LP_EMBED,
+LP_SERVER_DATA, LP_LUAJIT and LP_YES=1; see the header of this file.
 EOF
 }
 
@@ -90,38 +98,66 @@ cfg_value() { # cfg_value KEY FILE -- first KEY=value, or empty
 
 # ------------------------------------------------------------------- args
 POS1=""
+EMBED=0
+EMBED_SET=""
+case "${LP_EMBED:-}" in
+    1|true|yes|on|YES) EMBED=1; EMBED_SET=1 ;;
+    0|false|no|off|NO) EMBED=0; EMBED_SET=1 ;;
+esac
 for _a in "$@"; do
     case "$_a" in
         -h|--help) usage; exit 0 ;;
         --yes) LP_YES=1 ;;
+        --embed) EMBED=1; EMBED_SET=1 ;;
+        --no-embed) EMBED=0; EMBED_SET=1 ;;
         *) if [ -z "$POS1" ]; then POS1=$_a; fi ;;
     esac
 done
 
 # -------------------------------------------------------------------- OS
+# Windows is the one-file direction: ox.dll, built by the builder through
+# native/build-windows.sh (MinGW gcc on PATH, MSYS2/Git Bash), and embed
+# on unless explicitly refused -- a stray DLL beside the artifact is the
+# support question this script exists to not create.
+IS_WINDOWS=0
 OS=$(uname -s 2>/dev/null || printf 'unknown')
 case "$OS" in
-    MINGW*|MSYS*)
-        die "this helper is for Linux/macOS; on Windows follow docs/getting-started.md step 5 (native\\build-windows.bat)"
+    MINGW*|MSYS*|CYGWIN*)
+        IS_WINDOWS=1
+        LIB=native/ox.dll
+        NATIVE_CC="sh native/build-windows.sh"
+        if [ -z "$EMBED_SET" ]; then EMBED=1; EMBED_SET=1; fi
+        # build-windows.sh defaults to the cross-compiler name; in MSYS2
+        # or Git Bash the compiler on PATH is usually plain gcc.
+        if ! command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1 \
+            && command -v gcc >/dev/null 2>&1; then
+            CC=gcc
+            export CC
+        fi
         ;;
-    Darwin) LIB=native/libox.dylib ;;
-    *) LIB=native/libox.so ;;
+    Darwin) LIB=native/libox.dylib; NATIVE_CC="make native-force" ;;
+    *) LIB=native/libox.so; NATIVE_CC="make native-force" ;;
 esac
 
 # ------------------------------------------------------------------ tools
 LUAJIT_BIN=${LP_LUAJIT:-${LUAJIT:-luajit}}
 command -v "$LUAJIT_BIN" >/dev/null 2>&1 \
-    || die "$LUAJIT_BIN not found -- install LuaJIT first (Linux: sudo apt install luajit; macOS: brew install luajit)"
+    || die "$LUAJIT_BIN not found -- install LuaJIT first (Linux: sudo apt install luajit; macOS: brew install luajit; Windows: MSYS2/Git Bash with luajit on PATH, or point LP_LUAJIT at your luajit.exe)"
 # The Makefile and the builder's own rebuilds call plain `luajit` (via
 # $(LUAJIT) and --native-cc "make native-force"); exporting the chosen
 # binary keeps a non-PATH luajit working end to end instead of failing
 # halfway through `make native-force` with command-not-found.
 LUAJIT=$LUAJIT_BIN
 export LUAJIT
-command -v make >/dev/null 2>&1 \
-    || die "make not found -- install the build tools first (Linux: sudo apt install build-essential; macOS: xcode-select --install)"
-command -v cc >/dev/null 2>&1 \
-    || die "no C compiler (cc) -- the native module must be rebuilt; install build-essential (Linux) or the Xcode command line tools (macOS: xcode-select --install)"
+# make/cc only drive the POSIX module build; on Windows the builder runs
+# build-windows.sh, which names its own compiler and fails clearly when
+# that one is missing.
+if [ "$IS_WINDOWS" = "0" ]; then
+    command -v make >/dev/null 2>&1 \
+        || die "make not found -- install the build tools first (Linux: sudo apt install build-essential; macOS: xcode-select --install)"
+    command -v cc >/dev/null 2>&1 \
+        || die "no C compiler (cc) -- the native module must be rebuilt; install build-essential (Linux) or the Xcode command line tools (macOS: xcode-select --install)"
+fi
 [ -f tools/luaprotect.lua ] || die "tools/luaprotect.lua not found -- run this from a lua-protect checkout"
 [ -f native/ox.c ] || die "native/ox.c not found -- run this from a lua-protect checkout"
 
@@ -188,6 +224,20 @@ if [ -z "$OUTPUT" ]; then
 fi
 [ "$OUTPUT" != "$INPUT" ] || die "output would overwrite your source script -- pick a different name"
 
+# Embed asked last (Windows already defaulted it on above, and --embed /
+# LP_EMBED / --no-embed all count as already answered). Off Windows the
+# default stays the sidecar module -- the two-file layout some hosts need.
+if [ -z "$EMBED_SET" ]; then
+    _e=$(ask "Pack the module into the single output file (embed)?" "n")
+    case "$_e" in
+        y|Y|yes|YES) EMBED=1 ;;
+        *) EMBED=0 ;;
+    esac
+fi
+if [ "$EMBED" = "1" ] && [ "$PRESET" = "fast" ]; then
+    die "--embed needs VM mode: use preset balanced or max (fast is source-only, there is no VM loader to unpack the module with)"
+fi
+
 # ------------------------------------------------------------ secret align
 # The module secret and the server secret are one key in two files. When
 # they differ every lease the server mints is refused by the module
@@ -219,16 +269,23 @@ fi
 OUTDIR=$(dirname "$OUTPUT")
 mkdir -p "$OUTDIR"
 
-say "Building the native module (make native-force)..."
-make native-force LUAJIT="$LUAJIT_BIN"
+if [ "$IS_WINDOWS" = "1" ]; then
+    say "The builder will compile native/ox.dll (native/build-windows.sh)."
+else
+    say "Building the native module (make native-force)..."
+    make native-force LUAJIT="$LUAJIT_BIN"
+fi
 
 say "Protecting $INPUT -> $OUTPUT (preset $PRESET, activation $URL)..."
 set -- "$LUAJIT_BIN" tools/luaprotect.lua "$INPUT" -o "$OUTPUT" \
     --preset "$PRESET" \
     --native-lib "$LIB" \
     --native-secret native/secret.key \
-    --native-cc "make native-force" \
+    --native-cc "$NATIVE_CC" \
     --activate-url "$URL"
+if [ "$EMBED" = "1" ]; then
+    set -- "$@" --native-embed
+fi
 if [ -f "$DATA/signer.key" ]; then
     set -- "$@" --activate-sign-key "$DATA/signer.key"
 else
@@ -236,14 +293,30 @@ else
 fi
 "$@"
 
-# The artifact loads the module from beside itself; leave the copy there so
-# the first run does not die with a loader error that reads like tampering.
-cp "$LIB" "$OUTDIR/"
+if [ "$EMBED" = "1" ]; then
+    # One file to ship: the module travels inside the artifact (the loader
+    # unpacks it at start; on Windows it lands in %TEMP% for the load).
+    say "Module embedded in $OUTPUT -- no sidecar file to ship."
+    _stale="$OUTDIR/$(basename "$LIB")"
+    if [ -e "$_stale" ]; then
+        rm -f "$_stale"
+        say "Removed stale sidecar $_stale left by an earlier non-embed build."
+    fi
+else
+    # The artifact loads the module from beside itself; leave the copy there
+    # so the first run does not die with a loader error that reads like
+    # tampering.
+    cp "$LIB" "$OUTDIR/"
+fi
 
 # ------------------------------------------------------------------ finish
 say ""
 say "Done: $OUTPUT"
-say "  module copied beside it: $OUTDIR/$(basename "$LIB")"
+if [ "$EMBED" = "1" ]; then
+    say "  single file: the module is embedded -- ship this file alone"
+else
+    say "  module copied beside it: $OUTDIR/$(basename "$LIB") (ship both files)"
+fi
 say "Run it with:  $LUAJIT_BIN $OUTPUT"
 
 if [ "$APPROVE" = "approve" ]; then

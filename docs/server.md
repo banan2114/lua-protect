@@ -67,10 +67,12 @@ The first Let's Encrypt issuance for a new name validates over inbound
 port 80, so that port must reach Caddy from the internet -- the setup
 script opens it in ufw; provider firewalls are yours to open.
 
-On Linux/macOS, `sh tools/protect.sh app.lua` (or `make protect`) runs
-exactly the steps below for you -- secret alignment, module rebuild,
-artifact build, module copied beside the output -- asking only for the
-script, URL and preset. By hand:
+On Linux/macOS/Windows (Git Bash), `sh tools/protect.sh app.lua` (or
+`make protect`) runs exactly the steps below for you -- secret alignment,
+module rebuild, artifact build -- asking only for the script, URL and
+preset. The module normally ships beside the output as a second file;
+with `--embed` (the default on Windows) it is packed into the single
+output file instead. By hand:
 
 ```sh
 luajit tools/luaprotect.lua app.lua -o dist/app.lua --preset max \

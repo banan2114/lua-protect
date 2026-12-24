@@ -150,14 +150,20 @@ e.g. before moving to another domain), see "Rolling back" in
 
 ## 5. Build with activation, then run it
 
-On Linux/macOS the whole step is one interactive helper -- it asks for the
-script, the activation URL and the preset, aligns the module secret with
-`server-data/secret.key`, rebuilds the module, builds the artifact and
-copies the module beside the output:
+On Linux/macOS/Windows (Git Bash or MSYS2 `sh`) the whole step is one
+interactive helper -- it asks for the script, the activation URL and the
+preset, aligns the module secret with `server-data/secret.key`, rebuilds
+the module and builds the artifact:
 
 ```sh
 sh tools/protect.sh app.lua        # or: make protect
 ```
+
+By default the module is copied beside the output and ships with it (two
+files). Add `--embed` -- the default on Windows -- and the module is packed
+into the single output file: one `.lua` to hand over, nothing beside it
+(on Windows the loader unpacks the DLL under `%TEMP%` at start). Embed
+needs a VM preset (`balanced` or `max`, not `fast`).
 
 (Answers can be preset -- `LP_URL=... LP_YES=1 sh tools/protect.sh app.lua`
 -- which is also how it is tested.) The long command it runs for you, and
@@ -171,19 +177,23 @@ luajit tools/luaprotect.lua app.lua -o dist/app.lua --preset max \
   --activate-sign-key server-data/signer.key
 ```
 
-Windows variant (module built for Windows, from either OS):
+Windows variant (module built for Windows, from either OS) -- with
+`--native-embed` this is the one-file form: `dist/app.lua` alone is the
+whole delivery, no `ox.dll` beside it (drop the flag if your host wants
+the DLL as a separate file):
 
 ```sh
 luajit tools/luaprotect.lua app.lua -o dist/app.lua --preset max \
   --native-lib native/ox.dll --native-secret native/secret.key \
   --native-cc "sh native/build-windows.sh" \
   --activate-url https://lic.example.com/activate \
-  --activate-sign-key server-data/signer.key
+  --activate-sign-key server-data/signer.key --native-embed
 ```
 
 (`--native-secret` and `--activate-sign-key` point at the files on this
 build machine; copy them from the server if the build happens elsewhere.
-On Windows the cc command is `native\build-windows.bat` instead.)
+On Windows the cc command is `native\build-windows.bat` instead; the
+helper takes the `.sh` form because it runs under `sh`.)
 
 No transport flag needed: the artifact POSTs in-process (WinHTTP on
 Windows, libcurl on Linux/macOS; a host-provided `_G.__lp_activate`

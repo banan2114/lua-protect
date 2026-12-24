@@ -102,7 +102,10 @@ BACKEND_PORT=18080
 tries=0
 while port_busy "$BACKEND_PORT"; do
     if curl -fsS --max-time 2 "http://127.0.0.1:$BACKEND_PORT/health" >/dev/null 2>&1; then
-        say "An activation server already answers on port $BACKEND_PORT -- keeping it."
+        say "An activation server already answers on port $BACKEND_PORT -- keeping it for now."
+        say "WARNING: that process was probably started by hand; the systemd service"
+        say "cannot bind the same port until it stops. Stop it (fuser -k $BACKEND_PORT/tcp),"
+        say "then run: systemctl restart lua-protect-activate"
         break
     fi
     say "Port $BACKEND_PORT is taken by something else."
@@ -207,8 +210,8 @@ fi
 say "Waiting for the server and the certificate to come up..."
 wait_url "http://127.0.0.1:$BACKEND_PORT/health" 20 \
     || die "server does not answer on 127.0.0.1:$BACKEND_PORT/health. Check: journalctl -u lua-protect-activate -n 30 --no-pager"
-wait_url "https://$HOST:$HTTPS_PORT/health" 60 \
-    || die "HTTPS on https://$HOST:$HTTPS_PORT/health does not answer. Check: journalctl -u caddy -n 30 --no-pager (and open port $HTTPS_PORT and 80 in your provider firewall)"
+wait_url "https://$HOST:$HTTPS_PORT/health" 180 \
+    || die "HTTPS on https://$HOST:$HTTPS_PORT/health does not answer (first certificate issuance for an IP can take minutes; ACME validates over inbound port 80). Check: journalctl -u caddy -n 50 --no-pager; and open ports $HTTPS_PORT and 80 in your provider firewall too"
 
 # ----------------------------------------------------------------- summary
 say ""

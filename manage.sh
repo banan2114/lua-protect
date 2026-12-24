@@ -158,7 +158,11 @@ menu_status_lines() {
         _status_cache=$(_status_capture)
     fi
     printf '%s\n' "$_status_cache" | while IFS= read -r _sl; do
-        printf '%s%s\n' "$_PAD" "$_sl"
+        if [ "${_erase_eol:-0}" = "1" ]; then
+            printf '%s%s\033[K\n' "$_PAD" "$_sl"
+        else
+            printf '%s%s\n' "$_PAD" "$_sl"
+        fi
     done
 }
 
@@ -195,9 +199,9 @@ _paint_rows=""
 print_art_big() {
     while IFS= read -r _art_line; do
         if [ "$_COLOR" = "1" ]; then
-            printf '%s%b\n' "$_PAD" "$_art_line"
+            printf '%s%b\033[K\n' "$_PAD" "$_art_line"
         else
-            printf '%s%b\n' "$_PAD" "$(printf '%s' "$_art_line" | sed 's/\\033\[[0-9;]*m//g')"
+            printf '%s%b\033[K\n' "$_PAD" "$(printf '%s' "$_art_line" | sed 's/\\033\[[0-9;]*m//g')"
         fi
     done <<'ART_EOF'
 \033[38;2;255;0;0m ██▓  \033[38;2;246;0;0m   █  \033[38;2;236;0;0m  ██  \033[38;2;226;0;0m▄▄▄   \033[38;2;217;0;0m    ██\033[38;2;207;0;0m▓███  \033[38;2;197;0;0m ██▀██\033[38;2;187;0;0m█   ▒█\033[38;2;178;0;0m████  \033[38;2;168;0;0m▄▄▄███\033[38;2;158;0;0m██▓▓██\033[38;2;149;0;0m███  ▄\033[38;2;139;0;0m████▄ \033[38;2;129;0;0m ▄▄▄██\033[38;2;119;0;0m███▓ ▒\033[38;2;110;0;0m█████ \033[38;2;100;0;0m  ██▀█\033[38;2;90;0;0m██\033[0m
@@ -212,18 +216,18 @@ print_art_big() {
 \033[38;2;255;0;0m      \033[38;2;246;0;0m      \033[38;2;236;0;0m      \033[38;2;226;0;0m      \033[38;2;217;0;0m      \033[38;2;207;0;0m      \033[38;2;197;0;0m      \033[38;2;187;0;0m      \033[38;2;178;0;0m      \033[38;2;168;0;0m      \033[38;2;158;0;0m      \033[38;2;149;0;0m    ░\033[0m
 ART_EOF
     if [ "$_COLOR" = "1" ]; then
-        printf '%s\033[38;2;140;0;0m  lua-protect - protect, serve, approve, clean\033[0m\n' "$_PAD"
+        printf '%s\033[38;2;140;0;0m  lua-protect - protect, serve, approve, clean\033[0m\033[K\n' "$_PAD"
     else
-        say "${_PAD}  lua-protect - protect, serve, approve, clean"
+        printf '%s  lua-protect - protect, serve, approve, clean\033[K\n' "$_PAD"
     fi
 }
 
 print_art_small() {
     while IFS= read -r _art_line; do
         if [ "$_COLOR" = "1" ]; then
-            printf '%s%b\n' "$_PAD" "$_art_line"
+            printf '%s%b\033[K\n' "$_PAD" "$_art_line"
         else
-            printf '%s%b\n' "$_PAD" "$(printf '%s' "$_art_line" | sed 's/\\033\[[0-9;]*m//g')"
+            printf '%s%b\033[K\n' "$_PAD" "$(printf '%s' "$_art_line" | sed 's/\\033\[[0-9;]*m//g')"
         fi
     done <<'ART_EOF'
 \033[38;2;255;0;0m   _\033[38;2;241;0;0m_  _\033[38;2;227;0;0m_   \033[38;2;213;0;0m    \033[38;2;199;0;0m    \033[38;2;185;0;0m    \033[38;2;170;0;0m    \033[38;2;156;0;0m    \033[38;2;142;0;0m    \033[38;2;128;0;0m    \033[38;2;114;0;0m    \033[38;2;100;0;0m  _\033[0m
@@ -234,9 +238,9 @@ print_art_small() {
 \033[38;2;255;0;0m    \033[38;2;241;0;0m    \033[38;2;227;0;0m    \033[38;2;213;0;0m    \033[38;2;199;0;0m    \033[38;2;185;0;0m    \033[38;2;170;0;0m    \033[38;2;156;0;0m|___\033[38;2;142;0;0m/\033[0m
 ART_EOF
     if [ "$_COLOR" = "1" ]; then
-        printf '%s\033[38;2;140;0;0m  lua-protect - protect, serve, approve, clean\033[0m\n' "$_PAD"
+        printf '%s\033[38;2;140;0;0m  lua-protect - protect, serve, approve, clean\033[0m\033[K\n' "$_PAD"
     else
-        say "${_PAD}  lua-protect - protect, serve, approve, clean"
+        printf '%s  lua-protect - protect, serve, approve, clean\033[K\n' "$_PAD"
     fi
 }
 
@@ -499,6 +503,11 @@ render_menu() { # render_menu SELECTED [CLEAR]
     # lines on top. Steady-state redraws home the cursor and paint
     # over the same lines/layout (no clear, no flicker); a full clear
     # happens on the first paint, after actions, and after a resize.
+    # Every painted line ends with ESC[K and the frame ends with ESC[J
+    # and NO trailing newline (on the last row a trailing newline would
+    # scroll the whole frame up one line): a resize can leave the
+    # emulator's reflowed buffer displaced, and bare newlines never
+    # erase the stale frame remnants that leaves above/below the frame.
     _selarg=$1; _cleararg="${2:-}"
     _cur_size
     _rows=$_cs_rows; _cols=$_cs_cols
@@ -515,29 +524,29 @@ render_menu() { # render_menu SELECTED [CLEAR]
     else
         printf '\033[H'
     fi
-    _paint_cols=$_cols; _paint_rows=$_rows
     _n=0
     if [ "$_rows" -gt "$_blockh" ]; then _n=$(( (_rows - _blockh) / 2 )); fi
-    while [ "$_n" -gt 0 ]; do printf '\n'; _n=$((_n - 1)); done
+    while [ "$_n" -gt 0 ]; do printf '\033[K\n'; _n=$((_n - 1)); done
     print_art
-    menu_status_lines
-    say "${_PAD}"
-    say "${_PAD}  What do you want to do?"
+    _erase_eol=1; menu_status_lines; _erase_eol=0
+    printf '%s\033[K\n' "$_PAD"
+    printf '%s  What do you want to do?\033[K\n' "$_PAD"
     _i=1
     while [ "$_i" -le 9 ]; do
         if [ "$_i" = "$_selarg" ]; then
             if [ "$_COLOR" = "1" ]; then
-                printf '%s  \033[7m> %s\033[0m\n' "$_PAD" "$(item_label "$_i")"
+                printf '%s  \033[7m> %s\033[0m\033[K\n' "$_PAD" "$(item_label "$_i")"
             else
-                printf '%s  > %s\n' "$_PAD" "$(item_label "$_i")"
+                printf '%s  > %s\033[K\n' "$_PAD" "$(item_label "$_i")"
             fi
         else
-            printf '%s    %s\n' "$_PAD" "$(item_label "$_i")"
+            printf '%s    %s\033[K\n' "$_PAD" "$(item_label "$_i")"
         fi
         _i=$((_i + 1))
     done
-    say "${_PAD}"
-    say "${_PAD}  Up/Down or j/k: move    Enter: select    q/Esc: quit"
+    printf '%s\033[K\n' "$_PAD"
+    printf '%s  Up/Down or j/k: move    Enter: select    q/Esc: quit\033[J' "$_PAD"
+    _paint_cols=$_cols; _paint_rows=$_rows
 }
 
 arrow_menu() {

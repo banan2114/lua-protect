@@ -98,10 +98,10 @@ set_env() { # set_env FILE KEY VALUE
     fi
 }
 
-wait_url() { # wait_url URL SECONDS -- health-check with a bounded wait, never forever
+wait_url() { # wait_url URL SECONDS -- bounded wait for a body of exactly "ok" (our /health), never forever
     _t=0
     while [ "$_t" -lt "$2" ]; do
-        curl -fsS --max-time 2 "$1" >/dev/null 2>&1 && return 0
+        [ "$(curl -fsS --max-time 2 "$1" 2>/dev/null)" = "ok" ] && return 0
         sleep 2
         _t=$((_t + 2))
     done
@@ -137,6 +137,17 @@ if [ -z "$HOST" ]; then
     [ -n "$HOST" ] || die "could not determine the server IP -- enter a domain/IP manually"
     say "Detected server address: $HOST"
 fi
+
+# Reject anything that cannot be a DNS name in a Caddyfile site address or a
+# URL -- catching it here beats a Caddy config error after keys were made.
+case "$HOST" in
+    *:*)
+        die "IPv6 literals are not supported as the site address (Caddy would need brackets; this script does not do IPv6 hosts). Enter a hostname instead." ;;
+    .*|*.|*..*)
+        die "invalid host '$HOST': malformed dotted name (leading, trailing or doubled dots)." ;;
+    *[!A-Za-z0-9.-]*)
+        die "invalid host '$HOST': expected a domain name or IPv4 address (letters, digits, dots, hyphens)." ;;
+esac
 
 # A bare IP gets only Caddy's internal CA certificate, which clients refuse
 # (the lease POST would fail TLS verification). Hostnames get a public
@@ -179,7 +190,7 @@ fi
 HTTPS_PORT=9443
 tries=0
 while port_busy "$HTTPS_PORT"; do
-    if port_owned_by "$HTTPS_PORT" caddy && curl -fsS --max-time 2 "https://$HOST:$HTTPS_PORT/health" >/dev/null 2>&1; then
+    if port_owned_by "$HTTPS_PORT" caddy && [ "$(curl -fsS --max-time 2 "https://$HOST:$HTTPS_PORT/health" 2>/dev/null)" = "ok" ]; then
         say "Caddy already serves https://$HOST:$HTTPS_PORT (previous run) -- keeping that port."
         break
     fi
@@ -196,7 +207,7 @@ done
 BACKEND_PORT=18080
 tries=0
 while port_busy "$BACKEND_PORT"; do
-    if curl -fsS --max-time 2 "http://127.0.0.1:$BACKEND_PORT/health" >/dev/null 2>&1; then
+    if [ "$(curl -fsS --max-time 2 "http://127.0.0.1:$BACKEND_PORT/health" 2>/dev/null)" = "ok" ]; then
         say "An activation server already answers on port $BACKEND_PORT -- keeping it for now."
         say "WARNING: that process was probably started by hand; the systemd service"
         say "cannot bind the same port until it stops. Stop it (fuser -k $BACKEND_PORT/tcp),"
@@ -213,8 +224,17 @@ while port_busy "$BACKEND_PORT"; do
     [ "$tries" -lt 5 ] || die "all suggested ports are busy -- free one and run the script again"
 done
 
+# The prompts see one port at a time, and a port that is free right now can
+# still be the wrong choice twice over: 80 is Caddy's HTTP/ACME listener,
+# and the outside HTTPS port must differ from the backend port (Caddy
+# cannot proxy to itself -- every lease request would loop).
+[ "$HTTPS_PORT" != 80 ] || die "outside HTTPS port 80 conflicts with Caddy's HTTP/ACME listener -- free the default port or pick another outside port"
+[ "$BACKEND_PORT" != 80 ] || die "backend port 80 conflicts with Caddy's HTTP/ACME listener -- pick another backend port"
+[ "$HTTPS_PORT" != "$BACKEND_PORT" ] || die "outside HTTPS port and backend port are both $HTTPS_PORT -- they must differ (Caddy proxies outside -> backend)"
+
 ask DAYS "Lease lifetime, days" "30"
-num_ok "$DAYS" || die "lease lifetime must be a number: $DAYS"
+{ num_ok "$DAYS" && [ "${#DAYS}" -le 6 ] && [ "$DAYS" -ge 1 ]; } ||
+    die "lease lifetime must be a whole number of days between 1 and 999999: $DAYS"
 ask APPROVE_ANS "Approve new machines manually (approve)? y/N" "n"
 case "$APPROVE_ANS" in y|Y|yes|YES) APPROVE=approve ;; *) APPROVE=open ;; esac
 
@@ -250,22 +270,28 @@ if ! command -v caddy >/dev/null 2>&1; then
         || die "no Caddy and no apt-get. Install Caddy manually: https://caddyserver.com/docs/install -- then run this script again"
     say "Installing Caddy from the apt repository..."
     install -d -m 0755 /usr/share/keyrings
-    curl -1sLf https://dl.cloudsmith.io/public/caddy/stable/gpg.key \
-        | gpg --dearmor --yes -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
-    curl -1sLf https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt \
-        > /etc/apt/sources.list.d/caddy-stable.list
+    # Download-then-dearmor, not a pipe: POSIX sh has no pipefail, so a failed
+    # curl in a pipe would feed gpg garbage and die with a misleading error.
+    curl -1sLf https://dl.cloudsmith.io/public/caddy/stable/gpg.key -o "$DATA/.caddy-gpg.key" \
+        || die "failed to download Caddy's signing key (network?)"
+    gpg --dearmor --yes -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg "$DATA/.caddy-gpg.key" \
+        || die "failed to dearmor Caddy's signing key"
+    rm -f "$DATA/.caddy-gpg.key"
+    curl -1sLf https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt -o /etc/apt/sources.list.d/caddy-stable.list \
+        || die "failed to download Caddy's apt sources (network?)"
     apt-get update -qq && apt-get install -y caddy >/dev/null
 fi
 
 CADDYFILE="$ETC/caddy/Caddyfile"
 mkdir -p "$ETC/caddy"
 if grep -q "lua-protect activation" "$CADDYFILE" 2>/dev/null; then
-    if grep -q "https://$HOST:$HTTPS_PORT" "$CADDYFILE"; then
+    if grep -q "https://$HOST:$HTTPS_PORT" "$CADDYFILE" &&
+        grep -q "reverse_proxy 127.0.0.1:$BACKEND_PORT" "$CADDYFILE"; then
         say "Activation site already present in Caddy -- leaving it as is."
     else
-        say "WARNING: Caddyfile already has an activation site, but not for https://$HOST:$HTTPS_PORT:"
+        say "WARNING: Caddyfile already has an activation site, but not for https://$HOST:$HTTPS_PORT -> 127.0.0.1:$BACKEND_PORT:"
         grep -A3 "lua-protect activation" "$CADDYFILE" | sed 's/^/    /'
-        say "Patch that block to the address above (host and port), restart Caddy,"
+        say "Patch that block to the address above (host, outside port, proxy target), restart Caddy,"
         say "and re-run this script -- it will not rewrite an existing site by itself."
         die "existing Caddy site points elsewhere; fix the block above and re-run"
     fi
@@ -305,6 +331,17 @@ if command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload >/dev/null 2>&1 || true
     systemctl enable --now lua-protect-activate >/dev/null 2>&1 \
         || die "systemctl could not start lua-protect-activate: systemctl status lua-protect-activate"
+    _tries=0
+    while [ "$_tries" -lt 3 ] && ! systemctl is-active --quiet lua-protect-activate; do
+        _tries=$((_tries + 1))
+        sleep 1
+    done
+    if [ "$_tries" -ge 3 ]; then
+        say "WARNING: lua-protect-activate did not stay active after start -- it is"
+        say "probably failing to bind port $BACKEND_PORT (a hand-started server there,"
+        say "see the earlier warning). Check: journalctl -u lua-protect-activate -n 30 --no-pager"
+        say "Continuing anyway: the health checks below show who actually answers."
+    fi
     systemctl restart caddy >/dev/null 2>&1 \
         || die "Caddy did not restart: journalctl -u caddy -n 30 --no-pager"
 else

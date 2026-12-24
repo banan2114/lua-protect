@@ -3143,7 +3143,7 @@ function M.protect(source, options)
         local digest = native_mod.text_digest(before, seal.secret)
         if not digest then
             error("native_sealed: " .. tostring(seal.lib) .. " has no executable segment " ..
-                "this builder can read (ELF64/Mach-O 64 only): nothing to seal", 2)
+                "this builder can read (ELF64/Mach-O 64/PE only): nothing to seal", 2)
         end
         local slots = native_mod.data_slot_offsets(before, seal.secret)
         if not slots then

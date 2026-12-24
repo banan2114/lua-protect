@@ -2208,9 +2208,142 @@ static unsigned char ox_seal_mask2(unsigned int i)
 }
 
 #  if defined(_WIN32)
+/* PE twin of the ELF check below: same "OXDATA" label, same per-segment
+ * le64 sizes, same order (section-table order), slots zeroed on the fly.
+ * tools/native.lua data_segments() selects identically: every section
+ * without IMAGE_SCN_MEM_EXECUTE that carries file bytes. Slot file
+ * offsets come from the RVA -> raw translations of the sections holding
+ * OX_SEAL_MAC2 / OX_TEXT_SEAL_MAC. */
 static int ox_data_seal_check(void)
 {
-    return 0;   /* the builder seals ELF64 and Mach-O modules, not PE */
+    static unsigned char sechdr[96 * 40];
+    static unsigned char chunk[8192];
+    static char path[1024];
+    HMODULE module = NULL;
+    const unsigned char *self = (const unsigned char *)&ox_data_seal_check;
+    const unsigned char *slot_addr = OX_SEAL_MAC2;
+    const unsigned char *text_slot_addr = OX_TEXT_SEAL_MAC;
+    FILE *file;
+    unsigned char doshdr[64];
+    unsigned char coff[24];
+    uint32_t pe_off, nsec, optsize, slot_off = 0, text_slot_off = 0;
+    int have_slot = 0, have_text_slot = 0, bad = 0;
+    unsigned int i;
+    sha256_ctx inner, outer;
+    unsigned char key[32], pad[64], ipad[64], opad[64], mac[32], le8[8];
+
+    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            (LPCSTR)self, &module) || !module)
+        return 0;
+    if (!GetModuleFileNameA(module, path, (DWORD)sizeof(path)))
+        return 0;
+    file = fopen(path, "rb");
+    if (!file) return 0;    /* deleted after an embed load: skip, as on ELF */
+    if (fread(doshdr, 1, sizeof(doshdr), file) != sizeof(doshdr) ||
+        doshdr[0] != 'M' || doshdr[1] != 'Z') {
+        fclose(file);
+        return 0;
+    }
+    pe_off = load32_le(doshdr + 0x3c);
+    if (pe_off == 0 || pe_off > 0x100000) {   /* sanity: headers live up front */
+        fclose(file);
+        return 0;
+    }
+    if (fseek(file, (long)pe_off, SEEK_SET) != 0 ||
+        fread(coff, 1, sizeof(coff), file) != sizeof(coff) ||
+        load32_le(coff) != 0x4550) {          /* "PE\0\0" */
+        fclose(file);
+        return 0;
+    }
+    nsec = coff[6] | (coff[7] << 8);
+    optsize = coff[20] | (coff[21] << 8);
+    if (nsec == 0 || nsec > 96) {
+        fclose(file);
+        return 0;
+    }
+    if (fseek(file, (long)(pe_off + 24 + optsize), SEEK_SET) != 0 ||
+        fread(sechdr, 40, nsec, file) != nsec) {
+        fclose(file);
+        return 0;
+    }
+    {
+        uint32_t slot_rva = (uint32_t)((uintptr_t)slot_addr - (uintptr_t)module);
+        uint32_t text_rva = (uint32_t)((uintptr_t)text_slot_addr - (uintptr_t)module);
+        for (i = 0; i < nsec; ++i) {
+            const unsigned char *sec = sechdr + (size_t)i * 40;
+            uint32_t vsize = load32_le(sec + 8), vaddr = load32_le(sec + 12);
+            uint32_t rawsize = load32_le(sec + 16), rawoff = load32_le(sec + 20);
+            uint32_t span = vsize > rawsize ? vsize : rawsize;
+            if (slot_rva >= vaddr && slot_rva < vaddr + span) {
+                slot_off = rawoff + (slot_rva - vaddr);
+                have_slot = 1;
+            }
+            if (text_rva >= vaddr && text_rva < vaddr + span) {
+                text_slot_off = rawoff + (text_rva - vaddr);
+                have_text_slot = 1;
+            }
+        }
+    }
+    if (!have_slot || !have_text_slot) {
+        fclose(file);
+        return 0;
+    }
+    memcpy(key, ox_secret(), 32);
+    memset(pad, 0, sizeof(pad));
+    memcpy(pad, key, 32);
+    for (i = 0; i < 64; ++i) {
+        ipad[i] = (unsigned char)(pad[i] ^ 0x36);
+        opad[i] = (unsigned char)(pad[i] ^ 0x5c);
+    }
+    sha256_init(&inner);
+    sha256_update(&inner, ipad, sizeof(ipad));
+    sha256_update(&inner, (const unsigned char *)"OXDATA", 6);
+    for (i = 0; i < nsec; ++i) {
+        const unsigned char *sec = sechdr + (size_t)i * 40;
+        uint32_t rawsize = load32_le(sec + 16), rawoff = load32_le(sec + 20);
+        uint64_t done = 0, sz;
+        int b;
+        if ((load32_le(sec + 36) & 0x20000000u) || rawsize == 0) continue;
+        memset(le8, 0, sizeof(le8));
+        sz = rawsize;
+        for (b = 0; b < 8; ++b) {
+            le8[b] = (unsigned char)(sz & 0xff);
+            sz >>= 8;
+        }
+        sha256_update(&inner, le8, sizeof(le8));
+        if (fseek(file, (long)rawoff, SEEK_SET) != 0) {
+            fclose(file);
+            return 0;
+        }
+        while (done < rawsize) {
+            size_t want = sizeof(chunk), got, j;
+            if (rawsize - done < want) want = (size_t)(rawsize - done);
+            got = fread(chunk, 1, want, file);
+            if (got == 0) {
+                fclose(file);
+                return 0;
+            }
+            for (j = 0; j < got; ++j) {
+                uint64_t at = (uint64_t)rawoff + done + j;
+                if ((at >= slot_off && at < slot_off + 32) ||
+                    (at >= text_slot_off && at < text_slot_off + 32))
+                    chunk[j] = 0;
+            }
+            sha256_update(&inner, chunk, got);
+            done += got;
+        }
+    }
+    sha256_final(&inner, mac);
+    sha256_init(&outer);
+    sha256_update(&outer, opad, sizeof(opad));
+    sha256_update(&outer, mac, 32);
+    sha256_final(&outer, mac);
+    fclose(file);
+    memset(key, 0, sizeof(key));
+    for (i = 0; i < 32; ++i)
+        bad |= (unsigned char)(OX_SEAL_MAC2[i] ^ ox_seal_mask2((unsigned int)i)) ^ mac[i];
+    return bad == 0 ? 0 : -1;
 }
 #  elif defined(__APPLE__)
 /* Mach-O twin of the ELF check below: same "OXDATA" label, same per-segment

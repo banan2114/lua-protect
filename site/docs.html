@@ -528,7 +528,7 @@ end</code></pre>
         <h1>Host Binding</h1>
         <p>Bind payload opening to properties of the expected host environment, so an artifact built for one machine refuses to open on another:</p>
         <ul>
-          <li><code>--bind-auto</code>: probes the build host automatically (LuaJIT only).</li>
+          <li><code>--bind-auto</code>: gates the payload on the non-standard globals the script itself dereferences, scanned from the source. A script that only uses the Lua standard library has nothing to bind to — use <code>--bind-roots</code> or <code>--bind-probe</code> there.</li>
           <li><code>--bind-probe EXPR --bind-expect V</code>: binds against a custom expression and expected value.</li>
           <li><code>--anti-emulator</code>: rejects foreign Lua runtimes and instrumented sandboxes.</li>
         </ul>

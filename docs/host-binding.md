@@ -2,7 +2,7 @@
 
 Bind payload opening to properties of the expected host environment:
 
-- `--bind-auto`: probes the build host automatically (LuaJIT only).
+- `--bind-auto`: gates the payload on the non-standard globals the script itself dereferences, scanned from the source (a script that only uses the Lua standard library has nothing to bind to — use `--bind-roots` or `--bind-probe` there).
 - `--bind-probe EXPR --bind-expect V`: binds against a custom expression and expected value.
 - `--anti-emulator`: rejects foreign Lua runtimes and instrumented sandboxes.
 

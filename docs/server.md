@@ -4,6 +4,18 @@ Built-in reference server (`tools/server.lua` and `server/activate_server.py`) f
 
 ## Quick Start
 
+On a Linux box the whole setup is one interactive script -- it asks for the
+hostname/IP, ports, lease length and approval mode, then creates the keys
+and config (through `tools/server.lua`), installs Caddy with a TLS
+certificate in front, writes the systemd unit and verifies both health
+endpoints:
+
+```sh
+sudo sh server/setup.sh
+```
+
+The manual way below does the same steps by hand and is unchanged:
+
 ```sh
 make server-init     # creates keys and server-data/config.env
 make server-doctor   # validates configuration and prints fixes

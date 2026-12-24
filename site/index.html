@@ -554,7 +554,7 @@
                 <input type="checkbox" id="opt-embed" />
               </label>
               <label class="toggle" data-luajit-only="1">
-                <span>Tamper-seal the native binary <span class="tag">--native-sealed</span></span>
+                <span>Tamper-seal the native binary <span class="tag">--native-sealed --native-cc "make native"</span></span>
                 <input type="checkbox" id="opt-sealed" />
               </label>
               <label class="toggle">
@@ -781,7 +781,7 @@
       if (optNative.checked) parts.push("--native-lib native/libox.so");
       if (optGuard.checked) parts.push("--native-guard");
       if (optEmbed.checked) parts.push("--native-embed");
-      if (optSealed.checked) parts.push("--native-sealed");
+      if (optSealed.checked) parts.push('--native-sealed --native-cc "make native"');
       if (optAntiemu.checked) parts.push("--anti-emulator");
       if (optBind.checked) parts.push("--bind-auto");
       if (optShape.checked) parts.push("--stego shape");

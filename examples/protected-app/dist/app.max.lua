@@ -82,8 +82,6 @@ do
   Fd.defaults = fhS
 end
 
--- pack.lua: lzss + base64 assets
--- unpacked one entry at a time
 local XhAblKk,skOrZ=string.char,table.concat;
 
   local tkGpp=bit;  local IdqzRr,FjOcl,zqNI,KkSSXot=tkGpp.band,tkGpp.bxor,tkGpp.rol,tkGpp.rshift; 
@@ -92,19 +90,19 @@ SMp[hvG]=tkGpp.tobit(SMp[hvG]+SMp[HmRJ]); SMp[qGC]=zqNI(FjOcl(SMp[qGC],SMp[hvG])
 SMp[qI]=tkGpp.tobit(SMp[qI]+SMp[qGC]); 
 SMp[HmRJ]=zqNI(FjOcl(SMp[HmRJ],SMp[qI]),0x08); SMp[hvG]=tkGpp.tobit(SMp[hvG]+SMp[HmRJ]);SMp[qGC]=zqNI(FjOcl(SMp[qGC],SMp[hvG]),14/2)  end;
  local function ASfEvO(uwrQ,NyF,eRYe,MiLl)
-  local zz={(163*12811429+56),(744*2429432+182),(374*4680503+182),(242*7219981+203),qLTPbj[1],qLTPbj[2],qLTPbj[3],qLTPbj[4],qLTPbj[5],qLTPbj[6],qLTPbj[7],qLTPbj[8],MiLl,uwrQ,NyF,eRYe};local SMp={}; 
-  for uYnW=1,16 do SMp[uYnW]=tkGpp.tobit(zz[uYnW]) end;
-  for xuHX=1,(815*0+12) do eWcmoqp(SMp,4,8,12,16); eWcmoqp(SMp,2,6,10,14); eWcmoqp(SMp,3,7,11,15); eWcmoqp(SMp,1,5,9,13); eWcmoqp(SMp,3,8,9,14); eWcmoqp(SMp,1,6,11,16); eWcmoqp(SMp,4,5,10,15); eWcmoqp(SMp,2,7,12,13) end;   local lyYk={};   for uYnW=1,16 do local LkNo=tkGpp.tobit(SMp[uYnW]+tkGpp.tobit(zz[uYnW]));  for ey=0,3 do lyYk[(uYnW-1)*4+ey+1]=IdqzRr(KkSSXot(LkNo,ey*8),255) end;
-  end;
-  return lyYk end;
-local function vkIiT(FI)  local GH=FI[4];
-  local ntO,fD,uEg=FI[1],FI[2],FI[3];
- local lyYk,Fope,Dd={},1,0;  while Fope<=#GH do
-  local Rx=ASfEvO(ntO,fD,uEg,Dd);
-for uYnW=1,64 do if Fope>#GH then break end; lyYk[Fope]=XhAblKk(FjOcl(GH:byte(Fope),Rx[uYnW])); 
-  Fope=Fope+1 end; Dd=Dd+1; 
-end;   return skOrZ(lyYk) end;
-  local ZYrb={{1640854664,2193404081,964528903,"\060\099\154\022\230"},{1120288356,1553319848,503554060,"\089\160\167".."\200\165\043".."\241\038"},{599787583,913235614,42579217,"\052"},{79286810,273151381,3876571670,"\008\249\037\065\197".."\170\004\102\116\163".."\209\201\162\222\078".."\198\022\078\196\016".."\141\116\232\164\147".."\216\093\202\187\088".."\205\166"},{3853687798,3928034443,3415596827,"\098\225\215\247".."\155\072\112\096\197".."\024\017\227\238".."\064\013\005\000\253".."\217\072\036\237\161".."\043\097\037\105".."\239\144\142"},{3333187025,3287950210,2954687520,"\213\227\131".."\203\097".."\018\237\219".."\025\082".."\142\138\229".."\173\148"},{2812620716,2647865977,2493647141,""},{2292119944,2007781743,2032672298,"\201\230\215\022\144\245\195\073\027\044\036"},{1771619171,1367697510,1571697455,"\057\163\114\013\185".."\251\005\054\164\006\088".."\103\089\076\026\141\224".."\159\015\104\242\002\130".."\191"},{1251052863,727613276,1110722612,"\193\148".."\057\156".."\226\132".."\185\058".."\059\016".."\230"},{730486554,87529043,649747769,"\150\117".."\029\104\180".."\212\146".."\248"},{209985781,3742412105,188772926,"\100\045".."\162\138".."\167\049".."\034\247"},{3984452305,3102327872,4022765379,"\107\095\134\195\080\206\222\246"},{3463885996,2462243638,3561790536,"\022\211\245".."\034\174".."\106\108\022"},{2943385223,1822159405,3100815693,"\065\013\191\203\122\214\081\244"},{2422818915,1182009636,2639840850,"\048\085\192\097\224\022\079\147"},{1902318142,541925402,2178866007,"\076\201\121\225\109\141\225\146"},{1381817369,4196808465,1717891164,"\225\034\015".."\098\111".."\117\141\085"},{861251061,3556724231,1256850785,"\232"},{340750288,2916639998,795875942,"\090"},{4115151276,2276555764,334901099,"\201"}};local dUWJJnoX={};local function YNJX(i)local v=dUWJJnoX[i];if v==nil then v=vkIiT(ZYrb[i]);dUWJJnoX[i]=v end;return v end;local VxjklaRi=(298*219+259);
+  local zz={(163*12811429+56),(744*2429432+182),(374*4680503+182),(242*7219981+203),qLTPbj[1],qLTPbj[2],qLTPbj[3],qLTPbj[4],qLTPbj[5],qLTPbj[6],qLTPbj[7],qLTPbj[8],MiLl,uwrQ,NyF,eRYe};local kpOR={13,5,7,4,10,8,6,15,9,12,11,1,14,3,2,16}; local SMp={};
+  for uYnW=1,16 do SMp[kpOR[uYnW]]=tkGpp.tobit(zz[uYnW]) end;
+  local xuHX=(796*0+12);  while xuHX>0 do xuHX=xuHX-1;
+eWcmoqp(SMp,5,8,12,3);eWcmoqp(SMp,4,15,1,16);eWcmoqp(SMp,13,10,9,14);eWcmoqp(SMp,7,6,11,2);eWcmoqp(SMp,13,8,11,16);eWcmoqp(SMp,5,6,1,14);eWcmoqp(SMp,4,10,12,2);eWcmoqp(SMp,7,15,9,3) end; local lyYk={}; for uYnW=1,16 do local LkNo=tkGpp.tobit(SMp[kpOR[uYnW]]+tkGpp.tobit(zz[uYnW])); for ey=0,3 do lyYk[(uYnW-1)*4+ey+1]=IdqzRr(KkSSXot(LkNo,ey*8),255) end; end;
+
+  return lyYk
+  end;  local function vkIiT(FI)  local ntO=FI[1];
+ local GH=FI[4];
+ local uEg=FI[3];  local fD=FI[2];   local lyYk,Fope,Dd={},1,0;
+ repeat local Rx=ASfEvO(ntO,fD,uEg,Dd); 
+for uYnW=1,64 do if Fope>#GH then break end; 
+lyYk[Fope]=XhAblKk(FjOcl(GH:byte(Fope),Rx[uYnW])); Fope=Fope+1 end; 
+Dd=Dd+1; until Fope>#GH;   return skOrZ(lyYk) end; local ZYrb={{1640854664,2193404081,964528903,"\060\099\154\022\230"},{1120288356,1553319848,503554060,"\089\160\167".."\200\165\043".."\241\038"},{599787583,913235614,42579217,"\052"},{79286810,273151381,3876571670,"\008\249\037\065\197".."\170\004\102\116\163".."\209\201\162\222\078".."\198\022\078\196\016".."\141\116\232\164\147".."\216\093\202\187\088".."\205\166"},{3853687798,3928034443,3415596827,"\098\225\215\247".."\155\072\112\096\197".."\024\017\227\238".."\064\013\005\000\253".."\217\072\036\237\161".."\043\097\037\105".."\239\144\142"},{3333187025,3287950210,2954687520,"\213\227\131".."\203\097".."\018\237\219".."\025\082".."\142\138\229".."\173\148"},{2812620716,2647865977,2493647141,""},{2292119944,2007781743,2032672298,"\201\230\215\022\144\245\195\073\027\044\036"},{1771619171,1367697510,1571697455,"\057\163\114\013\185".."\251\005\054\164\006\088".."\103\089\076\026\141\224".."\159\015\104\242\002\130".."\191"},{1251052863,727613276,1110722612,"\193\148".."\057\156".."\226\132".."\185\058".."\059\016".."\230"},{730486554,87529043,649747769,"\150\117".."\029\104\180".."\212\146".."\248"},{209985781,3742412105,188772926,"\100\045".."\162\138".."\167\049".."\034\247"},{3984452305,3102327872,4022765379,"\107\095\134\195\080\206\222\246"},{3463885996,2462243638,3561790536,"\022\211\245".."\034\174".."\106\108\022"},{2943385223,1822159405,3100815693,"\065\013\191\203\122\214\081\244"},{2422818915,1182009636,2639840850,"\048\085\192\097\224\022\079\147"},{1902318142,541925402,2178866007,"\076\201\121\225\109\141\225\146"},{1381817369,4196808465,1717891164,"\225\034\015".."\098\111".."\117\141\085"},{861251061,3556724231,1256850785,"\232"},{340750288,2916639998,795875942,"\090"},{4115151276,2276555764,334901099,"\201"}};local dUWJJnoX={};local function YNJX(i)local v=dUWJJnoX[i];if v==nil then v=vkIiT(ZYrb[i]);dUWJJnoX[i]=v end;return v end;local VxjklaRi=(298*219+259);
 do local zPHKHhYn=(212+768)*733%VxjklaRi;local cjMOaq=...;for qaDjI=1,6 do if cjMOaq then zPHKHhYn=(zPHKHhYn*11+63)%VxjklaRi else zPHKHhYn=(zPHKHhYn+86)%VxjklaRi end end;if cjMOaq and zPHKHhYn%43==41 then zPHKHhYn=(zPHKHhYn*12+83)%VxjklaRi end end;
 do local VyMx=(131*694+281)%VxjklaRi;local jmWGb=...;local IReuBr=5;repeat VyMx=(VyMx*11+86)%VxjklaRi;IReuBr=IReuBr-1 until IReuBr==0;if jmWGb and VyMx%44~=2 then local function DYscI(IReuBr)return (IReuBr*13+71)%VxjklaRi end;VyMx=DYscI(VyMx) end end;
 do local DAKTX=(408*245+142)%VxjklaRi;local xWQn=...;local SywPcP=6;repeat DAKTX=(DAKTX*4+10)%VxjklaRi;SywPcP=SywPcP-1 until SywPcP==0;if xWQn and DAKTX%86~=61 then local function ljcGshhp(SywPcP)return (SywPcP*15+59)%VxjklaRi end;DAKTX=ljcGshhp(DAKTX) end end;

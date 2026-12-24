@@ -80,27 +80,25 @@ do
   jQ.defaults = Exw
 end
 
--- asset table (lzss over base64) by pack.lua
--- loader unpacks entries below
 local igYgQg,BZtbG=string.char,table.concat; 
   local ernOZb=bit; local UVCMmFS,eEkUMDbm,dXKthqnn,VxfZWDx=ernOZb.band,ernOZb.bxor,ernOZb.rol,ernOZb.rshift; 
 local EJpHsd=ernOZb.lshift;
  local xhHFoDhJ={(761*4713722+577),(36*39045050+3),(226*3408194+37),(677*1640019+171),(786*1982832+547),(126*8898285+32),(723*2880284+579),(831*3874314+218)};
  local function hArt(GrM,tV,xl,GVJ)
-  local EzEh,uY,tdXO,kzM=eEkUMDbm(xhHFoDhJ[1],tV),eEkUMDbm(xhHFoDhJ[2],xl),eEkUMDbm(xhHFoDhJ[3],GrM),eEkUMDbm(eEkUMDbm(xhHFoDhJ[4],GrM),eEkUMDbm(tV,xl)); 
-  local IY={EzEh,uY,tdXO,kzM}; 
+  local uY,tdXO,kzM,gV=eEkUMDbm(xhHFoDhJ[1],tV),eEkUMDbm(xhHFoDhJ[2],xl),eEkUMDbm(xhHFoDhJ[3],GrM),eEkUMDbm(eEkUMDbm(xhHFoDhJ[4],GrM),eEkUMDbm(tV,xl)); 
+  local AWbS={uY,tdXO,kzM,gV}; 
   local PF={}; 
-  for IUSN=1,8 do local gV=ernOZb.tobit(GVJ*8+IUSN); 
-  local vjES=ernOZb.tobit(GrM+IUSN); 
-  local qJ=0; 
-  for cC=1,32 do local Gc=ernOZb.tobit(eEkUMDbm(EJpHsd(vjES,4),VxfZWDx(vjES,5))+vjES); 
-  gV=ernOZb.tobit(gV+eEkUMDbm(Gc,ernOZb.tobit(qJ+IY[UVCMmFS(qJ,3)+1]))); 
-  qJ=ernOZb.tobit(qJ+(134*19809222+13)); 
-  Gc=ernOZb.tobit(eEkUMDbm(EJpHsd(gV,4),VxfZWDx(gV,5))+gV); 
-  vjES=ernOZb.tobit(vjES+eEkUMDbm(Gc,ernOZb.tobit(qJ+IY[UVCMmFS(VxfZWDx(qJ,11),3)+1]))); 
+  for IUSN=1,8 do local vjES=ernOZb.tobit(GVJ*8+IUSN); 
+  local qJ=ernOZb.tobit(GrM+IUSN); 
+  local SWWx=0; 
+  for cC=1,32 do local IY=ernOZb.tobit(eEkUMDbm(EJpHsd(qJ,4),VxfZWDx(qJ,5))+qJ); 
+  vjES=ernOZb.tobit(vjES+eEkUMDbm(IY,ernOZb.tobit(SWWx+AWbS[UVCMmFS(SWWx,3)+1]))); 
+  SWWx=ernOZb.tobit(SWWx+(134*19809222+13)); 
+  IY=ernOZb.tobit(eEkUMDbm(EJpHsd(vjES,4),VxfZWDx(vjES,5))+vjES); 
+  qJ=ernOZb.tobit(qJ+eEkUMDbm(IY,ernOZb.tobit(SWWx+AWbS[UVCMmFS(VxfZWDx(SWWx,11),3)+1]))); 
   end; 
-  for SWWx=0,3 do PF[#PF+1]=UVCMmFS(VxfZWDx(gV,SWWx*8),255) end; 
-  for SWWx=0,3 do PF[#PF+1]=UVCMmFS(VxfZWDx(vjES,SWWx*8),255) end; 
+  for Gc=0,3 do PF[#PF+1]=UVCMmFS(VxfZWDx(vjES,Gc*8),255) end; 
+  for Gc=0,3 do PF[#PF+1]=UVCMmFS(VxfZWDx(qJ,Gc*8),255) end; 
   end; 
   return PF end; 
   local function lLCJMTf(Spco) local BqG=Spco[4]; 

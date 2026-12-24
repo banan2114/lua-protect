@@ -6,22 +6,22 @@ local MiFzjoqL,EYcrShb=string.char,table.concat;  local FDZlBm=bit;
   local LaMtUzDI=FDZlBm.lshift;  local WATg={(760*4192510+545),(240*11561657+39),(447*8545649+24),(802*4061937+238),(609*698099+413),(100*24903677+58),(844*1139555+453),(751*5495170+565)};
 
   local function KKUFabmU(MA,Yn,VBd,PO)
-local dX,tWdu,dW,wH=ZPGWH(WATg[1],Yn),ZPGWH(WATg[2],VBd),ZPGWH(WATg[3],MA),ZPGWH(ZPGWH(WATg[4],MA),ZPGWH(Yn,VBd)); 
-local JLrp={dX,tWdu,dW,wH}; 
+local tWdu,dW,wH,Xat=ZPGWH(WATg[1],Yn),ZPGWH(WATg[2],VBd),ZPGWH(WATg[3],MA),ZPGWH(ZPGWH(WATg[4],MA),ZPGWH(Yn,VBd)); 
+local gS={tWdu,dW,wH,Xat}; 
 local mE={}; 
 for Emu=1,8 do
-local Xat=FDZlBm.tobit(PO*8+Emu); 
-local Kmh=FDZlBm.tobit(MA+Emu); 
-local BqF=0; 
+local Kmh=FDZlBm.tobit(PO*8+Emu); 
+local BqF=FDZlBm.tobit(MA+Emu); 
+local FNH=0; 
 for cgRF=1,32 do
-local Xjf=FDZlBm.tobit(ZPGWH(LaMtUzDI(Kmh,4),qPctBS(Kmh,5))+Kmh); 
-Xat=FDZlBm.tobit(Xat+ZPGWH(Xjf,FDZlBm.tobit(BqF+JLrp[TdPoYr(BqF,3)+1]))); 
-BqF=FDZlBm.tobit(BqF+(187*14194843+120)); 
-Xjf=FDZlBm.tobit(ZPGWH(LaMtUzDI(Xat,4),qPctBS(Xat,5))+Xat); 
-Kmh=FDZlBm.tobit(Kmh+ZPGWH(Xjf,FDZlBm.tobit(BqF+JLrp[TdPoYr(qPctBS(BqF,11),3)+1]))); 
+local JLrp=FDZlBm.tobit(ZPGWH(LaMtUzDI(BqF,4),qPctBS(BqF,5))+BqF); 
+Kmh=FDZlBm.tobit(Kmh+ZPGWH(JLrp,FDZlBm.tobit(FNH+gS[TdPoYr(FNH,3)+1]))); 
+FNH=FDZlBm.tobit(FNH+(187*14194843+120)); 
+JLrp=FDZlBm.tobit(ZPGWH(LaMtUzDI(Kmh,4),qPctBS(Kmh,5))+Kmh); 
+BqF=FDZlBm.tobit(BqF+ZPGWH(JLrp,FDZlBm.tobit(FNH+gS[TdPoYr(qPctBS(FNH,11),3)+1]))); 
 end; 
-for FNH=0,3 do mE[#mE+1]=TdPoYr(qPctBS(Xat,FNH*8),255) end; 
-for FNH=0,3 do mE[#mE+1]=TdPoYr(qPctBS(Kmh,FNH*8),255) end; 
+for Xjf=0,3 do mE[#mE+1]=TdPoYr(qPctBS(Kmh,Xjf*8),255) end; 
+for Xjf=0,3 do mE[#mE+1]=TdPoYr(qPctBS(BqF,Xjf*8),255) end; 
 end; 
 return mE
 end; 

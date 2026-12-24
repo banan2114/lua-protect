@@ -392,22 +392,30 @@ instead of checks. Seal and embed work the same way: both operate on the
 file bytes, never on a loaded image. The one thing a cross-build cannot do
 is prove itself: run the artifact once on Windows before shipping.
 
+`native/build-windows.sh` is the Linux/macOS counterpart of
+`native/build-windows.bat`: it generates `secret.key` when missing (with a
+warning -- it must match the server's key), regenerates `ox_secret.h` from
+it, and compiles with the same MinGW line (`-static-libgcc` keeps libgcc out
+of the imports, the `--build-id`/`.comment` removals keep the toolchain's
+name out of the image). `CC`, `STRIP`, `LUAJIT` and `EXPIRES` env vars
+override the defaults.
+
 ```sh
-sudo apt install gcc-mingw-w64-x86-64
+sudo apt install gcc-mingw-w64-x86-64   # or: brew install mingw-w64
 
 luajit tools/luaprotect.lua app.lua -o dist/app.lua --preset max \
     --native-lib native/ox.dll --native-secret native/secret.key \
-    --native-cc "x86_64-w64-mingw32-gcc -shared -O2 -fvisibility=hidden -static-libgcc -fno-ident -fno-asynchronous-unwind-tables -fno-unwind-tables -Wl,--build-id=none -o native/ox.dll native/ox.c -ladvapi32 && x86_64-w64-mingw32-strip --remove-section=.comment native/ox.dll" \
+    --native-cc "sh native/build-windows.sh" \
     --activate-url "https://lic.example.com/activate" ...
 ```
 
-The compile line mirrors the MinGW branch of `native/build-windows.bat`
-(`-static-libgcc` keeps libgcc out of the imports, the `--build-id`/`.comment`
-removals keep the toolchain's name out of the image). `--activate-url` still
-writes `native/ox_build.inc` next to `ox.c` and the same command rebuilds the
-module with the gate compiled in; with `--native-sealed` the builder links
-twice through the same command and zero-pads the PE stamps exactly as it
-does for a native MinGW build.
+`--activate-url` still writes `native/ox_build.inc` next to `ox.c` and the
+same command rebuilds the module with the gate compiled in; with
+`--native-sealed` the builder links twice through the same command and
+zero-pads the PE stamps exactly as it does for a native MinGW build. A bare
+compiler invocation as `--native-cc` works too: the builder generates a
+missing `ox_secret.h` from `--native-secret` before any rebuild -- it is a
+deterministic function of the secret, so writing it cannot move a seal.
 
 ## Tests
 

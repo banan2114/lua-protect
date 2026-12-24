@@ -761,6 +761,34 @@ else
         assert(warned, "the cross build carried no cannot-verify warning")
     end)
 
+    test("a missing ox_secret.h is generated from the secret before the rebuild", function()
+        -- A bare --native-cc compile line has nobody to write the secret header:
+        -- on Windows build-windows.bat does it, the Makefile has a rule for it,
+        -- but a cross-compiler invocation (MinGW on Linux) is on its own, and
+        -- ox.c simply does not compile: "ox_secret.h: No such file or directory".
+        -- The builder knows the secret and the header is a deterministic
+        -- function of it, so it writes a missing one before any rebuild.
+        local bare_dir = DIR .. "/baresecret"
+        sh("mkdir -p '" .. bare_dir .. "'")
+        write_file(bare_dir .. "/ox.c", read_file("native/ox.c"))
+        local target = bare_dir .. "/libox.so"
+        write_file(target, "placeholder the probe cannot load")
+        local ok, err = pcall(luaprotect.protect, read_file(ART), {
+            preset = "balanced", seed = 7,
+            native_lib = target, native_secret = SECRET_PATH,
+            native_secret_header = bare_dir .. "/ox_secret.h",
+            native_cc = COMPILER .. " -O2 -fPIC -shared -o '" .. target .. "' '" ..
+                bare_dir .. "/ox.c'",
+            activate_inc = bare_dir .. "/ox_build.inc",
+            activate_url = "http://127.0.0.1:9/activate",
+        })
+        assert(ok, "a bare compile line build failed: " .. tostring(err))
+        local header = assert(read_file(bare_dir .. "/ox_secret.h"),
+            "the builder never wrote the secret header")
+        assert(header == native.header(assert(native.read_secret(SECRET_PATH))),
+            "the generated header is not the secret's header")
+    end)
+
     if jit and jit.os == "Linux" then
         local BIN = DIR .. "/bin"
         local FAKE = DIR .. "/fake"

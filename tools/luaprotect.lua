@@ -460,9 +460,11 @@ local function resolve_options(options, source)
         if type(resolved.native_secret_header) ~= "string" or resolved.native_secret_header == "" then
             error("native_secret_header must be a path", 2)
         end
-        if resolved.native_secret ~= "auto" and not resolved.native_constants then
-            error("native_secret_header only applies with native_secret \"auto\" or " ..
-                "native_constants: there is no generated header otherwise", 2)
+        if resolved.native_secret == nil and not resolved.native_constants
+            and resolved.native_lib == nil then
+            error("native_secret_header only applies with native_secret (\"auto\" or a " ..
+                "path), native_constants or native_lib: nothing generates a header " ..
+                "otherwise", 2)
         end
     end
     -- The key file --native-secret auto writes. It is read by key_file_for(),
@@ -2178,19 +2180,27 @@ local function resolve_secret(resolved, warnings)
             "\ncreate it with `luajit tools/native.lua gen " .. path ..
             "` and rebuild the module (see native/README.md)", 2)
     end
-    if resolved.native_constants then
-        -- The masked tables are keyed by this secret, so the header that carries
-        -- them is rewritten from it on the spot -- before any rebuild, and only
-        -- its salt changes from build to build. The secret itself does not move:
-        -- an artifact built earlier still opens with the module this produces.
-        local header = resolved.native_secret_header or "native/ox_secret.h"
+    local header = resolved.native_secret_header or "native/ox_secret.h"
+    local header_probe = io.open(header, "rb")
+    if header_probe then header_probe:close() end
+    if resolved.native_constants or not header_probe then
+        -- The masked tables are keyed by this secret, so with --native-constants
+        -- the header that carries them is rewritten from it on the spot --
+        -- before any rebuild, and only its salt changes from build to build.
+        -- The secret itself does not move: an artifact built earlier still opens
+        -- with the module this produces. A MISSING header is generated the same
+        -- way (the generation is deterministic, so writing it cannot move a
+        -- seal): the usual cc commands generate it themselves (the Makefile
+        -- rule, build-windows.bat), but a bare --native-cc compile line -- a
+        -- MinGW cross-compiler on Linux, say -- has nobody else to write it,
+        -- and ox.c does not compile without it.
         local file, header_err = io.open(header, "wb")
         if not file then
-            error("native_constants: cannot write " .. header .. ": " ..
+            error("native secret header: cannot write " .. header .. ": " ..
                 tostring(header_err) .. "\n(the header goes next to native/ox.c, so that " ..
                 "directory must exist)", 2)
         end
-        file:write(native_mod.header(secret, { consts = true }))
+        file:write(native_mod.header(secret, { consts = resolved.native_constants }))
         file:close()
     end
     return secret

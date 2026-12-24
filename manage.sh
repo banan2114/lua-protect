@@ -159,10 +159,47 @@ menu_header() {
     say ""
 }
 
-# The banner. Pure ASCII (renders anywhere), painted line by line when
-# the terminal takes colour; NO_COLOR (or a dumb terminal) keeps it plain.
+# The banners, painted line by line when the terminal takes colour;
+# NO_COLOR (or a dumb terminal) keeps them plain. print_art picks the
+# wide ANSI-shadow block letters when the terminal fits them (at least
+# 106 columns and 27 rows), else this compact pure-ASCII figlet, which
+# renders anywhere.
 _COLOR=0
-print_art() {
+# Wide terminals get the big ANSI-shadow block-letter banner;
+# print_art (below) only picks it when the terminal fits it.
+print_art_big() {
+    _line=0
+    while IFS= read -r _art_line; do
+        _line=$((_line+1))
+        if [ "$_COLOR" = "1" ]; then
+            case $((_line % 4)) in
+                0) printf '\033[1;35m%s\033[0m\n' "$_art_line" ;;
+                1) printf '\033[1;36m%s\033[0m\n' "$_art_line" ;;
+                2) printf '\033[1;34m%s\033[0m\n' "$_art_line" ;;
+                3) printf '\033[1;33m%s\033[0m\n' "$_art_line" ;;
+            esac
+        else
+            say "$_art_line"
+        fi
+    done <<'ART_EOF'
+ ██▓     █    ██  ▄▄▄       ██▓███   ██▀███   ▒█████  ▄▄▄█████▓▓█████  ▄████▄  ▄▄▄█████▓ ▒█████   ██▀███
+▓██▒     ██  ▓██▒▒████▄    ▓██░  ██▒▓██ ▒ ██▒▒██▒  ██▒▓  ██▒ ▓▒▓█   ▀ ▒██▀ ▀█  ▓  ██▒ ▓▒▒██▒  ██▒▓██ ▒ ██▒
+▒██░    ▓██  ▒██░▒██  ▀█▄  ▓██░ ██▓▒▓██ ░▄█ ▒▒██░  ██▒▒ ▓██░ ▒░▒███   ▒▓█    ▄ ▒ ▓██░ ▒░▒██░  ██▒▓██ ░▄█ ▒
+▒██░    ▓▓█  ░██░░██▄▄▄▄██ ▒██▄█▓▒ ▒▒██▀▀█▄  ▒██   ██░░ ▓██▓ ░ ▒▓█  ▄ ▒▓▓▄ ▄██▒░ ▓██▓ ░ ▒██   ██░▒██▀▀█▄
+░██████▒▒▒█████▓  ▓█   ▓██▒▒██▒ ░  ░░██▓ ▒██▒░ ████▓▒░  ▒██▒ ░ ░▒████▒▒ ▓███▀ ░  ▒██▒ ░ ░ ████▓▒░░██▓ ▒██▒
+░ ▒░▓  ░░▒▓▒ ▒ ▒  ▒▒   ▓▒█░▒▓▒░ ░  ░░ ▒▓ ░▒▓░░ ▒░▒░▒░   ▒ ░░   ░░ ▒░ ░░ ░▒ ▒  ░  ▒ ░░   ░ ▒░▒░▒░ ░ ▒▓ ░▒▓░
+░ ░ ▒  ░░░▒░ ░ ░   ▒   ▒▒ ░░▒ ░       ░▒ ░ ▒░  ░ ▒ ▒░     ░     ░ ░  ░  ░  ▒       ░      ░ ▒ ▒░   ░▒ ░ ▒░
+  ░ ░    ░░░ ░ ░   ░   ▒   ░░         ░░   ░ ░ ░ ░ ▒    ░         ░   ░          ░      ░ ░ ░ ▒    ░░   ░
+    ░  ░   ░           ░  ░            ░         ░ ░              ░  ░░ ░                   ░ ░     ░
+                                                                      ░
+ART_EOF
+    if [ "$_COLOR" = "1" ]; then
+        printf '\033[1;37m  lua-protect - protect, serve, approve, clean\033[0m\n'
+    else
+        say "  lua-protect - protect, serve, approve, clean"
+    fi
+}
+print_art_small() {
     _line=0
     while IFS= read -r _art_line; do
         _line=$((_line+1))
@@ -188,6 +225,22 @@ ART_EOF
         printf '\033[1;37m  lua-protect - protect, serve, approve, clean\033[0m\n'
     else
         say "  lua-protect - protect, serve, approve, clean"
+    fi
+}
+
+# print_art -- the big shadow banner when the terminal fits it (size
+# from stty size; stdin is the terminal in menu mode), compact else.
+print_art() {
+    _rows=0; _cols=0
+    if [ -t 0 ]; then
+        set -- $(stty size 2>/dev/null)
+        case "${1:-}" in ''|*[!0-9]*) ;; *) _rows=$1 ;; esac
+        case "${2:-}" in ''|*[!0-9]*) ;; *) _cols=$2 ;; esac
+    fi
+    if [ "$_cols" -ge 106 ] && [ "$_rows" -ge 27 ]; then
+        print_art_big
+    else
+        print_art_small
     fi
 }
 

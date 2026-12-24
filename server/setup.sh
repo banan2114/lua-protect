@@ -127,6 +127,22 @@ if [ -z "$LUAJIT" ] && command -v apt-get >/dev/null 2>&1; then
 fi
 [ -n "$LUAJIT" ] || die "no luajit and could not install it. Manually: apt install luajit"
 
+# Partial previous runs must stop here, before any question: server.lua init
+# refuses to overwrite existing key files, so a half-made server-data/ would
+# die inside init (or limp past doctor into a unit that cannot start).
+missing=""; present=""
+for _f in config.env secret.key signer.key; do
+    if [ -f "$DATA/$_f" ]; then present="$present $_f"; else missing="$missing $_f"; fi
+done
+if [ -n "$missing" ] && [ -n "$present" ]; then
+    say "ERROR: $DATA is a partial setup (present:$present; missing:$missing)."
+    say "init refuses to overwrite existing key files, so this script cannot"
+    say "complete it in place. Restore the missing files from a backup, or move"
+    say "the directory aside and re-run (mv $DATA ${DATA}.partial) -- that mints"
+    say "NEW keys, and already-built modules/artifacts stop matching this server."
+    die "incomplete server-data; restore the missing files or move it aside"
+fi
+
 # ---------------------------------------------------------------- prompts
 say ""
 say "Answer the questions (Enter = the default shown in brackets)."
@@ -174,6 +190,9 @@ esac
 # owns :80 would break Caddy's start and the certificate issuance.
 if port_busy 80; then
     if port_owned_by 80 caddy; then
+        if command -v systemctl >/dev/null 2>&1 && ! systemctl cat caddy >/dev/null 2>&1; then
+            die "a Caddy process owns :80 but there is no systemd caddy unit (Docker or a manual run?). This script manages Caddy as a systemd service -- stop that instance, or add the site block by hand (docs/server.md)."
+        fi
         say "Port 80 is already listening, owned by Caddy -- reused for redirects/ACME."
     else
         owner=$(port_owner 80)
@@ -185,6 +204,17 @@ if port_busy 80; then
     fi
 else
     say "Port 80 is free -- Caddy will use it for redirects and ACME validation."
+fi
+
+# Installed but switched off (by the operator, or a previous crashed run)?
+# Say so now; both services are (re)started at the end regardless.
+if command -v systemctl >/dev/null 2>&1; then
+    if systemctl cat lua-protect-activate >/dev/null 2>&1 && ! systemctl is-active --quiet lua-protect-activate; then
+        say "Note: lua-protect-activate is installed but stopped -- it will be started at the end."
+    fi
+    if systemctl cat caddy >/dev/null 2>&1 && ! systemctl is-active --quiet caddy; then
+        say "Note: Caddy is installed but stopped -- it will be restarted at the end."
+    fi
 fi
 
 HTTPS_PORT=9443
@@ -208,10 +238,21 @@ BACKEND_PORT=18080
 tries=0
 while port_busy "$BACKEND_PORT"; do
     if [ "$(curl -fsS --max-time 2 "http://127.0.0.1:$BACKEND_PORT/health" 2>/dev/null)" = "ok" ]; then
-        say "An activation server already answers on port $BACKEND_PORT -- keeping it for now."
-        say "WARNING: that process was probably started by hand; the systemd service"
-        say "cannot bind the same port until it stops. Stop it (fuser -k $BACKEND_PORT/tcp),"
-        say "then run: systemctl restart lua-protect-activate"
+        say "An activation server already answers on port $BACKEND_PORT (body ok)."
+        owner=$(port_owner "$BACKEND_PORT")
+        say "Owner: ${owner:-unknown}. If that is a hand-started server, the systemd"
+        say "service cannot bind the port until it stops."
+        ask STOP_MANUAL "Stop it now so systemd can take over? Y/n" "n"
+        case "$STOP_MANUAL" in
+            y|Y|yes|YES)
+                if command -v fuser >/dev/null 2>&1; then
+                    fuser -k "$BACKEND_PORT/tcp" >/dev/null 2>&1 && say "Stopped the process holding port $BACKEND_PORT."
+                else
+                    say "No fuser available -- stop it by PID from: ss -tlnp | grep ':$BACKEND_PORT '"
+                fi
+                ;;
+            *) say "Leaving it running for now; stop it later with: fuser -k $BACKEND_PORT/tcp" ;;
+        esac
         break
     fi
     owner=$(port_owner "$BACKEND_PORT")
@@ -296,6 +337,14 @@ if grep -q "lua-protect activation" "$CADDYFILE" 2>/dev/null; then
         die "existing Caddy site points elsewhere; fix the block above and re-run"
     fi
 else
+    if grep -q "https://$HOST:$HTTPS_PORT" "$CADDYFILE" 2>/dev/null; then
+        say "WARNING: Caddyfile already has a site for https://$HOST:$HTTPS_PORT that this"
+        say "script did not write (no marker comment); Caddy cannot serve one address"
+        say "from two blocks. The existing block:"
+        grep -n -B1 -A3 "https://$HOST:$HTTPS_PORT" "$CADDYFILE" | sed 's/^/    /'
+        say "Point that block at 127.0.0.1:$BACKEND_PORT yourself, or remove it and re-run."
+        die "unmanaged Caddy site for the same address already exists"
+    fi
     [ -f "$CADDYFILE" ] && cp "$CADDYFILE" "$CADDYFILE.bak.$(date +%s)"
     {
         printf '\n# lua-protect activation (added by server/setup.sh)\n'
@@ -324,7 +373,14 @@ if [ ! -f "$UNIT" ]; then
     } > "$UNIT"
     say "Created the lua-protect-activate systemd unit."
 else
-    say "systemd unit already exists -- leaving it alone."
+    if grep -q "^WorkingDirectory=$ROOT$" "$UNIT" && grep -q "tools/server.lua run" "$UNIT"; then
+        say "systemd unit already exists and points at this checkout -- leaving it alone."
+    else
+        say "WARNING: an existing lua-protect-activate unit points elsewhere:"
+        grep -E '^(WorkingDirectory|ExecStart)=' "$UNIT" | sed 's/^/    /'
+        say "This checkout is $ROOT. Fix those lines in $UNIT, or remove the unit and re-run."
+        die "stale systemd unit from another checkout (or a moved repo)"
+    fi
 fi
 
 if command -v systemctl >/dev/null 2>&1; then

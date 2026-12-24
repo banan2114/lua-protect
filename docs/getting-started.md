@@ -42,6 +42,13 @@ luajit tests/smoke.lua   # quick sanity check, a few seconds
 make test                # optional: the full suite (minutes)
 ```
 
+Builds collect garbage (`dist/`, the compiled module and generated headers
+in `native/`, editor backups like `app.lua.save`). `make clean`
+(`sh tools/clean.sh`, `--dry-run` to preview) removes exactly that --
+regenerable outputs only: it never touches `server-data/` (keys and
+subscriptions), tracked files, or unrecognized files of yours. Do not
+substitute `git clean -fdx`: that one *would* eat `server-data/`.
+
 ## 2. Protect a script (no native module)
 
 ```sh

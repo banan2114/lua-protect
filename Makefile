@@ -52,7 +52,7 @@ NATIVE_SHARED ?= -shared
 NATIVE_LIB ?= $(NATIVE_DIR)/libox.so
 endif
 
-.PHONY: test lint docs secrets check fuzz bench examples native native-force native-named native-secret native-test protect
+.PHONY: test lint docs secrets check fuzz bench examples native native-force native-named native-secret native-test protect clean
 
 test: ## Run smoke, VM, obfuscator, release-builder, decoy, signature, embed, and native tests
 	$(LUAJIT) tests/smoke.lua
@@ -98,6 +98,9 @@ server-uninstall: ## Roll back server/setup.sh (add ARGS=--purge-data and/or --p
 
 protect: ## Protect a Lua script with activation, interactively (tools/protect.sh; SCRIPT=app.lua)
 	sh tools/protect.sh $(SCRIPT)
+
+clean: ## Remove generated build garbage (tools/clean.sh; server-data/ and tracked files are never touched)
+	sh tools/clean.sh $(ARGS)
 
 native-test: ## Run native module tests only
 	$(LUAJIT) tests/native.lua

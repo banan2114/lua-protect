@@ -49,4 +49,38 @@ fi
 # a build whose DLL is already good.
 command -v "$STRIP" >/dev/null 2>&1 && "$STRIP" --remove-section=.comment ox.dll 2>/dev/null || true
 
+# Best-effort 32-bit twin (ox32.dll): most Windows LuaJITs are 32-bit and
+# refuse the x64 DLL above outright, so when a 32-bit compiler is at hand
+# the artifact embeds both and the loader picks by host bitness. Absence
+# only warns -- never fail an x64 build over it.
+CC32=${CC32:-}
+if [ -z "$CC32" ] && command -v i686-w64-mingw32-gcc >/dev/null 2>&1; then
+    CC32=i686-w64-mingw32-gcc
+fi
+if [ -z "$CC32" ]; then
+    echo 'int ox_x86_probe;' > .ox32probe.c
+    if "$CC" -m32 -shared -o .ox32probe.dll .ox32probe.c >/dev/null 2>&1; then
+        CC32="$CC -m32"
+    fi
+    rm -f .ox32probe.c .ox32probe.dll
+fi
+if [ -n "$CC32" ]; then
+    # Intentional word splitting: CC32 may be "<gcc> -m32".
+    # shellcheck disable=SC2086
+    if $CC32 -shared -O2 -fvisibility=hidden -static-libgcc -fno-ident \
+        -fno-asynchronous-unwind-tables -fno-unwind-tables -Wl,--build-id=none \
+        -DOX_BUILD_EXPIRES="$EXPIRES" -o ox32.dll ox.c -ladvapi32; then
+        _strip32=$(printf '%s' "$CC32" | cut -d' ' -f1)
+        _strip32=${_strip32%gcc}strip
+        command -v "$_strip32" >/dev/null 2>&1 && "$_strip32" --remove-section=.comment ox32.dll 2>/dev/null || true
+        echo "built native/ox32.dll with MinGW (32-bit)"
+    else
+        rm -f ox32.dll
+        echo "warning: 32-bit module build failed; artifacts will carry only the x64 module." >&2
+    fi
+else
+    echo "warning: no 32-bit compiler (i686-w64-mingw32-gcc or $CC -m32) -- skipping ox32.dll;" >&2
+    echo "  artifacts will not load in 32-bit LuaJIT hosts (most Windows LuaJITs)." >&2
+fi
+
 echo "built native/ox.dll with MinGW (cross)"

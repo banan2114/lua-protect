@@ -539,6 +539,19 @@ local function pe_sections(bytes)
     return out
 end
 
+--- PE COFF machine type (0x8664 = x64, 0x014c = i386, 0xaa64 = ARM64), or
+--- nil when the bytes are not a PE image. The walk mirrors pe_sections:
+--- e_lfanew at 0x3C, the "PE\0\0" signature, Machine is the first COFF field.
+---@param bytes string
+---@return integer|nil
+function M.pe_machine(bytes)
+    if type(bytes) ~= "string" or #bytes < 64 or bytes:sub(1, 2) ~= "MZ" then return nil end
+    local pe = u32(bytes, 0x3D)
+    if pe < 1 or pe + 6 > #bytes then return nil end
+    if bytes:sub(pe + 1, pe + 4) ~= "PE\0\0" then return nil end
+    return u16(bytes, pe + 5)
+end
+
 local function macho_exec_segment(bytes)
     if #bytes < 32 then return nil end
     -- Mach-O 64, little-endian: ncmds at 16, load commands follow the

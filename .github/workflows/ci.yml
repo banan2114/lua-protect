@@ -441,3 +441,21 @@ jobs:
             local guard = m.ox_guard()
             assert(guard == 0, "the clean process failed its own guard: " .. guard)'
           rm -f native/ox_sensors.dll native/ox_sensors.lib native/ox_sensors.exp
+
+      - name: embedded artifact runs (ox.dll via %TEMP%)
+        shell: bash
+        run: |
+          # The embed path is what end users actually run on Windows: blob ->
+          # %TEMP% -> ffi.load. tests/embed.lua is libox.so-based and skips
+          # here, so build one embedded artifact from the real ox.dll (plus
+          # ox32.dll when the batch built the 32-bit twin) and run it. This
+          # path shipped broken once (x64-only DLL vs 32-bit LuaJIT hosts);
+          # keep it honest.
+          luajit_bin="$(command -v luajit || command -v lua)"
+          mkdir -p out
+          args=(--native-lib native/ox.dll)
+          if [ -f native/ox32.dll ]; then args+=(--native-lib32 native/ox32.dll); fi
+          "$luajit_bin" tools/luaprotect.lua examples/protected-app/app.lua -o out/embed-ci.lua --preset balanced "${args[@]}" --native-embed --native-secret native/secret.key || exit 1
+          out_log="$("$luajit_bin" out/embed-ci.lua 2>&1)" || { echo "$out_log"; exit 1; }
+          echo "$out_log"
+          echo "$out_log" | grep -q "tier" || { echo "::error::embedded artifact did not run the demo app"; exit 1; }

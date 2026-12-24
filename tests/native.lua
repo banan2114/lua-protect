@@ -259,6 +259,14 @@ test("PE modules seal: segment selection mirrors the runtime walk", function()
         at = at + 40
     end
 
+    assert(native.pe_machine(buf) == 0, "zeroed PE machine field not read as 0")
+    assert(native.pe_machine(poke(buf, pe_off + 4, u16le(0x8664))) == 0x8664,
+        "x64 PE machine not read")
+    assert(native.pe_machine(poke(buf, pe_off + 4, u16le(0x014c))) == 0x014c,
+        "i386 PE machine not read")
+    assert(native.pe_machine("not a pe image at all, nope") == nil, "non-PE parsed as PE")
+    assert(native.pe_machine(buf:sub(1, 0x40)) == nil, "truncated PE parsed as PE")
+
     local seg = assert(native.exec_segment(buf), "PE exec segment not parsed")
     assert(seg.length == 0x200 and seg.bytes == string.rep("T", 0x200),
         "exec segment is not the first executable section with >= 256 raw bytes")

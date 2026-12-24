@@ -309,7 +309,8 @@ OUTDIR=$(dirname "$OUTPUT")
 mkdir -p "$OUTDIR"
 
 if [ "$IS_WINDOWS" = "1" ]; then
-    say "The builder will compile native/ox.dll (native/build-windows.sh)."
+    say "Building the native module (native/build-windows.sh)..."
+    sh native/build-windows.sh || die "native module build failed (native/build-windows.sh) -- see its output above"
 else
     say "Building the native module (make native-force)..."
     make native-force LUAJIT="$LUAJIT_BIN"
@@ -324,6 +325,16 @@ set -- "$LUAJIT_BIN" tools/luaprotect.lua "$INPUT" -o "$OUTPUT" \
     --activate-url "$URL"
 if [ "$EMBED" = "1" ]; then
     set -- "$@" --native-embed
+fi
+# Windows dual-bitness embed: when the 32-bit twin was built, carry it too --
+# the loader picks by host bitness (most Windows LuaJITs are 32-bit and refuse
+# an x64 DLL outright, which used to look like a dead artifact).
+if [ "$IS_WINDOWS" = "1" ] && [ "$EMBED" = "1" ]; then
+    if [ -f native/ox32.dll ]; then
+        set -- "$@" --native-lib32 native/ox32.dll
+    else
+        say "note: no 32-bit module (native/ox32.dll) -- this artifact will not load in 32-bit LuaJIT hosts (most Windows LuaJITs, GMod included). Install a 32-bit MinGW gcc (i686-w64-mingw32-gcc) and rebuild to embed both."
+    fi
 fi
 if [ -f "$DATA/signer.key" ]; then
     set -- "$@" --activate-sign-key "$DATA/signer.key"

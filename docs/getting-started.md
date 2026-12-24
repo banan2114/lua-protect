@@ -205,6 +205,17 @@ a VM preset (`balanced` or `max`, not `fast`); answer no at its prompt
 (or pass `--no-embed`) for the old two-file layout, module copied beside
 the output.
 
+On Windows the build scripts also compile a 32-bit twin (`native/ox32.dll`)
+when a 32-bit compiler is at hand (`i686-w64-mingw32-gcc`, a multilib
+`gcc -m32`, or MSVC via `vcvarsall x86`), and the helper embeds both: the
+loader picks by host bitness, because most Windows LuaJITs are 32-bit and
+refuse an x64 DLL outright. Without a 32-bit compiler the artifact carries
+only the x64 module and the helper warns while building. If the loader
+still cannot load the module, the error carries the OS reason after the
+colon -- a bitness mismatch reads `%1 is not a valid Win32 application`,
+and a freshly extracted DLL that antivirus quarantined in `%TEMP%` reads
+as not found.
+
 (Answers can be preset -- `LP_URL=... LP_YES=1 sh tools/protect.sh app.lua`
 -- which is also how it is tested.) The long command it runs for you, and
 the Windows variant, are below; nothing changes if you type them yourself:

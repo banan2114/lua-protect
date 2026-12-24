@@ -91,7 +91,7 @@ for _, key in ipairs({
     "string_literal", "ai_decoys", "ai_plain", "ai_mark", "provenance", "ai_game", "ai_flood", "ai_vm", "honeypot",
     "obfuscate_loader", "debug_symbols", "anti_debug", "anti_emulator", "anti_tamper", "split_strings", "opaque_predicates", "cff", "proxify",
     "seed", "max_steps", "dynamic_compiler", "bind_probe", "bind_expect",
-    "bind_auto", "bind_roots", "bind_tolerate", "native_lib", "native_secret",
+    "bind_auto", "bind_roots", "bind_tolerate", "native_lib", "native_lib32", "native_secret",
     "native_embed", "native_embed_sign", "native_guard", "native_loader", "native_strings", "native", "native_key",
     "anti_reader",
     "native_runtime", "native_payload", "native_inc", "native_payload_inc", "native_num", "native_num_inc",
@@ -453,6 +453,10 @@ local function resolve_options(options, source)
         or resolved.native_lib == "") then
         error("native_lib must be a module path", 2)
     end
+    if resolved.native_lib32 ~= nil and (type(resolved.native_lib32) ~= "string"
+        or resolved.native_lib32 == "") then
+        error("native_lib32 must be a module path", 2)
+    end
     if resolved.native_secret ~= nil and type(resolved.native_secret) ~= "string" then
         error("native_secret must be a path or \"auto\"", 2)
     end
@@ -607,6 +611,10 @@ local function resolve_options(options, source)
     if resolved.native_embed_sign and not resolved.native_embed then
         error("native_embed_sign only applies with native_embed: there is no "
             .. "embedded blob to authenticate", 2)
+    end
+    if resolved.native_lib32 and not resolved.native_embed then
+        error("native_lib32 only applies with native_embed: a sidecar build " ..
+            "loads one module path, embed carries both bitnesses", 2)
     end
     require_boolean("tamper_report", resolved.tamper_report)
     if resolved.tamper_report and resolved.activate_url == nil then
@@ -1845,29 +1853,73 @@ end
 -- the module only exists after the build that generates its header, so the same
 -- helper runs between the two passes.
 local function embed_native_module(native, resolved, native_mod)
-    local module_file, module_err = io.open(resolved.native_lib, "rb")
-    if not module_file then
-        error("native_embed needs the module at build time: " .. tostring(module_err), 2)
+    local function read_module(path)
+        local module_file, module_err = io.open(path, "rb")
+        if not module_file then
+            error("native_embed needs the module at build time (" .. path .. "): " ..
+                tostring(module_err), 2)
+        end
+        local data = module_file:read("*a")
+        module_file:close()
+        if not data or #data < 64 then
+            error("native module looks empty: " .. path, 2)
+        end
+        return data
     end
-    local bytes = module_file:read("*a")
-    module_file:close()
-    if not bytes or #bytes < 64 then
-        error("native module looks empty: " .. resolved.native_lib, 2)
+    local bytes = read_module(resolved.native_lib)
+    local bytes32
+    if resolved.native_lib32 then
+        bytes32 = read_module(resolved.native_lib32)
+        -- A Windows pair: one x64 DLL, one x86 DLL, assigned by PE machine
+        -- type so the two flags cannot be swapped by mistake. Both blobs
+        -- travel in the artifact and the loader picks by ffi.arch: most
+        -- Windows LuaJITs are 32-bit and refuse an x64 DLL outright, which
+        -- used to surface as a bare "native module cannot be loaded".
+        local x64, x86 = 0x8664, 0x014c
+        local mach = native_mod.pe_machine(bytes)
+        local mach32 = native_mod.pe_machine(bytes32)
+        if not mach then
+            error("native_lib32 needs a Windows PE native_lib (no MZ/PE header): " ..
+                resolved.native_lib, 2)
+        end
+        if not mach32 then
+            error("native_lib32 must be a Windows PE module (no MZ/PE header): " ..
+                resolved.native_lib32, 2)
+        end
+        if mach == mach32 then
+            error(string.format("native_lib and native_lib32 are both PE machine 0x%04x; " ..
+                "embed one x64 and one x86 DLL", mach), 2)
+        end
+        local by_mach = { [mach] = bytes, [mach32] = bytes32 }
+        if not by_mach[x64] or not by_mach[x86] then
+            error(string.format("unsupported PE machine pair 0x%04x/0x%04x " ..
+                "(expected x64 0x8664 + x86 0x014c)", mach, mach32), 2)
+        end
+        bytes, bytes32 = by_mach[x64], by_mach[x86]
     end
     native.embedded = bytes
+    if bytes32 then native.embedded32 = bytes32 end
     if native.embed_sign_seed then
         -- Sign the raw module bytes (over their SHA-256): the loader verifies
         -- before anything is written to a file or handed to dlopen, so a
         -- swapped blob is refused instead of executed. Signing the packed
         -- form would tie the signature to the packer; the bytes are the claim.
+        -- A dual embed signs both DLLs (one signature per blob, same key).
         local ed = require("tools.ed25519")
-        local digest = require("tools.sha256").sha256(bytes)
+        local sha256 = require("tools.sha256").sha256
         native.embed_pub = ed.public_key(native.embed_sign_seed)
-        native.embed_sig = ed.sign(native.embed_sign_seed, digest)
+        native.embed_sig = ed.sign(native.embed_sign_seed, sha256(bytes))
+        if bytes32 then
+            native.embed_sig32 = ed.sign(native.embed_sign_seed, sha256(bytes32))
+        end
     end
     native.lib = resolved.native_lib:match("[^/\\]+$")
     native.temp_name = "ox_" .. native_mod.hex(native.salt) ..
         (resolved.native_lib:match("%.[%a]+$") or ".so")
+    if bytes32 then
+        native.temp_name32 = "ox_" .. native_mod.hex(native.salt) .. "32" ..
+            (resolved.native_lib32:match("%.[%a]+$") or ".dll")
+    end
 end
 
 -- --activate-url: the gate is compiled into the module, not written in Lua. The
@@ -3336,7 +3388,7 @@ function M.protect(source, options)
     return output, info
 end
 
--- A flat list of 116 flags is a wall. `--help` prints the group a first build
+-- A flat list of 117 flags is a wall. `--help` prints the group a first build
 -- needs plus an index, `--help GROUP` prints one group, `--help all` prints
 -- everything. The flags themselves never depend on the grouping.
 local USAGE_HEADER = [[
@@ -3536,6 +3588,11 @@ local USAGE_GROUPS = {
   --native-lib PATH            native key holder (ox.so/ox.dll); the payload key
                              lives there, not in the artifact. With --vm off it
                              holds the string decoder's key instead
+  --native-lib32 PATH          32-bit (x86) Windows module embedded beside the
+                             64-bit --native-lib (ox.dll + ox32.dll from the
+                             Windows build scripts): the loader picks by host
+                             bitness, because most Windows LuaJITs are 32-bit
+                             and refuse an x64 DLL. Needs --native-embed
   --native-bundle             the whole native set in one switch: loader,
                              payload and runtime in the module, guard, sealed,
                              per-build names/marks/junk/mutated fold/CFF,
@@ -4052,6 +4109,8 @@ local function cli_main()
                 "--payload-frame-bytes expects 0..1048576 (0 = no cap)\n"); i = i + 1
         elseif a == "--native-lib" then
             opts.native_lib = need_value(i, a); i = i + 1
+        elseif a == "--native-lib32" then
+            opts.native_lib32 = need_value(i, a); i = i + 1
         elseif a == "--native-secret" then
             opts.native_secret = need_value(i, a); i = i + 1
         elseif a == "--native-secret-header" then

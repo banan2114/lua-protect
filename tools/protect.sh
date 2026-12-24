@@ -9,8 +9,12 @@
 #   1. make sure server-data/ exists (server.lua init when you say yes),
 #   2. align native/secret.key with server-data/secret.key -- the server
 #      can only mint leases for a module built with its secret,
-#   3. rebuild the native module (`make native-force`; on Windows the
-#      builder runs native/build-windows.sh for ox.dll instead),
+#   3. rebuild the native module (`make native-force`; Windows targets
+#      -- a Windows host, or any host with --target windows, which the
+#      menu's Protect action always passes -- go through
+#      native/build-windows.sh for ox.dll + the ox32.dll twin; missing
+#      MinGW-w64 cross compilers are installed with apt-get when run
+#      as root on Debian/Ubuntu),
 #   4. build the artifact with --activate-url/--activate-sign-key and copy
 #      the module next to the output, where the artifact loading it expects
 #      -- or, with --embed, pack the module INTO the output: one file to
@@ -35,6 +39,10 @@
 #   LP_EMBED=1  pack the module into the output (single file; also the
 #               --embed flag; default: on -- LP_EMBED=0/--no-embed keeps
 #               the sidecar module beside the output)
+#   LP_TARGET   host|windows (default: host -- build for this machine;
+#               windows cross-builds the ox.dll+ox32.dll pair with
+#               MinGW-w64 from any host; the menu's Protect action
+#               always passes --target windows)
 #   LP_SERVER_DATA  server data dir (default: server-data)
 #   LP_YES=1    never ask for confirmation (create server-data/, align
 #               secrets, ...)
@@ -54,15 +62,20 @@ die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 usage() {
     cat <<'EOF'
 usage: sh tools/protect.sh [script.lua] [--yes] [--embed|--no-embed]
+       [--target windows|host]
 
 Asks for the script, activation URL and preset, aligns the module secret
 with server-data/, rebuilds the native module and builds the protected
 artifact. Without --embed the module (libox.so/libox.dylib/ox.dll) is
 copied beside the output and must ship with it; with --embed (the
 default everywhere; answer no or pass --no-embed for the sidecar) the
-module is packed into the single output file. Answers can be
+module is packed into the single output file. --target windows builds a
+Windows artifact from any host: the MinGW-w64 cross compilers produce
+ox.dll + ox32.dll and both are embedded together (the menu's Protect
+action always passes it; missing cross compilers are installed with
+apt-get when run as root on Debian/Ubuntu). Answers can be
 preset with LP_INPUT, LP_OUTPUT, LP_URL, LP_PRESET, LP_EMBED,
-LP_SERVER_DATA, LP_LUAJIT and LP_YES=1; see the header of this file.
+LP_TARGET, LP_SERVER_DATA, LP_LUAJIT and LP_YES=1; see the header.
 EOF
 }
 
@@ -110,15 +123,26 @@ case "${LP_EMBED:-}" in
     1|true|yes|on|YES) EMBED=1; EMBED_SET=1 ;;
     0|false|no|off|NO) EMBED=0; EMBED_SET=1 ;;
 esac
-for _a in "$@"; do
-    case "$_a" in
+TARGET=${LP_TARGET:-}
+while [ "$#" -gt 0 ]; do
+    case "$1" in
         -h|--help) usage; exit 0 ;;
         --yes) LP_YES=1 ;;
         --embed) EMBED=1; EMBED_SET=1 ;;
         --no-embed) EMBED=0; EMBED_SET=1 ;;
-        *) if [ -z "$POS1" ]; then POS1=$_a; fi ;;
+        --target)
+            shift
+            [ "$#" -gt 0 ] || die "--target needs a value: windows or host"
+            TARGET=$1 ;;
+        --target=*) TARGET=${1#--target=} ;;
+        *) if [ -z "$POS1" ]; then POS1=$1; fi ;;
     esac
+    shift
 done
+case "$TARGET" in
+    ""|host|windows) ;;
+    *) die "--target must be windows or host (got: $TARGET)" ;;
+esac
 
 # -------------------------------------------------------------------- OS
 # Windows is the one-file direction: ox.dll, built by the builder through
@@ -145,6 +169,21 @@ case "$OS" in
     *) LIB=native/libox.so; NATIVE_CC="make native-force" ;;
 esac
 
+# ---------------------------------------------------------------- target
+# --target windows cross-builds a Windows artifact from a POSIX host
+# (the build VM produces artifacts for Windows machines): the MinGW-w64
+# pair ox.dll + ox32.dll, embedded together so the loader can pick by
+# bitness -- most Windows LuaJITs are 32-bit and refuse a lone x64 DLL.
+# Without --target the host build above stands (libox.so here, ox.dll
+# on Windows), and a Windows host builds Windows modules either way.
+WINBUILD=$IS_WINDOWS
+if [ "$TARGET" = "windows" ]; then
+    WINBUILD=1
+    LIB=native/ox.dll
+    NATIVE_CC="sh native/build-windows.sh"
+    if [ -z "$EMBED_SET" ]; then EMBED=1; EMBED_SET=1; fi
+fi
+
 # ------------------------------------------------------------------ tools
 LUAJIT_BIN=${LP_LUAJIT:-${LUAJIT:-luajit}}
 command -v "$LUAJIT_BIN" >/dev/null 2>&1 \
@@ -155,10 +194,10 @@ command -v "$LUAJIT_BIN" >/dev/null 2>&1 \
 # halfway through `make native-force` with command-not-found.
 LUAJIT=$LUAJIT_BIN
 export LUAJIT
-# make/cc only drive the POSIX module build; on Windows the builder runs
-# build-windows.sh, which names its own compiler and fails clearly when
-# that one is missing.
-if [ "$IS_WINDOWS" = "0" ]; then
+# make/cc only drive the POSIX module build; a Windows build (host or
+# --target windows) runs build-windows.sh, which names its own cross
+# compiler, so make/cc are not required for it.
+if [ "$WINBUILD" = "0" ]; then
     command -v make >/dev/null 2>&1 \
         || die "make not found -- install the build tools first (Linux: sudo apt install build-essential; macOS: xcode-select --install)"
     command -v cc >/dev/null 2>&1 \
@@ -308,9 +347,34 @@ fi
 OUTDIR=$(dirname "$OUTPUT")
 mkdir -p "$OUTDIR"
 
-if [ "$IS_WINDOWS" = "1" ]; then
-    say "Building the native module (native/build-windows.sh)..."
-    sh native/build-windows.sh || die "native module build failed (native/build-windows.sh) -- see its output above"
+# ensure_windows_modules -- build ox.dll (+ the ox32.dll twin) through
+# native/build-windows.sh. On a fresh build VM the MinGW-w64 cross
+# compilers are simply absent; when apt-get is at hand and we run as
+# root, install them instead of dying -- the Protect action is the
+# no-experience path and must not turn into a package hunt. Only an
+# explicit --target windows build insists on the twin: a 64-bit-only
+# artifact is dead on arrival in the 32-bit LuaJIT hosts most Windows
+# users have, which is the exact trap that opened this feature. The
+# plain Windows-host flow keeps warning-and-continuing as before.
+ensure_windows_modules() {
+    say "Building the Windows module (native/build-windows.sh)..."
+    sh native/build-windows.sh || true
+    if [ ! -f native/ox.dll ] || { [ "$TARGET" = "windows" ] && [ "$EMBED" = "1" ] && [ ! -f native/ox32.dll ]; }; then
+        if command -v apt-get >/dev/null 2>&1 && [ "$(id -u 2>/dev/null || echo 1)" = "0" ]; then
+            say "MinGW-w64 cross compilers missing -- installing them (apt-get, one time only)..."
+            apt-get update -qq || true
+            apt-get install -y -qq gcc-mingw-w64-x86-64 gcc-mingw-w64-i686 || true
+            sh native/build-windows.sh || true
+        fi
+    fi
+    [ -f native/ox.dll ] || die "Windows module build failed (native/build-windows.sh) -- see its output above. Debian/Ubuntu: sudo apt install gcc-mingw-w64-x86-64 gcc-mingw-w64-i686; macOS: brew install mingw-w64"
+    if [ "$TARGET" = "windows" ] && [ "$EMBED" = "1" ] && [ ! -f native/ox32.dll ]; then
+        die "no 32-bit Windows module (native/ox32.dll) -- a 64-bit-only artifact will not load in 32-bit LuaJIT hosts (most Windows LuaJITs). Install a 32-bit MinGW gcc and re-run: Debian/Ubuntu (as root): apt-get install -y gcc-mingw-w64-i686; macOS: brew install mingw-w64"
+    fi
+}
+
+if [ "$WINBUILD" = "1" ]; then
+    ensure_windows_modules
 else
     say "Building the native module (make native-force)..."
     make native-force LUAJIT="$LUAJIT_BIN"
@@ -329,11 +393,11 @@ fi
 # Windows dual-bitness embed: when the 32-bit twin was built, carry it too --
 # the loader picks by host bitness (most Windows LuaJITs are 32-bit and refuse
 # an x64 DLL outright, which used to look like a dead artifact).
-if [ "$IS_WINDOWS" = "1" ] && [ "$EMBED" = "1" ]; then
+if [ "$WINBUILD" = "1" ] && [ "$EMBED" = "1" ]; then
     if [ -f native/ox32.dll ]; then
         set -- "$@" --native-lib32 native/ox32.dll
     else
-        say "note: no 32-bit module (native/ox32.dll) -- this artifact will not load in 32-bit LuaJIT hosts (most Windows LuaJITs, GMod included). Install a 32-bit MinGW gcc (i686-w64-mingw32-gcc) and rebuild to embed both."
+        say "note: no 32-bit module (native/ox32.dll) -- this artifact will not load in 32-bit LuaJIT hosts (most Windows LuaJITs, GMod included). Install a 32-bit MinGW gcc (package gcc-mingw-w64-i686) and rebuild to embed both, or use --target windows on a machine with both cross compilers."
     fi
 fi
 if [ -f "$DATA/signer.key" ]; then

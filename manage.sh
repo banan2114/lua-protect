@@ -277,7 +277,7 @@ need_config() {
 
 run_action() {
     case "$1" in
-        1) if need_luajit; then sh tools/protect.sh --embed || true; fi ;;
+        1) if need_luajit; then sh tools/protect.sh --embed --target windows || true; fi ;;
         2) doctor || true ;;
         3) sh server/setup.sh || true ;;
         4) if need_luajit && need_config; then server_lua status || true; fi ;;

@@ -209,8 +209,13 @@ On Windows the build scripts also compile a 32-bit twin (`native/ox32.dll`)
 when a 32-bit compiler is at hand (`i686-w64-mingw32-gcc`, a multilib
 `gcc -m32`, or MSVC via `vcvarsall x86`), and the helper embeds both: the
 loader picks by host bitness, because most Windows LuaJITs are 32-bit and
-refuse an x64 DLL outright. Without a 32-bit compiler the artifact carries
-only the x64 module and the helper warns while building. If the loader
+refuse an x64 DLL outright. Cross-building from a Linux or macOS host is
+`--target windows` on the helper (the menu's Protect action always passes
+it): it drives `native/build-windows.sh` for both DLLs, installs the
+MinGW-w64 cross compilers with `apt-get` when run as root on
+Debian/Ubuntu, and refuses to ship a 64-bit-only artifact when the twin
+cannot be built -- a Windows-host build without the flag keeps the
+warn-and-continue behavior. If the loader
 still cannot load the module, the error carries the OS reason after the
 colon -- a bitness mismatch reads `%1 is not a valid Win32 application`,
 and a freshly extracted DLL that antivirus quarantined in `%TEMP%` reads
@@ -228,14 +233,16 @@ luajit tools/luaprotect.lua app.lua -o dist/app.lua --preset max \
   --activate-sign-key server-data/signer.key
 ```
 
-Windows variant (module built for Windows, from either OS) -- with
-`--native-embed` this is the one-file form: `dist/app.lua` alone is the
-whole delivery, no `ox.dll` beside it (drop the flag if your host wants
-the DLL as a separate file):
+Windows variant (module built for Windows, from either OS;
+`tools/protect.sh --target windows` runs exactly this command, building
+both modules first) -- with `--native-embed` this is the one-file form:
+`dist/app.lua` alone is the whole delivery, no `ox.dll` beside it (drop
+the flag if your host wants the DLL as a separate file):
 
 ```sh
 luajit tools/luaprotect.lua app.lua -o dist/app.lua --preset max \
-  --native-lib native/ox.dll --native-secret native/secret.key \
+  --native-lib native/ox.dll --native-lib32 native/ox32.dll \
+  --native-secret native/secret.key \
   --native-cc "sh native/build-windows.sh" \
   --activate-url https://lic.example.com/activate \
   --activate-sign-key server-data/signer.key --native-embed

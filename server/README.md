@@ -295,10 +295,12 @@ This is the part that needs the module, so it needs a Windows LuaJIT
 :: 1. the module, from a Windows toolchain (MSVC or MinGW, see native\README.md)
 native\build-windows.bat
 
-:: 2. the artifact, pointed at the local service
+:: 2. the artifact, pointed at the local service; the server's signer.key
+::    makes leases Ed25519-signed (and --native-cc is required with --native-sealed)
 luajit tools\luaprotect.lua app.lua -o dist\app.lua --preset max ^
     --native-lib native\ox.dll --native-secret native\secret.key ^
-    --activate-url "http://127.0.0.1:8080/activate"
+    --activate-url "http://127.0.0.1:8080/activate" ^
+    --activate-sign-key server-data\signer.key
 
 :: 3. the module has to sit next to the artifact at run time
 copy native\ox.dll dist\

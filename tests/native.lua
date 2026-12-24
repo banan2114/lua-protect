@@ -74,6 +74,23 @@ local SHARED = jit and jit.os == "OSX" and "-dynamiclib" or "-shared"
 -- GNU ld accepts --build-id; clang's linker rejects the flag outright.
 local GNU_LD = jit and jit.os == "OSX" and "" or " -Wl,--build-id=none"
 
+-- Compile with the output kept. A bare "compiler failed" assert is the whole
+-- diagnosis on the macOS job, whose annotations carry only the first FAIL
+-- lines (the compiler's stderr sits mid-log, under neither head nor tail).
+-- os.execute's status is the verdict -- popen:close() reports true either
+-- way in LuaJIT -- and the captured output rides in the failure message.
+local function compile_or_die(command, out_path)
+    local log = os.tmpname()
+    local ok = os.execute(command .. " >\"" .. log .. "\" 2>&1")
+    if ok == 0 or ok == true then
+        os.remove(log)
+        return
+    end
+    local out = read_file(log) or ""
+    os.remove(log)
+    error("compiler failed for " .. out_path .. ":\n" .. out, 2)
+end
+
 local function build_module(out_path, secret_path, define, inc, payload_inc, names)
     -- The headers must sit next to the .c file: both are quoted includes.
     local work = DIR .. "/build"
@@ -112,8 +129,8 @@ local function build_module_with_abi(out_path, abi)
     write_file(work .. "/ox.c", text)
     os.remove(work .. "/ox_rt.inc")
     os.remove(work .. "/ox_build.inc")
-    assert(sh(COMPILER .. " -O2 -fPIC " .. SHARED .. " -o '" .. out_path .. "' '" .. work .. "/ox.c'"),
-        "compiler failed for " .. out_path)
+    compile_or_die(COMPILER .. " -O2 -fPIC " .. SHARED .. " -o '" .. out_path .. "' '" .. work .. "/ox.c'",
+        out_path)
     return out_path
 end
 
@@ -1052,8 +1069,8 @@ os.exit(ok and 0 or 1)
             native.header(assert(native.read_secret(SECRET))))
         write_file(dir .. "/ox.c", assert(read_file("native/ox.c")))
         local lib = dir .. "/libox.so"
-        assert(sh(COMPILER .. " -O2 -fPIC " .. SHARED .. " -o '" .. lib .. "' '" .. dir .. "/ox.c'"),
-            "compiler failed")
+        compile_or_die(COMPILER .. " -O2 -fPIC " .. SHARED .. " -o '" .. lib .. "' '" .. dir .. "/ox.c'",
+            lib)
         pcall(ffi.cdef, "int ox_secret_state(void); void ox_taint(uint32_t);")
         local module = ffi.load(lib)
         assert(module.ox_secret_state() == 1, "the key was not built on demand")

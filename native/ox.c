@@ -35,7 +35,11 @@
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
 #include <fcntl.h>
-extern int gethostuuid(unsigned char *uuid);   /* declared in <unistd.h> too */
+#include <AvailabilityMacros.h>
+/* gethostuuid comes from <unistd.h> above: its signature gained a
+ * const struct timespec* out-parameter in the macOS 14 SDK, so a local
+ * redeclaration here conflicts with the system one on current toolchains
+ * (and the call site picks its arity by __MAC_OS_X_VERSION_MAX_ALLOWED). */
 #else
 #include <unistd.h>
 #include <sys/mman.h>
@@ -1737,7 +1741,11 @@ static void machine_id(unsigned char out[16])
          * survives reinstalls (kern.uuid is per-boot and is NOT this).
          * The hostname fallback below stays for when it cannot be read. */
         unsigned char uuid[16];
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 140000
+        if (gethostuuid(uuid, NULL) == 0) {
+#else
         if (gethostuuid(uuid) == 0) {
+#endif
             memcpy(material, uuid, sizeof(uuid));
             used = sizeof(uuid);
             g_machine_id_strong = 1;

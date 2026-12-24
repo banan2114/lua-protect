@@ -145,7 +145,7 @@ See [`docs/audit.md`](docs/audit.md) for measurements and rationale.
 - [`docs/api.md`](docs/api.md) — builder API and `info` fields.
 - [`docs/native-module.md`](docs/native-module.md), [`native/README.md`](native/README.md) — native module.
 - [`docs/activation.md`](docs/activation.md) — activation protocol and leases.
-- [`docs/server.md`](docs/server.md) — activation server in five minutes (`server.lua init` → `doctor` → `run`).
+- [`docs/server.md`](docs/server.md) — activation server in five minutes: one interactive script (`sudo sh server/setup.sh`) or `server.lua init` → `doctor` → `run` by hand.
 - [`docs/host-binding.md`](docs/host-binding.md) — host binding.
 - [`docs/vm-select.md`](docs/vm-select.md) — selective/except VM mode.
 - [`docs/anti-reader.md`](docs/anti-reader.md), [`docs/anti-ai.md`](docs/anti-ai.md), [`docs/attribution.md`](docs/attribution.md) — anti-reader, anti-AI, signed build marks.

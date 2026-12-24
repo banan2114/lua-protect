@@ -1,17 +1,90 @@
 # Activation Server
 
 Built-in reference server (`tools/server.lua` and `server/activate_server.py`) for issuing signed leases and serving online payloads.
+Standard library Python 3.10+, no dependencies.
 
 ## Quick Start
+
+On a Linux box the whole setup is one interactive script -- it asks for the
+hostname/IP, ports, lease length and approval mode, then creates the keys
+and config (through `tools/server.lua`), installs Caddy with a TLS
+certificate in front, writes the systemd unit and verifies both health
+endpoints:
+
+```sh
+sudo sh server/setup.sh
+```
+
+It prints the finished `--activate-url` and the matching build command.
+The manual way below does the same steps by hand and is unchanged:
 
 ```sh
 make server-init     # creates keys and server-data/config.env
 make server-doctor   # validates configuration and prints fixes
-make server-run      # starts the server
+make server-run      # starts the server (foreground; Ctrl-C stops)
 make server-status   # queries health and admin summary
 ```
 
-Admin commands via `luajit tools/server.lua`:
-`init | doctor | run | status | approve | deny | revoke | unrevoke`.
+`init` creates `server-data/` with `secret.key`, `signer.key`, `config.env`,
+`revoked.txt` and an admin token. Every knob lives in `config.env`
+(`ACTIVATION_HOST`, `ACTIVATION_PORT`, `ACTIVATION_DAYS`, `ACTIVATION_APPROVE`,
+`ACTIVATION_ADMIN_PORT`, ...) -- edit it and restart the server.
 
-See [`activation.md`](activation.md) for the wire protocol.
+Defaults worth knowing before you go to production:
+
+- The backend port (8080 from `init`) speaks **plain HTTP** and binds
+  `0.0.0.0` unless you change `ACTIVATION_HOST`. Put it on loopback behind
+  a TLS terminator (the setup script's Caddy, or your nginx): the lease is
+  a bearer token, and the builder refuses non-loopback `http://` URLs.
+- The admin API (default port 8081) is loopback-only by design and wants
+  the bearer token from `config.env`; it is never reachable from outside.
+
+## Building against this server
+
+Three things must line up, or every lease is refused:
+
+1. **Same secret.** `server-data/secret.key` is the same 32 bytes the
+   native module was built with (`--native-secret` at build time). Copy
+   the file between machines; do not let two tools generate two secrets.
+2. **Same signer.** Pass this server's `signer.key` as
+   `--activate-sign-key` when building, so leases come back Ed25519-signed
+   and a leaked module secret alone cannot mint new ones.
+3. **Rebuilt module.** `--activate-url` needs `--native-cc` (your module
+   rebuild command): the gate is compiled into the module, so a module
+   built before the URL existed does not have it.
+
+```sh
+luajit tools/luaprotect.lua app.lua -o dist/app.lua --preset max \
+  --native-lib native/libox.so --native-secret native/secret.key \
+  --native-cc "make native-force" \
+  --activate-url https://lic.example.com/activate \
+  --activate-sign-key server-data/signer.key
+```
+
+No transport flag needed: the artifact POSTs in-process (WinHTTP on
+Windows, libcurl elsewhere; a host `_G.__lp_activate` callback, when the
+program provides one, is tried first). First run writes the lease cache
+beside the user profile; later starts work offline until the lease (and
+`--activate-grace`, if set) runs out. See
+[`getting-started.md`](getting-started.md) step 5 for the Windows/cross
+variant and [`activation.md`](activation.md) for transports.
+
+## Day to day
+
+```sh
+luajit tools/server.lua status            # health + machines + summary
+luajit tools/server.lua approve --hwid HEX  # let a waiting machine activate (approve mode)
+luajit tools/server.lua deny --hwid HEX     # refuse a machine for good
+luajit tools/server.lua revoke --fp HEX     # pull every lease of a build
+luajit tools/server.lua unrevoke --fp HEX   # hand a revoked build its leases back
+```
+
+On Windows, `server\start-windows.bat` runs the same server and
+`server\smoke.ps1` verifies it signs leases with the expected key.
+
+## Deep reference
+
+[`../server/README.md`](../server/README.md) covers Docker, the systemd
+unit by hand, nginx/Caddy examples, every `ACTIVATION_*` knob, the machine
+quota, approvals and revocation. The wire format is in
+[`activation.md`](activation.md).

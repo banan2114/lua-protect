@@ -1,59 +1,188 @@
 # Getting Started
 
-Step-by-step guide to protecting a Lua script with `lua-protect`.
+A step-by-step path from an empty machine to a protected script. There are
+three levels, and each builds on the previous one:
 
-## 1. Plain VM protection (no native module)
+1. **Plain VM protection** — no C compiler, no server. Five minutes.
+2. **Native module** — the decryption key lives in a compiled `.so`/`.dll`
+   instead of in the Lua file.
+3. **Activation server** — the artifact asks your server for a lease before
+   it will run, and works offline from a cached lease between checks.
 
-Requires LuaJIT 2.1+ on the build machine.
+## 0. Install the tools
+
+You need `git` and LuaJIT 2.1+ on the build machine:
+
+```sh
+sudo apt install luajit git        # Debian / Ubuntu
+brew install luajit git            # macOS
+```
+
+Windows: download LuaJIT from [luajit.org](https://luajit.org), unzip it
+anywhere, and put that folder on your `PATH` (or call the full path to
+`luajit.exe` everywhere below). Check:
+
+```sh
+luajit -v   # LuaJIT 2.1.x
+```
+
+Two more tools, only for the later levels:
+
+- a C compiler, for the native module (level 2): `sudo apt install build-essential`
+  on Linux, `xcode-select --install` on macOS. On Windows,
+  `native\build-windows.bat` finds Visual Studio or MinGW by itself
+  (or `winget install -e --id BrechtSanders.WinLibs.POSIX.UCRT`).
+- Python 3.10+, for the activation server (level 3): `python3 --version`.
+
+## 1. Clone and check
 
 ```sh
 git clone https://github.com/banan2114/lua-protect && cd lua-protect
-make test
+luajit tests/smoke.lua   # quick sanity check, a few seconds
+make test                # optional: the full suite (minutes)
+```
 
-# Default (LuaJIT / Lua 5.1)
+## 2. Protect a script (no native module)
+
+```sh
 luajit tools/luaprotect.lua app.lua -o dist/app.lua --preset balanced
-
-# Maximum VM hiding
 luajit tools/luaprotect.lua app.lua -o dist/app.max.lua --preset max
 
-# Other Lua dialects: detected automatically from obvious signs (Luau types /
-# interpolation / `continue`, CfxLua `<const>` / backtick hashes, Lua 5.3 `//`,
-# `*.luau` / `fxmanifest.lua` names); plain Lua 5.1 stays lua51.
-# Pin --dialect explicitly whenever the target is not obvious from the source.
-# Other Lua dialects (pure Lua VM output)
+luajit dist/app.lua      # runs exactly like the original
+```
+
+`balanced` is the everyday choice; `max` hides more and costs more speed.
+The preset table is in the [README](../README.md#presets).
+
+Other Lua dialects are detected automatically from obvious signs (Luau
+types/interpolation/`continue`, CfxLua `<const>`/backtick hashes, Lua 5.3
+`//`, `*.luau`/`fxmanifest.lua` names); anything ambiguous stays `lua51`
+(LuaJIT). Pin `--dialect` whenever the target is not obvious from the
+source:
+
+```sh
 luajit tools/luaprotect.lua app.lua -o dist/app.52.lua   --dialect lua52 --preset max
 luajit tools/luaprotect.lua app.lua -o dist/app.53.lua   --dialect lua53 --preset max
 luajit tools/luaprotect.lua app.lua -o dist/app.luau.lua --dialect luau  --preset max
 luajit tools/luaprotect.lua app.lua -o dist/app.54.lua   --dialect cfxlua --preset max
 ```
 
-Run the output exactly like the original script:
+## 3. Native module (key outside the artifact)
+
+The payload key now lives inside a compiled module, so a static read of
+the `.lua` file gives an attacker nothing to decrypt with. LuaJIT hosts
+only (`--dialect lua51`). Build the module once per project:
 
 ```sh
-luajit dist/app.lua
+make native-secret   # Linux/macOS: generate native/secret.key
+make native          # build native/libox.so (or .dylib on macOS)
 ```
 
-## 2. Native module (key outside the artifact)
+```bat
+native\build-windows.bat   rem Windows: builds native\ox.dll, finds MSVC or MinGW
+```
 
-LuaJIT hosts only (`--dialect lua51`). Requires `cc` (Linux/macOS) or MSVC (Windows).
+No Windows machine handy? A Linux/macOS box can cross-compile the Windows
+DLL with MinGW (`sudo apt install gcc-mingw-w64-x86-64`); the build
+command in step 5 uses `--native-cc "sh native/build-windows.sh"` for that.
+
+Then protect with the module:
 
 ```sh
-make native-secret
-make native
-
 luajit tools/luaprotect.lua app.lua -o dist/app.lua --preset max \
   --native-lib native/libox.so --native-guard --native-sealed
 ```
 
-To bundle the `.so`/`.dll` into a single Lua file, add `--native-embed`.
+At run time the module must sit next to the artifact — or add
+`--native-embed` and it travels inside the single `.lua` file. A module
+built for one OS does not load on another; cross-building (above) is the
+way to produce a Windows DLL from Linux. Details:
+[`native-module.md`](native-module.md) and [`../native/README.md`](../native/README.md).
 
-## 3. Activation server (leases & online payload)
+## 4. Activation server (optional, but needed for leases)
+
+The server issues signed leases; a gated artifact refuses to run without
+one (a cached lease covers the offline gaps). Server side is one Python
+file, standard library only.
+
+**Fastest way (Linux)** — one interactive script asks a few questions
+(hostname/IP, ports, lease length, approval mode), then installs Caddy
+with a TLS certificate, writes the systemd unit, starts everything and
+verifies both health endpoints:
+
+```sh
+sudo sh server/setup.sh
+```
+
+**Manual way** — the same pieces by hand, on any OS with Python 3.10+:
 
 ```sh
 make server-init     # creates keys and server-data/config.env
-make server-doctor   # checks configuration
-make server-run      # starts the server
+make server-doctor   # validates configuration and prints fixes
+make server-run      # starts the server (foreground; Ctrl-C stops)
+make server-status   # queries health and admin summary
 ```
 
-Then build with `--activate-url http://127.0.0.1:8080/activate` and `--activate-sign-key server-data/issuer.pub`.
-See [`server.md`](server.md) and [`activation.md`](activation.md) for the full protocol.
+On Windows: `server\start-windows.bat`, and
+`powershell -ExecutionPolicy Bypass -File server\smoke.ps1` proves the
+server signs leases with the right key (it does not prove a module
+accepts them — only a real run does).
+
+Three rules that bite everyone the first time:
+
+- **The server's secret must be the module's secret.** `server-data/secret.key`
+  and the key the module was built with are the same 32 bytes, copied
+  between machines as a file. Mismatch = every lease refused.
+- **The public URL must be `https://`** (the builder refuses plain `http://`
+  except on loopback). The server speaks plain HTTP on purpose; put a TLS
+  terminator in front (the setup script's Caddy, or your own
+  nginx/Caddy/LB). Loopback `http://127.0.0.1:...` is fine for local tests.
+- **`--native-cc` is not optional in step 5**: it rebuilds the module with
+  the activation gate compiled in.
+
+Full reference: [`server.md`](server.md) and [`../server/README.md`](../server/README.md).
+
+## 5. Build with activation, then run it
+
+```sh
+luajit tools/luaprotect.lua app.lua -o dist/app.lua --preset max \
+  --native-lib native/libox.so --native-secret native/secret.key \
+  --native-cc "make native-force" \
+  --activate-url https://lic.example.com/activate \
+  --activate-sign-key server-data/signer.key
+```
+
+Windows variant (module built for Windows, from either OS):
+
+```sh
+luajit tools/luaprotect.lua app.lua -o dist/app.lua --preset max \
+  --native-lib native/ox.dll --native-secret native/secret.key \
+  --native-cc "sh native/build-windows.sh" \
+  --activate-url https://lic.example.com/activate \
+  --activate-sign-key server-data/signer.key
+```
+
+(`--native-secret` and `--activate-sign-key` point at the files on this
+build machine; copy them from the server if the build happens elsewhere.
+On Windows the cc command is `native\build-windows.bat` instead.)
+
+No transport flag needed: the artifact POSTs in-process (WinHTTP on
+Windows, libcurl on Linux/macOS; a host-provided `_G.__lp_activate`
+callback is tried first). First run talks to the server and writes the
+lease cache (`~/.lua-protect-<fp>.lease`, `%USERPROFILE%\.lua-protect-<fp>.lease`
+on Windows). Later starts use the cache until the lease (plus
+`--activate-grace`, if set) runs out. Delete the cache while the server
+is down and the artifact fails with `damaged payload` — that is the gate
+working, not a broken build.
+
+If approval mode is on, the first machine waits: approve it with
+`luajit tools/server.lua approve --hwid <hex>` (see `luajit tools/server.lua status`).
+Pull a build's leases back with `revoke --fp <fp>` (the build prints `fp`).
+
+## 6. Where to go next
+
+- [`native-module.md`](native-module.md) — module flags in detail.
+- [`server.md`](server.md) — server knobs and day-to-day admin commands.
+- [`activation.md`](activation.md) — the wire protocol, transports, offline cache.
+- [`api.md`](api.md) — builder API and the `info` result.
+- [`troubleshooting.md`](troubleshooting.md) — what each error message means.

@@ -1704,7 +1704,7 @@ ffi.load = function() return {
 local chunk = assert(loadfile(%q))
 chunk()
 ]==], LIB, artifact))
-        local code, output = run(wrapper)
+        local _, output = run(wrapper)
         assert(not output:find("TOP-SECRET-LITERAL-VALUE", 1, true),
             "the literal decrypted against a Lua stub: " .. output)
     end)

@@ -127,7 +127,7 @@ doctor() {
     say "  sh manage.sh protect app.lua (build first, server can come later)"
 }
 
-menu_status_lines() {
+_status_capture() {
     if command -v "$LUAJIT_BIN" >/dev/null 2>&1; then
         _ver=$("$LUAJIT_BIN" -v 2>&1 | head -n 1)
     else
@@ -149,6 +149,18 @@ menu_status_lines() {
     else
         say "  server:   not set up yet (no server-data/)"
     fi
+}
+
+_status_cache=""
+menu_status_lines() {
+    # The header used to re-run luajit -v, two seds and a curl health
+    # check on every repaint -- every arrow keypress stalled on them.
+    # Compute once; the loops clear the cache on entry and after each
+    # action (setup/run may have changed the state being reported).
+    if [ -z "$_status_cache" ]; then
+        _status_cache=$(_status_capture)
+    fi
+    printf '%s\n' "$_status_cache"
 }
 
 menu_header() {
@@ -234,16 +246,15 @@ print_art() {
 
 item_label() {
     case "$1" in
-        1) printf '%s' "Protect a script (artifact + module beside it)" ;;
-        2) printf '%s' "Protect a script -- ONE FILE (module embedded)" ;;
-        3) printf '%s' "Clean build garbage" ;;
-        4) printf '%s' "Set up the activation server (first time / new domain)" ;;
-        5) printf '%s' "Roll back the activation server" ;;
-        6) printf '%s' "Server status (who is waiting, subscriptions)" ;;
-        7) printf '%s' "Approve a machine (add --days for a subscription)" ;;
-        8) printf '%s' "Run the server here (Ctrl-C stops it)" ;;
-        9) printf '%s' "Doctor (prerequisites / server health check)" ;;
-        10) printf '%s' "Smoke test (quick sanity check)" ;;
+        1) printf '%s' "Protect a script -- ONE FILE (module embedded)" ;;
+        2) printf '%s' "Doctor (prerequisites / server health check)" ;;
+        3) printf '%s' "Set up the activation server (first time / new domain)" ;;
+        4) printf '%s' "Server status (who is waiting, subscriptions)" ;;
+        5) printf '%s' "Approve a machine (add --days for a subscription)" ;;
+        6) printf '%s' "Run the server here (Ctrl-C stops it)" ;;
+        7) printf '%s' "Clean build garbage" ;;
+        8) printf '%s' "Roll back the activation server" ;;
+        9) printf '%s' "Smoke test (quick sanity check)" ;;
     esac
 }
 
@@ -251,13 +262,11 @@ item_label() {
 # the next screen; delegates run with the terminal back in cooked mode).
 run_action() {
     case "$1" in
-        1) if need_luajit; then sh tools/protect.sh --no-embed || true; fi ;;
-        2) if need_luajit; then sh tools/protect.sh --embed || true; fi ;;
-        3) sh tools/clean.sh || true ;;
-        4) sh server/setup.sh || true ;;
-        5) sh server/uninstall.sh || true ;;
-        6) if need_luajit; then server_lua status || true; fi ;;
-        7)
+        1) if need_luajit; then sh tools/protect.sh --embed || true; fi ;;
+        2) doctor || true ;;
+        3) sh server/setup.sh || true ;;
+        4) if need_luajit; then server_lua status || true; fi ;;
+        5)
             if need_luajit; then
                 printf 'Machine id (HWID, 32 hex) to approve: ' >&2
                 _hwid=""; IFS= read -r _hwid || _hwid=""
@@ -274,9 +283,10 @@ run_action() {
                 fi
             fi
             ;;
-        8) if need_luajit; then server_lua run || true; fi ;;
-        9) doctor || true ;;
-        10) if need_luajit; then "$LUAJIT_BIN" tests/smoke.lua || true; fi ;;
+        6) if need_luajit; then server_lua run || true; fi ;;
+        7) sh tools/clean.sh || true ;;
+        8) sh server/uninstall.sh || true ;;
+        9) if need_luajit; then "$LUAJIT_BIN" tests/smoke.lua || true; fi ;;
     esac
 }
 
@@ -297,11 +307,12 @@ menu_pause() {
 # Used whenever there is no terminal to draw on (pipes, tests, LP_MENU=
 # numbers): read a whole line, dispatch, pause, loop.
 numbered_menu() {
+    _status_cache=""
     while :; do
         menu_header
         say "What do you want to do?"
         _i=1
-        while [ "$_i" -le 10 ]; do
+        while [ "$_i" -le 9 ]; do
             printf '  %s  %s\n' "$_i" "$(item_label "$_i")"
             _i=$((_i+1))
         done
@@ -314,12 +325,14 @@ numbered_menu() {
                 say "Bye."
                 return 0
                 ;;
-            1|2|3|4|5|6|7|8|9|10)
+            1|2|3|4|5|6|7|8|9)
                 run_action "$_choice"
+                _status_cache=""
                 if ! menu_pause; then say "Bye."; return 0; fi
                 ;;
             s|S)
-                run_action 10
+                run_action 9
+                _status_cache=""
                 if ! menu_pause; then say "Bye."; return 0; fi
                 ;;
             *)
@@ -332,12 +345,14 @@ numbered_menu() {
 # --------------------------------------------------- arrow-key menu (tty)
 # Full-screen menu on the terminal's alternate screen (like nano or
 # less): the menu never enters the scrollback, and leaving it restores
-# the shell screen exactly as it was. Keys are read one byte at a time
-# with dd(1) (so an arrow key's three bytes are never swallowed
-# together) under a cooked-down stty mode: no echo, no canonical line
-# editing, but ISIG left on so Ctrl-C still interrupts. Every exit
-# path -- quit, action, Ctrl-C, EOF -- leaves the alternate screen,
-# shows the cursor and restores the saved termios.
+# the shell screen exactly as it was. Menu actions run cooked-mode
+# inside the same buffer (see _arrow_cooked), so there is no flip to
+# the shell screen and back. Keys are read one byte at a time with
+# dd(1) (so an arrow key's three bytes are never swallowed together)
+# under a cooked-down stty mode: no echo, no canonical line editing,
+# but ISIG left on so Ctrl-C still interrupts. Quitting, Ctrl-C and
+# EOF leave the alternate screen, show the cursor and restore the
+# saved termios.
 _saved_term=""
 _term_restore() {
     if [ -n "${_saved_term:-}" ]; then
@@ -370,6 +385,30 @@ _arrow_teardown() {
     trap - EXIT INT TERM
 }
 
+# _arrow_cooked -- cooked mode for running an action WITHOUT leaving
+# the alternate screen: prompts and output scroll inside the menu
+# buffer instead of flipping to the shell screen and back (and are
+# gone with the buffer on exit -- they never enter the scrollback).
+# INT/TERM get a no-op trap while an action runs, so Ctrl-C aborts
+# just the action (or the server) and returns to the pause/menu; the
+# EXIT trap stays armed so a dying script still leaves the screen
+# cleanly.
+_arrow_cooked() {
+    trap ':' INT TERM
+    printf '\033[?25h'
+    _term_restore
+}
+
+# _arrow_raw -- back to keypress mode after an action (the alternate
+# screen was never left): re-arm the traps, hide the cursor; the
+# caller repaints the menu with CLEAR=1 over the action's output.
+_arrow_raw() {
+    trap '_arrow_exit; exit 130' INT TERM
+    trap '_arrow_exit' EXIT
+    stty -echo -icanon isig min 1 time 0 2>/dev/null || return 1
+    printf '\033[?25l'
+}
+
 _read_byte() { # echoes a decimal byte value; empty on EOF/timeout
     dd bs=1 count=1 2>/dev/null | od -An -tu1 2>/dev/null | tr -d ' \n'
 }
@@ -380,8 +419,8 @@ read_key() {
     if [ -z "$_b1" ]; then printf 'quit'; return; fi
     case "$_b1" in
         27) # ESC: an arrow key sends ESC [ A/B right behind it; a lone
-            # Esc gets a 0.1s VTIME peek so it quits instead of hanging
-            stty min 0 time 1 2>/dev/null || true
+            # Esc gets a 0.3s VTIME peek so it quits instead of hanging
+            stty min 0 time 3 2>/dev/null || true
             _b2=$(_read_byte)
             stty min 1 time 0 2>/dev/null || true
             if [ -z "$_b2" ]; then printf 'quit'; return; fi
@@ -417,7 +456,7 @@ render_menu() { # render_menu SELECTED [CLEAR]
     say ""
     say "  What do you want to do?"
     _i=1
-    while [ "$_i" -le 10 ]; do
+    while [ "$_i" -le 9 ]; do
         if [ "$_i" = "$1" ]; then
             if [ "$_COLOR" = "1" ]; then
                 printf '  \033[7m> %s\033[0m\n' "$(item_label "$_i")"
@@ -441,25 +480,27 @@ arrow_menu() {
     fi
     _arrow_setup || return 1
     _sel=1
+    _status_cache=""
     render_menu "$_sel" 1
     while :; do
         _key=$(read_key)
         case "$_key" in
             up)
-                if [ "$_sel" -le 1 ]; then _sel=10; else _sel=$((_sel-1)); fi
+                if [ "$_sel" -le 1 ]; then _sel=9; else _sel=$((_sel-1)); fi
                 ;;
             down)
-                if [ "$_sel" -ge 10 ]; then _sel=1; else _sel=$((_sel+1)); fi
+                if [ "$_sel" -ge 9 ]; then _sel=1; else _sel=$((_sel+1)); fi
                 ;;
             enter|digit:*)
                 if [ "${_key#digit:}" != "$_key" ]; then
                     _sel=${_key#digit:}
                     if [ "$_sel" = "0" ]; then break; fi
                 fi
-                _arrow_teardown
+                _arrow_cooked
                 run_action "$_sel" || true
                 if ! menu_pause; then break; fi
-                _arrow_setup || return 1
+                _status_cache=""
+                _arrow_raw || break
                 render_menu "$_sel" 1
                 continue
                 ;;
@@ -476,21 +517,34 @@ arrow_menu() {
 menu() {
     _tty_ok=0
     if [ -t 0 ] && [ -t 1 ] && command -v stty >/dev/null 2>&1 \
-        && command -v dd >/dev/null 2>&1 && command -v od >/dev/null 2>&1; then
+        && command -v dd >/dev/null 2>&1 && command -v od >/dev/null 2>&1 \
+        && command -v sed >/dev/null 2>&1 && command -v tr >/dev/null 2>&1; then
         _tty_ok=1
+    fi
+    # Too small for even the compact banner (56x22): painted lines would
+    # wrap and the in-place repaint smear. Unknown size (0) keeps the
+    # old behaviour -- arrows.
+    _too_small=0
+    if [ "$_tty_ok" = "1" ]; then
+        set -- $(stty size 2>/dev/null)
+        case "${2:-}" in ''|*[!0-9]*) ;; *) if [ "$2" -lt 56 ]; then _too_small=1; fi ;; esac
+        case "${1:-}" in ''|*[!0-9]*) ;; *) if [ "$1" -lt 22 ]; then _too_small=1; fi ;; esac
     fi
     case "${LP_MENU:-auto}" in
         numbers|number|num) numbered_menu ;;
         arrows|arrow)
-            if [ "$_tty_ok" = "1" ]; then
+            if [ "$_tty_ok" = "1" ] && [ "$_too_small" = "0" ]; then
                 arrow_menu || numbered_menu
+            elif [ "$_too_small" = "1" ]; then
+                say "Terminal too small for the arrow menu (needs at least 56x22) -- using the numbered menu."
+                numbered_menu
             else
                 say "Arrow menu needs a terminal -- using the numbered menu."
                 numbered_menu
             fi
             ;;
         *)
-            if [ "$_tty_ok" = "1" ] && [ "${TERM:-dumb}" != "dumb" ]; then
+            if [ "$_tty_ok" = "1" ] && [ "$_too_small" = "0" ] && [ "${TERM:-dumb}" != "dumb" ]; then
                 arrow_menu || numbered_menu
             else
                 numbered_menu

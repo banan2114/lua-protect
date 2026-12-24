@@ -93,6 +93,9 @@ server-run: ## Run the activation server from server-data/config.env
 server-status: ## Query a live server: health and admin summary
 	$(LUAJIT) tools/server.lua status
 
+server-uninstall: ## Roll back server/setup.sh (add ARGS=--purge-data and/or --purge-caddy to widen it)
+	sudo sh server/uninstall.sh $(ARGS)
+
 protect: ## Protect a Lua script with activation, interactively (tools/protect.sh; SCRIPT=app.lua)
 	sh tools/protect.sh $(SCRIPT)
 

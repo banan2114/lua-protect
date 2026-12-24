@@ -144,6 +144,9 @@ Three rules that bite everyone the first time:
   the activation gate compiled in.
 
 Full reference: [`server.md`](server.md) and [`../server/README.md`](../server/README.md).
+To remove the whole setup again (service, Caddy block and certificates --
+e.g. before moving to another domain), see "Rolling back" in
+[`server.md`](server.md): `sudo sh server/uninstall.sh`.
 
 ## 5. Build with activation, then run it
 

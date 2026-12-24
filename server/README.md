@@ -151,6 +151,31 @@ and the sandbox. `ACTIVATION_SECRET` must be readable by `User=` -- a key in
 root's home is not, and the service exits with `set ACTIVATION_SECRET` rather
 than starting half-configured.
 
+### Rolling back (`server/uninstall.sh`)
+
+```sh
+sudo sh server/uninstall.sh                  # service, Caddy block, certs, firewall port
+sudo sh server/uninstall.sh --purge-caddy    # ...plus the Caddy package and its storage
+sudo sh server/uninstall.sh --purge-data     # ...plus server-data/ itself (keys gone)
+```
+
+The default rollback stops and removes the `lua-protect-activate` unit,
+deletes only the marked lua-protect block from the Caddyfile (a
+`.bak-uninstall-*` copy is kept, then Caddy restarts), deletes that host's
+certificates from Caddy's storage (`/var/lib/caddy/.local/share/caddy/...`)
+and closes the outside HTTPS port in ufw. Other sites in the same Caddyfile
+are untouched, and a malformed block (no closing `}` of its own before the
+next site) stops the run instead of eating the neighbour.
+
+`server-data/` is kept unless `--purge-data` is given: it holds the secret
+every built artifact activates against, so moving to a new domain does not
+need it deleted -- re-running `setup.sh` patches the same data dir.
+`--purge-caddy` removes the `caddy` apt package, `/etc/caddy`, the whole
+certificate storage, the apt source/keyring `setup.sh` added and the port
+80 rule; it refuses while the Caddyfile still serves other sites. Every
+flag is behind its own confirmation (`--yes` skips them), and re-running
+the script is safe.
+
 ## Approving machines (the operator's side)
 
 By default the service decides by itself: a good HMAC, inside the quota, not on

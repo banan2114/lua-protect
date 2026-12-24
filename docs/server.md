@@ -114,6 +114,27 @@ subscription end is enforced when the artifact next talks to the server.
 On Windows, `server\start-windows.bat` runs the same server and
 `server\smoke.ps1` verifies it signs leases with the expected key.
 
+## Rolling back
+
+`sudo sh server/uninstall.sh` undoes `setup.sh`: it stops and removes the
+`lua-protect-activate` service, deletes only our marked block from the
+Caddyfile (backed up first, Caddy restarted after), removes that host's
+certificates from Caddy's storage and closes its firewall port. It is
+idempotent -- re-running reports what is already gone.
+
+`server-data/` is **kept** by default, deliberately: it holds the keys every
+already-built artifact activates against, and a domain move does not need it
+gone -- re-running `setup.sh` on the new domain patches the same data dir.
+Two flags widen the cleanup, each behind its own confirmation:
+
+- `--purge-data` deletes `server-data/` entirely. Existing builds and
+  subscriptions stop working; there is no undo.
+- `--purge-caddy` also removes the Caddy package, `/etc/caddy`, Caddy's
+  whole certificate storage, the apt repository `setup.sh` added and the
+  port-80 rule. It refuses while the Caddyfile still serves other sites.
+
+`--yes` skips the confirmations; the flags still scope what is removed.
+
 ## Deep reference
 
 [`../server/README.md`](../server/README.md) covers Docker, the systemd

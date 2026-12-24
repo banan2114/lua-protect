@@ -152,8 +152,11 @@ test("generated header carries the secret as shares, not bytes", function()
         assert(native.header_secret(native.header(secret)) == secret,
             "the shared header does not rebuild the key")
     end
-    -- Shares have to differ per call, or the masks would be a constant.
-    assert(native.header(secret) ~= header, "two headers for one key are identical")
+    -- Deterministic, deliberately: build-windows.bat regenerates this
+    -- header inside every seal link, so shares that differed per call
+    -- would move ox_secret_init's constants between the links and break
+    -- the seal (the Windows two-link failure this guards).
+    assert(native.header(secret) == header, "two headers for one key differ")
 end)
 
 test("license tokens round-trip through the Lua mirror", function()
@@ -2540,11 +2543,13 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
             local wrong = { native.consts_unmask(header, foreign) }
             assert(wrong[1] ~= native.CHA_SIGMA[1],
                 "a foreign secret unmasked the same tables")
-            -- The salt is drawn per build: the same secret masks to other words.
+            -- The salt is derived from the secret, not drawn per build: a
+            -- header regenerated inside a seal's two links (build-windows.bat
+            -- does exactly that) must mask to the same words both times.
             local again = native.header(secret, { consts = true })
-            assert(again:match("#define OX_CONSTS_SALT%s+(0x%x+)") ~=
+            assert(again:match("#define OX_CONSTS_SALT%s+(0x%x+)") ==
                 header:match("#define OX_CONSTS_SALT%s+(0x%x+)"),
-                "two builds drew the same salt")
+                "two builds drew different salts for one secret")
         end)
 
         test("the hardened compile leaves no compiler name in the module", function()

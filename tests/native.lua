@@ -3029,6 +3029,45 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
             })
         end)
 
+        test("a compiler that fails on locked output is retried", function()
+            -- ld fails to open a just-written DLL on Windows while
+            -- real-time AV scanning holds it ("Permission denied"), and
+            -- the seal links back-to-back: one locked output must not
+            -- fail the build. The flaky compiler fails its 1st run (the
+            -- runtime rebuild's first attempt) and its 3rd (the seal's
+            -- first pass) and compiles on every other invocation, so
+            -- both retry paths in run_cc are pinned.
+            local where = DIR .. "/sealed/flaky"
+            sh("mkdir -p '" .. where .. "'")
+            sh("rm -f '" .. where .. "/count' '" .. where .. "/ox_text.h' '" ..
+                where .. "/libox.so'")
+            write_file(where .. "/ox.c", assert(read_file("native/ox.c")))
+            write_file(where .. "/ox_secret.h",
+                native.header(assert(read_file(SECRET))))
+            write_file(where .. "/flaky.sh", table.concat({
+                "#!/bin/sh",
+                "n=0",
+                "if [ -f '" .. where .. "/count' ]; then n=$(cat '" .. where .. "/count'); fi",
+                "n=$((n + 1))",
+                "echo $n > '" .. where .. "/count'",
+                "if [ $n -eq 1 ] || [ $n -eq 3 ]; then exit 1; fi",
+                "exec " .. COMPILER .. " -O2 -fPIC " .. SHARED .. " -s -fno-ident" ..
+                    " -fno-asynchronous-unwind-tables -fno-unwind-tables" ..
+                    " " .. GNU_LD .. " -o '" .. where .. "/libox.so' '" .. where .. "/ox.c'",
+            }, "\n"))
+            local artifact = where .. "/app.lua"
+            write_file(artifact, protect.protect('print("flaky", 6 * 7)', {
+                preset = "max", seed = 93, anti_debug = false,
+                native_lib = where .. "/libox.so", native_secret = SECRET,
+                native_sealed = true, native_sealed_header = where .. "/ox_text.h",
+                native_cc = "sh '" .. where .. "/flaky.sh'",
+                native_runtime = true, native_inc = where .. "/ox_rt.inc",
+            }))
+            local code, output = run(artifact)
+            assert(code == 0, "flaky-cc build did not run: " .. output)
+            assert(output:find("flaky%s+42"), "wrong output: " .. output)
+        end)
+
         test("native_sealed refuses what cannot work", function()
             local function fails(options, pattern)
                 local ok, err = pcall(protect.protect, "return 1", options)

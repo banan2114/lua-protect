@@ -1960,11 +1960,30 @@ local function native_cc_for(resolved)
         "fails at start", 3)
 end
 
+-- Run the module compiler command, retrying twice with a one-second
+-- pause between attempts: a freshly written DLL is briefly locked by
+-- real-time AV scanning on Windows, and ld then fails to open its
+-- output ("cannot open output file ... Permission denied") even though
+-- nothing is wrong with the build. The seal links back-to-back, and
+-- since the seal moved before the embed capture, its first link now
+-- runs right after the runtime rebuild instead of seconds later.
+local function run_cc(cc)
+    for attempt = 1, 3 do
+        local ok = os.execute(cc)
+        if ok == 0 or ok == true then return true end
+        if attempt < 3 then
+            local now = os.time()
+            while os.time() == now do end
+        end
+    end
+    return false
+end
+
 local function rebuild_native(resolved, path, content, what, verify)
     write_native_header(path, content, what)
     if not resolved.native_cc then return end
     local function compile()
-        local ok = os.execute(native_cc_for(resolved))
+        local ok = run_cc(native_cc_for(resolved))
         if not (ok == 0 or ok == true) then
             error(what .. ": `" .. resolved.native_cc ..
                 "` failed, so the module was not rebuilt from " .. path, 2)
@@ -2206,7 +2225,7 @@ local function run_pending_seal(info)
             return bytes
         end
         local function link(what)
-            local ok = os.execute(seal.cc)
+            local ok = run_cc(seal.cc)
             if not (ok == 0 or ok == true) then
                 error("native_sealed: `" .. tostring(seal.cc) .. "` failed (" .. what .. ")", 2)
             end

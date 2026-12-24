@@ -19,8 +19,9 @@ if ! command -v "$LUAJIT" >/dev/null 2>&1; then
     exit 1
 fi
 if [ ! -f secret.key ]; then
-    echo "no secret.key here: generating one. It must be the same key the"
-    echo "activation server signs with, or every lease will be refused."
+    echo "no secret.key here: generating one. Signed builds (protect.sh)"
+    echo "rotate this key per artifact and verify leases by signature alone;"
+    echo "unsigned HMAC-only builds need it to equal the server secret."
     "$LUAJIT" ../tools/native.lua gen secret.key
 fi
 # Regenerated every time, like the .bat: the header is a deterministic

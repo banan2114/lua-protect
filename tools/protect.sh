@@ -64,8 +64,9 @@ usage() {
 usage: sh tools/protect.sh [script.lua] [--yes] [--embed|--no-embed]
        [--target windows|host]
 
-Asks for the script, activation URL and preset, aligns the module secret
-with server-data/, rebuilds the native module and builds the protected
+Asks for the script, activation URL and preset, sets the module secret
+(fresh per-build for signed leases, aligned with server-data/ for
+unsigned ones), rebuilds the native module and builds the protected
 artifact. Without --embed the module (libox.so/libox.dylib/ox.dll) is
 copied beside the output and must ship with it; with --embed (the
 default everywhere; answer no or pass --no-embed for the sidecar) the
@@ -316,30 +317,50 @@ if [ "$EMBED" = "1" ] && [ "$PRESET" = "fast" ]; then
     die "--embed needs VM mode: use preset balanced or max (fast is source-only, there is no VM loader to unpack the module with)"
 fi
 
-# ------------------------------------------------------------ secret align
-# The module secret and the server secret are one key in two files. When
-# they differ every lease the server mints is refused by the module
-# ("damaged payload"), so better to notice here, loudly, than on a
-# customer's machine. Copying means existing artifacts built around the
-# old module stop opening -- that is the trade, stated before doing it.
-_same_secret=0
-if [ -f native/secret.key ] && command -v cmp >/dev/null 2>&1 \
-    && cmp -s "$DATA/secret.key" native/secret.key; then
-    _same_secret=1
-fi
-if [ "$_same_secret" = "0" ]; then
-    if [ -f native/secret.key ]; then
-        say "note: native/secret.key differs from $DATA/secret.key."
-        say "  Artifacts already built around the old module will stop opening"
-        say "  once the module is rebuilt with the server secret."
-    else
-        say "note: no native/secret.key yet -- the module must be built with the server secret."
+# ------------------------------------------------------------ secret mode
+# Signed build (server-data/signer.key present): leases are verified by
+# their Ed25519 signature alone -- the public key is compiled into the
+# module, the private key never leaves the server -- so the module
+# secret does NOT have to be the server's. Mint a fresh random one per
+# artifact instead: reversing one build's secret out of its DLL then
+# teaches nothing about any other build (when the secret was shared,
+# one extraction unlocked every artifact the server had ever activated,
+# because the mock-the-native shortcut only needs this build's secret
+# swapped for its own constants). The module rebuild below embeds the
+# new secret; artifacts built earlier keep the secret baked into their
+# own embedded module and keep verifying exactly as before.
+#
+# Unsigned build (no signer.key): leases are HMAC-only, minted with the
+# server secret, so the module secret still has to match it. When they
+# differ every lease is refused by the module ("damaged payload"), so
+# better to notice here, loudly, than on a customer's machine. Copying
+# means existing artifacts built around the old module stop opening --
+# that is the trade, stated before doing it.
+if [ -f "$DATA/signer.key" ]; then
+    "$LUAJIT_BIN" tools/native.lua gen native/secret.key --force 2>/dev/null \
+        || die "could not generate the per-build module secret (native/secret.key)"
+    chmod 600 native/secret.key 2>/dev/null || true
+    say "note: signed leases -- this build gets a fresh per-build module secret (not the server secret)."
+else
+    _same_secret=0
+    if [ -f native/secret.key ] && command -v cmp >/dev/null 2>&1 \
+        && cmp -s "$DATA/secret.key" native/secret.key; then
+        _same_secret=1
     fi
-    if confirm "Copy $DATA/secret.key to native/secret.key?"; then
-        cp "$DATA/secret.key" native/secret.key
-        chmod 600 native/secret.key 2>/dev/null || true
-    else
-        die "the module secret must match the server secret, or every lease fails; re-run and say yes, or copy the file by hand: cp $DATA/secret.key native/secret.key"
+    if [ "$_same_secret" = "0" ]; then
+        if [ -f native/secret.key ]; then
+            say "note: native/secret.key differs from $DATA/secret.key."
+            say "  Artifacts already built around the old module will stop opening"
+            say "  once the module is rebuilt with the server secret."
+        else
+            say "note: no native/secret.key yet -- the module must be built with the server secret."
+        fi
+        if confirm "Copy $DATA/secret.key to native/secret.key?"; then
+            cp "$DATA/secret.key" native/secret.key
+            chmod 600 native/secret.key 2>/dev/null || true
+        else
+            die "the module secret must match the server secret, or every lease fails; re-run and say yes, or copy the file by hand: cp $DATA/secret.key native/secret.key"
+        fi
     fi
 fi
 

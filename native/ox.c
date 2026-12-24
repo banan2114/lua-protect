@@ -3252,14 +3252,17 @@ static void activation_key(unsigned char out[32])
 static int lease_verify(const unsigned char *lease, size_t n, uint32_t now,
                         uint32_t limit, const unsigned char *nonce)
 {
-    unsigned char key[32], mac[32], hwid[16];
+    unsigned char key[32], mac[32], hwid[16], pk[32];
     static const unsigned char fp[8] = OX_BUILD_FP;
     uint32_t not_before;
 
-    /* Both wire forms arrive here: 76 bytes (HMAC only) and 140 bytes (HMAC
-     * plus the issuer's signature). Which one is acceptable is the caller's
-     * policy, not this function's: a build with an embedded public key refuses
-     * the short form in ox_activate()/ox_activate_cached*(), before this runs. */
+    /* Both wire forms arrive here: 76 bytes (HMAC only) and 140 bytes (the
+     * same body plus the issuer's signature). Which one is acceptable is the
+     * caller's policy, not this function's: a build with an embedded public
+     * key refuses the short form in ox_activate()/ox_activate_cached*(),
+     * before this runs -- and in such a build the signature alone decides
+     * (see below), because the module secret is per-build and the server
+     * cannot mint a MAC for it. */
     if (!lease || (n != OX_LEASE_LEN && n != OX_SIGNED_LEASE_LEN)) return -2;
     if (lease[0] != 'L' || lease[1] != 'A' || lease[2] != '1') return -3;
     /* Byte 3 is reserved: it is signed, so a lease that carries a flag this
@@ -3267,34 +3270,41 @@ static int lease_verify(const unsigned char *lease, size_t n, uint32_t now,
      * ignoring: ignoring a flag called "revoked" would be the last mistake. */
     if (lease[3] != 0) return -3;
 
-    activation_key(key);
-    hmac_sha256(key, 32, lease, 44, mac);
-    memset(key, 0, sizeof(key));
-    if (!constant_time_equal(mac, lease + 44, 32)) return -4;
-
-    /* A signature is required only when the build carries a public key.  It
-     * covers the whole forged-able body plus the MAC, so a lease cannot be
-     * moved to another build/machine/clock by anyone who knows the HMAC key
-     * (an operator who has one build) but not the issuer's private key. */
     if (ox_has_ed_pub()) {
-        unsigned char pk[32];
-        /* Only the long form carries a signature; the short form never reaches
-         * here in such a build (the caller refuses it first), but a caller that
-         * slips through gets -11 rather than a walk past the buffer. */
+        /* Signed build: the issuer signature is the authority. It is made
+         * with the server's Ed25519 private key (which never enters an
+         * artifact) and covers the whole 76-byte body, MAC field included,
+         * so a lease cannot be moved to another build/machine/clock by
+         * anyone who knows the HMAC key (an operator who has one build)
+         * but not the issuer's private key. The MAC check is skipped in
+         * this mode -- it could not pass anyway: signed builds carry a
+         * PER-BUILD module secret the server has never seen (protect.sh
+         * mints a fresh one per artifact, so reversing one build's secret
+         * out of its DLL teaches nothing about any other build), while
+         * the MAC is minted with the server secret. The server still
+         * fills the MAC field for wire compatibility with older modules;
+         * here the signature over it is what binds the lease. Only the
+         * long form carries a signature; the short form never reaches
+         * here in such a build (the caller refuses it first), but a
+         * caller that slips through gets -11 rather than a walk past the
+         * buffer. */
         if (n != OX_SIGNED_LEASE_LEN) return -11;
         ox_build_ed_pub(pk);
-        /* Signature over the signed length (lease + HMAC), verified with the
-         * key compiled into this build.  The message is the lease itself. */
         if (ox_ed25519_verify_ph(lease + OX_LEASE_LEN, lease,
                                  (unsigned long long)OX_LEASE_LEN, pk) != 0) {
             memset(pk, 0, sizeof(pk));
             return -11;
         }
         memset(pk, 0, sizeof(pk));
-    } else if (n == OX_SIGNED_LEASE_LEN) {
-        /* A build without a key does not look at the tail. It cannot tell a
-         * signature from random bytes, so the tail is not a reason to refuse:
-         * no-key builds keep accepting either shape, as they always have. */
+    } else {
+        activation_key(key);
+        hmac_sha256(key, 32, lease, 44, mac);
+        memset(key, 0, sizeof(key));
+        if (!constant_time_equal(mac, lease + 44, 32)) return -4;
+        /* A build without a key does not look at the tail of the long
+         * form. It cannot tell a signature from random bytes, so the
+         * tail is not a reason to refuse: no-key builds keep accepting
+         * either shape, as they always have. */
     }
 
     /* The lease names the artifact it was issued for; the fingerprint comes

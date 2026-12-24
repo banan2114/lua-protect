@@ -257,6 +257,14 @@
       color: var(--dim);
       font-family: var(--sans);
     }
+    .toggle-group-title {
+      font-family: var(--mono);
+      font-size: 10.5px;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--dim);
+      margin-top: 10px;
+    }
 
     .builder-output {
       display: flex;
@@ -534,35 +542,57 @@
             <label class="ctrl-label">Options</label>
             <div class="toggle-list" id="toggles">
               <label class="toggle" data-luajit-only="1">
-                <span>--native-lib native/libox.so</span>
+                <span>Native key module <span class="tag">--native-lib native/libox.so</span></span>
                 <input type="checkbox" id="opt-native" />
               </label>
               <label class="toggle" data-luajit-only="1">
-                <span>--native-guard</span>
+                <span>Anti-debug guard <span class="tag">--native-guard</span></span>
                 <input type="checkbox" id="opt-guard" />
               </label>
               <label class="toggle" data-luajit-only="1">
-                <span>--native-embed</span>
+                <span>Embed the native module in the file <span class="tag">--native-embed</span></span>
                 <input type="checkbox" id="opt-embed" />
               </label>
               <label class="toggle" data-luajit-only="1">
-                <span>--native-sealed</span>
+                <span>Tamper-seal the native binary <span class="tag">--native-sealed</span></span>
                 <input type="checkbox" id="opt-sealed" />
               </label>
               <label class="toggle">
-                <span>--anti-emulator</span>
+                <span>Reject emulators &amp; foreign runtimes <span class="tag">--anti-emulator</span></span>
                 <input type="checkbox" id="opt-antiemu" />
               </label>
               <label class="toggle" data-luajit-only="1">
-                <span>--bind-auto</span>
+                <span>Bind the build to this machine <span class="tag">--bind-auto</span></span>
                 <input type="checkbox" id="opt-bind" />
               </label>
               <label class="toggle">
-                <span>--stego shape</span>
+                <span>Disguise the output as ordinary Lua code <span class="tag">--stego shape</span></span>
                 <input type="checkbox" id="opt-shape" />
               </label>
+              <div class="toggle-group-title">Online delivery</div>
               <label class="toggle">
-                <span>--seed 42</span>
+                <span>Fetch the payload from your activation server <span class="tag">--online-payload --activate-sign-key signer.key</span></span>
+                <input type="checkbox" id="opt-online" />
+              </label>
+              <div class="toggle-group-title">Anti-AI decoys</div>
+              <label class="toggle">
+                <span>A decoy game for AI readers to waste time on <span class="tag">--ai-game</span></span>
+                <input type="checkbox" id="opt-aigame" />
+              </label>
+              <label class="toggle">
+                <span>A fake VM interpreter decoy <span class="tag">--ai-vm</span></span>
+                <input type="checkbox" id="opt-aivm" />
+              </label>
+              <label class="toggle">
+                <span>Canary tag that exposes paperwork thieves <span class="tag">--honeypot</span></span>
+                <input type="checkbox" id="opt-honeypot" />
+              </label>
+              <label class="toggle">
+                <span>Your ownership line, signed into every file <span class="tag">--provenance "Your Company"</span></span>
+                <input type="checkbox" id="opt-prov" />
+              </label>
+              <label class="toggle">
+                <span>Reproducible build (fixed seed) <span class="tag">--seed 42</span></span>
                 <input type="checkbox" id="opt-seed" checked />
               </label>
             </div>
@@ -713,6 +743,11 @@
     const optAntiemu = document.getElementById("opt-antiemu");
     const optBind = document.getElementById("opt-bind");
     const optShape = document.getElementById("opt-shape");
+    const optOnline = document.getElementById("opt-online");
+    const optAiGame = document.getElementById("opt-aigame");
+    const optAiVm = document.getElementById("opt-aivm");
+    const optHoneypot = document.getElementById("opt-honeypot");
+    const optProv = document.getElementById("opt-prov");
     const optSeed = document.getElementById("opt-seed");
 
     function updateBuilder() {
@@ -735,6 +770,9 @@
       if (!isLj && state.preset === "fast") {
         warn = "Note: non-LuaJIT dialects require VM mode (use balanced or max).";
       }
+      if (optOnline.checked && state.preset === "fast") {
+        warn = "Online payload needs a VM preset (balanced or max) — fast ships source mode.";
+      }
 
       const parts = ["luajit tools/luaprotect.lua app.lua -o dist/app.lua"];
       if (state.dialect !== "lua51") parts.push("--dialect " + state.dialect);
@@ -747,6 +785,11 @@
       if (optAntiemu.checked) parts.push("--anti-emulator");
       if (optBind.checked) parts.push("--bind-auto");
       if (optShape.checked) parts.push("--stego shape");
+      if (optOnline.checked) parts.push("--online-payload --activate-sign-key signer.key");
+      if (optAiGame.checked) parts.push("--ai-game");
+      if (optAiVm.checked) parts.push("--ai-vm");
+      if (optHoneypot.checked) parts.push("--honeypot");
+      if (optProv.checked) parts.push('--provenance "Your Company"');
       if (optSeed.checked) parts.push("--seed 42");
 
       const cmdText = parts.join(" \\\n  ");
@@ -759,7 +802,7 @@
       document.getElementById("sum-str").textContent =
         state.preset === "fast" ? "cached" : state.preset === "balanced" ? "lazy masked" : "inline masked";
       document.getElementById("sum-key").textContent =
-        optNative.checked ? "native/libox.so" : "inside artifact";
+        optNative.checked ? "native/libox.so" : optOnline.checked ? "activation server" : "inside artifact";
     }
 
     document.querySelectorAll("#dialect-seg button").forEach((btn) => {

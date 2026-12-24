@@ -4,6 +4,8 @@ All notable changes to `lua-protect` are summarized here.
 
 ## Unreleased
 
+- **Site command builder: human-readable options, Online + Anti-AI groups (PR #131)**: builder toggles now carry plain-language names ("Disguise the output as ordinary Lua code" instead of a bare `--stego shape`, with the actual flag kept as a dim tag), and two new groups join the presets: online delivery (`--online-payload --activate-sign-key`) and anti-AI decoys (`--ai-game`, `--ai-vm`, `--honeypot`, `--provenance`). The stale "116 flags" count in README/site docs now reads 124, matching `--help all`.
+
 ## 0.5.0 — 2026-12-23
 
 - **Pure-Lua online payload for dialect hosts (PR #129)**: `--online-payload` now works on `--dialect luau|lua52|lua53|cfxlua` builds without `--native-lib`. The artifact fetches the lease+blob from the activation endpoint, verifies the Ed25519ph lease signature in pure Lua against the issuer public key (the SHA-512/Ed25519 verify bodies ride along as artifact text with arithmetic bit primitives, so no `bit`/`bit32` is assumed), parses the LPP1 blob itself and slices frames from it. `--activate-sign-key` is required on this path (an unsigned lease is refused — there is no HMAC secret to check); the cache is the usual lease+blob pair, re-verified on every offline start, with no sealed run budget. Covered by `tests/online-pure.lua` (serve / offline-cached / deny / forged / bad-signature / unsigned per dialect, plus `max`+ret).

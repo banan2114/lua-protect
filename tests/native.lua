@@ -1351,6 +1351,32 @@ os.exit(ok and 0 or 1)
         assert(lib.ox_guard() == 0, "the second guard call disagreed with the first")
     end)
 
+    test("a Lua table mock of the module is refused, not served", function()
+        -- The shortcut this closes: patch ffi.load to hand back stub ox_*
+        -- closures copied from a decompile, then run the whole artifact
+        -- against them. A table can return the right ABI number, so the ABI
+        -- check alone proved nothing; a real ffi library's functions are
+        -- cdata, and the loader now says so.
+        local abi = require("tools.luavm").NATIVE_ABI
+        local artifact = DIR .. "/app.mock.lua"
+        write_file(artifact, protect.protect("return 6 * 7", {
+            preset = "max", seed = 37, native_lib = LIB, native_secret = SECRET,
+        }))
+        local code0, out0 = run(artifact)
+        assert(code0 == 0, "the real module stopped serving the artifact: " .. out0)
+        local wrapper = DIR .. "/mock_vm.lua"
+        write_file(wrapper, string.format([[
+local ffi = require("ffi")
+ffi.load = function() return { ox_abi = function() return %d end } end
+local chunk = assert(loadfile(%q))
+chunk("whatever")
+]], abi, artifact))
+        local code, output = run(wrapper)
+        assert(code ~= 0, "the artifact ran against a Lua mock module: " .. output)
+        assert(output:find("native module mismatch", 1, true),
+            "expected the mismatch refusal, got: " .. output)
+    end)
+
     test("guard spots a patched prologue and poisons the key", function()
         -- A fresh copy: the module keeps its state per loaded instance.
         local copy = DIR .. "/libox_guard.so"
@@ -1648,6 +1674,39 @@ return 1
         assert(code2 ~= 0, "source build ran without its module: " .. stdout2)
         assert(stdout2:find("native module", 1, true),
             "missing module should say so, got: " .. stdout2)
+    end)
+
+    test("source builds poison the key when ox_strkey is a Lua stub", function()
+        -- Same shortcut as the VM loader test, one layer down: ffi.load is
+        -- patched to return a table whose ox_strkey closure delegates to the
+        -- real module. The words are right, but they did not come from a
+        -- cdata function, so the bootstrap folds the verdict into the key
+        -- and the literals stop decrypting.
+        local source = [[
+local secret = "TOP-SECRET-LITERAL-VALUE"
+print(secret)
+return 1
+]]
+        local artifact = DIR .. "/src_mock.lua"
+        write_file(artifact, protect.protect(source, {
+            preset = "fast", seed = 72, native_lib = LIB, native_secret = SECRET,
+        }))
+        local wrapper = DIR .. "/mock_src.lua"
+        write_file(wrapper, string.format([==[
+local ffi = require("ffi")
+ffi.cdef[[uint32_t ox_strkey(const uint8_t*,size_t,uint32_t); int ox_guard(void); uint32_t ox_build_expires(void);]]
+local real = ffi.load(%q)
+ffi.load = function() return {
+  ox_strkey = function(...) return real.ox_strkey(...) end,
+  ox_guard = function() return real.ox_guard() end,
+  ox_build_expires = function() return real.ox_build_expires() end,
+} end
+local chunk = assert(loadfile(%q))
+chunk()
+]==], LIB, artifact))
+        local code, output = run(wrapper)
+        assert(not output:find("TOP-SECRET-LITERAL-VALUE", 1, true),
+            "the literal decrypted against a Lua stub: " .. output)
     end)
 
     test("embedded module ships inside the artifact", function()

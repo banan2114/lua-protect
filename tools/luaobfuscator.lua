@@ -309,9 +309,16 @@ local function native_key_bootstrap(names, native_key, guard)
     -- the wrapper is visible) and a module whose lease has run out. Either way
     -- the words below are shifted, every literal decrypts to garbage, and the
     -- artifact looks damaged rather than disabled.
-    add("local __bad=" .. (guard and
-        "(type(string[string.char(100,117,109,112)])==\"function\" and (pcall(string[string.char(100,117,109,112)],pcall) or pcall(string[string.char(100,117,109,112)],error)))" or
-        "false"))
+    -- A Lua table masquerading as the library (a stub ox_strkey returning
+    -- the real words from a closure) is not the module: ffi functions are
+    -- cdata. Folding that verdict into __bad poisons the key the same way
+    -- the wrapper check below does.
+    local bad_expr = "type(" .. lib .. ".ox_strkey)~=" .. bytes("cdata")
+    if guard then
+        bad_expr = "(" .. bad_expr ..
+            " or (type(string[string.char(100,117,109,112)])==\"function\" and (pcall(string[string.char(100,117,109,112)],pcall) or pcall(string[string.char(100,117,109,112)],error))))"
+    end
+    add("local __bad=" .. bad_expr)
     add("if not __bad then local ok,v=pcall(function() return " .. lib ..
         ".ox_build_expires() end) if ok then local e=tonumber(v) or 0" ..
         " if e~=0 and e<=os.time() then __bad=true end end end")

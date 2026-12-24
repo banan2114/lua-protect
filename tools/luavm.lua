@@ -466,6 +466,7 @@ __nx=(function(__bd)
   else pcall(__C.unlink,__file) pcall(__C.rmdir,__dir) end
  end
  if not __lib then error('native module cannot be loaded') end
+ if type(__lib.ox_abi)~='cdata' then error('native module mismatch') end
  if __lib.ox_abi()~=%d then error('native module mismatch') end
  return __lib
 end)(__nb)
@@ -3793,10 +3794,17 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
                 -- One ABI for the exports this artifact calls: a module from a
                 -- different tree has to be named as such before any ox_* call,
                 -- not fail later on a symbol that happens not to exist.
+                -- A Lua table in the library's place is a mock: ffi.load
+                -- hands back a userdata whose declared functions are cdata,
+                -- never Lua closures. Refusing tables here closes the
+                -- run-the-whole-artifact-against-stub-ox_* shortcut; the ABI
+                -- number alone proved nothing, because a stub can return it.
+                " if __nx and type(__nx.ox_abi)~='cdata' then error('native module mismatch') end",
                 " if __nx and __nx.ox_abi()~=", tostring(NATIVE_ABI),
                 " then error('native module mismatch') end",
                 " if not __nx then local __ok2,__lib=pcall(__ff.load,__np)",
                 " if not __ok2 then error('native module not found') end __nx=__lib",
+                " if type(__nx.ox_abi)~='cdata' then error('native module mismatch') end",
                 " if __nx.ox_abi()~=", tostring(NATIVE_ABI), " then error('native module mismatch') end end",
             })
         end

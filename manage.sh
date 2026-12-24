@@ -235,13 +235,13 @@ print_art() {
 item_label() {
     case "$1" in
         1) printf '%s' "Protect a script -- ONE FILE (module embedded)" ;;
-        2) printf '%s' "Clean build garbage" ;;
+        2) printf '%s' "Doctor (prerequisites / server health check)" ;;
         3) printf '%s' "Set up the activation server (first time / new domain)" ;;
-        4) printf '%s' "Roll back the activation server" ;;
-        5) printf '%s' "Server status (who is waiting, subscriptions)" ;;
-        6) printf '%s' "Approve a machine (add --days for a subscription)" ;;
-        7) printf '%s' "Run the server here (Ctrl-C stops it)" ;;
-        8) printf '%s' "Doctor (prerequisites / server health check)" ;;
+        4) printf '%s' "Server status (who is waiting, subscriptions)" ;;
+        5) printf '%s' "Approve a machine (add --days for a subscription)" ;;
+        6) printf '%s' "Run the server here (Ctrl-C stops it)" ;;
+        7) printf '%s' "Clean build garbage" ;;
+        8) printf '%s' "Roll back the activation server" ;;
         9) printf '%s' "Smoke test (quick sanity check)" ;;
     esac
 }
@@ -251,11 +251,10 @@ item_label() {
 run_action() {
     case "$1" in
         1) if need_luajit; then sh tools/protect.sh --embed || true; fi ;;
-        2) sh tools/clean.sh || true ;;
+        2) doctor || true ;;
         3) sh server/setup.sh || true ;;
-        4) sh server/uninstall.sh || true ;;
-        5) if need_luajit; then server_lua status || true; fi ;;
-        6)
+        4) if need_luajit; then server_lua status || true; fi ;;
+        5)
             if need_luajit; then
                 printf 'Machine id (HWID, 32 hex) to approve: ' >&2
                 _hwid=""; IFS= read -r _hwid || _hwid=""
@@ -272,8 +271,9 @@ run_action() {
                 fi
             fi
             ;;
-        7) if need_luajit; then server_lua run || true; fi ;;
-        8) doctor || true ;;
+        6) if need_luajit; then server_lua run || true; fi ;;
+        7) sh tools/clean.sh || true ;;
+        8) sh server/uninstall.sh || true ;;
         9) if need_luajit; then "$LUAJIT_BIN" tests/smoke.lua || true; fi ;;
     esac
 }

@@ -764,11 +764,15 @@ local function resolve_options(options, source)
         end
         -- The curl transport builds one shell command line, and the URL is the
         -- only part of it that does not come from the artifact itself. Refuse
-        -- what a shell would act on instead of quoting it and hoping.
-        local url_bad = resolved.activate_url:match("[%s\"'`\\$]")
-        if url_bad then
-            error("activate_url must not contain whitespace, quotes, a backslash, " ..
-                "a backtick or '$' (found " .. string.format("%q", url_bad) .. ")", 2)
+        -- what a shell would act on instead of quoting it and hoping. The host
+        -- and ffi transports pass the URL as a value, never through a shell,
+        -- so the rule is theirs to ignore: it applies only to curl.
+        if resolved.activate_transport == "curl" then
+            local url_bad = resolved.activate_url:match("[%s\"'`\\$]")
+            if url_bad then
+                error("activate_url must not contain whitespace, quotes, a backslash, " ..
+                    "a backtick or '$' (found " .. string.format("%q", url_bad) .. ")", 2)
+            end
         end
         -- Plain HTTP carries the hwid and the lease in the clear, and the
         -- lease is a bearer token. Loopback is the one place where there is
@@ -801,8 +805,9 @@ local function resolve_options(options, source)
             error("activate_url needs the hidden runtime (drop --no-hide-runtime)", 2)
         end
         if resolved.activate_transport ~= nil
-            and resolved.activate_transport ~= "host" and resolved.activate_transport ~= "curl" then
-            error("activate_transport must be \"host\" or \"curl\"", 2)
+            and resolved.activate_transport ~= "host" and resolved.activate_transport ~= "curl"
+            and resolved.activate_transport ~= "ffi" then
+            error("activate_transport must be \"host\", \"ffi\" or \"curl\"", 2)
         end
         if resolved.activate_cache ~= nil
             and (type(resolved.activate_cache) ~= "string" or resolved.activate_cache == "") then
@@ -2630,7 +2635,7 @@ local function protect_impl(source, options)
                 grace = math.floor(tonumber(resolved.activate_grace) or 0),
                 cache = resolved.activate_cache,
                 offline = resolved.activate_offline or 0,
-                transport = resolved.activate_transport or "host",
+                transport = resolved.activate_transport or "ffi",
                 bind = bind,
                 tag = tag,
                 fingerprint = fingerprint,
@@ -2643,7 +2648,7 @@ local function protect_impl(source, options)
                 -- logs it at build time next to the customer code.
                 native.telemetry = {
                     url = resolved.activate_url,
-                    transport = resolved.activate_transport or "host",
+                    transport = resolved.activate_transport or "ffi",
                     build = native_mod.hex(salt),
                     customer = resolved.customer_code or "-",
                 }
@@ -2877,7 +2882,7 @@ local function protect_impl(source, options)
         end
         resolved.pure_online = {
             url = resolved.activate_url,
-            transport = resolved.activate_transport or "host",
+            transport = resolved.activate_transport or "ffi",
             grace = math.floor(tonumber(resolved.activate_grace) or 0),
             cache = resolved.activate_cache,
             tag = tag,
@@ -3660,10 +3665,13 @@ local USAGE_GROUPS = {
                              to zero makes the cache unreadable, not fresh
   --activate-cache PATH      where the artifact caches the last accepted lease
                              (default: ~/.lua-protect-<build>.lease)
-  --activate-transport NAME  how the artifact reaches the endpoint: host (the
-                             program exposes _G.__lp_activate(url, body), the
-                             default) or curl (shells out to curl, no program
-                             changes needed)
+  --activate-transport NAME  how the artifact reaches the endpoint: ffi (the
+                             default: host callback _G.__lp_activate(url,
+                             body) when the program provides one, otherwise an
+                             in-process HTTP POST -- WinHTTP on Windows,
+                             libcurl elsewhere; needs LuaJIT), host (only the
+                             callback), or curl (legacy: shells out to curl,
+                             body goes through a temp file)
   --activate-bind KIND       tie a lease to this exact build (build, default) or
                              to the product tag (tag: leases survive rebuilds)
   --activate-inc PATH        header the module is compiled with (default:

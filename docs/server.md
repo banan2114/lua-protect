@@ -16,6 +16,10 @@ sudo sh server/setup.sh
 ```
 
 It prints the finished `--activate-url` and the matching build command.
+Before installing or writing anything it inventories the ports it needs
+(80 for Caddy's redirects/ACME, the outside HTTPS port, the backend
+port), names whoever already listens there, refuses to step on a
+non-Caddy process on :80, and suggests the next free port elsewhere.
 The manual way below does the same steps by hand and is unchanged:
 
 ```sh
@@ -52,6 +56,16 @@ Three things must line up, or every lease is refused:
 3. **Rebuilt module.** `--activate-url` needs `--native-cc` (your module
    rebuild command): the gate is compiled into the module, so a module
    built before the URL existed does not have it.
+
+A bare IP address is not enough for the public URL: Caddy serves IP
+addresses with its own internal CA certificate (`issuer: local` in its
+journal), which clients refuse -- the first lease request fails TLS
+verification even though Caddy looks healthy. Point a real domain at the
+server, or use a wildcard-DNS name such as `1.2.3.4.nip.io` (the setup
+script offers it automatically when the host answer is an IP literal).
+The first Let's Encrypt issuance for a new name validates over inbound
+port 80, so that port must reach Caddy from the internet -- the setup
+script opens it in ufw; provider firewalls are yours to open.
 
 ```sh
 luajit tools/luaprotect.lua app.lua -o dist/app.lua --preset max \

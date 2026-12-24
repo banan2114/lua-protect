@@ -24,9 +24,9 @@ ETC=${SETUP_ETC:-/etc}
 DATA="$ROOT/server-data"
 
 say() { printf '%s\n' "$*"; }
-die() { say "ОШИБКА: $*"; exit 1; }
+die() { say "ERROR: $*"; exit 1; }
 
-# ask VAR "Подсказка" "значение по умолчанию"
+# ask VAR "Prompt" "default value"
 ask() {
     printf '%s [%s]: ' "$2" "$3"
     read -r "$1" || true
@@ -35,9 +35,59 @@ ask() {
 
 num_ok() { case "$1" in ''|*[!0-9]*) return 1 ;; *) return 0 ;; esac }
 
-port_busy() {
-    command -v ss >/dev/null 2>&1 || return 1
-    ss -tln 2>/dev/null | grep -Eq ":$1[[:space:]]"
+port_busy() { # TCP $1 already listening?
+    if command -v ss >/dev/null 2>&1; then
+        ss -tln 2>/dev/null | grep -Eq ":$1[[:space:]]"
+        return $?
+    fi
+    # No ss (iproute2): fall back to a bind test (python3 is required anyway).
+    python3 - "$1" <<'PYEOF'
+import socket, sys
+port = int(sys.argv[1])
+def busy(family, address):
+    sock = socket.socket(family, socket.SOCK_STREAM)
+    try:
+        if family == socket.AF_INET6:
+            sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        sock.bind(address)
+        return False
+    except OSError:
+        return True
+    finally:
+        sock.close()
+sys.exit(0 if busy(socket.AF_INET, ("0.0.0.0", port)) or busy(socket.AF_INET6, ("::", port)) else 1)
+PYEOF
+}
+
+port_owner() { # process name(s) listening on TCP $1, comma-separated (may be empty)
+    command -v ss >/dev/null 2>&1 || return 0
+    ss -tlnp 2>/dev/null | grep -E ":$1[[:space:]]" | awk -F'"' 'NF > 2 {print $2}' | sort -u | paste -sd,
+}
+
+port_owned_by() { # port_owned_by PORT NAME
+    case ",$(port_owner "$1")," in
+        *",$2,"*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+valid_port() {
+    case "$1" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    [ "${#1}" -le 5 ] && [ "$1" -ge 1 ] && [ "$1" -le 65535 ]
+}
+
+next_free_port() { # first free TCP port at or above $1 (prints nothing if none)
+    _nfp=$1
+    while [ "$_nfp" -le 65535 ]; do
+        if ! port_busy "$_nfp"; then
+            printf '%s\n' "$_nfp"
+            return 0
+        fi
+        _nfp=$((_nfp + 1))
+    done
+    return 1
 }
 
 set_env() { # set_env FILE KEY VALUE
@@ -48,119 +98,253 @@ set_env() { # set_env FILE KEY VALUE
     fi
 }
 
-wait_url() { # wait_url URL SECONDS -- health-check with a bounded wait, never forever
+wait_url() { # wait_url URL SECONDS -- bounded wait for a body of exactly "ok" (our /health), never forever
     _t=0
     while [ "$_t" -lt "$2" ]; do
-        curl -fsS --max-time 2 "$1" >/dev/null 2>&1 && return 0
+        [ "$(curl -fsS --max-time 2 "$1" 2>/dev/null)" = "ok" ] && return 0
         sleep 2
         _t=$((_t + 2))
     done
     return 1
 }
 
-say "== Настройка сервера активации lua-protect =="
+say "== lua-protect activation server setup =="
 if [ "$(id -u)" != "0" ] && [ -z "${SETUP_ASSUME_ROOT:-}" ]; then
-    die "нужен root (или sudo): ставь пакеты, пишу в /etc и в systemd. Запуск: sudo sh server/setup.sh"
+    die "root (or sudo) is required: this script installs packages and writes to /etc and systemd. Run it as: sudo sh server/setup.sh"
 fi
 
 # ---------------------------------------------------------- prerequisites
 command -v python3 >/dev/null 2>&1 \
-    || die "нет python3. Поставь: apt install python3 (нужен 3.10+)"
+    || die "python3 not found. Install it: apt install python3 (3.10+ required)"
 python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' \
-    || die "python3 старше 3.10 -- серверу нужен минимум 3.10"
+    || die "python3 is older than 3.10 -- the server needs at least 3.10"
 
 LUAJIT=${LUAJIT:-$(command -v luajit || true)}
 if [ -z "$LUAJIT" ] && command -v apt-get >/dev/null 2>&1; then
-    say "Нет luajit -- ставлю через apt (нужен tools/server.lua)..."
+    say "No luajit found -- installing via apt (tools/server.lua needs it)..."
     apt-get update -qq && apt-get install -y -qq luajit >/dev/null
     LUAJIT=$(command -v luajit || true)
 fi
-[ -n "$LUAJIT" ] || die "нет luajit и не смог поставить. Вручную: apt install luajit"
+[ -n "$LUAJIT" ] || die "no luajit and could not install it. Manually: apt install luajit"
+
+# Partial previous runs must stop here, before any question: server.lua init
+# refuses to overwrite existing key files, so a half-made server-data/ would
+# die inside init (or limp past doctor into a unit that cannot start).
+missing=""; present=""
+for _f in config.env secret.key signer.key; do
+    if [ -f "$DATA/$_f" ]; then present="$present $_f"; else missing="$missing $_f"; fi
+done
+if [ -n "$missing" ] && [ -n "$present" ]; then
+    say "ERROR: $DATA is a partial setup (present:$present; missing:$missing)."
+    say "init refuses to overwrite existing key files, so this script cannot"
+    say "complete it in place. Restore the missing files from a backup, or move"
+    say "the directory aside and re-run (mv $DATA ${DATA}.partial) -- that mints"
+    say "NEW keys, and already-built modules/artifacts stop matching this server."
+    die "incomplete server-data; restore the missing files or move it aside"
+fi
 
 # ---------------------------------------------------------------- prompts
 say ""
-say "Отвечай на вопросы (Enter = значение по умолчанию)."
-ask HOST "Домен или IP этого сервера" ""
+say "Answer the questions (Enter = the default shown in brackets)."
+ask HOST "Domain or IP of this server" ""
 if [ -z "$HOST" ]; then
     HOST=$(curl -fsS --max-time 3 https://ifconfig.me 2>/dev/null || true)
     [ -n "$HOST" ] || HOST=$(hostname -I 2>/dev/null | awk '{print $1}')
-    [ -n "$HOST" ] || die "не смог определить IP сервера -- укажи домен/IP вручную"
-    say "Определил адрес сервера: $HOST"
+    [ -n "$HOST" ] || die "could not determine the server IP -- enter a domain/IP manually"
+    say "Detected server address: $HOST"
+fi
+
+# Reject anything that cannot be a DNS name in a Caddyfile site address or a
+# URL -- catching it here beats a Caddy config error after keys were made.
+case "$HOST" in
+    *:*)
+        die "IPv6 literals are not supported as the site address (Caddy would need brackets; this script does not do IPv6 hosts). Enter a hostname instead." ;;
+    .*|*.|*..*)
+        die "invalid host '$HOST': malformed dotted name (leading, trailing or doubled dots)." ;;
+    *[!A-Za-z0-9.-]*)
+        die "invalid host '$HOST': expected a domain name or IPv4 address (letters, digits, dots, hyphens)." ;;
+esac
+
+# A bare IP gets only Caddy's internal CA certificate, which clients refuse
+# (the lease POST would fail TLS verification). Hostnames get a public
+# Let's Encrypt certificate, so offer a wildcard-DNS name for the IP.
+case "$HOST" in
+    *[!0-9.]*)
+        : ;;  # a hostname (or an IPv6 literal) -- nothing to offer
+    *.*.*.*)
+        say ""
+        say "Notice: $HOST is a bare IP address. Caddy serves IPs with its own"
+        say "internal CA certificate, which clients do not trust. A hostname"
+        say "pointing at this server gets a public Let's Encrypt certificate."
+        ask USE_NIP "Use $HOST.nip.io (free wildcard DNS for your IP)? Y/n" "y"
+        case "$USE_NIP" in
+            n|N|no|NO) die "refusing a bare-IP site: clients would reject Caddy's internal CA certificate. Re-run and accept the nip.io name, or enter a real domain at the first prompt." ;;
+            *) HOST="$HOST.nip.io" ;;
+        esac
+        ;;
+esac
+
+# Caddy's automatic HTTPS also listens on :80 (HTTP->HTTPS redirects and the
+# ACME HTTP-01 challenge that proves the name for the first certificate).
+# Check it before anything is installed or written: stepping on whoever
+# owns :80 would break Caddy's start and the certificate issuance.
+if port_busy 80; then
+    if port_owned_by 80 caddy; then
+        if command -v systemctl >/dev/null 2>&1 && ! systemctl cat caddy >/dev/null 2>&1; then
+            die "a Caddy process owns :80 but there is no systemd caddy unit (Docker or a manual run?). This script manages Caddy as a systemd service -- stop that instance, or add the site block by hand (docs/server.md)."
+        fi
+        say "Port 80 is already listening, owned by Caddy -- reused for redirects/ACME."
+    else
+        owner=$(port_owner 80)
+        say "Port 80 is already in use${owner:+ (owned by $owner)}."
+        say "Caddy needs :80 for HTTP->HTTPS redirects and ACME HTTP-01 validation."
+        say "Free it first (stop or move that service), then re-run this script."
+        say "Inspect it with: ss -tlnp | grep ':80 '"
+        die "port 80 is busy; nothing has been installed or changed yet"
+    fi
+else
+    say "Port 80 is free -- Caddy will use it for redirects and ACME validation."
+fi
+
+# Installed but switched off (by the operator, or a previous crashed run)?
+# Say so now; both services are (re)started at the end regardless.
+if command -v systemctl >/dev/null 2>&1; then
+    if systemctl cat lua-protect-activate >/dev/null 2>&1 && ! systemctl is-active --quiet lua-protect-activate; then
+        say "Note: lua-protect-activate is installed but stopped -- it will be started at the end."
+    fi
+    if systemctl cat caddy >/dev/null 2>&1 && ! systemctl is-active --quiet caddy; then
+        say "Note: Caddy is installed but stopped -- it will be restarted at the end."
+    fi
 fi
 
 HTTPS_PORT=9443
 tries=0
 while port_busy "$HTTPS_PORT"; do
-    say "Порт $HTTPS_PORT уже занят (Xray и панель 3x-ui на 443/8443 не трогаем -- выбери другой)."
-    ask HTTPS_PORT "HTTPS-порт Caddy (снаружи)" "9443"
-    num_ok "$HTTPS_PORT" || die "порт должен быть числом: $HTTPS_PORT"
+    if port_owned_by "$HTTPS_PORT" caddy && [ "$(curl -fsS --max-time 2 "https://$HOST:$HTTPS_PORT/health" 2>/dev/null)" = "ok" ]; then
+        say "Caddy already serves https://$HOST:$HTTPS_PORT (previous run) -- keeping that port."
+        break
+    fi
+    owner=$(port_owner "$HTTPS_PORT")
+    say "Port $HTTPS_PORT is already listening${owner:+ (owned by $owner)} -- pick another outside HTTPS port."
+    suggested=$(next_free_port 9443 || true)
+    [ -n "$suggested" ] || die "no free outside HTTPS port found -- free one and re-run"
+    ask HTTPS_PORT "Caddy HTTPS port (outside)" "$suggested"
+    valid_port "$HTTPS_PORT" || die "port must be a number between 1 and 65535: $HTTPS_PORT"
     tries=$((tries + 1))
-    [ "$tries" -lt 5 ] || die "все предложенные порты заняты -- освободи один и запусти скрипт снова"
+    [ "$tries" -lt 5 ] || die "all suggested ports are busy -- free one and run the script again"
 done
 
 BACKEND_PORT=18080
 tries=0
 while port_busy "$BACKEND_PORT"; do
-    if curl -fsS --max-time 2 "http://127.0.0.1:$BACKEND_PORT/health" >/dev/null 2>&1; then
-        say "На порту $BACKEND_PORT уже отвечает сервер активации -- оставляем его."
+    if [ "$(curl -fsS --max-time 2 "http://127.0.0.1:$BACKEND_PORT/health" 2>/dev/null)" = "ok" ]; then
+        say "An activation server already answers on port $BACKEND_PORT (body ok)."
+        owner=$(port_owner "$BACKEND_PORT")
+        say "Owner: ${owner:-unknown}. If that is a hand-started server, the systemd"
+        say "service cannot bind the port until it stops."
+        ask STOP_MANUAL "Stop it now so systemd can take over? Y/n" "n"
+        case "$STOP_MANUAL" in
+            y|Y|yes|YES)
+                if command -v fuser >/dev/null 2>&1; then
+                    fuser -k "$BACKEND_PORT/tcp" >/dev/null 2>&1 && say "Stopped the process holding port $BACKEND_PORT."
+                else
+                    say "No fuser available -- stop it by PID from: ss -tlnp | grep ':$BACKEND_PORT '"
+                fi
+                ;;
+            *) say "Leaving it running for now; stop it later with: fuser -k $BACKEND_PORT/tcp" ;;
+        esac
         break
     fi
-    say "Порт $BACKEND_PORT занят чем-то другим."
-    ask BACKEND_PORT "Внутренний порт сервера (127.0.0.1)" "18080"
-    num_ok "$BACKEND_PORT" || die "порт должен быть числом: $BACKEND_PORT"
+    owner=$(port_owner "$BACKEND_PORT")
+    say "Port $BACKEND_PORT is already listening${owner:+ (owned by $owner)} and is not the activation backend."
+    suggested=$(next_free_port 18080 || true)
+    [ -n "$suggested" ] || die "no free backend port found -- free one and re-run"
+    ask BACKEND_PORT "Server backend port (127.0.0.1)" "$suggested"
+    valid_port "$BACKEND_PORT" || die "port must be a number between 1 and 65535: $BACKEND_PORT"
     tries=$((tries + 1))
-    [ "$tries" -lt 5 ] || die "все предложенные порты заняты -- освободи один и запусти скрипт снова"
+    [ "$tries" -lt 5 ] || die "all suggested ports are busy -- free one and run the script again"
 done
 
-ask DAYS "Срок жизни лизы, дней" "30"
-num_ok "$DAYS" || die "срок должен быть числом: $DAYS"
-ask APPROVE_ANS "Новые машины одобрять вручную (approve)? y/N" "n"
+# The prompts see one port at a time, and a port that is free right now can
+# still be the wrong choice twice over: 80 is Caddy's HTTP/ACME listener,
+# and the outside HTTPS port must differ from the backend port (Caddy
+# cannot proxy to itself -- every lease request would loop).
+[ "$HTTPS_PORT" != 80 ] || die "outside HTTPS port 80 conflicts with Caddy's HTTP/ACME listener -- free the default port or pick another outside port"
+[ "$BACKEND_PORT" != 80 ] || die "backend port 80 conflicts with Caddy's HTTP/ACME listener -- pick another backend port"
+[ "$HTTPS_PORT" != "$BACKEND_PORT" ] || die "outside HTTPS port and backend port are both $HTTPS_PORT -- they must differ (Caddy proxies outside -> backend)"
+
+ask DAYS "Lease lifetime, days" "30"
+{ num_ok "$DAYS" && [ "${#DAYS}" -le 6 ] && [ "$DAYS" -ge 1 ]; } ||
+    die "lease lifetime must be a whole number of days between 1 and 999999: $DAYS"
+ask APPROVE_ANS "Approve new machines manually (approve)? y/N" "n"
 case "$APPROVE_ANS" in y|Y|yes|YES) APPROVE=approve ;; *) APPROVE=open ;; esac
 
 say ""
-say "Будет так: https://$HOST:$HTTPS_PORT/activate -> Caddy -> 127.0.0.1:$BACKEND_PORT, лиза на $DAYS дней, approve=$APPROVE"
+say "Resulting setup: https://$HOST:$HTTPS_PORT/activate -> Caddy -> 127.0.0.1:$BACKEND_PORT, $DAYS-day leases, approve=$APPROVE"
 
 # ------------------------------------------------------- keys and config
 mkdir -p "$DATA"
 FIRST_SECRET=0
 [ -f "$DATA/secret.key" ] || FIRST_SECRET=1
 if [ ! -f "$DATA/config.env" ]; then
-    say "Создаю server-data/ (ключи и config.env)..."
+    say "Creating server-data/ (keys and config.env)..."
     if [ "$APPROVE" = "approve" ]; then
         "$LUAJIT" tools/server.lua init --dir server-data --port "$BACKEND_PORT" --days "$DAYS" --approve >/dev/null
     else
         "$LUAJIT" tools/server.lua init --dir server-data --port "$BACKEND_PORT" --days "$DAYS" >/dev/null
     fi
 else
-    say "config.env уже есть -- обновляю только порты, срок и approve."
+    say "config.env already exists -- updating only ports, lease days and approve mode."
 fi
 set_env "$DATA/config.env" ACTIVATION_HOST 127.0.0.1
 set_env "$DATA/config.env" ACTIVATION_PORT "$BACKEND_PORT"
 set_env "$DATA/config.env" ACTIVATION_DAYS "$DAYS"
 set_env "$DATA/config.env" ACTIVATION_APPROVE "$APPROVE"
 
-say "Проверяю конфигурацию (doctor)..."
+say "Checking configuration (doctor)..."
 "$LUAJIT" tools/server.lua doctor --dir server-data \
-    || say "doctor нашёл проблемы выше -- продолжаю, финальные health-проверки всё покажут."
+    || say "doctor reported problems above -- continuing; the final health checks will show the truth."
 
 # ------------------------------------------------------------------- Caddy
 if ! command -v caddy >/dev/null 2>&1; then
     command -v apt-get >/dev/null 2>&1 \
-        || die "нет Caddy и нет apt-get. Поставь Caddy вручную: https://caddyserver.com/docs/install -- и запусти скрипт снова"
-    say "Ставлю Caddy через apt-репозиторий..."
+        || die "no Caddy and no apt-get. Install Caddy manually: https://caddyserver.com/docs/install -- then run this script again"
+    say "Installing Caddy from the apt repository..."
     install -d -m 0755 /usr/share/keyrings
-    curl -1sLf https://dl.cloudsmith.io/public/caddy/stable/gpg.key \
-        | gpg --dearmor --yes -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
-    curl -1sLf https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt \
-        > /etc/apt/sources.list.d/caddy-stable.list
+    # Download-then-dearmor, not a pipe: POSIX sh has no pipefail, so a failed
+    # curl in a pipe would feed gpg garbage and die with a misleading error.
+    curl -1sLf https://dl.cloudsmith.io/public/caddy/stable/gpg.key -o "$DATA/.caddy-gpg.key" \
+        || die "failed to download Caddy's signing key (network?)"
+    gpg --dearmor --yes -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg "$DATA/.caddy-gpg.key" \
+        || die "failed to dearmor Caddy's signing key"
+    rm -f "$DATA/.caddy-gpg.key"
+    curl -1sLf https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt -o /etc/apt/sources.list.d/caddy-stable.list \
+        || die "failed to download Caddy's apt sources (network?)"
     apt-get update -qq && apt-get install -y caddy >/dev/null
 fi
 
 CADDYFILE="$ETC/caddy/Caddyfile"
 mkdir -p "$ETC/caddy"
 if grep -q "lua-protect activation" "$CADDYFILE" 2>/dev/null; then
-    say "Сайт активации в Caddy уже прописан -- оставляю как есть."
+    if grep -q "https://$HOST:$HTTPS_PORT" "$CADDYFILE" &&
+        grep -q "reverse_proxy 127.0.0.1:$BACKEND_PORT" "$CADDYFILE"; then
+        say "Activation site already present in Caddy -- leaving it as is."
+    else
+        say "WARNING: Caddyfile already has an activation site, but not for https://$HOST:$HTTPS_PORT -> 127.0.0.1:$BACKEND_PORT:"
+        grep -A3 "lua-protect activation" "$CADDYFILE" | sed 's/^/    /'
+        say "Patch that block to the address above (host, outside port, proxy target), restart Caddy,"
+        say "and re-run this script -- it will not rewrite an existing site by itself."
+        die "existing Caddy site points elsewhere; fix the block above and re-run"
+    fi
 else
+    if grep -q "https://$HOST:$HTTPS_PORT" "$CADDYFILE" 2>/dev/null; then
+        say "WARNING: Caddyfile already has a site for https://$HOST:$HTTPS_PORT that this"
+        say "script did not write (no marker comment); Caddy cannot serve one address"
+        say "from two blocks. The existing block:"
+        grep -n -B1 -A3 "https://$HOST:$HTTPS_PORT" "$CADDYFILE" | sed 's/^/    /'
+        say "Point that block at 127.0.0.1:$BACKEND_PORT yourself, or remove it and re-run."
+        die "unmanaged Caddy site for the same address already exists"
+    fi
     [ -f "$CADDYFILE" ] && cp "$CADDYFILE" "$CADDYFILE.bak.$(date +%s)"
     {
         printf '\n# lua-protect activation (added by server/setup.sh)\n'
@@ -168,13 +352,13 @@ else
         printf '    reverse_proxy 127.0.0.1:%s\n' "$BACKEND_PORT"
         printf '}\n'
     } >> "$CADDYFILE"
-    say "Добавил сайт в $CADDYFILE (старый файл сохранён рядом как .bak.*)."
+    say "Added the site to $CADDYFILE (the old file was kept next to it as .bak.*)."
 fi
 
 if command -v ufw >/dev/null 2>&1; then
     ufw allow "$HTTPS_PORT/tcp" >/dev/null 2>&1 || true
     ufw allow 80/tcp >/dev/null 2>&1 || true
-    say "Файрвол: порты $HTTPS_PORT и 80 открыты (если ufw активен)."
+    say "Firewall: ports $HTTPS_PORT and 80 opened (if ufw is active)."
 fi
 
 # ------------------------------------------------------------- activation
@@ -187,49 +371,67 @@ if [ ! -f "$UNIT" ]; then
         printf 'ExecStart=%s %s/tools/server.lua run --dir %s/server-data\n' "$LUAJIT" "$ROOT" "$ROOT"
         printf 'Restart=on-failure\nRestartSec=2\n\n[Install]\nWantedBy=multi-user.target\n'
     } > "$UNIT"
-    say "Создал systemd-юнит lua-protect-activate."
+    say "Created the lua-protect-activate systemd unit."
 else
-    say "systemd-юнит уже есть -- не трогаю."
+    if grep -q "^WorkingDirectory=$ROOT$" "$UNIT" && grep -q "tools/server.lua run" "$UNIT"; then
+        say "systemd unit already exists and points at this checkout -- leaving it alone."
+    else
+        say "WARNING: an existing lua-protect-activate unit points elsewhere:"
+        grep -E '^(WorkingDirectory|ExecStart)=' "$UNIT" | sed 's/^/    /'
+        say "This checkout is $ROOT. Fix those lines in $UNIT, or remove the unit and re-run."
+        die "stale systemd unit from another checkout (or a moved repo)"
+    fi
 fi
 
 if command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload >/dev/null 2>&1 || true
     systemctl enable --now lua-protect-activate >/dev/null 2>&1 \
-        || die "systemctl не смог стартовать lua-protect-activate: systemctl status lua-protect-activate"
+        || die "systemctl could not start lua-protect-activate: systemctl status lua-protect-activate"
+    _tries=0
+    while [ "$_tries" -lt 3 ] && ! systemctl is-active --quiet lua-protect-activate; do
+        _tries=$((_tries + 1))
+        sleep 1
+    done
+    if [ "$_tries" -ge 3 ]; then
+        say "WARNING: lua-protect-activate did not stay active after start -- it is"
+        say "probably failing to bind port $BACKEND_PORT (a hand-started server there,"
+        say "see the earlier warning). Check: journalctl -u lua-protect-activate -n 30 --no-pager"
+        say "Continuing anyway: the health checks below show who actually answers."
+    fi
     systemctl restart caddy >/dev/null 2>&1 \
-        || die "Caddy не перезапустился: journalctl -u caddy -n 30 --no-pager"
+        || die "Caddy did not restart: journalctl -u caddy -n 30 --no-pager"
 else
-    say "systemd нет -- запускаю без него (nohup). Для продакшна лучше юнит."
+    say "No systemd -- running without it (nohup). For production, a unit is better."
     nohup "$LUAJIT" tools/server.lua run --dir server-data > "$DATA/server.log" 2>&1 &
     nohup caddy run --config "$CADDYFILE" --adapter caddyfile > "$DATA/caddy.log" 2>&1 &
 fi
 
-say "Жду, пока поднимутся сервер и сертификат..."
+say "Waiting for the server and the certificate to come up..."
 wait_url "http://127.0.0.1:$BACKEND_PORT/health" 20 \
-    || die "сервер не отвечает на 127.0.0.1:$BACKEND_PORT/health. Глянь: journalctl -u lua-protect-activate -n 30 --no-pager"
-wait_url "https://$HOST:$HTTPS_PORT/health" 60 \
-    || die "HTTPS на https://$HOST:$HTTPS_PORT/health не отвечает. Глянь: journalctl -u caddy -n 30 --no-pager (и открой порт $HTTPS_PORT и 80 в фаерволе провайдера)"
+    || die "server does not answer on 127.0.0.1:$BACKEND_PORT/health. Check: journalctl -u lua-protect-activate -n 30 --no-pager"
+wait_url "https://$HOST:$HTTPS_PORT/health" 180 \
+    || die "HTTPS on https://$HOST:$HTTPS_PORT/health does not answer (first certificate issuance for an IP can take minutes; ACME validates over inbound port 80). Check: journalctl -u caddy -n 50 --no-pager; and open ports $HTTPS_PORT and 80 in your provider firewall too"
 
 # ----------------------------------------------------------------- summary
 say ""
 say "================================================"
-say "ГОТОВО. Адрес активации: https://$HOST:$HTTPS_PORT/activate"
+say "DONE. Activation URL: https://$HOST:$HTTPS_PORT/activate"
 if [ "$FIRST_SECRET" = "1" ]; then
     say ""
-    say "ВНИМАНИЕ: только что создан НОВЫЙ server-data/secret.key."
-    say "Если модуль собран на другой машине со своим секретом -- скопируй ТОТ"
-    say "файл в server-data/secret.key и перезапусти сервис:"
+    say "WARNING: a NEW server-data/secret.key was just created."
+    say "If the module was built on another machine with its own secret -- copy THAT"
+    say "file to server-data/secret.key and restart the service:"
     say "  systemctl restart lua-protect-activate"
 fi
 say ""
-say "Сборка артефакта (из корня репозитория, на билд-машине):"
+say "Artifact build (from the repo root, on the build machine):"
 say "  luajit tools/luaprotect.lua app.lua -o dist/app.lua --preset max \\"
 say "      --native-lib native/ox.dll --native-secret server-data/secret.key \\"
 say "      --native-cc \"sh native/build-windows.sh\" \\"
 say "      --activate-url https://$HOST:$HTTPS_PORT/activate \\"
 say "      --activate-sign-key server-data/signer.key ..."
 say ""
-say "Управление:"
-say "  systemctl status lua-protect-activate   # состояние сервиса"
-say "  journalctl -u lua-protect-activate -f   # живой лог сервера"
-say "  luajit tools/server.lua status          # сводка по машинам и лизам"
+say "Administration:"
+say "  systemctl status lua-protect-activate   # service status"
+say "  journalctl -u lua-protect-activate -f   # live server log"
+say "  luajit tools/server.lua status          # summary of machines and leases"

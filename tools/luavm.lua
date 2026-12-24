@@ -466,6 +466,7 @@ __nx=(function(__bd)
   else pcall(__C.unlink,__file) pcall(__C.rmdir,__dir) end
  end
  if not __lib then error('native module cannot be loaded') end
+ if type(__lib.ox_abi)~='cdata' then error('native module mismatch') end
  if __lib.ox_abi()~=%d then error('native module mismatch') end
  return __lib
 end)(__nb)
@@ -1137,6 +1138,75 @@ local function render_num_inc(info)
     return table.concat(parts, "\n") .. "\n"
 end
 
+-- The in-process HTTP transport ("ffi"): one POST in the artifact's own
+-- process, body in memory end to end. Windows talks WinHTTP (in the OS, no
+-- library next to the artifact, no PATH to trust); everywhere else libcurl
+-- through FFI -- the interpreter is LuaJIT whenever the native module is, and
+-- a pure-Lua host without FFI simply gets a function that returns nil, so the
+-- host callback above it stays the only way in on those dialects. Nothing is
+-- written to disk and no shell ever sees the URL or the body: both of those
+-- were the curl transport's interception surface, and neither exists here.
+local function http_xfer_source()
+    return table.concat({
+        "local __xfer=(function()",
+        " local __ffi=select(2,pcall(require,'ffi')) if type(__ffi)~='table' then return function() return nil end end",
+        " local __lib=nil local __mode=nil local __tried=false local __NULL=__ffi.cast('void *',0)",
+        " local function __load()",
+        "  if __tried then return __lib~=nil end __tried=true",
+        "  local __os=type(jit)=='table' and jit.os or ''",
+        "  if __os=='Windows' then local __ok,__l=pcall(__ffi.load,'winhttp')",
+        "   if __ok and pcall(__ffi.cdef,'void *__stdcall WinHttpOpen(const uint16_t *,unsigned int,const uint16_t *,const uint16_t *,unsigned int);void *__stdcall WinHttpConnect(void *,const uint16_t *,unsigned short,unsigned int);void *__stdcall WinHttpOpenRequest(void *,const uint16_t *,const uint16_t *,const uint16_t *,const uint16_t *,const uint16_t **,unsigned int);int __stdcall WinHttpSetTimeouts(void *,int,int,int,int);int __stdcall WinHttpSendRequest(void *,const uint16_t *,unsigned int,const void *,unsigned int,unsigned int,unsigned int);int __stdcall WinHttpReceiveResponse(void *,void *);int __stdcall WinHttpQueryDataAvailable(void *,unsigned int *);int __stdcall WinHttpReadData(void *,void *,unsigned int,unsigned int *);int __stdcall WinHttpCloseHandle(void *);') then __lib=__l __mode='winhttp' return true end end",
+        "  local __names={'libcurl.so.4','libcurl.so','libcurl-gnutls.so.4','libcurl.4.dylib','libcurl.dylib','libcurl.dll','curl.dll'}",
+        "  for __i=1,#__names do local __ok,__l=pcall(__ffi.load,__names[__i])",
+        "   if __ok and pcall(__ffi.cdef,'void *curl_easy_init(void);int curl_easy_setopt(void *,int,...);int curl_easy_perform(void *);void curl_easy_cleanup(void *);') then __lib=__l __mode='curl' return true end end",
+        "  return false",
+        " end",
+        " local function __wstr(__s) local __b=__ffi.new('uint16_t[?]',#__s+1) for __i=1,#__s do __b[__i-1]=__s:byte(__i) end __b[#__s]=0 return __b end",
+        " local function __docurl(__url,__body)",
+        "  local __h=__lib.curl_easy_init() if __h==__NULL then return nil end",
+        "  local __acc={} local __so=__lib.curl_easy_setopt",
+        "  local __cb=__ffi.cast('size_t (*)(void *, size_t, size_t, void *)',function(__p,__sz,__nm) local __n=__sz*__nm __acc[#__acc+1]=__ffi.string(__p,__n) return __n end)",
+        "  __so(__h,10002,__ffi.cast('const char *',__url))",
+        "  if __body then __so(__h,47,__ffi.cast('long',1)) __so(__h,10015,__ffi.cast('const char *',__body)) __so(__h,60,__ffi.cast('long',#__body)) end",
+        "  __so(__h,20011,__cb) __so(__h,10001,__NULL)",
+        "  __so(__h,155,__ffi.cast('long',10000)) __so(__h,156,__ffi.cast('long',5000)) __so(__h,172,__ffi.cast('long',1))",
+        "  local __rc=__lib.curl_easy_perform(__h) __lib.curl_easy_cleanup(__h)",
+        "  if __rc~=0 then return nil end",
+        "  return table.concat(__acc)",
+        " end",
+        " local function __dowinhttp(__url,__body)",
+        "  local __scheme,__rest=__url:match('^(%a[%w+.-]*)://(.*)$') if not __scheme then return nil end",
+        "  local __auth,__path=__rest:match('^([^/]*)(/.*)$') __path=(__path or '/'):gsub('#.*$','')",
+        "  local __host,__port",
+        "  if __auth:sub(1,1)=='[' then __host=__auth:match('^%b[]') __port=tonumber(__auth:sub(#__host+2)) __host=__host:sub(2,-2)",
+        "  else __host,__port=__auth:match('^([^:]*):(%d+)$') if not __host then __host=__auth end __port=tonumber(__port) end",
+        "  __port=__port or (__scheme=='https' and 443 or 80)",
+        "  local __flags=__scheme=='https' and 8388608 or 0",
+        "  local __s=__lib.WinHttpOpen(__wstr('lua-protect'),0,__NULL,__NULL,0) if __s==__NULL then return nil end",
+        "  local __res=nil local __c=__lib.WinHttpConnect(__s,__wstr(__host),__port,0)",
+        "  if __c~=__NULL then local __r=__lib.WinHttpOpenRequest(__c,__wstr(__body and 'POST' or 'GET'),__wstr(__path),__NULL,__NULL,__NULL,__flags)",
+        "   if __r~=__NULL then __lib.WinHttpSetTimeouts(__r,5000,5000,10000,10000)",
+        "    local __ok",
+        "    if __body then __ok=__lib.WinHttpSendRequest(__r,__NULL,0,__ffi.cast('const char *',__body),#__body,#__body,0)~=0 else __ok=__lib.WinHttpSendRequest(__r,__NULL,0,__NULL,0,0,0)~=0 end",
+        "    if __ok and __lib.WinHttpReceiveResponse(__r,__NULL)~=0 then",
+        "     local __acc={} local __total=__ffi.new('uint32_t[1]') local __got=__ffi.new('uint32_t[1]')",
+        "     while __lib.WinHttpQueryDataAvailable(__r,__total)~=0 and __total[0]>0 do",
+        "      local __buf=__ffi.new('uint8_t[?]',__total[0])",
+        "      if __lib.WinHttpReadData(__r,__buf,__total[0],__got)==0 or __got[0]==0 then break end",
+        "      __acc[#__acc+1]=__ffi.string(__buf,__got[0])",
+        "     end",
+        "     __res=table.concat(__acc)",
+        "    end",
+        "    __lib.WinHttpCloseHandle(__r) end",
+        "   __lib.WinHttpCloseHandle(__c) end",
+        "  __lib.WinHttpCloseHandle(__s)",
+        "  return __res",
+        " end",
+        " return function(__url,__body) if not __load() then return nil end local __ok,__v=pcall(__mode=='winhttp' and __dowinhttp or __docurl,__url,__body) if __ok then return __v end return nil end",
+        "end)()",
+    }, "\n")
+end
+
 local function pure_activation_stmt(pure, payload_sum)
     if type(pure.sign_public) ~= "string" or #pure.sign_public ~= 32 then
         error("pure_online needs a 32-byte sign_public: without the module " ..
@@ -1167,6 +1237,17 @@ local function pure_activation_stmt(pure, payload_sum)
             "     if __p then __reply=__p:read('*a') __p:close() end",
             "    end",
             "    if __os.remove then __os.remove(__tmp) end end end end",
+        })
+    elseif pure.transport == "ffi" then
+        -- Host callback first (the sandboxed dialects this path exists for
+        -- have no FFI and no other network), then the in-process POST. Either
+        -- one's failure leaves __reply nil and the cache path below decides.
+        transport_block = table.concat({
+                "  local __tfn=rawget(_G,'__lp_activate') if type(__tfn)~='function' then __tfn=__lp_activate end if type(__tfn)=='function' then",
+                    "   local __tok,__tval=pcall(__tfn,", quote(pure.url), ",__body)",
+                    "   if __tok and type(__tval)=='string' then __reply=__tval end end",
+                "  if not __reply then local __tok2,__tval2=pcall(__xfer,", quote(pure.url), ",__body)",
+                    "   if __tok2 and type(__tval2)=='string' then __reply=__tval2 end end",
         })
     else
         transport_block = table.concat({
@@ -1224,6 +1305,7 @@ local function pure_activation_stmt(pure, payload_sum)
         "   return __pblob:sub(__pos[i],__pos[i]+__pls[i]-1)",
         "  end",
         "  local __reply=nil",
+        (pure.transport == "ffi") and http_xfer_source() or "",
         transport_block,
         "  if __reply then",
         "   local __nl=__reply:find(string.char(10),1,true)",
@@ -3793,10 +3875,17 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
                 -- One ABI for the exports this artifact calls: a module from a
                 -- different tree has to be named as such before any ox_* call,
                 -- not fail later on a symbol that happens not to exist.
+                -- A Lua table in the library's place is a mock: ffi.load
+                -- hands back a userdata whose declared functions are cdata,
+                -- never Lua closures. Refusing tables here closes the
+                -- run-the-whole-artifact-against-stub-ox_* shortcut; the ABI
+                -- number alone proved nothing, because a stub can return it.
+                " if __nx and type(__nx.ox_abi)~='cdata' then error('native module mismatch') end",
                 " if __nx and __nx.ox_abi()~=", tostring(NATIVE_ABI),
                 " then error('native module mismatch') end",
                 " if not __nx then local __ok2,__lib=pcall(__ff.load,__np)",
                 " if not __ok2 then error('native module not found') end __nx=__lib",
+                " if type(__nx.ox_abi)~='cdata' then error('native module mismatch') end",
                 " if __nx.ox_abi()~=", tostring(NATIVE_ABI), " then error('native module mismatch') end end",
             })
         end
@@ -3982,7 +4071,17 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
                 "    if not os.rename(__tp,__cp) then os.remove(__tp) end end",
                 "  end",
                 "  local __reply=nil",
-                act.transport == "curl" and table.concat({
+                (act.transport == "ffi") and http_xfer_source() or "",
+                act.transport == "ffi" and table.concat({
+                    -- Host callback first (a sandboxed host may be the only
+                    -- network there is), then the in-process POST: the body
+                    -- never touches a shell or a file on this path.
+                    "  local __fn=rawget(_G,'__lp_activate') if type(__fn)=='function' then",
+                    "   local __ok,__v=pcall(__fn,", quote(act.url), ",__body)",
+                    "   if __ok and type(__v)=='string' then __reply=__v end end",
+                    "  if not __reply then local __ok2,__v2=pcall(__xfer,", quote(act.url), ",__body)",
+                    "   if __ok2 and type(__v2)=='string' then __reply=__v2 end end",
+                }) or act.transport == "curl" and table.concat({
                     -- The body carries the hwid, so it does not go next to the
                     -- lease: os.tmpname() hands out a private file (mkstemp is
                     -- 0600) outside $HOME, and every path removes it again.
@@ -4041,7 +4140,10 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         -- ends in the same "damaged payload" a corrupted build produces.
         if options.native and options.native.telemetry then
             local tel = options.native.telemetry
-            local send = tel.transport == "curl" and table.concat({
+            local send = tel.transport == "ffi" and table.concat({
+                "local __fn=rawget(_G,'__lp_activate') if type(__fn)=='function' then __fn(",
+                quote(tel.url), ",__body) else pcall(__xfer,", quote(tel.url), ",__body) end",
+            }) or tel.transport == "curl" and table.concat({
                 "local __tmp=select(2,pcall(os.tmpname)) if __tmp then do local __f=io.open(__tmp,'wb')",
                 " if __f then __f:write(__body) __f:close() local __p=io.popen(string.format('curl -sS -m 10 --data-binary @%q %q',__tmp,",
                 quote(tel.url), ")) if __p then __p:read('*a') __p:close() end end os.remove(__tmp) end end",

@@ -460,9 +460,11 @@ local function resolve_options(options, source)
         if type(resolved.native_secret_header) ~= "string" or resolved.native_secret_header == "" then
             error("native_secret_header must be a path", 2)
         end
-        if resolved.native_secret ~= "auto" and not resolved.native_constants then
-            error("native_secret_header only applies with native_secret \"auto\" or " ..
-                "native_constants: there is no generated header otherwise", 2)
+        if resolved.native_secret == nil and not resolved.native_constants
+            and resolved.native_lib == nil then
+            error("native_secret_header only applies with native_secret (\"auto\" or a " ..
+                "path), native_constants or native_lib: nothing generates a header " ..
+                "otherwise", 2)
         end
     end
     -- The key file --native-secret auto writes. It is read by key_file_for(),
@@ -764,11 +766,15 @@ local function resolve_options(options, source)
         end
         -- The curl transport builds one shell command line, and the URL is the
         -- only part of it that does not come from the artifact itself. Refuse
-        -- what a shell would act on instead of quoting it and hoping.
-        local url_bad = resolved.activate_url:match("[%s\"'`\\$]")
-        if url_bad then
-            error("activate_url must not contain whitespace, quotes, a backslash, " ..
-                "a backtick or '$' (found " .. string.format("%q", url_bad) .. ")", 2)
+        -- what a shell would act on instead of quoting it and hoping. The host
+        -- and ffi transports pass the URL as a value, never through a shell,
+        -- so the rule is theirs to ignore: it applies only to curl.
+        if resolved.activate_transport == "curl" then
+            local url_bad = resolved.activate_url:match("[%s\"'`\\$]")
+            if url_bad then
+                error("activate_url must not contain whitespace, quotes, a backslash, " ..
+                    "a backtick or '$' (found " .. string.format("%q", url_bad) .. ")", 2)
+            end
         end
         -- Plain HTTP carries the hwid and the lease in the clear, and the
         -- lease is a bearer token. Loopback is the one place where there is
@@ -801,8 +807,9 @@ local function resolve_options(options, source)
             error("activate_url needs the hidden runtime (drop --no-hide-runtime)", 2)
         end
         if resolved.activate_transport ~= nil
-            and resolved.activate_transport ~= "host" and resolved.activate_transport ~= "curl" then
-            error("activate_transport must be \"host\" or \"curl\"", 2)
+            and resolved.activate_transport ~= "host" and resolved.activate_transport ~= "curl"
+            and resolved.activate_transport ~= "ffi" then
+            error("activate_transport must be \"host\", \"ffi\" or \"curl\"", 2)
         end
         if resolved.activate_cache ~= nil
             and (type(resolved.activate_cache) ~= "string" or resolved.activate_cache == "") then
@@ -1564,7 +1571,7 @@ end
 -- ox_build.inc). Nothing else tells the two kinds apart: they have the same ABI
 -- and the same exports, and a mismatch shows up as "bad payload" with no clue.
 local function module_activation(path, names)
-    return (module_symbol(path, names, "int", "ox_require_activation"))
+    return module_symbol(path, names, "int", "ox_require_activation")
 end
 
 -- The numbers the module was compiled with (grace, offline cap). They live in
@@ -1926,8 +1933,22 @@ local function apply_native_activation(resolved, native)
     end
     -- The rebuild has to consume the header just written: a command that builds
     -- some other module (or nothing) leaves the artifact gated in Lua only,
-    -- which is exactly the fail-open this whole path exists to prevent.
-    if module_activation(resolved.native_lib, resolved.native_names_map) ~= 1 then
+    -- which is exactly the fail-open this whole path exists to prevent. A module
+    -- this builder cannot load at all (a Windows .dll cross-built on Linux, say)
+    -- cannot answer either way: that is "cannot tell", the same verdict every
+    -- other probe gives a foreign module, so it warns instead of refusing --
+    -- the cc command is the build's own, and the artifact still checks the gate
+    -- at run time on its target. A module that loads and answers other than 1
+    -- still refuses.
+    local gate, gate_why = module_activation(resolved.native_lib, resolved.native_names_map)
+    if gate ~= 1 then
+        if gate == nil and (gate_why == "load" or gate_why == "ffi") then
+            return path, "activate: cannot verify that " .. tostring(resolved.native_lib) ..
+                " compiled in the activation gate: this builder cannot load a module " ..
+                "for another OS" .. (gate_why == "ffi" and " (no ffi in the builder)" or "") ..
+                ". Make sure the --native-cc command rebuilds native/ox.c with " .. path ..
+                " next to it, and run the artifact once on the target OS before shipping"
+        end
         error("activate: `" .. resolved.native_cc .. "` did not produce a module that " ..
             "requires activation: rebuild " .. tostring(resolved.native_lib) ..
             " from " .. path .. " (the header must sit next to native/ox.c)", 2)
@@ -2159,19 +2180,27 @@ local function resolve_secret(resolved, warnings)
             "\ncreate it with `luajit tools/native.lua gen " .. path ..
             "` and rebuild the module (see native/README.md)", 2)
     end
-    if resolved.native_constants then
-        -- The masked tables are keyed by this secret, so the header that carries
-        -- them is rewritten from it on the spot -- before any rebuild, and only
-        -- its salt changes from build to build. The secret itself does not move:
-        -- an artifact built earlier still opens with the module this produces.
-        local header = resolved.native_secret_header or "native/ox_secret.h"
+    local header = resolved.native_secret_header or "native/ox_secret.h"
+    local header_probe = io.open(header, "rb")
+    if header_probe then header_probe:close() end
+    if resolved.native_constants or not header_probe then
+        -- The masked tables are keyed by this secret, so with --native-constants
+        -- the header that carries them is rewritten from it on the spot --
+        -- before any rebuild, and only its salt changes from build to build.
+        -- The secret itself does not move: an artifact built earlier still opens
+        -- with the module this produces. A MISSING header is generated the same
+        -- way (the generation is deterministic, so writing it cannot move a
+        -- seal): the usual cc commands generate it themselves (the Makefile
+        -- rule, build-windows.bat), but a bare --native-cc compile line -- a
+        -- MinGW cross-compiler on Linux, say -- has nobody else to write it,
+        -- and ox.c does not compile without it.
         local file, header_err = io.open(header, "wb")
         if not file then
-            error("native_constants: cannot write " .. header .. ": " ..
+            error("native secret header: cannot write " .. header .. ": " ..
                 tostring(header_err) .. "\n(the header goes next to native/ox.c, so that " ..
                 "directory must exist)", 2)
         end
-        file:write(native_mod.header(secret, { consts = true }))
+        file:write(native_mod.header(secret, { consts = resolved.native_constants }))
         file:close()
     end
     return secret
@@ -2630,7 +2659,7 @@ local function protect_impl(source, options)
                 grace = math.floor(tonumber(resolved.activate_grace) or 0),
                 cache = resolved.activate_cache,
                 offline = resolved.activate_offline or 0,
-                transport = resolved.activate_transport or "host",
+                transport = resolved.activate_transport or "ffi",
                 bind = bind,
                 tag = tag,
                 fingerprint = fingerprint,
@@ -2643,7 +2672,7 @@ local function protect_impl(source, options)
                 -- logs it at build time next to the customer code.
                 native.telemetry = {
                     url = resolved.activate_url,
-                    transport = resolved.activate_transport or "host",
+                    transport = resolved.activate_transport or "ffi",
                     build = native_mod.hex(salt),
                     customer = resolved.customer_code or "-",
                 }
@@ -2653,7 +2682,8 @@ local function protect_impl(source, options)
         -- is about to be built, otherwise the module and the .lua disagree about
         -- who has to activate (and the mistake only shows at run time, as
         -- "damaged payload").
-        apply_native_activation(resolved, native.activate)
+        local _, act_warning = apply_native_activation(resolved, native.activate)
+        if act_warning then warnings[#warnings + 1] = act_warning end
         if resolved.native_cc and not resolved.native_runtime then
             -- Nothing is generated before the embedding, so the module can be
             -- rebuilt right here: a lease or a secret that went stale in the
@@ -2877,7 +2907,7 @@ local function protect_impl(source, options)
         end
         resolved.pure_online = {
             url = resolved.activate_url,
-            transport = resolved.activate_transport or "host",
+            transport = resolved.activate_transport or "ffi",
             grace = math.floor(tonumber(resolved.activate_grace) or 0),
             cache = resolved.activate_cache,
             tag = tag,
@@ -3660,10 +3690,13 @@ local USAGE_GROUPS = {
                              to zero makes the cache unreadable, not fresh
   --activate-cache PATH      where the artifact caches the last accepted lease
                              (default: ~/.lua-protect-<build>.lease)
-  --activate-transport NAME  how the artifact reaches the endpoint: host (the
-                             program exposes _G.__lp_activate(url, body), the
-                             default) or curl (shells out to curl, no program
-                             changes needed)
+  --activate-transport NAME  how the artifact reaches the endpoint: ffi (the
+                             default: host callback _G.__lp_activate(url,
+                             body) when the program provides one, otherwise an
+                             in-process HTTP POST -- WinHTTP on Windows,
+                             libcurl elsewhere; needs LuaJIT), host (only the
+                             callback), or curl (legacy: shells out to curl,
+                             body goes through a temp file)
   --activate-bind KIND       tie a lease to this exact build (build, default) or
                              to the product tag (tag: leases survive rebuilds)
   --activate-inc PATH        header the module is compiled with (default:

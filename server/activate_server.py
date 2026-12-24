@@ -1002,9 +1002,10 @@ def main():
         # instead of printing a traceback nobody can act on.
         raise SystemExit(
             "activate: cannot listen on %s:%d: %s\n"
-            "activate: pick another port, e.g. ACTIVATION_PORT=18080, and let "
-            "nginx proxy to it"
-            % (config.host, config.port, busy.strerror or busy))
+            "activate: pick another port (e.g. ACTIVATION_PORT=%d) and let "
+            "your proxy point at it"
+            % (config.host, config.port, busy.strerror or busy,
+               18081 if config.port == 18080 else 18080))
     admin = None
     if config.admin_enabled:
         AdminHandler.config = config

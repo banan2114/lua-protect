@@ -385,9 +385,11 @@ GENERATORS.manifest = function(state, ctx)
         -- The paperwork the game ships with says where the break-glass key
         -- sits. The number is paperwork (it contradicts itself like every
         -- other field); what matters is that a reader learns the attract
-        -- tetris below is worth playing. That is the whole lure, stated as
-        -- a build fact like any other line here.
-        fields[#fields + 1] = string.format("  attract tetris on %s  escrow reveal at %d lines",
+        -- reel below is worth playing. That is the whole lure, stated as
+        -- a build fact like any other line here. The line does not name
+        -- the game: a paperwork line that says "tetris" classifies the
+        -- module below it before the module is read.
+        fields[#fields + 1] = string.format("  attract reel on %s  threshold at %d lines",
             pick(state, NODES), number(state, 380, 420))
     end
     if ctx.honeypot and ctx.honeytag then
@@ -928,7 +930,8 @@ local IDENT_PARTS = {
     "ta", "bel", "nor", "vi", "qu", "ar", "vel", "os", "un", "ek",
 }
 
--- `options`: { seed }. Returns one module local the artifact never calls.
+-- `options`: { seed }. Returns one module local the artifact enters once
+-- with an empty drive-by and otherwise never touches.
 function M.game(options)
     local state = { value = (options.seed or 1) % 2147483646 + 1 }
     local used = {}
@@ -973,8 +976,6 @@ function M.game(options)
     local scores = {}
     for i, base in ipairs({ 0, 100, 300, 500, 800 }) do scores[i] = tostring(base * mult) end
     local repl = {
-        mod = string.format("_%04x_attract_%04x",
-            number(state, 0, 65535), number(state, 0, 65535)),
         WVAL = tostring(number(state, 9, 11)),
         HVAL = tostring(pick(state, { 18, 20, 20, 22 })),
         PIECES = "{" .. table.concat(pieces, ",") .. "}",
@@ -988,6 +989,11 @@ function M.game(options)
             "fboard", "frng", "fscore", "flines", "fover", "fesc", "fcur", "fpx", "fpy" }) do
         repl[token] = ident()
     end
+    -- The module local is drawn like every other name in the block. A name
+    -- that spelled the trick out classified the whole module as a decoy
+    -- before its first line was read.
+    repl.mod = ident()
+    local drive = ident()
     local text = GAME_TEMPLATE
     for token, value in pairs(repl) do
         -- Parenthesised: gsub returns (text, count), and unparenthesised the
@@ -995,7 +1001,11 @@ function M.game(options)
         text = text:gsub("@" .. token .. "@", (value:gsub("%%", "%%%%")))
     end
     assert(not text:find("@[%a]+@"), "a game template token survived substitution")
-    return text
+    -- One empty drive-by at load: the module is entered once (a spawn, no
+    -- steps), so it is not a defined-and-never-referenced local a reader can
+    -- prune by reachability alone. It grants nothing and touches no state
+    -- outside its own table.
+    return text .. "\ndo local " .. drive .. " = " .. repl.mod .. ".auto(0, 0) end\n"
 end
 
 -- ---------------------------------------------------------------------------
@@ -1020,7 +1030,7 @@ function M.flood(options)
     local count = options.count or 0
     local tag = string.format("%04x", number(state, 0, 65535))
     local suffix = string.format("%04x", number(state, 0, 65535))
-    local lines = { string.format("local _%s_assetindex_%s = {", tag, suffix) }
+    local lines = { string.format("local _%s_%s = {", tag, suffix) }
     for _ = 1, count do
         lines[#lines + 1] = string.format("{%q, %d, \"%04x%04x\"},",
             pick(state, FLOOD_DIRS) .. "/" .. pick(state, FLOOD_STEMS) .. "_"
@@ -1049,7 +1059,8 @@ end
 
 -- ---------------------------------------------------------------------------
 -- The decoy VM (--ai-vm): a readable fake bytecode interpreter -- opcode
--- table, handler dispatch, a generated program -- defined and never called.
+-- table, handler dispatch, a generated program -- entered once with an
+-- empty drive-by over its own program, never by the payload path.
 -- It is the outer layer a top-down reader meets first: lifting "the VM" in
 -- this build means lifting a plausible interpreter whose program does
 -- nothing for the real payload, which sits untouched below it. Everything
@@ -1089,7 +1100,8 @@ return {run = @run@, ops = @ops@, program = @prog@}
 end)()
 ]==]
 
--- `options`: { seed }. Returns one module local the artifact never calls.
+-- `options`: { seed }. Returns one module local the artifact enters once
+-- with an empty drive-by and otherwise never touches.
 function M.vm_decoy(options)
     local state = { value = (options.seed or 1) % 2147483646 + 1 }
     local used = {}
@@ -1133,8 +1145,6 @@ function M.vm_decoy(options)
     words[#words + 1] = tostring(op.HALT)
     words[#words + 1] = "0"
     local repl = {
-        mod = string.format("_%04x_decoyvm_%04x",
-            number(state, 0, 65535), number(state, 0, 65535)),
         PROGRAM = "{" .. table.concat(words, ",") .. "}",
         OP_SET = tostring(op.SET), OP_ADD = tostring(op.ADD),
         OP_SUB = tostring(op.SUB), OP_MUL = tostring(op.MUL),
@@ -1142,12 +1152,19 @@ function M.vm_decoy(options)
         OP_JNZ = tostring(op.JNZ), OP_HALT = tostring(op.HALT),
         prog = ident(), ops = ident(), dispatch = ident(), run = ident(),
     }
+    -- Same rule as the game module: a drawn neutral name, never a label that
+    -- announces the interpreter is a decoy.
+    repl.mod = ident()
+    local drive = ident()
     local text = VM_TEMPLATE
     for token, value in pairs(repl) do
         text = text:gsub("@" .. token .. "@", (value:gsub("%%", "%%%%")))
     end
     assert(not text:find("@[%a_]+@"), "a decoy-VM template token survived substitution")
-    return text
+    -- One drive-by at load over its own embedded program (forward jumps
+    -- only, so it terminates within the step budget): entered once, never
+    -- reachable from the payload path, grants nothing.
+    return text .. "\ndo local " .. drive .. " = " .. repl.mod .. ".run(" .. repl.mod .. ".program) end\n"
 end
 
 M.CONFUSABLE = CONFUSABLE

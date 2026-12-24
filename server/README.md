@@ -248,7 +248,6 @@ luajit tools/luaprotect.lua app.lua -o dist/app.lua --preset max \
     --native-lib native/libox.so --native-secret native/secret.key \
     --native-cc "make native-force" \
     --activate-url "https://lic.example.com/activate" \
-    --activate-transport curl \
     --activate-cache /var/tmp/app.lease
 ```
 
@@ -299,8 +298,7 @@ native\build-windows.bat
 :: 2. the artifact, pointed at the local service
 luajit tools\luaprotect.lua app.lua -o dist\app.lua --preset max ^
     --native-lib native\ox.dll --native-secret native\secret.key ^
-    --activate-url "http://127.0.0.1:8080/activate" ^
-    --activate-transport curl
+    --activate-url "http://127.0.0.1:8080/activate"
 
 :: 3. the module has to sit next to the artifact at run time
 copy native\ox.dll dist\
@@ -315,9 +313,15 @@ that is the gate working, not a bug.
 Plain `http://` is accepted for loopback only (`127.0.0.1`, `localhost`,
 `::1`); a real host needs `https://`, and the build refuses the rest.
 
-`--activate-transport curl` is the one to use on Windows: `curl.exe` ships with
-Windows 10 and later. The `host` transport needs `_G.__lp_activate` set by your
-program before the artifact loads.
+No transport flag is needed on Windows: the default (`ffi`) POSTs in-process
+through WinHTTP, which ships with the OS -- no `curl.exe`, no temp file with
+the request on disk, no shell command line for anyone to read, and nothing
+resolved through `PATH`. It needs LuaJIT, which the module already needs. If
+your program runs inside a host that provides `_G.__lp_activate(url, body)`,
+the artifact uses that callback first and only falls back to WinHTTP when it
+does not answer. `--activate-transport curl` remains as a legacy option; the
+`host` transport needs only the callback, set by your program before the
+artifact loads.
 
 ### What is different from Linux
 
@@ -378,6 +382,40 @@ program before the artifact loads.
   rules.
 - **Revocation UI.** To revoke, stop issuing: delete the machine from the store or
   let the lease expire (at most `ACTIVATION_DAYS` plus the artifact's grace).
+
+### Cross-build the Windows module on Linux
+
+No Windows machine needed for the build itself: MinGW-w64 cross-compiles
+`ox.dll`, and the builder treats a module it cannot load (a PE on a Linux
+builder) as "cannot tell" -- the ABI, gate and key probes become warnings
+instead of checks. Seal and embed work the same way: both operate on the
+file bytes, never on a loaded image. The one thing a cross-build cannot do
+is prove itself: run the artifact once on Windows before shipping.
+
+`native/build-windows.sh` is the Linux/macOS counterpart of
+`native/build-windows.bat`: it generates `secret.key` when missing (with a
+warning -- it must match the server's key), regenerates `ox_secret.h` from
+it, and compiles with the same MinGW line (`-static-libgcc` keeps libgcc out
+of the imports, the `--build-id`/`.comment` removals keep the toolchain's
+name out of the image). `CC`, `STRIP`, `LUAJIT` and `EXPIRES` env vars
+override the defaults.
+
+```sh
+sudo apt install gcc-mingw-w64-x86-64   # or: brew install mingw-w64
+
+luajit tools/luaprotect.lua app.lua -o dist/app.lua --preset max \
+    --native-lib native/ox.dll --native-secret native/secret.key \
+    --native-cc "sh native/build-windows.sh" \
+    --activate-url "https://lic.example.com/activate" ...
+```
+
+`--activate-url` still writes `native/ox_build.inc` next to `ox.c` and the
+same command rebuilds the module with the gate compiled in; with
+`--native-sealed` the builder links twice through the same command and
+zero-pads the PE stamps exactly as it does for a native MinGW build. A bare
+compiler invocation as `--native-cc` works too: the builder generates a
+missing `ox_secret.h` from `--native-secret` before any rebuild -- it is a
+deterministic function of the secret, so writing it cannot move a seal.
 
 ## Tests
 

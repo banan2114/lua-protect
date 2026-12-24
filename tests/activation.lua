@@ -547,10 +547,22 @@ else
                 preset = "balanced", seed = 7,
                 native_lib = LIB_PATH, native_secret = SECRET_PATH,
                 native_cc = CC, activate_inc = INC_PATH, activate_url = url,
+                activate_transport = "curl",
             })
             assert(not ok, "this URL was accepted: " .. url)
             assert(tostring(err):find("activate_url", 1, true), "wrong message: " .. tostring(err))
         end
+        -- The same characters are fine for the ffi transport: nothing there
+        -- ever reaches a shell, so the URL is data, not a command line.
+        local ffi_ok, ffi_err = pcall(luaprotect.protect, read_file(ART), {
+            preset = "balanced", seed = 7,
+            native_lib = LIB_PATH, native_secret = SECRET_PATH,
+            native_cc = CC, activate_inc = INC_PATH,
+            activate_transport = "ffi",
+            activate_url = "https://lic.example/$(id)?a=`x`",
+        })
+        assert(ffi_ok, "an ffi build refused a URL only a shell would mind: "
+            .. tostring(ffi_err))
         -- What a URL may contain still passes: the query string is not lost.
         local ok, err = pcall(luaprotect.protect, read_file(ART), {
             preset = "balanced", seed = 7,
@@ -720,6 +732,63 @@ else
             "wrong message: " .. tostring(err))
     end)
 
+    test("a module for another OS warns instead of refusing the gate check", function()
+        -- Cross-builds (a Windows .dll compiled on Linux with MinGW) cannot be
+        -- loaded here, so the module cannot answer whether the gate compiled
+        -- in: that is "cannot tell", and the build warns and proceeds instead
+        -- of refusing every cross-build. A module that loads and answers other
+        -- than 1 still refuses (the test above). The cc command below stands
+        -- in for the cross compiler: it leaves a file this builder cannot load.
+        local cross_dir = DIR .. "/crossbuild"
+        sh("mkdir -p '" .. cross_dir .. "'")
+        local target = cross_dir .. "/ox.dll"
+        write_file(target, "MZ not really a PE image")
+        local ok, _, info = pcall(luaprotect.protect, read_file(ART), {
+            preset = "balanced", seed = 7,
+            native_lib = target, native_secret = SECRET_PATH,
+            native_cc = "cp '" .. DIR .. "/app.lua' '" .. target .. "'",
+            activate_inc = cross_dir .. "/ox_build.inc",
+            activate_url = "http://127.0.0.1:9/activate",
+        })
+        assert(ok, "a cross build was refused: " .. tostring(info))
+        local warned = false
+        for _, warning in ipairs((type(info) == "table" and info.warnings) or {}) do
+            if warning:find("cannot verify", 1, true)
+                and warning:find("another OS", 1, true) then
+                warned = true
+            end
+        end
+        assert(warned, "the cross build carried no cannot-verify warning")
+    end)
+
+    test("a missing ox_secret.h is generated from the secret before the rebuild", function()
+        -- A bare --native-cc compile line has nobody to write the secret header:
+        -- on Windows build-windows.bat does it, the Makefile has a rule for it,
+        -- but a cross-compiler invocation (MinGW on Linux) is on its own, and
+        -- ox.c simply does not compile: "ox_secret.h: No such file or directory".
+        -- The builder knows the secret and the header is a deterministic
+        -- function of it, so it writes a missing one before any rebuild.
+        local bare_dir = DIR .. "/baresecret"
+        sh("mkdir -p '" .. bare_dir .. "'")
+        write_file(bare_dir .. "/ox.c", read_file("native/ox.c"))
+        local target = bare_dir .. "/libox.so"
+        write_file(target, "placeholder the probe cannot load")
+        local ok, err = pcall(luaprotect.protect, read_file(ART), {
+            preset = "balanced", seed = 7,
+            native_lib = target, native_secret = SECRET_PATH,
+            native_secret_header = bare_dir .. "/ox_secret.h",
+            native_cc = COMPILER .. " -O2 -fPIC -shared -o '" .. target .. "' '" ..
+                bare_dir .. "/ox.c'",
+            activate_inc = bare_dir .. "/ox_build.inc",
+            activate_url = "http://127.0.0.1:9/activate",
+        })
+        assert(ok, "a bare compile line build failed: " .. tostring(err))
+        local header = assert(read_file(bare_dir .. "/ox_secret.h"),
+            "the builder never wrote the secret header")
+        assert(header == native.header(assert(native.read_secret(SECRET_PATH))),
+            "the generated header is not the secret's header")
+    end)
+
     if jit and jit.os == "Linux" then
         local BIN = DIR .. "/bin"
         local FAKE = DIR .. "/fake"
@@ -870,6 +939,89 @@ else
             assert(#hex == 152, "the cache no longer holds a whole lease")
             assert(hex ~= lease:match("^(%x+)"), "the cache was not refreshed by the new lease")
         end)
+        -- -------------------------------------------------- the ffi transport
+        -- The real reference server on loopback and a poisoned curl first in
+        -- PATH: the exchange must happen in-process, so the poison is never
+        -- touched and no request body ever exists as a file.
+        local have_python3 = sh("python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3,10) else 1)' 2>/dev/null")
+        local have_curl_lib = false
+        for _, name in ipairs({ "libcurl.so.4", "libcurl.so", "libcurl-gnutls.so.4" }) do
+            local ok = pcall(ffi.load, name)
+            if ok then have_curl_lib = true break end
+        end
+        if not have_python3 or not have_curl_lib then
+            skip("the ffi transport activates in-process against the reference server",
+                "needs python3 >= 3.10 and libcurl")
+        else
+            local FFIDIR = DIR .. "/ffi"
+            sh("mkdir -p '" .. FFIDIR .. "'")
+            local port = (function()
+                local pipe = io.popen("python3 -c 'import socket; s=socket.socket(); "
+                    .. "s.bind((\"127.0.0.1\",0)); print(s.getsockname()[1]); s.close()' 2>/dev/null")
+                if not pipe then return nil end
+                local text = (pipe:read("*a") or ""):gsub("%s", "")
+                pipe:close()
+                return tonumber(text)
+            end)()
+            assert(port, "no free port found")
+            local built, build_err = pcall(function()
+                write_file(FFIDIR .. "/app.ffi.lua", luaprotect.protect(read_file(ART), {
+                    preset = "balanced", seed = 7,
+                    native_lib = LIB_PATH, native_secret = SECRET_PATH,
+                    native_cc = CC, activate_inc = INC_PATH,
+                    activate_url = "http://127.0.0.1:" .. port .. "/activate",
+                    activate_transport = "ffi",
+                }))
+            end)
+            assert(built, "ffi build failed: " .. tostring(build_err))
+            local POISON = FFIDIR .. "/bin"
+            sh("mkdir -p '" .. POISON .. "'")
+            write_file(POISON .. "/curl",
+                "#!/bin/sh\ntouch \"$HOME/curl-was-called\"\nexit 99\n")
+            sh("chmod +x '" .. POISON .. "/curl'")
+            sh("setsid env ACTIVATION_SECRET='" .. SECRET_PATH .. "' ACTIVATION_HOST=127.0.0.1"
+                .. " ACTIVATION_PORT=" .. port .. " ACTIVATION_STORE='" .. FFIDIR .. "/store.json'"
+                .. " python3 server/activate_server.py >'" .. FFIDIR .. "/server.log' 2>&1 & echo $! > '"
+                .. FFIDIR .. "/server.pid'")
+            local server_pid = tonumber(((read_file(FFIDIR .. "/server.pid") or ""):gsub("%s", "")))
+            local HOME_DIR = FFIDIR .. "/home"
+            sh("mkdir -p '" .. HOME_DIR .. "'")
+            test("the ffi transport activates in-process and never shells out", function()
+                local deadline = os.time() + 15
+                local up = false
+                while os.time() < deadline do
+                    if sh("curl -fsS -m 2 http://127.0.0.1:" .. port
+                        .. "/health >/dev/null 2>&1") then
+                        up = true break
+                    end
+                    sh("sleep 0.1")
+                end
+                assert(up, "the reference server did not come up: "
+                    .. tostring(read_file(FFIDIR .. "/server.log")))
+                local out = run(FFIDIR .. "/app.ffi.lua", nil, {
+                    HOME = HOME_DIR,
+                    PATH = POISON .. ":" .. (os.getenv("PATH") or "/usr/bin:/bin"),
+                })
+                assert(out:find("activated", 1, true),
+                    "the ffi transport did not activate: " .. out)
+                assert(read_file(HOME_DIR .. "/curl-was-called") == nil,
+                    "curl was invoked: the ffi transport shelled out")
+                -- The lease cache landed in $HOME; nothing else did.
+                local listing = (function()
+                    local pipe = io.popen("ls -A '" .. HOME_DIR .. "' | tr '\\n' ' '")
+                    local text = pipe:read("*a")
+                    pipe:close()
+                    return (text:gsub("%s+$", ""))
+                end)()
+                assert(not listing:find("%.req"), "a request body file survived: " .. listing)
+                assert(not listing:find("%.tmp"), "a temporary cache file survived: " .. listing)
+            end)
+            if server_pid then sh("kill -TERM -" .. server_pid .. " 2>/dev/null") end
+            sh("pkill -TERM -f 'activate_server[.]py' 2>/dev/null")
+            sh("sleep 0.2")
+            sh("pkill -KILL -f 'activate_server[.]py' 2>/dev/null")
+        end
+
     -- ------------------------------------------- the lease is a deadline
     -- The first version of the gate set "lease accepted" once and never looked
     -- at the expiry again, so a lease that said six seconds covered a process

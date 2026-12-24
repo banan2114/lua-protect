@@ -309,9 +309,16 @@ local function native_key_bootstrap(names, native_key, guard)
     -- the wrapper is visible) and a module whose lease has run out. Either way
     -- the words below are shifted, every literal decrypts to garbage, and the
     -- artifact looks damaged rather than disabled.
-    add("local __bad=" .. (guard and
-        "(type(string[string.char(100,117,109,112)])==\"function\" and (pcall(string[string.char(100,117,109,112)],pcall) or pcall(string[string.char(100,117,109,112)],error)))" or
-        "false"))
+    -- A Lua table masquerading as the library (a stub ox_strkey returning
+    -- the real words from a closure) is not the module: ffi functions are
+    -- cdata. Folding that verdict into __bad poisons the key the same way
+    -- the wrapper check below does.
+    local bad_expr = "type(" .. lib .. ".ox_strkey)~=" .. bytes("cdata")
+    if guard then
+        bad_expr = "(" .. bad_expr ..
+            " or (type(string[string.char(100,117,109,112)])==\"function\" and (pcall(string[string.char(100,117,109,112)],pcall) or pcall(string[string.char(100,117,109,112)],error))))"
+    end
+    add("local __bad=" .. bad_expr)
     add("if not __bad then local ok,v=pcall(function() return " .. lib ..
         ".ox_build_expires() end) if ok then local e=tonumber(v) or 0" ..
         " if e~=0 and e<=os.time() then __bad=true end end end")
@@ -454,8 +461,15 @@ local function string_decoder(names, key, seed, cipher, native_key, guard, diale
                 add(x .. "[" .. at .. "]=" .. words[at] .. stop() .. gap())
             end
         end
+        -- Relabel the state slots per build: logical word i lives in physical
+        -- slot perm[i]. ChaCha is equivariant under relabelling, so the rounds
+        -- below run on permuted indices and the feed-forward maps back; the
+        -- canonical {1,5,9,13} quadruples never appear in the text, which is
+        -- what a reader pattern-matches first.
+        local perm = shuffled({ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 })
+        add("local " .. names.perm .. "={" .. table.concat(perm, ",") .. "}" .. stop() .. gap())
         add("local " .. s .. "={}" .. stop() .. gap())
-        add("for " .. index .. "=1,16 do " .. s .. "[" .. index .. "]=" .. b .. ".tobit(" .. x ..
+        add("for " .. index .. "=1,16 do " .. s .. "[" .. names.perm .. "[" .. index .. "]]=" .. b .. ".tobit(" .. x ..
             "[" .. index .. "]) end" .. stop() .. gap())
 
         -- Column and diagonal quarter-rounds touch disjoint state slots, so their
@@ -465,12 +479,12 @@ local function string_decoder(names, key, seed, cipher, native_key, guard, diale
         local function quarter_rounds()
             local parts = {}
             for _, set in ipairs(shuffled(columns)) do
-                parts[#parts + 1] = names.qr .. "(" .. s .. "," .. set[1] .. "," .. set[2] .. "," ..
-                    set[3] .. "," .. set[4] .. ")"
+                parts[#parts + 1] = names.qr .. "(" .. s .. "," .. perm[set[1]] .. "," .. perm[set[2]] .. "," ..
+                    perm[set[3]] .. "," .. perm[set[4]] .. ")"
             end
             for _, set in ipairs(shuffled(diagonals)) do
-                parts[#parts + 1] = names.qr .. "(" .. s .. "," .. set[1] .. "," .. set[2] .. "," ..
-                    set[3] .. "," .. set[4] .. ")"
+                parts[#parts + 1] = names.qr .. "(" .. s .. "," .. perm[set[1]] .. "," .. perm[set[2]] .. "," ..
+                    perm[set[3]] .. "," .. perm[set[4]] .. ")"
             end
             return table.concat(parts, pick({ ";", "; ", ";" }))
         end
@@ -490,15 +504,15 @@ local function string_decoder(names, key, seed, cipher, native_key, guard, diale
 
         if pick({ 1, 2 }) == 1 then
             add("local " .. result .. "={}" .. stop() .. gap())
-            add("for " .. index .. "=1,16 do local " .. word .. "=" .. b .. ".tobit(" .. s .. "[" .. index ..
-                "]+" .. b .. ".tobit(" .. x .. "[" .. index .. "]))" .. stop() .. gap())
+            add("for " .. index .. "=1,16 do local " .. word .. "=" .. b .. ".tobit(" .. s .. "[" .. names.perm .. "[" .. index ..
+                "]]+" .. b .. ".tobit(" .. x .. "[" .. index .. "]))" .. stop() .. gap())
             add("for " .. names.j .. "=0,3 do " .. result .. "[(" .. index .. "-1)*4+" .. names.j .. "+1]=" ..
                 names.band .. "(" .. names.rshift .. "(" .. word .. "," .. names.j .. "*8),255) end" ..
                 stop() .. gap() .. "end" .. stop() .. gap())
         else
             add("local " .. result .. "={}" .. stop() .. gap())
-            add("for " .. index .. "=1,16 do local " .. word .. "=" .. b .. ".tobit(" .. s .. "[" .. index ..
-                "]+" .. b .. ".tobit(" .. x .. "[" .. index .. "]))" .. stop() .. gap())
+            add("for " .. index .. "=1,16 do local " .. word .. "=" .. b .. ".tobit(" .. s .. "[" .. names.perm .. "[" .. index ..
+                "]]+" .. b .. ".tobit(" .. x .. "[" .. index .. "]))" .. stop() .. gap())
             for shift = 0, 3 do
                 add(result .. "[#" .. result .. "+1]=" .. names.band .. "(" ..
                     (shift == 0 and word or (names.rshift .. "(" .. word .. "," .. shift * 8 .. ")")) ..
@@ -863,7 +877,7 @@ function M.obfuscate(source, options)
             entry = short_name(), payload = short_name(), qa = short_name(),
             qb = short_name(), qc = short_name(), qd = short_name(),
             b0 = short_name(), b1 = short_name(), b2 = short_name(),
-            bctr = short_name(),
+            bctr = short_name(), perm = short_name(),
             -- XTEA variant (the cipher is chosen per build)
             lshift = new_name(), k1 = short_name(), k2 = short_name(),
             k3 = short_name(), k4 = short_name(), v0 = short_name(),

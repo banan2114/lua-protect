@@ -1040,6 +1040,13 @@ test("cover: drawn per build, not copied", function()
     assert(run < 100, "the cover is a " .. run .. " byte signature of itself")
     local size = #one
     assert(size > 500 and size < 3000, "unexpected cover size " .. size)
+    -- The block must not signpost the loader underneath it: a footer naming
+    -- the packing scheme and the unpacking below classified the artifact
+    -- before the cover code was even read.
+    for _, needle in ipairs({ "unpacked below", "loader unpacks", "lz + b64", "lzss" }) do
+        assert(not one:find(needle, 1, true) and not two:find(needle, 1, true),
+            "the cover still points at the loader: " .. needle)
+    end
 end)
 
 test("cover: no draw collides with a keyword or a global it needs", function()

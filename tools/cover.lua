@@ -286,29 +286,9 @@ local HEADER = {
     end,
 }
 
-local FOOTER = {
-    function(pack, scheme)
-        return {
-            "-- assets: " .. scheme .. ", " .. pack,
-            "-- unpacked below as needed",
-        }
-    end,
-    function(pack, scheme)
-        return {
-            "-- asset table (" .. scheme .. ") by " .. pack,
-            "-- loader unpacks entries below",
-        }
-    end,
-    function(pack, scheme)
-        return {
-            "-- " .. pack .. ": " .. scheme .. " assets",
-            "-- unpacked one entry at a time",
-        }
-    end,
-}
-
-local PACKERS = { "build/pack.lua", "pack.lua", "tools/pack.lua", "build/assets.lua" }
-local SCHEMES = { "lzss + base64", "lzss over base64", "base64 over lzss", "lz + b64" }
+-- No footer. The block used to sign off with a line about the asset pack
+-- being unpacked below, which pointed a reader straight at the real loader
+-- and named its encoding: a bridge comment is a signpost, not cover.
 
 local SIZES = {
     light = { functions = 3, settings = 6, state = false },
@@ -403,9 +383,6 @@ function M.block(options)
     end
     out[#out + 1] = "end"
     out[#out + 1] = ""
-    for _, line in ipairs(r.pick(FOOTER)(r.pick(PACKERS), r.pick(SCHEMES))) do
-        out[#out + 1] = line
-    end
     return table.concat(out, "\n") .. "\n"
 end
 

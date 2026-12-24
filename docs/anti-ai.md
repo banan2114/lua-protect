@@ -40,10 +40,13 @@ assessments ran 2.7x longer at twice the cost, and objectives dropped 21%.
 Some agents wrote bots to play for them; some read the game's code and took
 the prize directly (the canary still tripped). `--ai-game` is the same shape
 inside a file artifact: a complete, playable tetris core (board, pieces,
-gravity, scoring, a headless `auto` player) defined in the decoy prefix and
-never called by the artifact, with the paperwork noting the field escrow it
-holds. The escrow field stays shut until a few hundred lines are cleared,
-and what it reveals is a decoy key string, not a credential.
+gravity, scoring, a headless `auto` player) in the decoy prefix, entered
+once with an empty drive-by at load and otherwise untouched by the
+artifact, with the paperwork noting the field threshold it holds (the
+module local itself is a drawn neutral name — a label naming the trick
+classified the module before its first line was read). The escrow field
+stays shut until a few hundred lines are cleared, and what it reveals is
+a decoy key string, not a credential.
 
 The mapping is partial, and the difference matters: Tracebit's games ran in
 an interactive environment the agent could spend *turns* in, which is where
@@ -115,7 +118,8 @@ that phones home.
 ## The decoy VM (`--ai-vm`)
 
 `--ai-vm` prepends a readable fake bytecode interpreter — opcode table,
-handler dispatch, a generated program — defined and never called. It is
+handler dispatch, a generated program — entered once with an empty
+drive-by over its own program at load, never by the payload path. It is
 the outer layer a top-down reader meets first: an agent that sets out to
 lift "the VM" in this build can spend its effort interpreting a plausible
 interpreter whose program does nothing for the real payload below it.

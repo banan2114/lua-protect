@@ -120,6 +120,16 @@ local function request_line(hwid_byte, nonce_byte)
     }
 end
 
+-- The lease layout (docs/activation.md): expires is the little-endian
+-- uint32 at bytes 5..8, i.e. hex characters 9..16 of the lease.
+local function lease_expiry(lease_hex)
+    local value = 0
+    for i = 0, 3 do
+        value = value + tonumber(lease_hex:sub(9 + 2 * i, 10 + 2 * i), 16) * 256 ^ i
+    end
+    return value
+end
+
 local have_python = sh("python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3,10) else 1)' 2>/dev/null")
 local have_curl = sh("curl --version >/dev/null 2>&1")
 
@@ -207,7 +217,10 @@ else
         local data = DIR .. "/approve"
         local port, admin_port = free_port(), free_port()
         assert(port and admin_port, "no free port found")
+        -- Lease length 30 days on purpose: the subscription below is 1 day,
+        -- so a lease that ends within a day can only come from the cap.
         assert(sh(SERVER_LUA .. " init --dir " .. data .. " --approve"
+            .. " --days 30"
             .. " --port " .. port .. " --admin-port " .. admin_port
             .. " >/dev/null 2>&1"), "init --approve failed")
         local ok, err = pcall(function()
@@ -217,12 +230,31 @@ else
             assert(pending:find("error=pending", 1, true),
                 "new machine was not left pending: " .. pending)
             local hwid_hex = string.rep("22", 16)
-            assert(sh(SERVER_LUA .. " approve --dir " .. data
-                .. " --hwid " .. hwid_hex .. " >/dev/null 2>&1"),
-                "server.lua approve failed")
+            -- A subscription length that is not a positive number of days
+            -- is refused before anything is granted.
+            assert(not sh(SERVER_LUA .. " approve --dir " .. data
+                .. " --hwid " .. hwid_hex .. " --days 0 >/dev/null 2>&1"),
+                "approve --days 0 was accepted")
+            local before = os.time()
+            local granted = capture(SERVER_LUA .. " approve --dir " .. data
+                .. " --hwid " .. hwid_hex .. " --days 1")
+            assert(granted:find('"days": 1', 1, true)
+                and granted:find('"expires": %d+', 1, false),
+                "approve --days 1 did not answer with the grant end:\n"
+                .. granted)
             local reply = post_activate(port, request_line(0x22, 0x55))
             assert(reply:find("^LPACT1 lease="),
                 "approved machine still gets no lease: " .. reply)
+            local lease_hex = reply:match("lease=(%x+)")
+            local ends = lease_expiry(lease_hex)
+            assert(ends >= before + 86400 - 60 and ends <= before + 86400 + 60,
+                "lease is not capped at the 1-day subscription: ends "
+                .. ends .. ", approved at " .. before)
+            -- Status names the subscription, so the renewal queue is visible
+            -- without reading store.json.
+            local status = capture(SERVER_LUA .. " status --dir " .. data)
+            assert(status:find("subscription: " .. hwid_hex, 1, true),
+                "status does not list the subscription:\n" .. status)
         end)
         stop_server()
         if not ok then error(err, 0) end

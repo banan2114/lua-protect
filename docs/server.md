@@ -67,6 +67,11 @@ The first Let's Encrypt issuance for a new name validates over inbound
 port 80, so that port must reach Caddy from the internet -- the setup
 script opens it in ufw; provider firewalls are yours to open.
 
+On Linux/macOS, `sh tools/protect.sh app.lua` (or `make protect`) runs
+exactly the steps below for you -- secret alignment, module rebuild,
+artifact build, module copied beside the output -- asking only for the
+script, URL and preset. By hand:
+
 ```sh
 luajit tools/luaprotect.lua app.lua -o dist/app.lua --preset max \
   --native-lib native/libox.so --native-secret native/secret.key \
@@ -88,10 +93,23 @@ variant and [`activation.md`](activation.md) for transports.
 ```sh
 luajit tools/server.lua status            # health + machines + summary
 luajit tools/server.lua approve --hwid HEX  # let a waiting machine activate (approve mode)
+luajit tools/server.lua approve --hwid HEX --days 30  # ...for 30 days only (a subscription)
 luajit tools/server.lua deny --hwid HEX     # refuse a machine for good
 luajit tools/server.lua revoke --fp HEX     # pull every lease of a build
 luajit tools/server.lua unrevoke --fp HEX   # hand a revoked build its leases back
 ```
+
+**Subscriptions.** `approve --days N` grants the machine N days instead of
+forever. The end is stored on the server, every lease minted for that machine
+is capped at the end (asking again just before it lapses does not buy a fresh
+full-length lease), and the first start after the end answers
+`error=expired`. Renew by running the same approve again: renewing early
+stacks onto the current end, renewing late starts from today. A plain
+`approve` (no `--days`) is the old forever grant and clears a timed one.
+`status` lists subscriptions and the machines already past their end. Note the
+offline limit: a lease already cached on the customer's machine stays usable
+until it expires (plus the build's `--activate-grace`, if any) -- the
+subscription end is enforced when the artifact next talks to the server.
 
 On Windows, `server\start-windows.bat` runs the same server and
 `server\smoke.ps1` verifies it signs leases with the expected key.

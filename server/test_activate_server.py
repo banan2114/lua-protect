@@ -156,6 +156,84 @@ class StoreDecisions(unittest.TestCase):
         store.approve(HWID.hex())
         self.assertEqual(store.snapshot()["pending"], [other.hex()])
 
+    def test_a_timed_approval_expires_instead_of_waiting_forever(self):
+        store = self.make()
+        store.note_request(HWID, FP, TAG, 1000)
+        self.assertTrue(store.approve(HWID.hex(), days=1, now=1000))
+        self.assertEqual(store.subscription_end(HWID), 1000 + 86400)
+        # The last second of the subscription is still in; the next is out.
+        self.assertIsNone(store.decision(HWID, FP, 1000 + 86400 - 1))
+        self.assertEqual(store.decision(HWID, FP, 1000 + 86400), server.E_EXPIRED)
+
+    def test_renewing_early_stacks_on_the_current_end(self):
+        store = self.make()
+        store.note_request(HWID, FP, TAG, 1000)
+        store.approve(HWID.hex(), days=1, now=1000)
+        # Renewing a day early must not throw the paid-for day away.
+        store.approve(HWID.hex(), days=1, now=2000)
+        self.assertEqual(store.subscription_end(HWID), 1000 + 2 * 86400)
+
+    def test_renewing_after_expiry_starts_from_now(self):
+        store = self.make()
+        store.note_request(HWID, FP, TAG, 1000)
+        store.approve(HWID.hex(), days=1, now=1000)
+        store.approve(HWID.hex(), days=1, now=1000 + 10 * 86400)
+        self.assertEqual(store.subscription_end(HWID), 1000 + 11 * 86400)
+
+    def test_a_plain_approval_is_forever_and_clears_a_subscription(self):
+        store = self.make()
+        store.note_request(HWID, FP, TAG, 1000)
+        store.approve(HWID.hex(), days=1, now=1000)
+        store.approve(HWID.hex(), now=2000)
+        self.assertEqual(store.subscription_end(HWID), 0)
+        self.assertIsNone(store.decision(HWID, FP, 10 ** 10))
+
+    def test_an_unapproved_machine_has_no_subscription_end(self):
+        store = self.make()
+        store.note_request(HWID, FP, TAG, 1000)
+        self.assertIsNone(store.subscription_end(HWID))
+
+    def test_bad_subscription_lengths_are_refused(self):
+        store = self.make()
+        store.note_request(HWID, FP, TAG, 1000)
+        for bad in (0, -1, "30", True, float("nan"), server.MAX_SUBSCRIPTION_DAYS + 1):
+            with self.assertRaises(ValueError):
+                store.approve(HWID.hex(), days=bad, now=1000)
+
+    def test_a_subscription_survives_a_reload(self):
+        store = self.make()
+        store.note_request(HWID, FP, TAG, 1000)
+        store.approve(HWID.hex(), days=30, now=1000)
+        again = server.Store(store.path, 600)
+        self.assertEqual(again.subscription_end(HWID), 1000 + 30 * 86400)
+        self.assertEqual(again.decision(HWID, FP, 1000 + 31 * 86400),
+                         server.E_EXPIRED)
+        self.assertEqual(again.snapshot()["subscriptions"][HWID.hex()],
+                         1000 + 30 * 86400)
+
+    def test_an_old_store_with_bare_approval_ids_still_loads(self):
+        # Before timed subscriptions the store kept approvals as a list of
+        # ids. Upgrading must not forget the customers already let in.
+        import json
+        import tempfile
+        path = os.path.join(tempfile.mkdtemp(), "store.json")
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump({"approvals": [HWID.hex().upper()]}, handle)
+        store = server.Store(path, 600)
+        self.assertEqual(store.approvals, {HWID.hex(): 0})
+        self.assertIsNone(store.decision(HWID, FP, 10 ** 10))
+
+    def test_an_expired_machine_leaves_the_pending_queue_for_its_own(self):
+        store = self.make()
+        store.note_request(HWID, FP, TAG, 1000)
+        store.approve(HWID.hex(), days=1, now=1000)
+        snap = store.snapshot()
+        self.assertNotIn(HWID.hex(), snap["pending"])
+        self.assertIn(HWID.hex(), snap["subscriptions"])
+        # snapshot() reads the wall clock (the test's 1000 is long past), so
+        # the machine must show up as expired, waiting for a renewal.
+        self.assertEqual(snap["expired"], [HWID.hex()])
+
 
 class HoneypotStore(unittest.TestCase):
     """Canary hits: recorded, kept out of the customer queue, persisted."""
@@ -717,6 +795,8 @@ class LiveFlow(unittest.TestCase):
                                  '{"hwid": "%s"}' % hwid.hex(),
                                  port=port, headers=self.admin_headers())
         self.assertEqual(status, 200, body)
+        # A plain approve is the forever grant: expires answers null.
+        self.assertIn('"expires": null', body)
 
         status, body = self.call("POST", "/activate",
                                  request_line(hwid=hwid,
@@ -732,6 +812,57 @@ class LiveFlow(unittest.TestCase):
                                               nonce=bytes.fromhex("03" * 8)))
         self.assertEqual(status, 403)
         self.assertIn("error=revoked", body)
+
+    def test_a_timed_approval_caps_the_lease_and_then_expires(self):
+        import json
+        hwid = bytes.fromhex("cc" * 16)
+        status, body = self.call("POST", "/activate", request_line(
+            hwid=hwid, nonce=bytes.fromhex("10" * 8)))
+        self.assertEqual(status, 403)
+        self.assertIn("error=pending", body)
+
+        port = self.admin.server_address[1]
+        before = int(time.time())
+        status, body = self.call("POST", "/admin/approve",
+                                 '{"hwid": "%s", "days": 1}' % hwid.hex(),
+                                 port=port, headers=self.admin_headers())
+        self.assertEqual(status, 200, body)
+        granted = json.loads(body)
+        self.assertEqual(granted["days"], 1)
+        # The reply names the end, so the operator can read it back.
+        self.assertAlmostEqual(granted["expires"], before + 86400, delta=10)
+
+        # The lease dies with the subscription, not with ACTIVATION_DAYS.
+        # The class config's lease length is the 1-day default -- the same
+        # as the subscription -- which could not tell a cap from a
+        # coincidence, so raise it: only the subscription cap can then
+        # explain a lease that ends within the day.
+        self.config.days = 30.0
+        self.addCleanup(setattr, self.config, "days", 1.0)
+        status, body = self.call("POST", "/activate", request_line(
+            hwid=hwid, nonce=bytes.fromhex("11" * 8)))
+        self.assertEqual(status, 200, body)
+        lease_hex = body.split("lease=")[1].strip()
+        lease_expires = int.from_bytes(bytes.fromhex(lease_hex)[4:8], "little")
+        self.assertAlmostEqual(lease_expires, granted["expires"], delta=10)
+
+        # Run the subscription out (in the store; the wall clock is not
+        # ours to move) and the next start is `expired`, not `pending`.
+        self.config.store.approvals[hwid.hex()] = int(time.time()) - 1
+        status, body = self.call("POST", "/activate", request_line(
+            hwid=hwid, nonce=bytes.fromhex("12" * 8)))
+        self.assertEqual(status, 403)
+        self.assertIn("error=expired", body)
+        self.assertNotIn("lease=", body)
+
+        # A junk subscription length is a 400 that changes nothing.
+        for bad_days in ("0", "-3", '"soon"', "true"):
+            status, body = self.call(
+                "POST", "/admin/approve",
+                '{"hwid": "%s", "days": %s}' % (hwid.hex(), bad_days),
+                port=port, headers=self.admin_headers())
+            self.assertEqual(status, 400, (bad_days, body))
+            self.assertIn("error", body)
 
     def test_a_honeypot_tag_is_logged_and_refused_like_a_denial(self):
         import json

@@ -147,6 +147,19 @@ Full reference: [`server.md`](server.md) and [`../server/README.md`](../server/R
 
 ## 5. Build with activation, then run it
 
+On Linux/macOS the whole step is one interactive helper -- it asks for the
+script, the activation URL and the preset, aligns the module secret with
+`server-data/secret.key`, rebuilds the module, builds the artifact and
+copies the module beside the output:
+
+```sh
+sh tools/protect.sh app.lua        # or: make protect
+```
+
+(Answers can be preset -- `LP_URL=... LP_YES=1 sh tools/protect.sh app.lua`
+-- which is also how it is tested.) The long command it runs for you, and
+the Windows variant, are below; nothing changes if you type them yourself:
+
 ```sh
 luajit tools/luaprotect.lua app.lua -o dist/app.lua --preset max \
   --native-lib native/libox.so --native-secret native/secret.key \
@@ -180,6 +193,9 @@ working, not a broken build.
 
 If approval mode is on, the first machine waits: approve it with
 `luajit tools/server.lua approve --hwid <hex>` (see `luajit tools/server.lua status`).
+Add `--days 30` to approve for 30 days only -- a subscription the server
+enforces by capping the lease and answering `error=expired` afterwards;
+approve again to renew.
 Pull a build's leases back with `revoke --fp <fp>` (the build prints `fp`).
 
 ## 6. Where to go next

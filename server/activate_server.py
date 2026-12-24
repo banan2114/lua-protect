@@ -46,9 +46,16 @@ E_REVOKED = "revoked"
 E_RATE = "rate"
 E_SECRET = "secret"
 # New in the approval flow: the machine is waiting for an operator, was refused
-# on purpose, or its grant was taken away after it had one.
+# on purpose, or its grant was taken away after it had one. `expired` is the
+# timed-approval twin of `pending`: an operator let the machine in for N days
+# (`approve --days N`) and that subscription has run out.
 E_PENDING = "pending"
 E_DENIED = "denied"
+E_EXPIRED = "expired"
+
+# The longest subscription an operator can grant in one `approve --days`:
+# a century is a typo guard, not a business rule.
+MAX_SUBSCRIPTION_DAYS = 36500
 
 
 def activation_key(secret: bytes, tag: bytes) -> bytes:
@@ -257,14 +264,18 @@ class Store:
         self.nonces: dict[str, int] = {}
         self.machines: dict[str, int] = {}
         # The approval flow (ACTIVATION_APPROVE). Three sets and one log:
-        #   approvals -- machine ids an operator has let in
+        #   approvals -- machine ids an operator has let in, mapped to when
+        #                that grant runs out (unix time, 0 = never). A plain
+        #                `approve` writes 0; `approve --days N` writes a
+        #                subscription end, and the handler caps every lease
+        #                it mints at that end (see `subscription_end`).
         #   denied    -- machine ids an operator has refused (a grant withdrawn
         #                after the fact moves the id here, so the next start
         #                gets `denied` instead of silently queueing again)
         #   revoked   -- build fingerprints taken away after they worked
         #   requests  -- one entry per machine that ever asked, newest first;
         #                this is the operator's queue
-        self.approvals: set[str] = set()
+        self.approvals: dict[str, int] = {}
         self.denied: set[str] = set()
         self.revoked: set[str] = set()
         self.requests: dict[str, dict] = {}
@@ -282,7 +293,21 @@ class Store:
                 data = json.load(handle)
             self.nonces = {k: int(v) for k, v in data.get("nonces", {}).items()}
             self.machines = {k: int(v) for k, v in data.get("machines", {}).items()}
-            self.approvals = set(data.get("approvals", []))
+            # Approvals used to be a bare list of machine ids; since timed
+            # subscriptions they are a map id -> expiry (0 = forever). Read
+            # both shapes so an existing store.json upgrades in place instead
+            # of forgetting every customer it had approved.
+            raw_approvals = data.get("approvals", [])
+            approvals: dict[str, int] = {}
+            if isinstance(raw_approvals, dict):
+                for key, value in raw_approvals.items():
+                    try:
+                        approvals[str(key).lower()] = int(value)
+                    except (TypeError, ValueError):
+                        continue
+            elif isinstance(raw_approvals, list):
+                approvals = {str(key).lower(): 0 for key in raw_approvals}
+            self.approvals = approvals
             self.denied = set(data.get("denied", []))
             self.revoked = set(data.get("revoked", []))
             self.requests = dict(data.get("requests", {}))
@@ -301,7 +326,7 @@ class Store:
             json.dump({
                 "nonces": self.nonces,
                 "machines": self.machines,
-                "approvals": sorted(self.approvals),
+                "approvals": {k: self.approvals[k] for k in sorted(self.approvals)},
                 "denied": sorted(self.denied),
                 "revoked": sorted(self.revoked),
                 "requests": self.requests,
@@ -348,8 +373,17 @@ class Store:
             self.honeypot_hits[key] = entry
             self._save()
 
-    def decision(self, hwid: bytes, fingerprint: bytes) -> str | None:
-        """What the approval flow says about this machine, if anything."""
+    def decision(self, hwid: bytes, fingerprint: bytes,
+                 now: int | None = None) -> str | None:
+        """What the approval flow says about this machine, if anything.
+
+        A timed approval (`approve --days N`) whose end has passed answers
+        `expired`, not `pending`: the operator *did* decide, and re-running
+        `approve --days N` is the renewal. `now` is injectable so the tests
+        can stand still while the subscription runs out.
+        """
+        if now is None:
+            now = int(time.time())
         machine, build = hwid.hex(), fingerprint.hex()
         with self.lock:
             if build in self.revoked:
@@ -357,23 +391,67 @@ class Store:
             if machine in self.denied:
                 return E_DENIED
             if machine in self.approvals:
+                granted_until = self.approvals[machine]
+                if granted_until and granted_until <= now:
+                    return E_EXPIRED
                 return None            # let in
         return E_PENDING                 # nobody has decided yet
 
-    def approve(self, hwid: str, known_only: bool = True) -> bool:
+    def subscription_end(self, hwid: bytes) -> int | None:
+        """When this machine's grant runs out: a unix time, 0 for "forever",
+        or None when the machine was never approved at all.
+
+        The handler caps the lease it is about to mint at this end, so a
+        subscription cannot be stretched by asking for a fresh lease one
+        second before it lapses: the new lease still dies with the grant.
+        """
+        with self.lock:
+            return self.approvals.get(hwid.hex())
+
+    @staticmethod
+    def _subscription_days(days) -> float:
+        """Validate an `approve --days` value, or raise ValueError.
+
+        Booleans are ints in Python, so `true` would otherwise become a
+        one-day subscription -- the kind of typo a JSON client makes when
+        it sends the wrong field entirely.
+        """
+        if isinstance(days, bool) or not isinstance(days, (int, float)):
+            raise ValueError("days wants a positive number of days")
+        if days != days or days <= 0 or days > MAX_SUBSCRIPTION_DAYS:
+            raise ValueError("days wants a positive number of days")
+        return float(days)
+
+    def approve(self, hwid: str, known_only: bool = True, days=None,
+                now: int | None = None) -> bool:
         """Let this machine in. Returns False when it never asked.
 
         `known_only` is the queue workflow ("approve the request I just read");
         an operator who has the id from a support ticket can pre-approve
         instead (`known_only=False`), and the request log then fills in when
         the customer actually runs the build.
+
+        `days` turns the grant into a subscription: it runs out `days` from
+        now -- or from the current end, when the machine still has time
+        left, so renewing early stacks instead of throwing the paid-for
+        days away. Without `days` the grant is for good (0), which also
+        clears a subscription an operator no longer wants to time-box.
         """
         if len(hwid) != 32 or hwid.strip("0123456789abcdef"):
             return False
+        granted_days = None if days is None else self._subscription_days(days)
+        if now is None:
+            now = int(time.time())
         with self.lock:
             if known_only and hwid not in self.requests:
                 return False
-            self.approvals.add(hwid)
+            if granted_days is None:
+                granted_until = 0
+            else:
+                current = self.approvals.get(hwid, 0)
+                base = current if current > now else now
+                granted_until = base + int(granted_days * 86400)
+            self.approvals[hwid] = granted_until
             self.denied.discard(hwid)
             self._save()
             return True
@@ -383,7 +461,7 @@ class Store:
             if hwid not in self.requests:
                 return False
             self.denied.add(hwid)
-            self.approvals.discard(hwid)
+            self.approvals.pop(hwid, None)
             self.machines.pop(hwid, None)
             self._save()
             return True
@@ -403,13 +481,21 @@ class Store:
 
     def snapshot(self) -> dict:
         with self.lock:
+            now = int(time.time())
             return {
                 "machines": len(self.machines),
                 "nonces": len(self.nonces),
                 "approved": len(self.approvals),
                 "denied": len(self.denied),
                 "revoked": sorted(self.revoked),
-                "pending": sorted(set(self.requests) - self.approvals - self.denied),
+                "pending": sorted(set(self.requests)
+                                  - set(self.approvals) - self.denied),
+                # Timed approvals (`approve --days`): every approved machine
+                # with when its grant runs out (0 = forever), and the ones
+                # already past it -- the renewal queue beside the new queue.
+                "subscriptions": dict(self.approvals),
+                "expired": sorted(k for k, until in self.approvals.items()
+                                  if until and until <= now),
                 "requests": {k: dict(v) for k, v in self.requests.items()},
                 "honeypots": {k: dict(v) for k, v in self.honeypot_hits.items()},
             }
@@ -788,15 +874,17 @@ class Handler(BaseHTTPRequestHandler):
         cfg.store.note_request(request["hwid"], request["fingerprint"],
                                request["tag"], now)
         if cfg.approve:
-            verdict = cfg.store.decision(request["hwid"], request["fingerprint"])
+            verdict = cfg.store.decision(request["hwid"], request["fingerprint"], now)
             if verdict:
                 self._reply(403, PREFIX.decode() + " error=" + verdict)
                 return
         else:
             # Open mode still honours a per-machine refusal made through the
-            # admin API: an operator who denied one machine meant it.
-            verdict = cfg.store.decision(request["hwid"], request["fingerprint"])
-            if verdict in (E_DENIED, E_REVOKED):
+            # admin API: an operator who denied one machine meant it, and a
+            # timed grant (`approve --days`) that has run out is a refusal
+            # with a date on it -- open mode must not quietly un-expire it.
+            verdict = cfg.store.decision(request["hwid"], request["fingerprint"], now)
+            if verdict in (E_DENIED, E_REVOKED, E_EXPIRED):
                 self._reply(403, PREFIX.decode() + " error=" + verdict)
                 return
 
@@ -817,6 +905,12 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         expires = now + int(cfg.days * 86400)
+        # A subscription caps the lease: without the cap, one request a
+        # second before the grant lapses would mint a full-length lease and
+        # the subscription would only ever end for stingy customers.
+        subscription_end = cfg.store.subscription_end(request["hwid"])
+        if subscription_end and subscription_end < expires:
+            expires = subscription_end
         lease = issue_lease(cfg.secret, request["tag"], request["fingerprint"],
                             request["hwid"], request["nonce"], expires)
         # 140 bytes when a signer key is configured, 76 otherwise: a build
@@ -933,12 +1027,29 @@ class AdminHandler(BaseHTTPRequestHandler):
             # "force" pre-approves an id the operator has out of band (a
             # ticket), so the customer does not have to fail once first.
             known_only = not bool(body.get("force"))
-            if not store.approve(machine, known_only=known_only):
+            # "days" makes it a subscription instead of a forever grant:
+            # the lease cap and the `expired` refusal above do the rest.
+            days = body.get("days")
+            try:
+                granted = store.approve(machine, known_only=known_only, days=days)
+            except ValueError as bad:
+                self._json(400, {"error": str(bad)})
+                return
+            if not granted:
                 self._json(404, {"error": "no such machine id in the request log "
                                           "(send \"force\": true to pre-approve)"})
                 return
-            print("activate: approved %s" % machine[:16], file=sys.stderr)
-            self._json(200, {"approved": machine})
+            # 0 in the store means "forever"; JSON null says the same thing
+            # to a reader without the store format in their head.
+            granted_until = store.approvals.get(machine, 0) or None
+            print("activate: approved %s%s" % (
+                machine[:16],
+                "" if granted_until is None else " until %d" % granted_until),
+                file=sys.stderr)
+            reply = {"approved": machine, "expires": granted_until}
+            if days is not None:
+                reply["days"] = days
+            self._json(200, reply)
             return
         if path == "/admin/deny":
             machine = str(body.get("hwid", "")).lower()

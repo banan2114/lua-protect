@@ -332,12 +332,14 @@ numbered_menu() {
 # --------------------------------------------------- arrow-key menu (tty)
 # Full-screen menu on the terminal's alternate screen (like nano or
 # less): the menu never enters the scrollback, and leaving it restores
-# the shell screen exactly as it was. Keys are read one byte at a time
-# with dd(1) (so an arrow key's three bytes are never swallowed
-# together) under a cooked-down stty mode: no echo, no canonical line
-# editing, but ISIG left on so Ctrl-C still interrupts. Every exit
-# path -- quit, action, Ctrl-C, EOF -- leaves the alternate screen,
-# shows the cursor and restores the saved termios.
+# the shell screen exactly as it was. Menu actions run cooked-mode
+# inside the same buffer (see _arrow_cooked), so there is no flip to
+# the shell screen and back. Keys are read one byte at a time with
+# dd(1) (so an arrow key's three bytes are never swallowed together)
+# under a cooked-down stty mode: no echo, no canonical line editing,
+# but ISIG left on so Ctrl-C still interrupts. Quitting, Ctrl-C and
+# EOF leave the alternate screen, show the cursor and restore the
+# saved termios.
 _saved_term=""
 _term_restore() {
     if [ -n "${_saved_term:-}" ]; then
@@ -368,6 +370,30 @@ _arrow_setup() {
 _arrow_teardown() {
     _arrow_exit
     trap - EXIT INT TERM
+}
+
+# _arrow_cooked -- cooked mode for running an action WITHOUT leaving
+# the alternate screen: prompts and output scroll inside the menu
+# buffer instead of flipping to the shell screen and back (and are
+# gone with the buffer on exit -- they never enter the scrollback).
+# INT/TERM get a no-op trap while an action runs, so Ctrl-C aborts
+# just the action (or the server) and returns to the pause/menu; the
+# EXIT trap stays armed so a dying script still leaves the screen
+# cleanly.
+_arrow_cooked() {
+    trap ':' INT TERM
+    printf '\033[?25h'
+    _term_restore
+}
+
+# _arrow_raw -- back to keypress mode after an action (the alternate
+# screen was never left): re-arm the traps, hide the cursor; the
+# caller repaints the menu with CLEAR=1 over the action's output.
+_arrow_raw() {
+    trap '_arrow_exit; exit 130' INT TERM
+    trap '_arrow_exit' EXIT
+    stty -echo -icanon isig min 1 time 0 2>/dev/null || return 1
+    printf '\033[?25l'
 }
 
 _read_byte() { # echoes a decimal byte value; empty on EOF/timeout
@@ -456,10 +482,10 @@ arrow_menu() {
                     _sel=${_key#digit:}
                     if [ "$_sel" = "0" ]; then break; fi
                 fi
-                _arrow_teardown
+                _arrow_cooked
                 run_action "$_sel" || true
                 if ! menu_pause; then break; fi
-                _arrow_setup || return 1
+                _arrow_raw || break
                 render_menu "$_sel" 1
                 continue
                 ;;

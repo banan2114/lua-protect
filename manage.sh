@@ -280,10 +280,17 @@ run_action() {
     esac
 }
 
+# menu_pause -- wait for Enter; returns 1 when the user typed q at the
+# pause, so callers quit the menu instead of looping back into it
+# (a q pressed while an action ran must not be silently swallowed).
 menu_pause() {
     printf '\nPress Enter to return to the menu...' >&2
     _pause=""
     IFS= read -r _pause || _pause=""
+    case "$_pause" in
+        q|Q) return 1 ;;
+    esac
+    return 0
 }
 
 # ------------------------------------------------- numbered menu (fallback)
@@ -309,11 +316,11 @@ numbered_menu() {
                 ;;
             1|2|3|4|5|6|7|8|9|10)
                 run_action "$_choice"
-                menu_pause
+                if ! menu_pause; then say "Bye."; return 0; fi
                 ;;
             s|S)
                 run_action 10
-                menu_pause
+                if ! menu_pause; then say "Bye."; return 0; fi
                 ;;
             *)
                 say "Unknown choice '$_choice' -- enter a number from the menu, or 0 to quit."
@@ -323,10 +330,14 @@ numbered_menu() {
 }
 
 # --------------------------------------------------- arrow-key menu (tty)
-# Reads single keypresses with dd(1) (one byte per read, so an arrow
-# key's three bytes are never swallowed together) under a cooked-down
-# stty mode: no echo, no canonical line editing, but ISIG left on so
-# Ctrl-C still interrupts. Every exit path restores the saved termios.
+# Full-screen menu on the terminal's alternate screen (like nano or
+# less): the menu never enters the scrollback, and leaving it restores
+# the shell screen exactly as it was. Keys are read one byte at a time
+# with dd(1) (so an arrow key's three bytes are never swallowed
+# together) under a cooked-down stty mode: no echo, no canonical line
+# editing, but ISIG left on so Ctrl-C still interrupts. Every exit
+# path -- quit, action, Ctrl-C, EOF -- leaves the alternate screen,
+# shows the cursor and restores the saved termios.
 _saved_term=""
 _term_restore() {
     if [ -n "${_saved_term:-}" ]; then
@@ -334,19 +345,32 @@ _term_restore() {
     fi
 }
 
+# _arrow_exit -- show the cursor, leave the alternate screen, restore
+# the termios. Runs from the traps so Ctrl-C cannot strand the user in
+# a hidden-cursor alternate screen; harmless to run twice.
+_arrow_exit() {
+    printf '\033[?25h\033[?1049l'
+    _term_restore
+}
+
 _arrow_setup() {
     _saved_term=$(stty -g 2>/dev/null) || return 1
-    trap '_term_restore; exit 130' INT TERM
-    trap '_term_restore' EXIT
-    stty -echo -icanon isig min 1 time 0 2>/dev/null || return 1
+    trap '_arrow_exit; exit 130' INT TERM
+    trap '_arrow_exit' EXIT
+    if ! stty -echo -icanon isig min 1 time 0 2>/dev/null; then
+        _term_restore
+        trap - EXIT INT TERM
+        return 1
+    fi
+    printf '\033[?1049h\033[?25l'
 }
 
 _arrow_teardown() {
-    _term_restore
+    _arrow_exit
     trap - EXIT INT TERM
 }
 
-_read_byte() { # echoes a decimal byte value; empty on EOF
+_read_byte() { # echoes a decimal byte value; empty on EOF/timeout
     dd bs=1 count=1 2>/dev/null | od -An -tu1 2>/dev/null | tr -d ' \n'
 }
 
@@ -355,8 +379,12 @@ read_key() {
     _b1=$(_read_byte)
     if [ -z "$_b1" ]; then printf 'quit'; return; fi
     case "$_b1" in
-        27) # ESC: arrow keys send ESC [ A/B, already queued behind it
+        27) # ESC: an arrow key sends ESC [ A/B right behind it; a lone
+            # Esc gets a 0.1s VTIME peek so it quits instead of hanging
+            stty min 0 time 1 2>/dev/null || true
             _b2=$(_read_byte)
+            stty min 1 time 0 2>/dev/null || true
+            if [ -z "$_b2" ]; then printf 'quit'; return; fi
             if [ "$_b2" = "91" ]; then
                 _b3=$(_read_byte)
                 case "$_b3" in
@@ -372,13 +400,18 @@ read_key() {
         106) printf 'down' ;;   # j
         107) printf 'up' ;;     # k
         113|81) printf 'quit' ;; # q Q
+        4) printf 'quit' ;;      # Ctrl-D
         48|49|50|51|52|53|54|55|56|57) printf 'digit:%s' "$((_b1 - 48))" ;;
         *) printf 'other' ;;
     esac
 }
 
-render_menu() { # render_menu SELECTED
-    printf '\033[H\033[2J'
+render_menu() { # render_menu SELECTED [CLEAR]
+    # Steady-state redraws home the cursor and paint over the same
+    # lines (identical bytes where nothing changed) instead of
+    # clearing the screen first -- no flicker on arrow-key navigation.
+    # CLEAR=1 paints onto a freshly entered alternate screen.
+    if [ "${2:-}" = "1" ]; then printf '\033[H\033[2J'; else printf '\033[H'; fi
     print_art
     menu_status_lines
     say ""
@@ -397,7 +430,7 @@ render_menu() { # render_menu SELECTED
         _i=$((_i+1))
     done
     say ""
-    say "  Up/Down or j/k: move    Enter: select    q: quit"
+    say "  Up/Down or j/k: move    Enter: select    q/Esc: quit"
 }
 
 arrow_menu() {
@@ -408,8 +441,8 @@ arrow_menu() {
     fi
     _arrow_setup || return 1
     _sel=1
+    render_menu "$_sel" 1
     while :; do
-        render_menu "$_sel"
         _key=$(read_key)
         case "$_key" in
             up)
@@ -424,14 +457,16 @@ arrow_menu() {
                     if [ "$_sel" = "0" ]; then break; fi
                 fi
                 _arrow_teardown
-                printf '\033[2J\033[H'
                 run_action "$_sel" || true
-                menu_pause
+                if ! menu_pause; then break; fi
                 _arrow_setup || return 1
+                render_menu "$_sel" 1
+                continue
                 ;;
             quit) break ;;
             *) ;;
         esac
+        render_menu "$_sel"
     done
     _arrow_teardown
     say "Bye."

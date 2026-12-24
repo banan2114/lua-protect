@@ -16,8 +16,10 @@ banner (big ANSI-shadow block letters in a blood-red gradient on
 wide terminals, a compact figlet on narrower ones), a header showing the LuaJIT version and
 whether your server answers, then a menu you drive with the arrow keys
 (up/down or
-`j`/`k`, Enter to select, `q` to quit; the list wraps around and typing
-a digit jumps straight to that item). The items cover both protect
+`j`/`k`, Enter to select, `q`, Esc or Ctrl-D to quit; the list wraps
+around and typing a digit jumps straight to that item). Like nano, the
+menu draws on the alternate screen, so nothing lands in your scrollback
+and your shell screen comes back exactly as it was when you leave. The items cover both protect
 modes, clean, set up / roll back the server, status, approve, running
 the server, doctor and a smoke test, and the menu loops back after each
 action. Without a terminal (pipes, `TERM=dumb`, `NO_COLOR=1`) it

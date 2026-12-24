@@ -1569,7 +1569,7 @@ end
 -- ox_build.inc). Nothing else tells the two kinds apart: they have the same ABI
 -- and the same exports, and a mismatch shows up as "bad payload" with no clue.
 local function module_activation(path, names)
-    return (module_symbol(path, names, "int", "ox_require_activation"))
+    return module_symbol(path, names, "int", "ox_require_activation")
 end
 
 -- The numbers the module was compiled with (grace, offline cap). They live in
@@ -1931,8 +1931,22 @@ local function apply_native_activation(resolved, native)
     end
     -- The rebuild has to consume the header just written: a command that builds
     -- some other module (or nothing) leaves the artifact gated in Lua only,
-    -- which is exactly the fail-open this whole path exists to prevent.
-    if module_activation(resolved.native_lib, resolved.native_names_map) ~= 1 then
+    -- which is exactly the fail-open this whole path exists to prevent. A module
+    -- this builder cannot load at all (a Windows .dll cross-built on Linux, say)
+    -- cannot answer either way: that is "cannot tell", the same verdict every
+    -- other probe gives a foreign module, so it warns instead of refusing --
+    -- the cc command is the build's own, and the artifact still checks the gate
+    -- at run time on its target. A module that loads and answers other than 1
+    -- still refuses.
+    local gate, gate_why = module_activation(resolved.native_lib, resolved.native_names_map)
+    if gate ~= 1 then
+        if gate == nil and (gate_why == "load" or gate_why == "ffi") then
+            return path, "activate: cannot verify that " .. tostring(resolved.native_lib) ..
+                " compiled in the activation gate: this builder cannot load a module " ..
+                "for another OS" .. (gate_why == "ffi" and " (no ffi in the builder)" or "") ..
+                ". Make sure the --native-cc command rebuilds native/ox.c with " .. path ..
+                " next to it, and run the artifact once on the target OS before shipping"
+        end
         error("activate: `" .. resolved.native_cc .. "` did not produce a module that " ..
             "requires activation: rebuild " .. tostring(resolved.native_lib) ..
             " from " .. path .. " (the header must sit next to native/ox.c)", 2)
@@ -2658,7 +2672,8 @@ local function protect_impl(source, options)
         -- is about to be built, otherwise the module and the .lua disagree about
         -- who has to activate (and the mistake only shows at run time, as
         -- "damaged payload").
-        apply_native_activation(resolved, native.activate)
+        local _, act_warning = apply_native_activation(resolved, native.activate)
+        if act_warning then warnings[#warnings + 1] = act_warning end
         if resolved.native_cc and not resolved.native_runtime then
             -- Nothing is generated before the embedding, so the module can be
             -- rebuilt right here: a lease or a secret that went stale in the

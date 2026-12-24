@@ -732,6 +732,35 @@ else
             "wrong message: " .. tostring(err))
     end)
 
+    test("a module for another OS warns instead of refusing the gate check", function()
+        -- Cross-builds (a Windows .dll compiled on Linux with MinGW) cannot be
+        -- loaded here, so the module cannot answer whether the gate compiled
+        -- in: that is "cannot tell", and the build warns and proceeds instead
+        -- of refusing every cross-build. A module that loads and answers other
+        -- than 1 still refuses (the test above). The cc command below stands
+        -- in for the cross compiler: it leaves a file this builder cannot load.
+        local cross_dir = DIR .. "/crossbuild"
+        sh("mkdir -p '" .. cross_dir .. "'")
+        local target = cross_dir .. "/ox.dll"
+        write_file(target, "MZ not really a PE image")
+        local ok, _, info = pcall(luaprotect.protect, read_file(ART), {
+            preset = "balanced", seed = 7,
+            native_lib = target, native_secret = SECRET_PATH,
+            native_cc = "cp '" .. DIR .. "/app.lua' '" .. target .. "'",
+            activate_inc = cross_dir .. "/ox_build.inc",
+            activate_url = "http://127.0.0.1:9/activate",
+        })
+        assert(ok, "a cross build was refused: " .. tostring(info))
+        local warned = false
+        for _, warning in ipairs((type(info) == "table" and info.warnings) or {}) do
+            if warning:find("cannot verify", 1, true)
+                and warning:find("another OS", 1, true) then
+                warned = true
+            end
+        end
+        assert(warned, "the cross build carried no cannot-verify warning")
+    end)
+
     if jit and jit.os == "Linux" then
         local BIN = DIR .. "/bin"
         local FAKE = DIR .. "/fake"

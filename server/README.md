@@ -383,6 +383,32 @@ artifact loads.
 - **Revocation UI.** To revoke, stop issuing: delete the machine from the store or
   let the lease expire (at most `ACTIVATION_DAYS` plus the artifact's grace).
 
+### Cross-build the Windows module on Linux
+
+No Windows machine needed for the build itself: MinGW-w64 cross-compiles
+`ox.dll`, and the builder treats a module it cannot load (a PE on a Linux
+builder) as "cannot tell" -- the ABI, gate and key probes become warnings
+instead of checks. Seal and embed work the same way: both operate on the
+file bytes, never on a loaded image. The one thing a cross-build cannot do
+is prove itself: run the artifact once on Windows before shipping.
+
+```sh
+sudo apt install gcc-mingw-w64-x86-64
+
+luajit tools/luaprotect.lua app.lua -o dist/app.lua --preset max \
+    --native-lib native/ox.dll --native-secret native/secret.key \
+    --native-cc "x86_64-w64-mingw32-gcc -shared -O2 -fvisibility=hidden -static-libgcc -fno-ident -fno-asynchronous-unwind-tables -fno-unwind-tables -Wl,--build-id=none -o native/ox.dll native/ox.c -ladvapi32 && x86_64-w64-mingw32-strip --remove-section=.comment native/ox.dll" \
+    --activate-url "https://lic.example.com/activate" ...
+```
+
+The compile line mirrors the MinGW branch of `native/build-windows.bat`
+(`-static-libgcc` keeps libgcc out of the imports, the `--build-id`/`.comment`
+removals keep the toolchain's name out of the image). `--activate-url` still
+writes `native/ox_build.inc` next to `ox.c` and the same command rebuilds the
+module with the gate compiled in; with `--native-sealed` the builder links
+twice through the same command and zero-pads the PE stamps exactly as it
+does for a native MinGW build.
+
 ## Tests
 
 ```sh

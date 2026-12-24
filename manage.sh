@@ -234,16 +234,15 @@ print_art() {
 
 item_label() {
     case "$1" in
-        1) printf '%s' "Protect a script (artifact + module beside it)" ;;
-        2) printf '%s' "Protect a script -- ONE FILE (module embedded)" ;;
-        3) printf '%s' "Clean build garbage" ;;
-        4) printf '%s' "Set up the activation server (first time / new domain)" ;;
-        5) printf '%s' "Roll back the activation server" ;;
-        6) printf '%s' "Server status (who is waiting, subscriptions)" ;;
-        7) printf '%s' "Approve a machine (add --days for a subscription)" ;;
-        8) printf '%s' "Run the server here (Ctrl-C stops it)" ;;
-        9) printf '%s' "Doctor (prerequisites / server health check)" ;;
-        10) printf '%s' "Smoke test (quick sanity check)" ;;
+        1) printf '%s' "Protect a script -- ONE FILE (module embedded)" ;;
+        2) printf '%s' "Clean build garbage" ;;
+        3) printf '%s' "Set up the activation server (first time / new domain)" ;;
+        4) printf '%s' "Roll back the activation server" ;;
+        5) printf '%s' "Server status (who is waiting, subscriptions)" ;;
+        6) printf '%s' "Approve a machine (add --days for a subscription)" ;;
+        7) printf '%s' "Run the server here (Ctrl-C stops it)" ;;
+        8) printf '%s' "Doctor (prerequisites / server health check)" ;;
+        9) printf '%s' "Smoke test (quick sanity check)" ;;
     esac
 }
 
@@ -251,13 +250,12 @@ item_label() {
 # the next screen; delegates run with the terminal back in cooked mode).
 run_action() {
     case "$1" in
-        1) if need_luajit; then sh tools/protect.sh --no-embed || true; fi ;;
-        2) if need_luajit; then sh tools/protect.sh --embed || true; fi ;;
-        3) sh tools/clean.sh || true ;;
-        4) sh server/setup.sh || true ;;
-        5) sh server/uninstall.sh || true ;;
-        6) if need_luajit; then server_lua status || true; fi ;;
-        7)
+        1) if need_luajit; then sh tools/protect.sh --embed || true; fi ;;
+        2) sh tools/clean.sh || true ;;
+        3) sh server/setup.sh || true ;;
+        4) sh server/uninstall.sh || true ;;
+        5) if need_luajit; then server_lua status || true; fi ;;
+        6)
             if need_luajit; then
                 printf 'Machine id (HWID, 32 hex) to approve: ' >&2
                 _hwid=""; IFS= read -r _hwid || _hwid=""
@@ -274,9 +272,9 @@ run_action() {
                 fi
             fi
             ;;
-        8) if need_luajit; then server_lua run || true; fi ;;
-        9) doctor || true ;;
-        10) if need_luajit; then "$LUAJIT_BIN" tests/smoke.lua || true; fi ;;
+        7) if need_luajit; then server_lua run || true; fi ;;
+        8) doctor || true ;;
+        9) if need_luajit; then "$LUAJIT_BIN" tests/smoke.lua || true; fi ;;
     esac
 }
 
@@ -301,7 +299,7 @@ numbered_menu() {
         menu_header
         say "What do you want to do?"
         _i=1
-        while [ "$_i" -le 10 ]; do
+        while [ "$_i" -le 9 ]; do
             printf '  %s  %s\n' "$_i" "$(item_label "$_i")"
             _i=$((_i+1))
         done
@@ -314,7 +312,7 @@ numbered_menu() {
                 say "Bye."
                 return 0
                 ;;
-            1|2|3|4|5|6|7|8|9|10)
+            1|2|3|4|5|6|7|8|9)
                 run_action "$_choice"
                 if ! menu_pause; then say "Bye."; return 0; fi
                 ;;
@@ -443,7 +441,7 @@ render_menu() { # render_menu SELECTED [CLEAR]
     say ""
     say "  What do you want to do?"
     _i=1
-    while [ "$_i" -le 10 ]; do
+    while [ "$_i" -le 9 ]; do
         if [ "$_i" = "$1" ]; then
             if [ "$_COLOR" = "1" ]; then
                 printf '  \033[7m> %s\033[0m\n' "$(item_label "$_i")"
@@ -472,10 +470,10 @@ arrow_menu() {
         _key=$(read_key)
         case "$_key" in
             up)
-                if [ "$_sel" -le 1 ]; then _sel=10; else _sel=$((_sel-1)); fi
+                if [ "$_sel" -le 1 ]; then _sel=9; else _sel=$((_sel-1)); fi
                 ;;
             down)
-                if [ "$_sel" -ge 10 ]; then _sel=1; else _sel=$((_sel+1)); fi
+                if [ "$_sel" -ge 9 ]; then _sel=1; else _sel=$((_sel+1)); fi
                 ;;
             enter|digit:*)
                 if [ "${_key#digit:}" != "$_key" ]; then

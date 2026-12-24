@@ -19,8 +19,10 @@ whether your server answers, then a menu you drive with the arrow keys
 `j`/`k`, Enter to select, `q`, Esc or Ctrl-D to quit; the list wraps
 around and typing a digit jumps straight to that item). Like nano, the
 menu draws on the alternate screen, so nothing lands in your scrollback
-and your shell screen comes back exactly as it was when you leave. The items cover both protect
-modes, clean, set up / roll back the server, status, approve, running
+and your shell screen comes back exactly as it was when you leave --
+menu actions run inside that same buffer, so the screen never flips to
+your shell and back. The items cover a one-file protected build,
+clean, set up / roll back the server, status, approve, running
 the server, doctor and a smoke test, and the menu loops back after each
 action. Without a terminal (pipes, `TERM=dumb`, `NO_COLOR=1`) it
 automatically falls back to the classic numbered prompt, quit with

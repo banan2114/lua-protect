@@ -413,6 +413,10 @@ _arrow_cooked() {
     trap ':' INT TERM
     printf '\033[?25h'
     _term_restore
+    # The frame ends without a trailing newline (scroll guard on the
+    # last row), so the first action prompt would glue onto the footer
+    # line; start the action output on a fresh line.
+    printf '\n'
 }
 
 # _arrow_raw -- back to keypress mode after an action (the alternate

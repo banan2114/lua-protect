@@ -386,7 +386,12 @@ set -- "$LUAJIT_BIN" tools/luaprotect.lua "$INPUT" -o "$OUTPUT" \
     --native-lib "$LIB" \
     --native-secret native/secret.key \
     --native-cc "$NATIVE_CC" \
-    --activate-url "$URL"
+    --activate-url "$URL" \
+    --quiet
+# ^ --quiet: this script already narrates the steps that matter above
+# and below (build, embed, done); luaprotect's summary block (seed,
+# decoys, build mark, ...) is developer telemetry that buries them.
+# Real errors still print and exit nonzero.
 if [ "$EMBED" = "1" ]; then
     set -- "$@" --native-embed
 fi
@@ -404,6 +409,11 @@ if [ -f "$DATA/signer.key" ]; then
     set -- "$@" --activate-sign-key "$DATA/signer.key"
 else
     say "note: $DATA/signer.key is missing -- building without signed leases (unsigned builds only)."
+fi
+if [ "$TARGET" = "windows" ] && [ "$IS_WINDOWS" = "0" ]; then
+    # The cross-build caveats luaprotect would print (cannot load the
+    # module here to check its ABI / activation gate), as one line.
+    say "note: cross-built module -- this builder cannot load it to double-check the ABI and activation gate; run the artifact once on Windows before shipping."
 fi
 "$@"
 

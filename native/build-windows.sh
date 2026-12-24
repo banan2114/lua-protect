@@ -40,8 +40,10 @@ fi
 # to %TEMP% and loads it there, and Windows looks for dependencies next to the
 # DLL, not next to gcc. -fno-ident and the rest drop the build-id note and the
 # section that names the compiler, so a byte scan of the DLL says nothing
-# about how it was built. Same line as build-windows.bat.
-"$CC" -shared -O2 -fvisibility=hidden -static-libgcc -fno-ident \
+# about how it was built. Same line as build-windows.bat. -Wno-multichar
+# silences the known-benign warning from machine_id's firmware-table probe
+# (it would otherwise spam every rebuild, and protect runs this often).
+"$CC" -shared -O2 -fvisibility=hidden -static-libgcc -fno-ident -Wno-multichar \
     -fno-asynchronous-unwind-tables -fno-unwind-tables -Wl,--build-id=none \
     -DOX_BUILD_EXPIRES="$EXPIRES" -o ox.dll ox.c -ladvapi32
 
@@ -67,7 +69,7 @@ fi
 if [ -n "$CC32" ]; then
     # Intentional word splitting: CC32 may be "<gcc> -m32".
     # shellcheck disable=SC2086
-    if $CC32 -shared -O2 -fvisibility=hidden -static-libgcc -fno-ident \
+    if $CC32 -shared -O2 -fvisibility=hidden -static-libgcc -fno-ident -Wno-multichar \
         -fno-asynchronous-unwind-tables -fno-unwind-tables -Wl,--build-id=none \
         -DOX_BUILD_EXPIRES="$EXPIRES" -o ox32.dll ox.c -ladvapi32; then
         _strip32=$(printf '%s' "$CC32" | cut -d' ' -f1)

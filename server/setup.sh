@@ -148,10 +148,42 @@ say ""
 say "Answer the questions (Enter = the default shown in brackets)."
 ask HOST "Domain or IP of this server" ""
 if [ -z "$HOST" ]; then
-    HOST=$(curl -fsS --max-time 3 https://ifconfig.me 2>/dev/null || true)
-    [ -n "$HOST" ] || HOST=$(hostname -I 2>/dev/null | awk '{print $1}')
-    [ -n "$HOST" ] || die "could not determine the server IP -- enter a domain/IP manually"
-    say "Detected server address: $HOST"
+    # Auto-detect the public IPv4. -4 matters: on a dual-stack host curl
+    # otherwise happily returns the IPv6 address, which cannot be a
+    # Caddy site address here (and the validation below would kill the
+    # whole run). Echo services first, then the local interface list --
+    # filtered to a global IPv4 (no IPv6, loopback, link-local or
+    # RFC1918, which would only offer a nip.io name for the wrong IP).
+    # Anything undetected falls through to asking the user by hand.
+    HOST=""
+    for _url in https://ifconfig.me https://icanhazip.com; do
+        _det=$(curl -4 -fsS --max-time 3 "$_url" 2>/dev/null || true)
+        case "$_det" in
+            *[!0-9.]*|*.*.*.*.*|'') ;;       # not a clean IPv4 literal: next source
+            *.*.*.*) HOST="$_det"; break ;;  # exactly-shaped IPv4: accept
+            *) ;;                            # digits/dots, wrong shape: next source
+        esac
+    done
+    if [ -z "$HOST" ]; then
+        for _tok in $(hostname -I 2>/dev/null); do
+            case "$_tok" in
+                *[!0-9.]*|*.*.*.*.*) continue ;;  # IPv6 / not IPv4-shaped / >3 dots
+                *.*.*.*) ;;                        # IPv4-shaped: judge below
+                *) continue ;;
+            esac
+            case "$_tok" in
+                0.*|10.*|127.*|169.254.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*) continue ;;
+            esac
+            HOST="$_tok"; break
+        done
+    fi
+    if [ -n "$HOST" ]; then
+        say "Detected server address: $HOST"
+    else
+        say "Could not auto-detect a public IPv4 address."
+        ask HOST "Domain or IP of this server" ""
+        [ -n "$HOST" ] || die "no server address given -- re-run and enter a domain or IPv4 at the first prompt"
+    fi
 fi
 
 # Reject anything that cannot be a DNS name in a Caddyfile site address or a

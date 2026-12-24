@@ -14,7 +14,8 @@
 #   4. build the artifact with --activate-url/--activate-sign-key and copy
 #      the module next to the output, where the artifact loading it expects
 #      -- or, with --embed, pack the module INTO the output: one file to
-#      ship, nothing beside it. Embed is the default on Windows.
+#      ship, nothing beside it. Embed is the default on every platform;
+#      answer no at its prompt (or pass --no-embed) for the sidecar module.
 #
 # Every answer can be preset from the environment, which also makes the
 # script scriptable (and is how the test suite drives it):
@@ -25,11 +26,15 @@
 #   LP_LUAJIT   luajit binary (default: luajit)
 #   LP_INPUT    script to protect (or the first argument)
 #   LP_OUTPUT   protected output (default: dist/<name>.protected.lua)
-#   LP_URL      activation endpoint (default: http://127.0.0.1:<port>/activate
-#               from server-data/config.env)
+#   LP_URL      activation endpoint (default: ACTIVATION_URL from
+#               server-data/config.env -- setup.sh saves the public
+#               https URL there -- else http://127.0.0.1:<port>/activate).
+#               A bare host[:port] is accepted: https:// is prepended
+#               and /activate appended when missing.
 #   LP_PRESET   fast|balanced|max (default: max; embed needs balanced|max)
 #   LP_EMBED=1  pack the module into the output (single file; also the
-#               --embed flag; default on Windows, LP_EMBED=0 refuses)
+#               --embed flag; default: on -- LP_EMBED=0/--no-embed keeps
+#               the sidecar module beside the output)
 #   LP_SERVER_DATA  server data dir (default: server-data)
 #   LP_YES=1    never ask for confirmation (create server-data/, align
 #               secrets, ...)
@@ -53,8 +58,9 @@ usage: sh tools/protect.sh [script.lua] [--yes] [--embed|--no-embed]
 Asks for the script, activation URL and preset, aligns the module secret
 with server-data/, rebuilds the native module and builds the protected
 artifact. Without --embed the module (libox.so/libox.dylib/ox.dll) is
-copied beside the output and must ship with it; with --embed (default on
-Windows) the module is packed into the single output file. Answers can be
+copied beside the output and must ship with it; with --embed (the
+default everywhere; answer no or pass --no-embed for the sidecar) the
+module is packed into the single output file. Answers can be
 preset with LP_INPUT, LP_OUTPUT, LP_URL, LP_PRESET, LP_EMBED,
 LP_SERVER_DATA, LP_LUAJIT and LP_YES=1; see the header of this file.
 EOF
@@ -164,7 +170,18 @@ fi
 # ------------------------------------------------------------------ input
 INPUT=${LP_INPUT:-$POS1}
 if [ -z "$INPUT" ]; then
-    INPUT=$(ask "Lua script to protect (e.g. app.lua)" "")
+    # Idiot-proof default: the obvious script in the directory this was
+    # launched from wins the prompt (shown in brackets; Enter takes it)
+    # -- app.lua, then main.lua, then the only root-level *.lua if there
+    # is exactly one.
+    _guess=""
+    if [ -f "$ORIG/app.lua" ]; then _guess="app.lua"
+    elif [ -f "$ORIG/main.lua" ]; then _guess="main.lua"
+    else
+        set -- "$ORIG"/*.lua
+        if [ "$#" = "1" ] && [ -f "$1" ]; then _guess=$(basename "$1"); fi
+    fi
+    INPUT=$(ask "Lua script to protect" "$_guess")
 fi
 [ -n "$INPUT" ] || die "no script given (usage: sh tools/protect.sh app.lua)"
 case "$INPUT" in
@@ -192,15 +209,30 @@ APPROVE=$(cfg_value ACTIVATION_APPROVE "$DATA/config.env")
 # -------------------------------------------------------------------- url
 URL=${LP_URL:-}
 if [ -z "$URL" ]; then
-    URL=$(ask "Activation URL (the server's /activate endpoint)" "http://127.0.0.1:$PORT/activate")
+    # Default: the public URL server/setup.sh saved into config.env when
+    # it set this server up; loopback for a server that only exists on
+    # this machine so far. Enter accepts it as shown.
+    URL=$(cfg_value ACTIVATION_URL "$DATA/config.env")
+    [ -n "$URL" ] || URL="http://127.0.0.1:$PORT/activate"
+    URL=$(ask "Activation URL (the server's /activate endpoint)" "$URL")
 fi
+# Forgive the way people actually type it: stray spaces, a missing
+# scheme, a trailing slash, or a bare host[:port] with no path at all.
+URL=$(printf '%s' "$URL" | tr -d ' \t\r')
+while :; do case "$URL" in */) URL=${URL%/} ;; *) break ;; esac; done
+[ -n "$URL" ] || die "empty activation URL -- enter the server host (e.g. lic.example.com:9443); https:// is added for you"
 case "$URL" in
     http://*|https://*) ;;
-    *) die "activation URL must start with http:// or https:// (got: $URL)" ;;
+    //*) URL="https:$URL" ;;
+    *) URL="https://$URL" ;;
+esac
+case "$URL" in
+    *://*/*) ;;                # has a path: keep it (warned below if odd)
+    *) URL="$URL/activate" ;;  # bare host[:port]: append the endpoint
 esac
 case "$URL" in
     *127.0.0.1*|*localhost*)
-        say "note: $URL is loopback -- right for a local test, but customers must reach the server, so use the https:// URL from server/setup.sh there."
+        say "note: $URL is loopback -- fine for a local test; customers need the public https URL. server/setup.sh saves it in config.env (ACTIVATION_URL) and this prompt defaults to it."
         ;;
     */activate) ;;
     *) say "note: URL does not end in /activate -- keep it only if your proxy really serves the endpoint there." ;;
@@ -225,14 +257,21 @@ fi
 [ "$OUTPUT" != "$INPUT" ] || die "output would overwrite your source script -- pick a different name"
 
 # Embed asked last (Windows already defaulted it on above, and --embed /
-# LP_EMBED / --no-embed all count as already answered). Off Windows the
-# default stays the sidecar module -- the two-file layout some hosts need.
+# LP_EMBED / --no-embed all count as already answered). Default is yes --
+# one file to ship; no keeps the sidecar module some hosts need. Preset
+# fast is source-only (there is no VM loader to unpack the module with),
+# so there the answer is forced off instead of asked.
 if [ -z "$EMBED_SET" ]; then
-    _e=$(ask "Pack the module into the single output file (embed)?" "n")
-    case "$_e" in
-        y|Y|yes|YES) EMBED=1 ;;
-        *) EMBED=0 ;;
-    esac
+    if [ "$PRESET" = "fast" ]; then
+        EMBED=0
+        say "note: preset fast is source-only -- building without embed (the module stays a separate file)."
+    else
+        _e=$(ask "Pack the module into the single output file (embed)?" "y")
+        case "$_e" in
+            y|Y|yes|YES) EMBED=1 ;;
+            *) EMBED=0 ;;
+        esac
+    fi
 fi
 if [ "$EMBED" = "1" ] && [ "$PRESET" = "fast" ]; then
     die "--embed needs VM mode: use preset balanced or max (fast is source-only, there is no VM loader to unpack the module with)"

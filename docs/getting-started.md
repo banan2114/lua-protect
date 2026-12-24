@@ -13,7 +13,7 @@ Everything below is also reachable through the one front door,
 `manage.sh` in the repository root: launch it with no arguments
 (`sh manage.sh`, `./manage.sh`) and it becomes a small CLI -- a colored
 banner (big ANSI-shadow block letters in a blood-red gradient on
-wide terminals, a compact figlet on narrower ones), a header showing the LuaJIT version and
+wide terminals, a compact figlet on narrower ones), centered in the window, a header showing the LuaJIT version and
 whether your server answers, then a menu you drive with the arrow keys
 (up/down or
 `j`/`k`, Enter to select, `q`, Esc or Ctrl-D to quit; the list wraps
@@ -191,11 +191,17 @@ the module and builds the artifact:
 sh tools/protect.sh app.lua        # or: make protect
 ```
 
-By default the module is copied beside the output and ships with it (two
-files). Add `--embed` -- the default on Windows -- and the module is packed
-into the single output file: one `.lua` to hand over, nothing beside it
-(on Windows the loader unpacks the DLL under `%TEMP%` at start). Embed
-needs a VM preset (`balanced` or `max`, not `fast`).
+Every question has a working default, so pressing Enter through the
+helper builds a ready artifact: it guesses the script (`app.lua`, then
+`main.lua`, then the only root-level `*.lua`), defaults the activation
+URL to the public one `server/setup.sh` saved in `server-data/config.env`
+as `ACTIVATION_URL` (a bare `host[:port]` is accepted too -- `https://`
+and `/activate` are added for you), and packs the module into the single
+output file by default: one `.lua` to hand over, nothing beside it (on
+Windows the loader unpacks the DLL under `%TEMP%` at start). Embed needs
+a VM preset (`balanced` or `max`, not `fast`); answer no at its prompt
+(or pass `--no-embed`) for the old two-file layout, module copied beside
+the output.
 
 (Answers can be preset -- `LP_URL=... LP_YES=1 sh tools/protect.sh app.lua`
 -- which is also how it is tested.) The long command it runs for you, and

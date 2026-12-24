@@ -336,6 +336,10 @@ set_env "$DATA/config.env" ACTIVATION_HOST 127.0.0.1
 set_env "$DATA/config.env" ACTIVATION_PORT "$BACKEND_PORT"
 set_env "$DATA/config.env" ACTIVATION_DAYS "$DAYS"
 set_env "$DATA/config.env" ACTIVATION_APPROVE "$APPROVE"
+# Remember the public URL where builders look for it: tools/protect.sh
+# defaults its activation URL prompt to ACTIVATION_URL, so a build right
+# after setup needs no typing (and no guessing at loopback).
+set_env "$DATA/config.env" ACTIVATION_URL "https://$HOST:$HTTPS_PORT/activate"
 
 say "Checking configuration (doctor)..."
 "$LUAJIT" tools/server.lua doctor --dir server-data \

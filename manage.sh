@@ -127,7 +127,7 @@ doctor() {
     say "  sh manage.sh protect app.lua (build first, server can come later)"
 }
 
-menu_status_lines() {
+_status_capture() {
     if command -v "$LUAJIT_BIN" >/dev/null 2>&1; then
         _ver=$("$LUAJIT_BIN" -v 2>&1 | head -n 1)
     else
@@ -149,6 +149,18 @@ menu_status_lines() {
     else
         say "  server:   not set up yet (no server-data/)"
     fi
+}
+
+_status_cache=""
+menu_status_lines() {
+    # The header used to re-run luajit -v, two seds and a curl health
+    # check on every repaint -- every arrow keypress stalled on them.
+    # Compute once; the loops clear the cache on entry and after each
+    # action (setup/run may have changed the state being reported).
+    if [ -z "$_status_cache" ]; then
+        _status_cache=$(_status_capture)
+    fi
+    printf '%s\n' "$_status_cache"
 }
 
 menu_header() {
@@ -295,6 +307,7 @@ menu_pause() {
 # Used whenever there is no terminal to draw on (pipes, tests, LP_MENU=
 # numbers): read a whole line, dispatch, pause, loop.
 numbered_menu() {
+    _status_cache=""
     while :; do
         menu_header
         say "What do you want to do?"
@@ -314,10 +327,12 @@ numbered_menu() {
                 ;;
             1|2|3|4|5|6|7|8|9)
                 run_action "$_choice"
+                _status_cache=""
                 if ! menu_pause; then say "Bye."; return 0; fi
                 ;;
             s|S)
-                run_action 10
+                run_action 9
+                _status_cache=""
                 if ! menu_pause; then say "Bye."; return 0; fi
                 ;;
             *)
@@ -404,8 +419,8 @@ read_key() {
     if [ -z "$_b1" ]; then printf 'quit'; return; fi
     case "$_b1" in
         27) # ESC: an arrow key sends ESC [ A/B right behind it; a lone
-            # Esc gets a 0.1s VTIME peek so it quits instead of hanging
-            stty min 0 time 1 2>/dev/null || true
+            # Esc gets a 0.3s VTIME peek so it quits instead of hanging
+            stty min 0 time 3 2>/dev/null || true
             _b2=$(_read_byte)
             stty min 1 time 0 2>/dev/null || true
             if [ -z "$_b2" ]; then printf 'quit'; return; fi
@@ -465,6 +480,7 @@ arrow_menu() {
     fi
     _arrow_setup || return 1
     _sel=1
+    _status_cache=""
     render_menu "$_sel" 1
     while :; do
         _key=$(read_key)
@@ -483,6 +499,7 @@ arrow_menu() {
                 _arrow_cooked
                 run_action "$_sel" || true
                 if ! menu_pause; then break; fi
+                _status_cache=""
                 _arrow_raw || break
                 render_menu "$_sel" 1
                 continue
@@ -500,21 +517,34 @@ arrow_menu() {
 menu() {
     _tty_ok=0
     if [ -t 0 ] && [ -t 1 ] && command -v stty >/dev/null 2>&1 \
-        && command -v dd >/dev/null 2>&1 && command -v od >/dev/null 2>&1; then
+        && command -v dd >/dev/null 2>&1 && command -v od >/dev/null 2>&1 \
+        && command -v sed >/dev/null 2>&1 && command -v tr >/dev/null 2>&1; then
         _tty_ok=1
+    fi
+    # Too small for even the compact banner (56x22): painted lines would
+    # wrap and the in-place repaint smear. Unknown size (0) keeps the
+    # old behaviour -- arrows.
+    _too_small=0
+    if [ "$_tty_ok" = "1" ]; then
+        set -- $(stty size 2>/dev/null)
+        case "${2:-}" in ''|*[!0-9]*) ;; *) if [ "$2" -lt 56 ]; then _too_small=1; fi ;; esac
+        case "${1:-}" in ''|*[!0-9]*) ;; *) if [ "$1" -lt 22 ]; then _too_small=1; fi ;; esac
     fi
     case "${LP_MENU:-auto}" in
         numbers|number|num) numbered_menu ;;
         arrows|arrow)
-            if [ "$_tty_ok" = "1" ]; then
+            if [ "$_tty_ok" = "1" ] && [ "$_too_small" = "0" ]; then
                 arrow_menu || numbered_menu
+            elif [ "$_too_small" = "1" ]; then
+                say "Terminal too small for the arrow menu (needs at least 56x22) -- using the numbered menu."
+                numbered_menu
             else
                 say "Arrow menu needs a terminal -- using the numbered menu."
                 numbered_menu
             fi
             ;;
         *)
-            if [ "$_tty_ok" = "1" ] && [ "${TERM:-dumb}" != "dumb" ]; then
+            if [ "$_tty_ok" = "1" ] && [ "$_too_small" = "0" ] && [ "${TERM:-dumb}" != "dumb" ]; then
                 arrow_menu || numbered_menu
             else
                 numbered_menu

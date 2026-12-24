@@ -25,9 +25,9 @@ your shell and back. The items follow the workflow -- a one-file
 protected build, doctor, server setup, status, approve, running the
 server, then clean, rollback and a smoke test in the tail -- and the
 menu loops back after each
-action. Without a terminal (pipes, `TERM=dumb`, `NO_COLOR=1`) it
-automatically falls back to the classic numbered prompt, quit with
-`0`/`q`; `LP_MENU=numbers` forces that form, `LP_MENU=arrows` asks for
+action. Without a usable terminal (pipes, `TERM=dumb`, or a window
+smaller than 56x22) it automatically falls back to the classic
+numbered prompt, quit with `0`/`q`; `LP_MENU=numbers` forces that form, `LP_MENU=arrows` asks for
 the arrow form. Every step below is also a
 subcommand of it (`sh manage.sh protect app.lua`, `sh manage.sh clean`,
 `sh manage.sh server-setup`, `sh manage.sh approve --hwid HEX --days 30`)

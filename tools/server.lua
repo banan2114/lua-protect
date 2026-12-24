@@ -61,6 +61,9 @@ usage: luajit tools/server.lua <command> [options]
   status            GET /health and ask the admin API for a summary
 
   approve           let a waiting machine activate (--hwid HEX)
+                    --days N       subscription: the grant (and every lease)
+                    runs out N days from now; approve again to renew.
+                    Without --days the machine is in for good.
   deny              refuse a machine for good      (--hwid HEX)
   revoke            pull every lease of a build    (--fp HEX)
   unrevoke          hand a revoked build its leases back (--fp HEX)
@@ -314,6 +317,8 @@ ACTIVATION_MAX_MACHINES=3
 
 # approve = every NEW machine waits for `server.lua approve --hwid HEX`.
 # open    = machines activate on their own (quota + deny list still apply).
+# Either way, `approve --hwid HEX --days N` grants N days only (a
+# subscription): leases are capped at the end, then error=expired.
 ACTIVATION_APPROVE=%s
 
 # Revocation list, one build fingerprint (16 hex) per line. Append a line
@@ -612,6 +617,10 @@ local function cmd_admin(argv, sub)
         if not hwid then die(sub .. " needs --hwid HEX (the machine id from the pending request)") end
         extra = " --hwid " .. shell_quote(hwid)
         if has_flag(argv, "--force") then extra = extra .. " --force" end
+        if sub == "approve" then
+            local days = flag_value(argv, "--days")
+            if days ~= nil then extra = extra .. " --days " .. shell_quote(days) end
+        end
     elseif sub == "revoke" or sub == "unrevoke" then
         local fp = flag_value(argv, "--fp")
         if not fp then die(sub .. " needs --fp HEX (the build fingerprint)") end

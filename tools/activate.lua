@@ -60,7 +60,7 @@ usage: luajit tools/activate.lua <command> [options]
                     --curl PATH     curl binary (default "curl")
                     subcommands, first positional after the flags:
                       status | requests
-                      approve --hwid HEX [--force]
+                      approve --hwid HEX [--force] [--days N]
                       deny    --hwid HEX
                       revoke  --fp HEX | unrevoke --fp HEX
                     `--json` prints the raw reply instead of a summary.
@@ -247,6 +247,16 @@ local function admin(argv)
         if command == "approve" and fields.force then
             payload[#payload + 1] = '"force": true'
         end
+        if command == "approve" and fields.days ~= nil then
+            -- A subscription length, sent as a number (the server validates
+            -- again; this check keeps a fat-fingered `--days soon` from
+            -- becoming a confusing server round-trip).
+            local days = tonumber(fields.days)
+            if not days or days <= 0 or days ~= math.floor(days) then
+                die("--days expects a positive whole number of days")
+            end
+            payload[#payload + 1] = '"days": ' .. string.format("%d", days)
+        end
         body = "{" .. table.concat(payload, ", ") .. "}"
     elseif command == "revoke" or command == "unrevoke" then
         if not fields.fp then die(command .. " needs --fp") end
@@ -314,6 +324,17 @@ local function admin(argv)
             field("signing") or "?", field("revoked") or "?"))
         local pending = answer:match('"pending":%s*%[([^%]]*)%]') or ""
         if pending:match("%x") then io.write("waiting: ", pending, "\n") end
+        -- Timed approvals (`approve --days`): who is on a subscription and
+        -- when it runs out, and whose already has. Older servers send
+        -- neither field; the matches simply stay empty then.
+        local subscriptions = answer:match('"subscriptions":%s*{([^}]*)}') or ""
+        for machine, until_at in subscriptions:gmatch('"(%x+)"%s*:%s*(%d+)') do
+            if tonumber(until_at) ~= 0 then
+                io.write("subscription: ", machine, " until ", until_at, "\n")
+            end
+        end
+        local expired = answer:match('"expired":%s*%[([^%]]*)%]') or ""
+        if expired:match("%x") then io.write("expired: ", expired, "\n") end
         return 0
     end
     if command == "requests" then

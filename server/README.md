@@ -151,6 +151,31 @@ and the sandbox. `ACTIVATION_SECRET` must be readable by `User=` -- a key in
 root's home is not, and the service exits with `set ACTIVATION_SECRET` rather
 than starting half-configured.
 
+### Rolling back (`server/uninstall.sh`)
+
+```sh
+sudo sh server/uninstall.sh                  # service, Caddy block, certs, firewall port
+sudo sh server/uninstall.sh --purge-caddy    # ...plus the Caddy package and its storage
+sudo sh server/uninstall.sh --purge-data     # ...plus server-data/ itself (keys gone)
+```
+
+The default rollback stops and removes the `lua-protect-activate` unit,
+deletes only the marked lua-protect block from the Caddyfile (a
+`.bak-uninstall-*` copy is kept, then Caddy restarts), deletes that host's
+certificates from Caddy's storage (`/var/lib/caddy/.local/share/caddy/...`)
+and closes the outside HTTPS port in ufw. Other sites in the same Caddyfile
+are untouched, and a malformed block (no closing `}` of its own before the
+next site) stops the run instead of eating the neighbour.
+
+`server-data/` is kept unless `--purge-data` is given: it holds the secret
+every built artifact activates against, so moving to a new domain does not
+need it deleted -- re-running `setup.sh` patches the same data dir.
+`--purge-caddy` removes the `caddy` apt package, `/etc/caddy`, the whole
+certificate storage, the apt source/keyring `setup.sh` added and the port
+80 rule; it refuses while the Caddyfile still serves other sites. Every
+flag is behind its own confirmation (`--yes` skips them), and re-running
+the script is safe.
+
 ## Approving machines (the operator's side)
 
 By default the service decides by itself: a good HMAC, inside the quota, not on
@@ -168,6 +193,30 @@ That is the "send me your machine id, I will let you in" flow. Approve and the
 next start works; deny and every start gets `error=denied`; revoke the build and
 even approved machines get `error=revoked`.
 
+### Timed approvals (subscriptions)
+
+`approve --days N` grants the machine N days instead of forever -- the
+per-machine subscription. The end (`now + N days`, or the current end plus
+N days when the machine still has time left, so an early renewal stacks
+rather than wasting paid days) is stored in `store.json` under `approvals`
+as a map `hwid -> expiry` (0 = forever; an old store with a bare list of ids
+loads as forever grants). Two things enforce it:
+
+- every lease minted for the machine is capped at the subscription end, so
+  re-asking just before the end cannot stretch it by a full lease length;
+- after the end, the machine gets `403 LPACT1 error=expired` -- in approve
+  mode, and in open mode too (a timed grant is a refusal with a date on it;
+  open mode must not quietly un-expire it). A machine that was never given a
+  timed grant is unaffected.
+
+Renew with the same `approve --days N`. A plain `approve` (no `--days`) is
+the forever grant again and clears the timer. `/admin/status` carries
+`subscriptions` (every approved machine with its end) and `expired` (the
+renewal queue); the CLIs print both. The offline caveat is the usual one: a
+lease already cached on the customer machine runs until it expires (plus
+the build's `--activate-grace`, if set) -- the end bites at the next online
+start, which is also when a capped lease is minted.
+
 ### The admin CLI
 
 ```sh
@@ -176,6 +225,7 @@ export ACTIVATION_ADMIN_TOKEN=…          # the one the service runs with
 luajit tools/activate.lua admin status
 luajit tools/activate.lua admin requests
 luajit tools/activate.lua admin approve --hwid <32 hex>
+luajit tools/activate.lua admin approve --hwid <32 hex> --days 30   # subscription: 30 days
 luajit tools/activate.lua admin approve --hwid <32 hex> --force   # pre-approve
 luajit tools/activate.lua admin deny    --hwid <32 hex>
 luajit tools/activate.lua admin revoke  --fp <16 hex>
@@ -184,7 +234,10 @@ luajit tools/activate.lua admin unrevoke --fp <16 hex>
 
 `--url` defaults to `http://127.0.0.1:8081`. `approve` without `--force` only
 accepts an id that is in the request log (the queue); `--force` lets you
-pre-approve a customer who has not run the build yet.
+pre-approve a customer who has not run the build yet. `--days N` (whole days)
+makes the grant a subscription ending N days from now (or from its current
+end, when renewed early); the answer names the end as `expires` (`null`
+without `--days`).
 
 Or plain `curl`, if you prefer:
 
@@ -196,9 +249,9 @@ curl -X POST -H "Authorization: Bearer $ACTIVATION_ADMIN_TOKEN" \
 
 | method | path | what |
 |---|---|---|
-| GET | `/admin/status` | counters, pending ids, revoked builds, mode |
+| GET | `/admin/status` | counters, pending ids, revoked builds, mode, subscriptions + expired |
 | GET | `/admin/requests` | every machine that ever asked, with first/last time |
-| POST | `/admin/approve` | `{"hwid": …, "force": false}` — let the machine in |
+| POST | `/admin/approve` | `{"hwid": …, "force": false, "days": 30}` — let the machine in; `days` makes it a subscription (answer: `expires`) |
 | POST | `/admin/deny` | `{"hwid": …}` — refuse it from now on |
 | POST | `/admin/revoke` | `{"fp": …}` — pull the build for everyone |
 | POST | `/admin/unrevoke` | `{"fp": …}` — undo a pull |

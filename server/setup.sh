@@ -224,6 +224,10 @@ while port_busy "$HTTPS_PORT"; do
         say "Caddy already serves https://$HOST:$HTTPS_PORT (previous run) -- keeping that port."
         break
     fi
+    if port_owned_by "$HTTPS_PORT" caddy && grep -A3 "lua-protect activation" "$ETC/caddy/Caddyfile" 2>/dev/null | grep -q ":$HTTPS_PORT"; then
+        say "Caddy already listens on port $HTTPS_PORT with an activation site (for another address) -- keeping that port; the address mismatch is reported below."
+        break
+    fi
     owner=$(port_owner "$HTTPS_PORT")
     say "Port $HTTPS_PORT is already listening${owner:+ (owned by $owner)} -- pick another outside HTTPS port."
     suggested=$(next_free_port 9443 || true)

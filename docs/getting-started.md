@@ -9,6 +9,18 @@ three levels, and each builds on the previous one:
 3. **Activation server** — the artifact asks your server for a lease before
    it will run, and works offline from a cached lease between checks.
 
+Everything below is also reachable through the one front door,
+`manage.sh` in the repository root: launch it with no arguments
+(`sh manage.sh`, `./manage.sh`) and it becomes a small CLI -- a header
+shows the LuaJIT version and whether your server answers, then a numbered
+menu (protect a script two ways, clean, set up / roll back the server,
+status, approve, run the server, doctor, smoke test) that loops back
+after each action until you quit with `0`. Every step below is also a
+subcommand of it (`sh manage.sh protect app.lua`, `sh manage.sh clean`,
+`sh manage.sh server-setup`, `sh manage.sh approve --hwid HEX --days 30`)
+for scripting. The steps spell the underlying commands out because that
+is where the details live; `manage.sh` only delegates to them.
+
 ## 0. Install the tools
 
 You need `git` and LuaJIT 2.1+ on the build machine:
@@ -41,6 +53,13 @@ git clone https://github.com/banan2114/lua-protect && cd lua-protect
 luajit tests/smoke.lua   # quick sanity check, a few seconds
 make test                # optional: the full suite (minutes)
 ```
+
+Builds collect garbage (`dist/`, the compiled module and generated headers
+in `native/`, editor backups like `app.lua.save`). `make clean`
+(`sh tools/clean.sh`, `--dry-run` to preview) removes exactly that --
+regenerable outputs only: it never touches `server-data/` (keys and
+subscriptions), tracked files, or unrecognized files of yours. Do not
+substitute `git clean -fdx`: that one *would* eat `server-data/`.
 
 ## 2. Protect a script (no native module)
 
@@ -144,8 +163,30 @@ Three rules that bite everyone the first time:
   the activation gate compiled in.
 
 Full reference: [`server.md`](server.md) and [`../server/README.md`](../server/README.md).
+To remove the whole setup again (service, Caddy block and certificates --
+e.g. before moving to another domain), see "Rolling back" in
+[`server.md`](server.md): `sudo sh server/uninstall.sh`.
 
 ## 5. Build with activation, then run it
+
+On Linux/macOS/Windows (Git Bash or MSYS2 `sh`) the whole step is one
+interactive helper -- it asks for the script, the activation URL and the
+preset, aligns the module secret with `server-data/secret.key`, rebuilds
+the module and builds the artifact:
+
+```sh
+sh tools/protect.sh app.lua        # or: make protect
+```
+
+By default the module is copied beside the output and ships with it (two
+files). Add `--embed` -- the default on Windows -- and the module is packed
+into the single output file: one `.lua` to hand over, nothing beside it
+(on Windows the loader unpacks the DLL under `%TEMP%` at start). Embed
+needs a VM preset (`balanced` or `max`, not `fast`).
+
+(Answers can be preset -- `LP_URL=... LP_YES=1 sh tools/protect.sh app.lua`
+-- which is also how it is tested.) The long command it runs for you, and
+the Windows variant, are below; nothing changes if you type them yourself:
 
 ```sh
 luajit tools/luaprotect.lua app.lua -o dist/app.lua --preset max \
@@ -155,19 +196,23 @@ luajit tools/luaprotect.lua app.lua -o dist/app.lua --preset max \
   --activate-sign-key server-data/signer.key
 ```
 
-Windows variant (module built for Windows, from either OS):
+Windows variant (module built for Windows, from either OS) -- with
+`--native-embed` this is the one-file form: `dist/app.lua` alone is the
+whole delivery, no `ox.dll` beside it (drop the flag if your host wants
+the DLL as a separate file):
 
 ```sh
 luajit tools/luaprotect.lua app.lua -o dist/app.lua --preset max \
   --native-lib native/ox.dll --native-secret native/secret.key \
   --native-cc "sh native/build-windows.sh" \
   --activate-url https://lic.example.com/activate \
-  --activate-sign-key server-data/signer.key
+  --activate-sign-key server-data/signer.key --native-embed
 ```
 
 (`--native-secret` and `--activate-sign-key` point at the files on this
 build machine; copy them from the server if the build happens elsewhere.
-On Windows the cc command is `native\build-windows.bat` instead.)
+On Windows the cc command is `native\build-windows.bat` instead; the
+helper takes the `.sh` form because it runs under `sh`.)
 
 No transport flag needed: the artifact POSTs in-process (WinHTTP on
 Windows, libcurl on Linux/macOS; a host-provided `_G.__lp_activate`
@@ -180,6 +225,9 @@ working, not a broken build.
 
 If approval mode is on, the first machine waits: approve it with
 `luajit tools/server.lua approve --hwid <hex>` (see `luajit tools/server.lua status`).
+Add `--days 30` to approve for 30 days only -- a subscription the server
+enforces by capping the lease and answering `error=expired` afterwards;
+approve again to renew.
 Pull a build's leases back with `revoke --fp <fp>` (the build prints `fp`).
 
 ## 6. Where to go next

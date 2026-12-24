@@ -159,70 +159,58 @@ menu_header() {
     say ""
 }
 
-# The banners, painted line by line when the terminal takes colour;
-# NO_COLOR (or a dumb terminal) keeps them plain. print_art picks the
-# wide ANSI-shadow block letters when the terminal fits them (at least
-# 106 columns and 27 rows), else this compact pure-ASCII figlet, which
-# renders anywhere.
+# The banners. Colour is a horizontal blood-red gradient (bright red
+# at the left edge fading to dark maroon at the right), precomputed
+# into the art lines below as \033[38;2;R;0;0m codes every few columns
+# and expanded with printf %b; NO_COLOR (or a dumb terminal) strips
+# the codes with sed and prints the plain art (literal backslashes in
+# the figlet are doubled in the stored lines for %b). print_art picks
+# the wide ANSI-shadow block letters when the terminal fits them (at
+# least 106 columns and 27 rows), else the compact pure-ASCII figlet.
 _COLOR=0
-# Wide terminals get the big ANSI-shadow block-letter banner;
-# print_art (below) only picks it when the terminal fits it.
 print_art_big() {
-    _line=0
     while IFS= read -r _art_line; do
-        _line=$((_line+1))
         if [ "$_COLOR" = "1" ]; then
-            case $((_line % 4)) in
-                0) printf '\033[1;35m%s\033[0m\n' "$_art_line" ;;
-                1) printf '\033[1;36m%s\033[0m\n' "$_art_line" ;;
-                2) printf '\033[1;34m%s\033[0m\n' "$_art_line" ;;
-                3) printf '\033[1;33m%s\033[0m\n' "$_art_line" ;;
-            esac
+            printf '%b\n' "$_art_line"
         else
-            say "$_art_line"
+            printf '%b\n' "$(printf '%s' "$_art_line" | sed 's/\\033\[[0-9;]*m//g')"
         fi
     done <<'ART_EOF'
- ██▓     █    ██  ▄▄▄       ██▓███   ██▀███   ▒█████  ▄▄▄█████▓▓█████  ▄████▄  ▄▄▄█████▓ ▒█████   ██▀███
-▓██▒     ██  ▓██▒▒████▄    ▓██░  ██▒▓██ ▒ ██▒▒██▒  ██▒▓  ██▒ ▓▒▓█   ▀ ▒██▀ ▀█  ▓  ██▒ ▓▒▒██▒  ██▒▓██ ▒ ██▒
-▒██░    ▓██  ▒██░▒██  ▀█▄  ▓██░ ██▓▒▓██ ░▄█ ▒▒██░  ██▒▒ ▓██░ ▒░▒███   ▒▓█    ▄ ▒ ▓██░ ▒░▒██░  ██▒▓██ ░▄█ ▒
-▒██░    ▓▓█  ░██░░██▄▄▄▄██ ▒██▄█▓▒ ▒▒██▀▀█▄  ▒██   ██░░ ▓██▓ ░ ▒▓█  ▄ ▒▓▓▄ ▄██▒░ ▓██▓ ░ ▒██   ██░▒██▀▀█▄
-░██████▒▒▒█████▓  ▓█   ▓██▒▒██▒ ░  ░░██▓ ▒██▒░ ████▓▒░  ▒██▒ ░ ░▒████▒▒ ▓███▀ ░  ▒██▒ ░ ░ ████▓▒░░██▓ ▒██▒
-░ ▒░▓  ░░▒▓▒ ▒ ▒  ▒▒   ▓▒█░▒▓▒░ ░  ░░ ▒▓ ░▒▓░░ ▒░▒░▒░   ▒ ░░   ░░ ▒░ ░░ ░▒ ▒  ░  ▒ ░░   ░ ▒░▒░▒░ ░ ▒▓ ░▒▓░
-░ ░ ▒  ░░░▒░ ░ ░   ▒   ▒▒ ░░▒ ░       ░▒ ░ ▒░  ░ ▒ ▒░     ░     ░ ░  ░  ░  ▒       ░      ░ ▒ ▒░   ░▒ ░ ▒░
-  ░ ░    ░░░ ░ ░   ░   ▒   ░░         ░░   ░ ░ ░ ░ ▒    ░         ░   ░          ░      ░ ░ ░ ▒    ░░   ░
-    ░  ░   ░           ░  ░            ░         ░ ░              ░  ░░ ░                   ░ ░     ░
-                                                                      ░
+\033[38;2;255;0;0m ██▓  \033[38;2;246;0;0m   █  \033[38;2;236;0;0m  ██  \033[38;2;226;0;0m▄▄▄   \033[38;2;217;0;0m    ██\033[38;2;207;0;0m▓███  \033[38;2;197;0;0m ██▀██\033[38;2;187;0;0m█   ▒█\033[38;2;178;0;0m████  \033[38;2;168;0;0m▄▄▄███\033[38;2;158;0;0m██▓▓██\033[38;2;149;0;0m███  ▄\033[38;2;139;0;0m████▄ \033[38;2;129;0;0m ▄▄▄██\033[38;2;119;0;0m███▓ ▒\033[38;2;110;0;0m█████ \033[38;2;100;0;0m  ██▀█\033[38;2;90;0;0m██\033[0m
+\033[38;2;255;0;0m▓██▒  \033[38;2;246;0;0m   ██ \033[38;2;236;0;0m ▓██▒▒\033[38;2;226;0;0m████▄ \033[38;2;217;0;0m   ▓██\033[38;2;207;0;0m░  ██▒\033[38;2;197;0;0m▓██ ▒ \033[38;2;187;0;0m██▒▒██\033[38;2;178;0;0m▒  ██▒\033[38;2;168;0;0m▓  ██▒\033[38;2;158;0;0m ▓▒▓█ \033[38;2;149;0;0m  ▀ ▒█\033[38;2;139;0;0m█▀ ▀█ \033[38;2;129;0;0m ▓  ██\033[38;2;119;0;0m▒ ▓▒▒█\033[38;2;110;0;0m█▒  ██\033[38;2;100;0;0m▒▓██ ▒\033[38;2;90;0;0m ██▒\033[0m
+\033[38;2;255;0;0m▒██░  \033[38;2;246;0;0m  ▓██ \033[38;2;236;0;0m ▒██░▒\033[38;2;226;0;0m██  ▀█\033[38;2;217;0;0m▄  ▓██\033[38;2;207;0;0m░ ██▓▒\033[38;2;197;0;0m▓██ ░▄\033[38;2;187;0;0m█ ▒▒██\033[38;2;178;0;0m░  ██▒\033[38;2;168;0;0m▒ ▓██░\033[38;2;158;0;0m ▒░▒██\033[38;2;149;0;0m█   ▒▓\033[38;2;139;0;0m█    ▄\033[38;2;129;0;0m ▒ ▓██\033[38;2;119;0;0m░ ▒░▒█\033[38;2;110;0;0m█░  ██\033[38;2;100;0;0m▒▓██ ░\033[38;2;90;0;0m▄█ ▒\033[0m
+\033[38;2;255;0;0m▒██░  \033[38;2;246;0;0m  ▓▓█ \033[38;2;236;0;0m ░██░░\033[38;2;226;0;0m██▄▄▄▄\033[38;2;217;0;0m██ ▒██\033[38;2;207;0;0m▄█▓▒ ▒\033[38;2;197;0;0m▒██▀▀█\033[38;2;187;0;0m▄  ▒██\033[38;2;178;0;0m   ██░\033[38;2;168;0;0m░ ▓██▓\033[38;2;158;0;0m ░ ▒▓█\033[38;2;149;0;0m  ▄ ▒▓\033[38;2;139;0;0m▓▄ ▄██\033[38;2;129;0;0m▒░ ▓██\033[38;2;119;0;0m▓ ░ ▒█\033[38;2;110;0;0m█   ██\033[38;2;100;0;0m░▒██▀▀\033[38;2;90;0;0m█▄\033[0m
+\033[38;2;255;0;0m░█████\033[38;2;246;0;0m█▒▒▒██\033[38;2;236;0;0m███▓  \033[38;2;226;0;0m▓█   ▓\033[38;2;217;0;0m██▒▒██\033[38;2;207;0;0m▒ ░  ░\033[38;2;197;0;0m░██▓ ▒\033[38;2;187;0;0m██▒░ █\033[38;2;178;0;0m███▓▒░\033[38;2;168;0;0m  ▒██▒\033[38;2;158;0;0m ░ ░▒█\033[38;2;149;0;0m███▒▒ \033[38;2;139;0;0m▓███▀ \033[38;2;129;0;0m░  ▒██\033[38;2;119;0;0m▒ ░ ░ \033[38;2;110;0;0m████▓▒\033[38;2;100;0;0m░░██▓ \033[38;2;90;0;0m▒██▒\033[0m
+\033[38;2;255;0;0m░ ▒░▓ \033[38;2;246;0;0m ░░▒▓▒\033[38;2;236;0;0m ▒ ▒  \033[38;2;226;0;0m▒▒   ▓\033[38;2;217;0;0m▒█░▒▓▒\033[38;2;207;0;0m░ ░  ░\033[38;2;197;0;0m░ ▒▓ ░\033[38;2;187;0;0m▒▓░░ ▒\033[38;2;178;0;0m░▒░▒░ \033[38;2;168;0;0m  ▒ ░░\033[38;2;158;0;0m   ░░ \033[38;2;149;0;0m▒░ ░░ \033[38;2;139;0;0m░▒ ▒  \033[38;2;129;0;0m░  ▒ ░\033[38;2;119;0;0m░   ░ \033[38;2;110;0;0m▒░▒░▒░\033[38;2;100;0;0m ░ ▒▓ \033[38;2;90;0;0m░▒▓░\033[0m
+\033[38;2;255;0;0m░ ░ ▒ \033[38;2;246;0;0m ░░░▒░\033[38;2;236;0;0m ░ ░  \033[38;2;226;0;0m ▒   ▒\033[38;2;217;0;0m▒ ░░▒ \033[38;2;207;0;0m░     \033[38;2;197;0;0m  ░▒ ░\033[38;2;187;0;0m ▒░  ░\033[38;2;178;0;0m ▒ ▒░ \033[38;2;168;0;0m    ░ \033[38;2;158;0;0m    ░ \033[38;2;149;0;0m░  ░  \033[38;2;139;0;0m░  ▒  \033[38;2;129;0;0m     ░\033[38;2;119;0;0m      \033[38;2;110;0;0m░ ▒ ▒░\033[38;2;100;0;0m   ░▒ \033[38;2;90;0;0m░ ▒░\033[0m
+\033[38;2;255;0;0m  ░ ░ \033[38;2;246;0;0m   ░░░\033[38;2;236;0;0m ░ ░  \033[38;2;226;0;0m ░   ▒\033[38;2;217;0;0m   ░░ \033[38;2;207;0;0m      \033[38;2;197;0;0m  ░░  \033[38;2;187;0;0m ░ ░ ░\033[38;2;178;0;0m ░ ▒  \033[38;2;168;0;0m  ░   \033[38;2;158;0;0m      \033[38;2;149;0;0m░   ░ \033[38;2;139;0;0m      \033[38;2;129;0;0m   ░  \033[38;2;119;0;0m    ░ \033[38;2;110;0;0m░ ░ ▒ \033[38;2;100;0;0m   ░░ \033[38;2;90;0;0m  ░\033[0m
+\033[38;2;255;0;0m    ░ \033[38;2;246;0;0m ░   ░\033[38;2;236;0;0m      \033[38;2;226;0;0m     ░\033[38;2;217;0;0m  ░   \033[38;2;207;0;0m      \033[38;2;197;0;0m   ░  \033[38;2;187;0;0m      \033[38;2;178;0;0m ░ ░  \033[38;2;168;0;0m      \033[38;2;158;0;0m      \033[38;2;149;0;0m░  ░░ \033[38;2;139;0;0m░     \033[38;2;129;0;0m      \033[38;2;119;0;0m      \033[38;2;110;0;0m  ░ ░ \033[38;2;100;0;0m    ░\033[0m
+\033[38;2;255;0;0m      \033[38;2;246;0;0m      \033[38;2;236;0;0m      \033[38;2;226;0;0m      \033[38;2;217;0;0m      \033[38;2;207;0;0m      \033[38;2;197;0;0m      \033[38;2;187;0;0m      \033[38;2;178;0;0m      \033[38;2;168;0;0m      \033[38;2;158;0;0m      \033[38;2;149;0;0m    ░\033[0m
 ART_EOF
     if [ "$_COLOR" = "1" ]; then
-        printf '\033[1;37m  lua-protect - protect, serve, approve, clean\033[0m\n'
+        printf '\033[38;2;140;0;0m  lua-protect - protect, serve, approve, clean\033[0m\n'
     else
         say "  lua-protect - protect, serve, approve, clean"
     fi
 }
+
 print_art_small() {
-    _line=0
     while IFS= read -r _art_line; do
-        _line=$((_line+1))
         if [ "$_COLOR" = "1" ]; then
-            case $((_line % 4)) in
-                0) printf '\033[1;35m%s\033[0m\n' "$_art_line" ;;
-                1) printf '\033[1;36m%s\033[0m\n' "$_art_line" ;;
-                2) printf '\033[1;34m%s\033[0m\n' "$_art_line" ;;
-                3) printf '\033[1;33m%s\033[0m\n' "$_art_line" ;;
-            esac
+            printf '%b\n' "$_art_line"
         else
-            say "$_art_line"
+            printf '%b\n' "$(printf '%s' "$_art_line" | sed 's/\\033\[[0-9;]*m//g')"
         fi
     done <<'ART_EOF'
-   __  __                                     _
-  |  \/  | __ _ _ __   __ _  __ _  ___    ___| |
-  | |\/| |/ _` | '_ \ / _` |/ _` |/ _ \  / _ \| |
-  | |  | | (_| | | | | (_| | (_| |  __/ |  __/ |
-  |_|  |_|\__,_|_| |_|\__,_|\__, |\___|  \___||_|
-                            |___/
+\033[38;2;255;0;0m   _\033[38;2;241;0;0m_  _\033[38;2;227;0;0m_   \033[38;2;213;0;0m    \033[38;2;199;0;0m    \033[38;2;185;0;0m    \033[38;2;170;0;0m    \033[38;2;156;0;0m    \033[38;2;142;0;0m    \033[38;2;128;0;0m    \033[38;2;114;0;0m    \033[38;2;100;0;0m  _\033[0m
+\033[38;2;255;0;0m  | \033[38;2;241;0;0m \\/ \033[38;2;227;0;0m | _\033[38;2;213;0;0m_ _ \033[38;2;199;0;0m_ __\033[38;2;185;0;0m   _\033[38;2;170;0;0m_ _ \033[38;2;156;0;0m __ \033[38;2;142;0;0m_  _\033[38;2;128;0;0m__  \033[38;2;114;0;0m  __\033[38;2;100;0;0m_| |\033[0m
+\033[38;2;255;0;0m  | \033[38;2;241;0;0m|\\/|\033[38;2;227;0;0m |/ \033[38;2;213;0;0m_` |\033[38;2;199;0;0m '_ \033[38;2;185;0;0m\\ / \033[38;2;170;0;0m_` |\033[38;2;156;0;0m/ _`\033[38;2;142;0;0m |/ \033[38;2;128;0;0m_ \\ \033[38;2;114;0;0m / _\033[38;2;100;0;0m \\| \033[38;2;85;0;0m|\033[0m
+\033[38;2;255;0;0m  | \033[38;2;241;0;0m|  |\033[38;2;227;0;0m | (\033[38;2;213;0;0m_| |\033[38;2;199;0;0m | |\033[38;2;185;0;0m | (\033[38;2;170;0;0m_| |\033[38;2;156;0;0m (_|\033[38;2;142;0;0m |  \033[38;2;128;0;0m__/ \033[38;2;114;0;0m|  _\033[38;2;100;0;0m_/ |\033[0m
+\033[38;2;255;0;0m  |_\033[38;2;241;0;0m|  |\033[38;2;227;0;0m_|\\_\033[38;2;213;0;0m_,_|\033[38;2;199;0;0m_| |\033[38;2;185;0;0m_|\\_\033[38;2;170;0;0m_,_|\033[38;2;156;0;0m\\__,\033[38;2;142;0;0m |\\_\033[38;2;128;0;0m__| \033[38;2;114;0;0m \\__\033[38;2;100;0;0m_||_\033[38;2;85;0;0m|\033[0m
+\033[38;2;255;0;0m    \033[38;2;241;0;0m    \033[38;2;227;0;0m    \033[38;2;213;0;0m    \033[38;2;199;0;0m    \033[38;2;185;0;0m    \033[38;2;170;0;0m    \033[38;2;156;0;0m|___\033[38;2;142;0;0m/\033[0m
 ART_EOF
     if [ "$_COLOR" = "1" ]; then
-        printf '\033[1;37m  lua-protect - protect, serve, approve, clean\033[0m\n'
+        printf '\033[38;2;140;0;0m  lua-protect - protect, serve, approve, clean\033[0m\n'
     else
         say "  lua-protect - protect, serve, approve, clean"
     fi
@@ -292,10 +280,17 @@ run_action() {
     esac
 }
 
+# menu_pause -- wait for Enter; returns 1 when the user typed q at the
+# pause, so callers quit the menu instead of looping back into it
+# (a q pressed while an action ran must not be silently swallowed).
 menu_pause() {
     printf '\nPress Enter to return to the menu...' >&2
     _pause=""
     IFS= read -r _pause || _pause=""
+    case "$_pause" in
+        q|Q) return 1 ;;
+    esac
+    return 0
 }
 
 # ------------------------------------------------- numbered menu (fallback)
@@ -321,11 +316,11 @@ numbered_menu() {
                 ;;
             1|2|3|4|5|6|7|8|9|10)
                 run_action "$_choice"
-                menu_pause
+                if ! menu_pause; then say "Bye."; return 0; fi
                 ;;
             s|S)
                 run_action 10
-                menu_pause
+                if ! menu_pause; then say "Bye."; return 0; fi
                 ;;
             *)
                 say "Unknown choice '$_choice' -- enter a number from the menu, or 0 to quit."
@@ -335,10 +330,14 @@ numbered_menu() {
 }
 
 # --------------------------------------------------- arrow-key menu (tty)
-# Reads single keypresses with dd(1) (one byte per read, so an arrow
-# key's three bytes are never swallowed together) under a cooked-down
-# stty mode: no echo, no canonical line editing, but ISIG left on so
-# Ctrl-C still interrupts. Every exit path restores the saved termios.
+# Full-screen menu on the terminal's alternate screen (like nano or
+# less): the menu never enters the scrollback, and leaving it restores
+# the shell screen exactly as it was. Keys are read one byte at a time
+# with dd(1) (so an arrow key's three bytes are never swallowed
+# together) under a cooked-down stty mode: no echo, no canonical line
+# editing, but ISIG left on so Ctrl-C still interrupts. Every exit
+# path -- quit, action, Ctrl-C, EOF -- leaves the alternate screen,
+# shows the cursor and restores the saved termios.
 _saved_term=""
 _term_restore() {
     if [ -n "${_saved_term:-}" ]; then
@@ -346,19 +345,32 @@ _term_restore() {
     fi
 }
 
+# _arrow_exit -- show the cursor, leave the alternate screen, restore
+# the termios. Runs from the traps so Ctrl-C cannot strand the user in
+# a hidden-cursor alternate screen; harmless to run twice.
+_arrow_exit() {
+    printf '\033[?25h\033[?1049l'
+    _term_restore
+}
+
 _arrow_setup() {
     _saved_term=$(stty -g 2>/dev/null) || return 1
-    trap '_term_restore; exit 130' INT TERM
-    trap '_term_restore' EXIT
-    stty -echo -icanon isig min 1 time 0 2>/dev/null || return 1
+    trap '_arrow_exit; exit 130' INT TERM
+    trap '_arrow_exit' EXIT
+    if ! stty -echo -icanon isig min 1 time 0 2>/dev/null; then
+        _term_restore
+        trap - EXIT INT TERM
+        return 1
+    fi
+    printf '\033[?1049h\033[?25l'
 }
 
 _arrow_teardown() {
-    _term_restore
+    _arrow_exit
     trap - EXIT INT TERM
 }
 
-_read_byte() { # echoes a decimal byte value; empty on EOF
+_read_byte() { # echoes a decimal byte value; empty on EOF/timeout
     dd bs=1 count=1 2>/dev/null | od -An -tu1 2>/dev/null | tr -d ' \n'
 }
 
@@ -367,8 +379,12 @@ read_key() {
     _b1=$(_read_byte)
     if [ -z "$_b1" ]; then printf 'quit'; return; fi
     case "$_b1" in
-        27) # ESC: arrow keys send ESC [ A/B, already queued behind it
+        27) # ESC: an arrow key sends ESC [ A/B right behind it; a lone
+            # Esc gets a 0.1s VTIME peek so it quits instead of hanging
+            stty min 0 time 1 2>/dev/null || true
             _b2=$(_read_byte)
+            stty min 1 time 0 2>/dev/null || true
+            if [ -z "$_b2" ]; then printf 'quit'; return; fi
             if [ "$_b2" = "91" ]; then
                 _b3=$(_read_byte)
                 case "$_b3" in
@@ -384,13 +400,18 @@ read_key() {
         106) printf 'down' ;;   # j
         107) printf 'up' ;;     # k
         113|81) printf 'quit' ;; # q Q
+        4) printf 'quit' ;;      # Ctrl-D
         48|49|50|51|52|53|54|55|56|57) printf 'digit:%s' "$((_b1 - 48))" ;;
         *) printf 'other' ;;
     esac
 }
 
-render_menu() { # render_menu SELECTED
-    printf '\033[H\033[2J'
+render_menu() { # render_menu SELECTED [CLEAR]
+    # Steady-state redraws home the cursor and paint over the same
+    # lines (identical bytes where nothing changed) instead of
+    # clearing the screen first -- no flicker on arrow-key navigation.
+    # CLEAR=1 paints onto a freshly entered alternate screen.
+    if [ "${2:-}" = "1" ]; then printf '\033[H\033[2J'; else printf '\033[H'; fi
     print_art
     menu_status_lines
     say ""
@@ -409,7 +430,7 @@ render_menu() { # render_menu SELECTED
         _i=$((_i+1))
     done
     say ""
-    say "  Up/Down or j/k: move    Enter: select    q: quit"
+    say "  Up/Down or j/k: move    Enter: select    q/Esc: quit"
 }
 
 arrow_menu() {
@@ -420,8 +441,8 @@ arrow_menu() {
     fi
     _arrow_setup || return 1
     _sel=1
+    render_menu "$_sel" 1
     while :; do
-        render_menu "$_sel"
         _key=$(read_key)
         case "$_key" in
             up)
@@ -436,14 +457,16 @@ arrow_menu() {
                     if [ "$_sel" = "0" ]; then break; fi
                 fi
                 _arrow_teardown
-                printf '\033[2J\033[H'
                 run_action "$_sel" || true
-                menu_pause
+                if ! menu_pause; then break; fi
                 _arrow_setup || return 1
+                render_menu "$_sel" 1
+                continue
                 ;;
             quit) break ;;
             *) ;;
         esac
+        render_menu "$_sel"
     done
     _arrow_teardown
     say "Bye."

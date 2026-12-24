@@ -10,13 +10,16 @@ three levels, and each builds on the previous one:
    it will run, and works offline from a cached lease between checks.
 
 Everything below is also reachable through the one front door,
-`manage.sh` in the repository root: with no arguments it shows a menu
-(protect a script, clean build garbage, set up / roll back the server,
-approve a machine, doctor), and every step below is a subcommand of it
-(`sh manage.sh protect app.lua`, `sh manage.sh clean`,
-`sh manage.sh server-setup`, `sh manage.sh approve --hwid HEX --days 30`).
-The steps spell the underlying commands out because that is where the
-details live; `manage.sh` only delegates to them.
+`manage.sh` in the repository root: launch it with no arguments
+(`sh manage.sh`, `./manage.sh`) and it becomes a small CLI -- a header
+shows the LuaJIT version and whether your server answers, then a numbered
+menu (protect a script two ways, clean, set up / roll back the server,
+status, approve, run the server, doctor, smoke test) that loops back
+after each action until you quit with `0`. Every step below is also a
+subcommand of it (`sh manage.sh protect app.lua`, `sh manage.sh clean`,
+`sh manage.sh server-setup`, `sh manage.sh approve --hwid HEX --days 30`)
+for scripting. The steps spell the underlying commands out because that
+is where the details live; `manage.sh` only delegates to them.
 
 ## 0. Install the tools
 

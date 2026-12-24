@@ -1,17 +1,63 @@
 # Native Module Guide
 
-See [`../native/README.md`](../native/README.md) for building `native/libox.so` / `ox.dll`.
+The native module (`native/ox.c`) is an optional C module built per
+project so the payload decryption key never ships inside the Lua
+artifact. It needs `--dialect lua51` (LuaJIT FFI hosts only). Building it
+is covered in [`getting-started.md`](getting-started.md) step 3 and
+[`../native/README.md`](../native/README.md); this page is the flag
+reference.
 
-## Common Flags
+## The minimal set
 
-- `--native-lib PATH`: link artifact against the built native module.
-- `--native-secret PATH`: explicit secret key file (or `auto` to generate).
-- `--native-guard`: enable tracer, DR-register, hook, and code-integrity checks.
-- `--native-embed`: bundle the native binary into a single Lua output file.
-- `--native-sealed`: seal `.text`/`.rodata`/`.data` (ELF segments, Mach-O segments, or PE sections on Windows) at build time.
-- `--native-mut`: per-build tamper-fold multipliers (`native/ox_mut.h`).
-- `--native-runtime`: embed the VM interpreter inside the native module.
-- `--native-payload`: embed the payload inside the native module.
-- `--native-num`: execute proven numeric loop regions in C.
+```sh
+luajit tools/luaprotect.lua app.lua -o dist/app.lua --preset max \
+  --native-lib native/libox.so --native-guard --native-sealed
+```
 
-Native flags require `--dialect lua51` (LuaJIT FFI).
+- `--native-lib PATH` — link the artifact against the built module
+  (`native/libox.so` on Linux, `libox.dylib` on macOS, `native\ox.dll`
+  on Windows).
+- `--native-guard` — tracer, DR-register, hook and code-integrity checks
+  inside the module.
+- `--native-sealed` — seal `.text`/`.rodata`/`.data` (ELF segments,
+  Mach-O segments, or PE sections on Windows) at build time. Sealing a
+  linked file is a moving target: the builder compiles the module as
+  part of the build, so `--native-sealed` needs `--native-cc "your
+  rebuild command"` (for example `make native-force`, or
+  `native\build-windows.bat` / `sh native/build-windows.sh`). It compiles
+  twice — once to seal, once to embed the seal — and a missing
+  `ox_secret.h` is generated from `--native-secret` first.
+- `--native-embed` — pack the compiled module into the single Lua output
+  file. Without it the `.so`/`.dll` must sit next to the artifact at run
+  time.
+- `--native-secret PATH` — explicit secret key file, or `auto` to
+  generate one. (The key is generated once per project, not per build.)
+
+## Advanced flags
+
+- `--native-mut` — per-build tamper-fold multipliers (`native/ox_mut.h`).
+- `--native-runtime` — embed the VM interpreter inside the native module.
+- `--native-payload` — embed the payload inside the native module.
+- `--native-num` — execute proven numeric loop regions in C. See
+  [`native-num.md`](native-num.md).
+- `--native-hide-offsets` — encrypt the module offsets the loader uses,
+  so a static scan finds neither the blob layout nor the module path.
+
+`--native-bundle` and `--native-loader` are mutually exclusive with
+`--native-embed`; the builder refuses the combination instead of building
+something that cannot load.
+
+## Notes
+
+- **One secret per project.** The module is compiled from
+  `native/secret.key`. When an activation server is involved, its
+  `secret.key` is the same 32 bytes — copied as a file, never re-generated
+  independently. Generation is deterministic: the same secret always
+  produces the same `ox_secret.h`. See [`server.md`](server.md).
+- **Cross-OS builds.** A module built for one OS does not load on another.
+  A Linux/macOS build machine can still produce the Windows DLL with
+  MinGW (`sh native/build-windows.sh`, see
+  [`../native/README.md`](../native/README.md)). The builder warns rather
+  than refuses when the target module cannot load locally; a module that
+  loads but answers the gate wrong still refuses activation.
+- Flags require LuaJIT hosts: `--dialect lua51` only.

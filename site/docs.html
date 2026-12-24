@@ -382,7 +382,7 @@
       <article class="doc-page" id="page-quickstart">
         <div class="doc-kicker">Getting Started</div>
         <h1>Quick Start</h1>
-        <p>Building artifacts requires <strong>LuaJIT 2.1+</strong> on the build machine. No external dependencies are required for VM output.</p>
+        <p>Building artifacts requires <strong>LuaJIT 2.1+</strong> on the build machine (<code>apt install luajit</code> / <code>brew install luajit</code>; on Windows, unzip LuaJIT from luajit.org and put it on <code>PATH</code>). No external dependencies are required for VM output. The three levels build on each other: plain VM protection, a native key module, then the activation server.</p>
         <pre><code>git clone https://github.com/banan2114/lua-protect && cd lua-protect
 make test
 
@@ -398,9 +398,27 @@ luajit tools/luaprotect.lua app.lua -o dist/app.53.lua   --dialect lua53 --prese
 luajit tools/luaprotect.lua app.lua -o dist/app.luau.lua --dialect luau  --preset max
 luajit tools/luaprotect.lua app.lua -o dist/app.54.lua   --dialect cfxlua --preset max</code></pre>
         <h2>Build with a native key</h2>
+        <p>The payload key moves into a compiled module, so a static read of the <code>.lua</code> file yields nothing to decrypt with (LuaJIT hosts only). Needs a C compiler; on Windows <code>native\build-windows.bat</code> finds MSVC or MinGW by itself, and a Linux/macOS box can cross-compile the Windows DLL with <code>sh native/build-windows.sh</code>:</p>
         <pre><code>make native-secret && make native
 luajit tools/luaprotect.lua app.lua -o dist/app.lua --preset max \
   --native-lib native/libox.so --native-guard --native-sealed</code></pre>
+        <p>At run time the module sits next to the artifact — or add <code>--native-embed</code> and it travels inside the single Lua file.</p>
+        <h2>Activation server</h2>
+        <p>The artifact asks your server for a signed lease before it runs, and works offline from a cached lease between checks. On Linux one interactive script does the whole setup — keys, config, Caddy TLS in front, systemd unit — and prints the finished URL and build command:</p>
+        <pre><code>sudo sh server/setup.sh</code></pre>
+        <p>By hand, on any OS with Python 3.10+ (standard library only):</p>
+        <pre><code>make server-init     # creates keys and server-data/config.env
+make server-doctor   # validates configuration and prints fixes
+make server-run      # starts the server (foreground; Ctrl-C stops)
+make server-status   # queries health and admin summary</code></pre>
+        <p>Three rules: the server's <code>secret.key</code> must be the same 32 bytes the module was built with; the public URL must be <code>https://</code> (loopback <code>http://</code> is fine for local tests); and <code>--native-cc</code> rebuilds the module with the activation gate compiled in. Then build and run:</p>
+        <pre><code>luajit tools/luaprotect.lua app.lua -o dist/app.lua --preset max \
+  --native-lib native/libox.so --native-secret native/secret.key \
+  --native-cc "make native-force" \
+  --activate-url https://lic.example.com/activate \
+  --activate-sign-key server-data/signer.key
+luajit dist/app.lua</code></pre>
+        <p>No transport flag needed: the artifact POSTs in-process (WinHTTP on Windows, libcurl elsewhere). First run writes the lease cache; later starts use it until the lease runs out.</p>
       </article>
 
       <article class="doc-page" id="page-presets">
@@ -497,11 +515,14 @@ luajit tools/luaprotect.lua app.lua -o dist/app.lua --vm selective --vm-fns chec
       <article class="doc-page" id="page-activation">
         <div class="doc-kicker">Hardening</div>
         <h1>Activation &amp; Server</h1>
-        <p>Issue Ed25519-signed leases and serve online <code>LPP1</code> payloads off disk:</p>
+        <p>Issue Ed25519-signed leases and serve online <code>LPP1</code> payloads off disk. On Linux, one interactive script does the whole setup — keys, config, Caddy TLS in front, systemd unit — and prints the finished build command:</p>
+        <pre><code>sudo sh server/setup.sh</code></pre>
+        <p>By hand, on any OS with Python 3.10+:</p>
         <pre><code>make server-init     # creates keys and server-data/config.env
 make server-doctor   # validates configuration
 make server-run      # starts the server
 make server-status   # queries health and admin summary</code></pre>
+        <p>Three things must line up or every lease is refused: the server's <code>secret.key</code> is the same 32 bytes the module was built with; the public URL is <code>https://</code> (the backend itself speaks plain HTTP on loopback behind your TLS terminator); and the build passes <code>--activate-sign-key server-data/signer.key</code> plus <code>--native-cc</code> (your module rebuild command), since the activation gate is compiled into the module.</p>
         <p>Wire protocol:</p>
         <ul>
           <li>Request: <code>LPACT1 &lt;hwid&gt; &lt;fp&gt; &lt;nonce&gt; &lt;tag&gt; &lt;now&gt;</code></li>

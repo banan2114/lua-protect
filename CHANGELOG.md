@@ -4,6 +4,7 @@ All notable changes to `lua-protect` are summarized here.
 
 ## Unreleased
 
+- **Site builder: the bind toggle says what it binds to (PR #133)**: `--bind-auto` gates the payload on the non-standard globals the script dereferences (scanned from the source), so a standard-library-only script has nothing to bind and the build refuses with a pointer to `--bind-roots`/`--bind-probe`. The builder label ("Bind to the host globals your script uses") and the host-binding docs now say exactly that; the old "probes the build host" wording was wrong.
 - **Site builder: a sealed build carries its rebuild command (PR #132)**: the "Tamper-seal the native binary" toggle now emits `--native-sealed --native-cc "make native"` — sealing digests a linked module, so the builder recompiles it (twice) and a sealed build without `--native-cc` is refused. The native-module docs page says the same, with `native\build-windows.bat` as the Windows rebuild command.
 - **Site command builder: human-readable options, Online + Anti-AI groups (PR #131)**: builder toggles now carry plain-language names ("Disguise the output as ordinary Lua code" instead of a bare `--stego shape`, with the actual flag kept as a dim tag), and two new groups join the presets: online delivery (`--online-payload --activate-sign-key`) and anti-AI decoys (`--ai-game`, `--ai-vm`, `--honeypot`, `--provenance`). The flag counts quoted in README/site docs were re-verified against the `--help all` list (116 flags).
 

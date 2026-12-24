@@ -35,9 +35,59 @@ ask() {
 
 num_ok() { case "$1" in ''|*[!0-9]*) return 1 ;; *) return 0 ;; esac }
 
-port_busy() {
-    command -v ss >/dev/null 2>&1 || return 1
-    ss -tln 2>/dev/null | grep -Eq ":$1[[:space:]]"
+port_busy() { # TCP $1 already listening?
+    if command -v ss >/dev/null 2>&1; then
+        ss -tln 2>/dev/null | grep -Eq ":$1[[:space:]]"
+        return $?
+    fi
+    # No ss (iproute2): fall back to a bind test (python3 is required anyway).
+    python3 - "$1" <<'PYEOF'
+import socket, sys
+port = int(sys.argv[1])
+def busy(family, address):
+    sock = socket.socket(family, socket.SOCK_STREAM)
+    try:
+        if family == socket.AF_INET6:
+            sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        sock.bind(address)
+        return False
+    except OSError:
+        return True
+    finally:
+        sock.close()
+sys.exit(0 if busy(socket.AF_INET, ("0.0.0.0", port)) or busy(socket.AF_INET6, ("::", port)) else 1)
+PYEOF
+}
+
+port_owner() { # process name(s) listening on TCP $1, comma-separated (may be empty)
+    command -v ss >/dev/null 2>&1 || return 0
+    ss -tlnp 2>/dev/null | grep -E ":$1[[:space:]]" | awk -F'"' 'NF > 2 {print $2}' | sort -u | paste -sd,
+}
+
+port_owned_by() { # port_owned_by PORT NAME
+    case ",$(port_owner "$1")," in
+        *",$2,"*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+valid_port() {
+    case "$1" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    [ "${#1}" -le 5 ] && [ "$1" -ge 1 ] && [ "$1" -le 65535 ]
+}
+
+next_free_port() { # first free TCP port at or above $1 (prints nothing if none)
+    _nfp=$1
+    while [ "$_nfp" -le 65535 ]; do
+        if ! port_busy "$_nfp"; then
+            printf '%s\n' "$_nfp"
+            return 0
+        fi
+        _nfp=$((_nfp + 1))
+    done
+    return 1
 }
 
 set_env() { # set_env FILE KEY VALUE
@@ -107,12 +157,38 @@ case "$HOST" in
         ;;
 esac
 
+# Caddy's automatic HTTPS also listens on :80 (HTTP->HTTPS redirects and the
+# ACME HTTP-01 challenge that proves the name for the first certificate).
+# Check it before anything is installed or written: stepping on whoever
+# owns :80 would break Caddy's start and the certificate issuance.
+if port_busy 80; then
+    if port_owned_by 80 caddy; then
+        say "Port 80 is already listening, owned by Caddy -- reused for redirects/ACME."
+    else
+        owner=$(port_owner 80)
+        say "Port 80 is already in use${owner:+ (owned by $owner)}."
+        say "Caddy needs :80 for HTTP->HTTPS redirects and ACME HTTP-01 validation."
+        say "Free it first (stop or move that service), then re-run this script."
+        say "Inspect it with: ss -tlnp | grep ':80 '"
+        die "port 80 is busy; nothing has been installed or changed yet"
+    fi
+else
+    say "Port 80 is free -- Caddy will use it for redirects and ACME validation."
+fi
+
 HTTPS_PORT=9443
 tries=0
 while port_busy "$HTTPS_PORT"; do
-    say "Port $HTTPS_PORT is already in use (Xray and the 3x-ui panel on 443/8443 are left alone -- pick another)."
-    ask HTTPS_PORT "Caddy HTTPS port (outside)" "9443"
-    num_ok "$HTTPS_PORT" || die "port must be a number: $HTTPS_PORT"
+    if port_owned_by "$HTTPS_PORT" caddy && curl -fsS --max-time 2 "https://$HOST:$HTTPS_PORT/health" >/dev/null 2>&1; then
+        say "Caddy already serves https://$HOST:$HTTPS_PORT (previous run) -- keeping that port."
+        break
+    fi
+    owner=$(port_owner "$HTTPS_PORT")
+    say "Port $HTTPS_PORT is already listening${owner:+ (owned by $owner)} -- pick another outside HTTPS port."
+    suggested=$(next_free_port 9443 || true)
+    [ -n "$suggested" ] || die "no free outside HTTPS port found -- free one and re-run"
+    ask HTTPS_PORT "Caddy HTTPS port (outside)" "$suggested"
+    valid_port "$HTTPS_PORT" || die "port must be a number between 1 and 65535: $HTTPS_PORT"
     tries=$((tries + 1))
     [ "$tries" -lt 5 ] || die "all suggested ports are busy -- free one and run the script again"
 done
@@ -127,9 +203,12 @@ while port_busy "$BACKEND_PORT"; do
         say "then run: systemctl restart lua-protect-activate"
         break
     fi
-    say "Port $BACKEND_PORT is taken by something else."
-    ask BACKEND_PORT "Server backend port (127.0.0.1)" "18080"
-    num_ok "$BACKEND_PORT" || die "port must be a number: $BACKEND_PORT"
+    owner=$(port_owner "$BACKEND_PORT")
+    say "Port $BACKEND_PORT is already listening${owner:+ (owned by $owner)} and is not the activation backend."
+    suggested=$(next_free_port 18080 || true)
+    [ -n "$suggested" ] || die "no free backend port found -- free one and re-run"
+    ask BACKEND_PORT "Server backend port (127.0.0.1)" "$suggested"
+    valid_port "$BACKEND_PORT" || die "port must be a number between 1 and 65535: $BACKEND_PORT"
     tries=$((tries + 1))
     [ "$tries" -lt 5 ] || die "all suggested ports are busy -- free one and run the script again"
 done

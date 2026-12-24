@@ -16,6 +16,10 @@ sudo sh server/setup.sh
 ```
 
 It prints the finished `--activate-url` and the matching build command.
+Before installing or writing anything it inventories the ports it needs
+(80 for Caddy's redirects/ACME, the outside HTTPS port, the backend
+port), names whoever already listens there, refuses to step on a
+non-Caddy process on :80, and suggests the next free port elsewhere.
 The manual way below does the same steps by hand and is unchanged:
 
 ```sh

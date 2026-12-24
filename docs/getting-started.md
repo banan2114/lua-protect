@@ -9,6 +9,15 @@ three levels, and each builds on the previous one:
 3. **Activation server** — the artifact asks your server for a lease before
    it will run, and works offline from a cached lease between checks.
 
+Everything below is also reachable through the one front door,
+`manage.sh` in the repository root: with no arguments it shows a menu
+(protect a script, clean build garbage, set up / roll back the server,
+approve a machine, doctor), and every step below is a subcommand of it
+(`sh manage.sh protect app.lua`, `sh manage.sh clean`,
+`sh manage.sh server-setup`, `sh manage.sh approve --hwid HEX --days 30`).
+The steps spell the underlying commands out because that is where the
+details live; `manage.sh` only delegates to them.
+
 ## 0. Install the tools
 
 You need `git` and LuaJIT 2.1+ on the build machine:

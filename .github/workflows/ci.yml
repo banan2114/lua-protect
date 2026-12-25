@@ -25,10 +25,10 @@ jobs:
     name: linux / LuaJIT 2.1
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: LuaJIT and luarocks
-        uses: leafo/gh-actions-lua@v13
+        uses: leafo/gh-actions-lua@32909a2dea0a48c433aec79e7fcd31b4cd55800f # v13
         with:
           luaVersion: "luajit-2.1"
           # The action's cache key has no CPU in it, and a LuaJIT binary built on
@@ -37,7 +37,7 @@ jobs:
           # run costs two minutes and removes that variable.
           buildCache: "false"
 
-      - uses: leafo/gh-actions-luarocks@v6.1.1
+      - uses: leafo/gh-actions-luarocks@1c4a92caecc8f6850f673cbadfd57b3e555417ce # v6.1.1
 
       - name: versions
         run: |
@@ -229,10 +229,10 @@ jobs:
     name: macos / LuaJIT 2.1
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: LuaJIT
-        uses: leafo/gh-actions-lua@v13
+        uses: leafo/gh-actions-lua@32909a2dea0a48c433aec79e7fcd31b4cd55800f # v13
         with:
           luaVersion: "luajit-2.1"
           buildCache: "false"
@@ -305,15 +305,15 @@ jobs:
     name: windows / LuaJIT 2.1 / MSVC
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       # The LuaJIT action builds with MSVC here, and so does the module below.
-      - uses: ilammy/msvc-dev-cmd@v1
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
         with:
           arch: x64
 
       - name: LuaJIT and luarocks
-        uses: leafo/gh-actions-lua@v13
+        uses: leafo/gh-actions-lua@32909a2dea0a48c433aec79e7fcd31b4cd55800f # v13
         with:
           luaVersion: "luajit-2.1"
           # The action's cache key has no CPU in it, and a LuaJIT binary built on

@@ -647,7 +647,11 @@ ensure_windows_modules() {
         fi
     fi
     if [ ! -f native/ox.dll ] || [ ! -f native/ox32.dll ]; then
-        say "Windows cross compilers missing -- install them with: sudo apt install gcc-mingw-w64-x86-64 gcc-mingw-w64-i686"
+        if [ "$(_os_id)" = "darwin" ]; then
+            say "Windows cross compilers missing -- install them with: brew install mingw-w64"
+        else
+            say "Windows cross compilers missing -- install them with: sudo apt install gcc-mingw-w64-x86-64 gcc-mingw-w64-i686"
+        fi
         return 1
     fi
 }
@@ -663,7 +667,11 @@ rebuild_module() {
     if [ "$(_os_id)" = "windows" ]; then
         say "Building the Windows module (native/build-windows.sh)..."
         if ! sh native/build-windows.sh; then
-            say "Windows module build failed -- Debian/Ubuntu: sudo apt install gcc-mingw-w64-x86-64   MSYS2: pacman -S mingw-w64-x86_64-gcc"
+            if [ "$(_os_id)" = "darwin" ]; then
+                say "Windows module build failed -- macOS: brew install mingw-w64"
+            else
+                say "Windows module build failed -- Debian/Ubuntu: sudo apt install gcc-mingw-w64-x86-64   MSYS2: pacman -S mingw-w64-x86_64-gcc"
+            fi
             return 1
         fi
         return 0
@@ -840,6 +848,18 @@ EOF
             fi
             ;;
     esac
+    if [ "$_tw" = "windows" ]; then
+        # Built for another platform than the one this file will be
+        # read on: say so plainly. Host builds keep the old RUN.txt.
+        case "$_mode" in
+            online|offline)
+                cat >> "$_dir/RUN.txt" <<EOF
+
+Built for Windows: run it once on Windows first (luajit there) to check it starts, then hand it out.
+EOF
+                ;;
+        esac
+    fi
 }
 # menu_pause -- wait for Enter; returns 1 when the user typed q at the
 # pause, so callers quit the menu instead of looping back into it

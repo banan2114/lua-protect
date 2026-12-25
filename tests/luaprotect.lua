@@ -981,7 +981,13 @@ test("activate_url off loopback: plain http needs the opt-in", function()
     -- that completes. Plain pure-Lua luau builds are used because they
     -- need no native module.
     local native = require("tools.native")
-    local SEED = (os.tmpname()):gsub("[/\\][^/\\]*$", "") .. "/luaprotect-test-signer.key"
+    -- The temp dir from the environment, not os.tmpname(): on Windows that
+    -- may hand back a drive-relative name whose directory does not exist,
+    -- which used to fail this assert for a reason that had nothing to do
+    -- with the gate.
+    local tmpdir = (os.getenv("TMPDIR") or os.getenv("TMP") or os.getenv("TEMP")
+        or "."):gsub("[/\\]+$", "")
+    local SEED = tmpdir .. "/luaprotect-test-signer.key"
     if not native.read_signer(SEED) then assert(native.write_signer(SEED)) end
     local function insecure_warning(url)
         local _, info = protect.protect("return 1", {

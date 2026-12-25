@@ -882,6 +882,7 @@ local function resolve_options(options, source)
                 or host == "::1" or host == "[::1]")
             if scheme == "http" and loopback then
                 -- Plain HTTP on loopback: nobody to intercept, no opt-in needed.
+                resolved.insecure_http = false
             elseif scheme == "http" and resolved.allow_insecure_http == true then
                 -- Opt-in, explicitly asked for, and only for plain http off
                 -- loopback: let the URL through and mark it so protect_impl

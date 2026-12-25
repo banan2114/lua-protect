@@ -1427,8 +1427,13 @@ local function macos_host_uuid()
         local darwin = tonumber((ffi.string(uts.release) or ""):match("^(%d+)")) or 0
         local uuid = ffi.new("uint8_t[16]")
         if darwin >= 23 then
-            ffi.cdef("int gethostuuid(unsigned char *id, const void *waitp);")
-            if ffi.C.gethostuuid(uuid, nil) ~= 0 then return nil end
+            -- gethostuuid() fails with EFAULT when the timespec pointer is not
+            -- valid memory (NULL), so hand it a zeroed one: zeroed fields mean
+            -- "wait indefinitely", complete on any booted machine.
+            ffi.cdef("struct lp_timespec { int64_t tv_sec; int64_t tv_nsec; };")
+            ffi.cdef("int gethostuuid(unsigned char *id, const struct lp_timespec *waitp);")
+            local wait = ffi.new("struct lp_timespec")
+            if ffi.C.gethostuuid(uuid, wait) ~= 0 then return nil end
         else
             ffi.cdef("int gethostuuid(unsigned char *id);")
             if ffi.C.gethostuuid(uuid) ~= 0 then return nil end

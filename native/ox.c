@@ -1963,15 +1963,26 @@ static void machine_id(unsigned char out[16])
         /* IOPlatformUUID via gethostuuid(): written once per machine,
          * survives reinstalls (kern.uuid is per-boot and is NOT this).
          * The hostname fallback below stays for when it cannot be read. */
-        unsigned char uuid[16];
+        {
+            unsigned char uuid[16];
+            int have_uuid = 0;
 #if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 140000
-        if (gethostuuid(uuid, NULL) == 0) {
+            /* wait is not optional: gethostuuid() fails with EFAULT when the
+             * pointer is not valid memory, so a NULL here made every macOS
+             * build with the macOS 14 SDK fall back to the hostname. Zeroed
+             * fields mean "wait indefinitely", which completes immediately on
+             * any booted machine. */
+            struct timespec wait_ts;
+            memset(&wait_ts, 0, sizeof(wait_ts));
+            have_uuid = (gethostuuid(uuid, &wait_ts) == 0);
 #else
-        if (gethostuuid(uuid) == 0) {
+            have_uuid = (gethostuuid(uuid) == 0);
 #endif
-            memcpy(material, uuid, sizeof(uuid));
-            used = sizeof(uuid);
-            g_machine_id_strong = 1;
+            if (have_uuid) {
+                memcpy(material, uuid, sizeof(uuid));
+                used = sizeof(uuid);
+                g_machine_id_strong = 1;
+            }
         }
 #endif
         static const char *paths[] = { "/etc/machine-id", "/var/lib/dbus/machine-id" };

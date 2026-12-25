@@ -571,28 +571,155 @@ if command -v ufw >/dev/null 2>&1; then
 fi
 
 # ------------------------------------------------------------- activation
+# The backend is a lease signer: it has no business running as root, so the
+# systemd unit drops to its own system user and gets a sandbox around it
+# (below). The nohup fallback further down is untouched -- without systemd
+# there is no unit, no service user and no sandbox, only the same two
+# background processes as before.
 UNIT="$ETC/systemd/system/lua-protect-activate.service"
-if [ ! -f "$UNIT" ]; then
-    mkdir -p "$ETC/systemd/system"
-    {
-        printf '[Unit]\nDescription=lua-protect activation backend\nAfter=network-online.target\n\n'
-        printf '[Service]\nType=simple\nWorkingDirectory=%s\n' "$ROOT"
-        printf 'ExecStart=%s %s/tools/server.lua run --dir %s/server-data\n' "$LUAJIT" "$ROOT" "$ROOT"
-        printf 'Restart=on-failure\nRestartSec=2\n\n[Install]\nWantedBy=multi-user.target\n'
-    } > "$UNIT"
-    say "Created the lua-protect-activate systemd unit."
-else
-    if grep -q "^WorkingDirectory=$ROOT$" "$UNIT" && grep -q "tools/server.lua run" "$UNIT"; then
-        say "systemd unit already exists and points at this checkout -- leaving it alone."
-    else
-        say "WARNING: an existing lua-protect-activate unit points elsewhere:"
-        grep -E '^(WorkingDirectory|ExecStart)=' "$UNIT" | sed 's/^/    /'
-        say "This checkout is $ROOT. Fix those lines in $UNIT, or remove the unit and re-run."
-        die "stale systemd unit from another checkout (or a moved repo)"
-    fi
-fi
+SERVICE_USER=lua-protect
+
+# The sandbox lines, one per line, in the order they go into [Service].
+# ReadWritePaths is the data directory (the store and the keys); everything
+# else on the filesystem is read-only to the service. ProtectHome is
+# read-only rather than true on purpose: a checkout under a home directory
+# still has to be readable for WorkingDirectory/ExecStart to work.
+unit_hardening() {
+    cat <<HARDENING
+User=$SERVICE_USER
+Group=$SERVICE_USER
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+ReadWritePaths=$DATA
+ProtectKernelTunables=true
+ProtectControlGroups=true
+CapabilityBoundingSet=
+HARDENING
+}
 
 if command -v systemctl >/dev/null 2>&1; then
+    # ---- the service user, idempotently
+    command -v useradd >/dev/null 2>&1 \
+        || die "no useradd to create the $SERVICE_USER service account. Create it by hand (useradd --system --no-create-home --shell /usr/sbin/nologin $SERVICE_USER), then re-run this script."
+    if id "$SERVICE_USER" >/dev/null 2>&1; then
+        say "The $SERVICE_USER system user already exists."
+    else
+        useradd --system --no-create-home --shell /usr/sbin/nologin "$SERVICE_USER" \
+            || die "useradd could not create the $SERVICE_USER service account"
+        say "Created the $SERVICE_USER system user (system account, no home, nologin)."
+    fi
+    # Every run, not only the first: an existing installation made by an
+    # older version of this script has server-data/ owned by root, and the
+    # service user has to be able to write its store there.
+    chown -R "$SERVICE_USER:$SERVICE_USER" "$DATA" \
+        || die "could not give $DATA to $SERVICE_USER"
+    say "Data directory $DATA belongs to $SERVICE_USER:$SERVICE_USER."
+
+    # ---- can the service user actually reach this checkout?
+    # Probed before the unit is written or started: a checkout under /root,
+    # or under a $HOME with mode 700, is unreadable to the service user, and
+    # the unit would then restart-loop instead of saying why. No chmod of
+    # $HOME here -- the fix is to move the repository, not to open the home
+    # directory up.
+    command -v runuser >/dev/null 2>&1 \
+        || die "no runuser (util-linux) to check what $SERVICE_USER can reach. Install util-linux and re-run this script."
+    unreachable=""
+    runuser -u "$SERVICE_USER" -- test -x "$ROOT" 2>/dev/null || unreachable="$ROOT"
+    runuser -u "$SERVICE_USER" -- test -r "$ROOT/tools/server.lua" 2>/dev/null \
+        || unreachable="${unreachable:-$ROOT/tools/server.lua}"
+    runuser -u "$SERVICE_USER" -- test -x "$LUAJIT" 2>/dev/null \
+        || unreachable="${unreachable:-$LUAJIT}"
+    if [ -n "$unreachable" ]; then
+        say "ERROR: $SERVICE_USER cannot reach this checkout (first failure: $unreachable)."
+        say "The unit runs the server as $SERVICE_USER, so a repository under /root --"
+        say "or under a \$HOME directory with mode 700 -- cannot work: the service"
+        say "would start and die on WorkingDirectory/ExecStart."
+        say "Move the repository where the service user can read it, for example:"
+        say "    mv $ROOT /opt/lua-protect"
+        say "    cd /opt/lua-protect && sudo sh server/setup.sh"
+        die "checkout is not reachable by $SERVICE_USER -- move it to /opt/lua-protect and re-run"
+    fi
+    say "$SERVICE_USER can reach $ROOT and its tools/server.lua."
+    # Readable is not the same as writable: with ProtectHome=read-only the
+    # checkout stays readable, but systemd does not honour ReadWritePaths=
+    # entries below /home, so the store could not be written from a home
+    # directory. Say it now instead of at the first lease.
+    case "$DATA" in
+        /home/*)
+            say "WARNING: $DATA is under /home. The unit can read the checkout there,"
+            say "but ProtectHome=read-only also covers ReadWritePaths= below /home, so"
+            say "the service may not be able to write its store. /opt/lua-protect is"
+            say "the location this script expects -- move the repository there."
+            ;;
+    esac
+
+    # ---- the unit itself
+    if [ ! -f "$UNIT" ]; then
+        mkdir -p "$ETC/systemd/system"
+        {
+            printf '[Unit]\nDescription=lua-protect activation backend\nAfter=network-online.target\n\n'
+            printf '[Service]\nType=simple\nWorkingDirectory=%s\n' "$ROOT"
+            printf 'ExecStart=%s %s/tools/server.lua run --dir %s/server-data\n' "$LUAJIT" "$ROOT" "$ROOT"
+            unit_hardening
+            printf 'Restart=on-failure\nRestartSec=2\n\n[Install]\nWantedBy=multi-user.target\n'
+        } > "$UNIT"
+        say "Created the lua-protect-activate systemd unit (runs as $SERVICE_USER)."
+    else
+        if grep -q "^WorkingDirectory=$ROOT$" "$UNIT" && grep -q "tools/server.lua run" "$UNIT"; then
+            # Same checkout: an older unit (root, no sandbox) is patched in
+            # place. WorkingDirectory and ExecStart are left exactly as they
+            # are; the hardening lines go in after [Service], once each, and
+            # a key the operator already set differently is never rewritten.
+            missing=""
+            conflict=0
+            while IFS= read -r pair; do
+                [ -n "$pair" ] || continue
+                key=${pair%%=*}
+                have=$(awk -v k="$key" 'index($0, k "=") == 1 { print; exit }' "$UNIT")
+                if [ -z "$have" ]; then
+                    missing="$missing$pair
+"
+                elif [ "$have" != "$pair" ]; then
+                    say "WARNING: the unit already sets '$have', this version would use '$pair' -- leaving the existing value alone."
+                    say "         If that user cannot write $DATA, the service will fail to keep its store."
+                    conflict=1
+                fi
+            done <<EOF
+$(unit_hardening)
+EOF
+            if [ -n "$missing" ]; then
+                cp "$UNIT" "$UNIT.bak.$(date +%s)"
+                if awk -v keys="$missing" '
+                    !inserted && /^\[Service\][[:space:]]*$/ {
+                        print
+                        n = split(keys, lines, "\n")
+                        for (i = 1; i <= n; i++) if (lines[i] != "") print lines[i]
+                        inserted = 1
+                        next
+                    }
+                    { print }
+                    END { if (!inserted) exit 3 }
+                ' "$UNIT" > "$UNIT.new.$$" && cat "$UNIT.new.$$" > "$UNIT"; then
+                    rm -f "$UNIT.new.$$"
+                    say "Patched the existing unit: added $(printf '%s' "$missing" | tr '\n' ' ')(backup: $UNIT.bak.*)."
+                else
+                    rm -f "$UNIT.new.$$"
+                    die "could not add the hardening lines to $UNIT (no [Service] section?), the original is untouched and backed up next to it"
+                fi
+            fi
+            if [ -z "$missing" ] && [ "$conflict" = 0 ]; then
+                say "systemd unit already exists and already has the service user and sandbox -- leaving it alone."
+            fi
+        else
+            say "WARNING: an existing lua-protect-activate unit points elsewhere:"
+            grep -E '^(WorkingDirectory|ExecStart)=' "$UNIT" | sed 's/^/    /'
+            say "This checkout is $ROOT. Fix those lines in $UNIT, or remove the unit and re-run."
+            die "stale systemd unit from another checkout (or a moved repo)"
+        fi
+    fi
+
     systemctl daemon-reload >/dev/null 2>&1 || true
     systemctl enable --now lua-protect-activate >/dev/null 2>&1 \
         || die "systemctl could not start lua-protect-activate: systemctl status lua-protect-activate"

@@ -46,6 +46,94 @@ Defaults worth knowing before you go to production:
 - The admin API (default port 8081) is loopback-only by design and wants
   the bearer token from `config.env`; it is never reachable from outside.
 
+### The service runs as `lua-protect`, not root
+
+The backend is the one process on the box that holds the signing key and
+mints the leases: give it root and a bug in a request parser is a root bug.
+So `setup.sh` creates a system account and the systemd unit drops to it:
+
+```sh
+id lua-protect || useradd --system --no-create-home --shell /usr/sbin/nologin lua-protect
+```
+
+and the unit carries the same user plus systemd's own sandbox:
+
+```ini
+User=lua-protect
+Group=lua-protect
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+ReadWritePaths=/opt/lua-protect/server-data
+ProtectKernelTunables=true
+ProtectControlGroups=true
+CapabilityBoundingSet=
+```
+
+`ProtectSystem=strict` makes the whole filesystem read-only to the service
+and `ReadWritePaths` opens exactly one directory again: `server-data/`
+(`$DATA`), which holds the keys, `store.json` and its `.bak`. Everything
+else -- the checkout itself -- is read-only, which is all a lease signer
+needs. `ProtectHome=read-only` rather than `true` is deliberate: `true`
+would hide `/home` completely, and a checkout under a home directory would
+stop being readable. `CapabilityBoundingSet=` is empty because the backend
+listens on a high port (18080 by default); binding a port below 1024 would
+need `CAP_NET_BIND_SERVICE` back.
+
+`server-data/` belongs to `lua-protect:lua-protect`: `setup.sh` runs
+`chown -R` on every run, so an installation made by an older version of the
+script (where the service ran as root and wrote root-owned files) migrates
+by simply re-running it. Root keeps read access, so the admin commands and
+`doctor` still work from your shell.
+
+Keep the repository **outside `/home`** -- `/opt/lua-protect` is what this
+documentation assumes. A checkout under a home directory stays readable
+(that is why `ProtectHome` is `read-only` and not `true`), but systemd does
+not honour `ReadWritePaths=` entries below `/home` while `ProtectHome` is
+set, so `server-data/` would not be writable inside the sandbox and the
+store would stop being saved. `setup.sh` warns when it sees that layout.
+
+**The checkout has to be readable by that user.** Before writing or
+starting the unit, `setup.sh` asks the service user itself:
+
+```sh
+runuser -u lua-protect -- test -x /opt/lua-protect
+runuser -u lua-protect -- test -r /opt/lua-protect/tools/server.lua
+runuser -u lua-protect -- test -x /usr/local/bin/luajit
+```
+
+A repository under `/root`, or under a `$HOME` whose mode is `700`, fails
+that probe and the run stops there:
+
+```
+ERROR: lua-protect cannot reach this checkout (first failure: /root/lua-protect).
+ERROR: checkout is not reachable by lua-protect -- move it to /opt/lua-protect and re-run
+```
+
+The fix is to move the repository, not to open up your home directory:
+
+```sh
+mv /root/lua-protect /opt/lua-protect
+cd /opt/lua-protect && sudo sh server/setup.sh
+```
+
+Re-running also migrates an existing unit: if it already points at this
+checkout but has none of the lines above, the script copies it to
+`<unit>.bak.<unix time>` and inserts the missing keys after `[Service]`
+once each. `WorkingDirectory` and `ExecStart` are never touched, and a key
+that is already there with a different value (say `User=otheruser`) is left
+alone and reported, because the operator's choice outranks ours — though a
+different user usually cannot write `server-data/` and the service will
+then fail to keep its store.
+
+To roll back to a root service: stop it, restore the unit from the
+`.bak.<unix time>` copy (or delete the `User=`, `Group=` and the sandbox
+lines by hand), `systemctl daemon-reload`, then `chown -R root:root
+server-data` so root owns what it writes again, and start it. The
+no-systemd fallback (`nohup`, for boxes without systemd) does not switch
+users at all -- there is no unit there to do it.
+
 ## Building against this server
 
 Three things must line up, or every lease is refused:

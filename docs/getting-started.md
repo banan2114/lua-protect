@@ -49,6 +49,10 @@ from `server-data/config.env` (creating it with defaults when missing)
 and writes the result to `dist/<name>-<target>/` (e.g.
 `dist/app-windows/`, `dist/app-linux/`, `dist/app-macos/`) with a
 `RUN.txt` that names the module file(s) to keep next to the artifact.
+If `server-data/config.env` has no `ACTIVATION_URL`, the guided Online
+and Lease builds use the global IPv4 of this computer when there is
+one (saved to the config); otherwise Online on a terminal asks for the
+domain (Enter = auto-detect), everything else falls back to loopback.
 The steps
 spell the underlying commands out because that
 is where the details live; `manage.sh` only delegates to them.

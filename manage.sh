@@ -576,21 +576,83 @@ ensure_server_data() {
     "$LUAJIT_BIN" tools/server.lua init
 }
 
-# resolve_activate_url MODE -- the ONE url question (online only, and
-# only when no public address is configured). Lease-only never asks:
-# it takes the configured url or the loopback default, and says so.
+# local_global_ipv4 -- the global IPv4 of this computer, picked from
+# local interfaces and filtered the way server/setup.sh filters them:
+# IPv4-shaped only, no loopback, link-local, 0/8 or RFC1918. Prints the
+# address; nothing when this machine has none.
+local_global_ipv4() {
+    _toks=""
+    if [ "$(_os_id)" = "darwin" ]; then
+        for _if in en0 en1; do
+            _ip=$(ipconfig getifaddr "$_if" 2>/dev/null || true)
+            [ -n "$_ip" ] && _toks="$_toks $_ip"
+        done
+    else
+        _toks=$(hostname -I 2>/dev/null || true)
+    fi
+    for _tok in $_toks; do
+        case "$_tok" in
+            *[!0-9.]*|*.*.*.*.*) continue ;;  # IPv6 / not IPv4-shaped
+            *.*.*.*) ;;                        # IPv4-shaped: judge below
+            *) continue ;;
+        esac
+        case "$_tok" in
+            0.*|10.*|127.*|169.254.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*) continue ;;
+        esac
+        printf '%s' "$_tok"
+        return 0
+    done
+    return 1
+}
+
+# public_ipv4 -- the full detection server/setup.sh uses: echo services
+# only, no local interfaces (those were tried already). Prints the
+# address; nothing when no echo service answers with a clean IPv4.
+public_ipv4() {
+    for _url in https://ifconfig.me https://icanhazip.com; do
+        _det=$(curl -4 -fsS --max-time 3 "$_url" 2>/dev/null || true)
+        case "$_det" in
+            *[!0-9.]*|*.*.*.*.*|'') continue ;;  # not a clean IPv4 literal
+            *.*.*.*) printf '%s' "$_det"; return 0 ;;
+            *) continue ;;
+        esac
+    done
+    return 1
+}
+
+# resolve_activate_url MODE -- the one url resolution (no question unless
+# the address cannot be detected). Resolution order: the configured
+# ACTIVATION_URL; the global IPv4 of this computer (saved to the config,
+# no question); for Online on a tty the old domain question, where Enter
+# now means "auto-detect" via the echo services setup.sh uses; anything
+# else (Lease, non-tty) falls back to loopback, which is for this
+# computer only.
 resolve_activate_url() {
     _mode=$1
     _url=$(cfg_value ACTIVATION_URL server-data/config.env)
     if [ -n "$_url" ]; then printf '%s' "$_url"; return 0; fi
     _port=$(activate_port)
-    if [ "$_mode" = online ]; then
-        printf 'Domain of your server (e.g. lic.example.com), or Enter for this computer only: ' >&2
+    _ip=$(local_global_ipv4) || _ip=""
+    if [ -n "$_ip" ]; then
+        _url="http://$_ip:$_port/activate"
+        printf 'Detected server address: %s\n' "$_ip" >&2
+        cfg_set ACTIVATION_URL "$_url" server-data/config.env || return 1
+        printf '%s' "$_url"
+        return 0
+    fi
+    if [ "$_mode" = online ] && [ -t 0 ]; then
+        printf 'Domain of your server (e.g. lic.example.com), or Enter to auto-detect: ' >&2
         _d=""; IFS= read -r _d || _d=""
         _d=$(printf '%s' "$_d" | tr -d '[:space:]')
         if [ -z "$_d" ]; then
-            _url="http://127.0.0.1:$_port/activate"
-            printf '%s\n' "This build will run on this computer only." >&2
+            _pub=$(public_ipv4) || _pub=""
+            if [ -n "$_pub" ]; then
+                _url="http://$_pub:$_port/activate"
+                printf 'Detected server address: %s\n' "$_pub" >&2
+            else
+                _url="http://127.0.0.1:$_port/activate"
+                printf '%s\n' "This build will run on this computer only." >&2
+            fi
         else
             _d=${_d#https://}; _d=${_d#http://}; _d=${_d%%/*}
             _url="https://$_d/activate"
@@ -598,7 +660,12 @@ resolve_activate_url() {
         cfg_set ACTIVATION_URL "$_url" server-data/config.env || return 1
     else
         _url="http://127.0.0.1:$_port/activate"
-        printf '%s\n' "No domain configured -- this build will run on this computer only." >&2
+        if [ "$_mode" = lease ]; then
+            printf '%s\n' "No domain configured -- this build will run on this computer only." >&2
+        else
+            printf '%s\n' "This build will run on this computer only." >&2
+            cfg_set ACTIVATION_URL "$_url" server-data/config.env || return 1
+        fi
     fi
     printf '%s' "$_url"
 }

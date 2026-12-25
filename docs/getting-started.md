@@ -32,16 +32,24 @@ the block for the new size (and switches to the numbered form below
 72x22). Every step below is also a
 subcommand of it (`sh manage.sh protect app.lua`, `sh manage.sh clean`,
 `sh manage.sh server-setup`, `sh manage.sh approve --hwid HEX --days 30`,
-`sh manage.sh protect --online|--lease|--offline [script]`)
+`sh manage.sh protect --online|--lease|--offline [script] [--target windows|host]`)
 for scripting. The top level is short: `Protection >` (Online Mode --
 real protection, the code lives on the server and needs internet every
 run; Lease only -- the server checks the license once and the app runs
 offline until it expires; Offline -- no server at all, just hides the
 code), `Server >` (status, approving a machine, running the server,
 setup, revoking a build), Doctor and Clean. Each protection flow asks
-for exactly one thing -- which `.lua` file to build -- decides the rest
+for exactly two things -- which `.lua` file to build, and which computer
+the app will run on: a `Build for: Windows` / `This computer` screen,
+with `Build for: Windows` first and selected by default (Enter means
+Windows; `this` or `host` means this computer). From the CLI the same
+choice is `--target windows|host` on the flow; with no flag the default
+is Windows. The flow decides the rest
 from `server-data/config.env` (creating it with defaults when missing)
-and writes the result to `dist/<name>/` with a `RUN.txt`. The steps
+and writes the result to `dist/<name>-<target>/` (e.g.
+`dist/app-windows/`, `dist/app-linux/`, `dist/app-macos/`) with a
+`RUN.txt` that names the module file(s) to keep next to the artifact.
+The steps
 spell the underlying commands out because that
 is where the details live; `manage.sh` only delegates to them.
 
@@ -225,8 +233,9 @@ when a 32-bit compiler is at hand (`i686-w64-mingw32-gcc`, a multilib
 `gcc -m32`, or MSVC via `vcvarsall x86`), and the helper embeds both: the
 loader picks by host bitness, because most Windows LuaJITs are 32-bit and
 refuse an x64 DLL outright. Cross-building from a Linux or macOS host is
-`--target windows` on the helper (the menu's Protect action always passes
-it): it drives `native/build-windows.sh` for both DLLs, installs the
+`--target windows` on the helper (the guided Protection flows pass it
+whenever Windows is the picked target, which is the default): it drives
+`native/build-windows.sh` for both DLLs, installs the
 MinGW-w64 cross compilers with `apt-get` when run as root on
 Debian/Ubuntu, and refuses to ship a 64-bit-only artifact when the twin
 cannot be built -- a Windows-host build without the flag keeps the
@@ -252,7 +261,8 @@ Windows variant (module built for Windows, from either OS;
 `tools/protect.sh --target windows` runs exactly this command, building
 both modules first) -- with `--native-embed` this is the one-file form:
 `dist/app.lua` alone is the whole delivery, no `ox.dll` beside it (drop
-the flag if your host wants the DLL as a separate file):
+`--native-embed` if your host wants the DLLs as separate files: both
+ship beside the artifact and the loader picks by host bitness):
 
 ```sh
 luajit tools/luaprotect.lua app.lua -o dist/app.lua --preset max \

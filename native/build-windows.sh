@@ -39,14 +39,16 @@ fi
 
 # -static-libgcc keeps libgcc out of the imports: the artifact writes this DLL
 # to %TEMP% and loads it there, and Windows looks for dependencies next to the
-# DLL, not next to gcc. -fno-ident and the rest drop the build-id note and the
+# DLL, not next to gcc. -ladvapi32 is RegGetValueA (the machine id), -lbcrypt is
+# ox_os_random (BCryptGenRandom) -- without it the link dies at
+# "undefined symbol: BCryptGenRandom". -fno-ident and the rest drop the build-id note and the
 # section that names the compiler, so a byte scan of the DLL says nothing
 # about how it was built. Same line as build-windows.bat. -Wno-multichar
 # silences the known-benign warning from machine_id's firmware-table probe
 # (it would otherwise spam every rebuild, and protect runs this often).
 "$CC" -shared -O2 -fvisibility=hidden -static-libgcc -fno-ident -Wno-multichar \
     -fno-asynchronous-unwind-tables -fno-unwind-tables -Wl,--build-id=none \
-    -DOX_BUILD_EXPIRES="$EXPIRES" -o ox.dll ox.c -ladvapi32
+    -DOX_BUILD_EXPIRES="$EXPIRES" -o ox.dll ox.c -ladvapi32 -lbcrypt
 
 # Best effort, like the .bat (strip ... 2>nul): a missing strip must not fail
 # a build whose DLL is already good.
@@ -72,7 +74,7 @@ if [ -n "$CC32" ]; then
     # shellcheck disable=SC2086
     if $CC32 -shared -O2 -fvisibility=hidden -static-libgcc -fno-ident -Wno-multichar \
         -fno-asynchronous-unwind-tables -fno-unwind-tables -Wl,--build-id=none \
-        -DOX_BUILD_EXPIRES="$EXPIRES" -o ox32.dll ox.c -ladvapi32; then
+        -DOX_BUILD_EXPIRES="$EXPIRES" -o ox32.dll ox.c -ladvapi32 -lbcrypt; then
         _strip32=$(printf '%s' "$CC32" | cut -d' ' -f1)
         _strip32=${_strip32%gcc}strip
         command -v "$_strip32" >/dev/null 2>&1 && "$_strip32" --remove-section=.comment ox32.dll 2>/dev/null || true

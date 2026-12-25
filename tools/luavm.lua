@@ -4055,14 +4055,32 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
             -- not shadow the one shipped next to the artifact.
             local lib_name = native.lib or "ox"
             local candidates = { "__nq[#__nq+1]='./'..__np" }
-            if native.lib_path and native.lib_path ~= lib_name then
+            if native.lib32 then
+                -- Dual-bitness pair: the last-resort candidate is picked by
+                -- the same arch rule as the module name itself.
+                local p64 = native.lib_path or lib_name
+                local p32 = native.lib_path32 or native.lib32
+                candidates[#candidates + 1] = "__nq[#__nq+1]=(__ff.arch=='x86') and "
+                    .. quote(p32) .. " or " .. quote(p64)
+            elseif native.lib_path and native.lib_path ~= lib_name then
                 candidates[#candidates + 1] = "__nq[#__nq+1]=" .. quote(native.lib_path)
             end
+            local np_init
+            if native.lib32 then
+                -- The loader picks by host bitness: most Windows LuaJITs are
+                -- 32-bit and refuse an x64 DLL outright. Everything that uses
+                -- __np below (the artifact/chunk directory candidates and the
+                -- final load) follows the choice automatically.
+                np_init = "__np=(__ff.arch=='x86') and " .. quote(native.lib32)
+                    .. " or " .. quote(lib_name)
+            else
+                np_init = "__np=" .. quote(lib_name)
+            end
             native_setup[#native_setup + 1] = table.concat({
-                "__np=", quote(lib_name), " __nq={}",
+                np_init, " __nq={}",
                 " do local __p0=(type(arg)=='table') and arg[0] or nil",
                 " if type(__p0)=='string' then",
-                " local __dd=__p0:match('^(.*)[/\\]')",
+                " local __dd=__p0:match('^(.*)[/\\\\]')",
                 " if __dd then __nq[#__nq+1]=__dd..'/'..__np end",
                 " end",
                 " local __g=(type(debug)=='table' and type(debug.getinfo)=='function') and debug.getinfo or nil",
@@ -4070,7 +4088,7 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
                 " local __ok,__ii=pcall(__g,1,'S')",
                 " if __ok and type(__ii)=='table' and type(__ii.source)=='string'",
                 " and __ii.source:sub(1,1)=='@' then",
-                " local __dd=__ii.source:sub(2):match('^(.*)[/\\]')",
+                " local __dd=__ii.source:sub(2):match('^(.*)[/\\\\]')",
                 " if __dd then __nq[#__nq+1]=__dd..'/'..__np end",
                 " end",
                 " end",

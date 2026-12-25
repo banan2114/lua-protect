@@ -1,0 +1,16 @@
+# GitGuardian (ggshield) configuration, v2 config file format.
+# Reference: https://docs.gitguardian.com/ggshield-docs/configuration
+version: 2
+
+secret:
+  # Excluded path by path, and nothing else: fixtures with fake, public key
+  # material the test suites assert on. Every other file in the tree is
+  # scanned. Findings on these files are false positives by construction.
+  ignored_paths:
+    - server/test_activate_server.py   # SIGN_SEED and the lease/HMAC vectors, all public
+    - tests/native.lua                  # Ed25519/X25519/HKDF public test vectors (RFC 7748/5869/8032)
+    - tests/secure_online.lua           # X25519/ChaCha20-Poly1305 public test vectors
+    - tests/luaobfuscator.lua           # ChaCha20 test vector
+    # Local-only native module secret from `make native-secret`. gitignored,
+    # never committed; excluded so a stray local copy cannot fail the scan.
+    - native/secret.key

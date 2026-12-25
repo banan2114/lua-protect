@@ -72,9 +72,7 @@ fi
 if [ -n "$CC32" ]; then
     # Intentional word splitting: CC32 may be "<gcc> -m32".
     # shellcheck disable=SC2086
-    if $CC32 -shared -O2 -fvisibility=hidden -static-libgcc -fno-ident -Wno-multichar \
-        -fno-asynchronous-unwind-tables -fno-unwind-tables -Wl,--build-id=none \
-        -DOX_BUILD_EXPIRES="$EXPIRES" -o ox32.dll ox.c -ladvapi32 -lbcrypt; then
+    if $CC32 -shared -O2 -fvisibility=hidden -static-libgcc -fno-ident -Wno-multichar -fno-asynchronous-unwind-tables -fno-unwind-tables -Wl,--build-id=none -DOX_BUILD_EXPIRES="$EXPIRES" -o ox32.dll ox.c -ladvapi32 -lbcrypt; then # nosemgrep: bash.lang.correctness.unquoted-variable-expansion-in-command -- intentional word splitting of $CC32, see the comment above (shellcheck SC2086 disabled too)
         _strip32=$(printf '%s' "$CC32" | cut -d' ' -f1)
         _strip32=${_strip32%gcc}strip
         command -v "$_strip32" >/dev/null 2>&1 && "$_strip32" --remove-section=.comment ox32.dll 2>/dev/null || true

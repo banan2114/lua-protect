@@ -24,6 +24,7 @@ need a lockfile.
 import hashlib
 import hmac
 import json
+import math
 import os
 import struct
 import sys
@@ -418,7 +419,7 @@ class Store:
         """
         if isinstance(days, bool) or not isinstance(days, (int, float)):
             raise ValueError("days wants a positive number of days")
-        if days != days or days <= 0 or days > MAX_SUBSCRIPTION_DAYS:
+        if math.isnan(days) or days <= 0 or days > MAX_SUBSCRIPTION_DAYS:
             raise ValueError("days wants a positive number of days")
         return float(days)
 
@@ -1105,7 +1106,7 @@ class Config:
 
         def loop():
             while True:
-                time.sleep(1.0)
+                time.sleep(1.0)  # nosemgrep: python.lang.best-practice.arbitrary-sleep -- revocation-file poll cadence (1s), not a race workaround
                 try:
                     stamp = os.stat(path).st_mtime_ns
                 except OSError:

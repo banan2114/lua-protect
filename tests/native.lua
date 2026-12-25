@@ -651,9 +651,17 @@ else
         -- is still refused once the flag is cleared. That is the property: not
         -- "the bytes match" but "the bytes are worth matching".
         local secret = assert(native.read_secret(SECRET))
-        local token = native.issue(secret, { days = 1, tag = "demo", hwid = native.machine_hwid() })
+        local lua_hwid = native.machine_hwid()
+        local lua_hwid_hex = lua_hwid and (lua_hwid:gsub(".", function(c) return string.format("%02x", c:byte()) end)) or "nil"
+        local c_out = ffi.new("uint8_t[16]")
+        local c_rc = lib.ox_hwid(c_out)
+        local c_hwid_hex = {}
+        for i = 0, 15 do c_hwid_hex[#c_hwid_hex + 1] = string.format("%02x", c_out[i]) end
+        c_hwid_hex = table.concat(c_hwid_hex)
+        local token = native.issue(secret, { days = 1, tag = "demo", hwid = lua_hwid })
         assert(lib.ox_check(token, 64, native.tag_for("demo"), 8) == 0,
-            "a token pinned to this machine was refused")
+            string.format("a token pinned to this machine was refused: rc=%s lua=%s c=%s",
+                tostring(c_rc), lua_hwid_hex, c_hwid_hex))
         -- ox_hwid() is the only exported way to read the flag, and it has no
         -- setter on purpose. Assert the invariant instead: the flag is derived
         -- from the same call, so a weak id and a refused bound token travel

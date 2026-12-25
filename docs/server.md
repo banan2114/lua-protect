@@ -89,7 +89,12 @@ Accept the suggestion (anything free at or above 8880) and the script:
   there to a different value stops the run instead of being overridden;
 - opens that port in ufw instead of 80;
 - validates the answer: a number 1-65535 that differs from the outside
-  HTTPS port and the backend port, otherwise it stops.
+  HTTPS port and the backend port, otherwise it stops (leading zeros are
+  dropped first, so `080` is port 80, not a new port);
+- on a re-run with :80 still taken, keeps the port it wrote last time
+  instead of asking again (`previous run's port 8880 reused`) -- as long
+  as that port is still free or Caddy's own. A port someone else grabbed
+  in the meantime is not reused; the question comes back.
 
 Be clear about what that costs: **HTTP-01 cannot work without :80**. The
 first certificate then has to come from one of these instead:

@@ -113,6 +113,42 @@ strip_managed_http_port() { # our marked http_port bits out of a Caddyfile on st
     '
 }
 
+managed_http_port() { # value of OUR http_port line in a Caddyfile (empty if none)
+    # Only the two shapes this script writes count: the standalone block
+    # ("added by", the value is the line after the opening brace) and the line
+    # with our marker inside a global block the operator wrote ("managed by").
+    # An unmanaged http_port is deliberately not read -- caddy_set_http_port
+    # reports that conflict by itself. No Caddyfile yet: nothing to reuse.
+    [ -f "$1" ] || return 0
+    awk '
+        /^# lua-protect http_port \(added by/ {
+            getline
+            getline value
+            if (value ~ /^[[:space:]]*http_port[[:space:]]+[0-9]+[[:space:]]*$/) {
+                sub(/^[[:space:]]*http_port[[:space:]]+/, "", value)
+                sub(/[[:space:]]+$/, "", value)
+                print value
+                exit
+            }
+        }
+        /^# lua-protect http_port \(managed by/ {
+            getline value
+            if (value ~ /^[[:space:]]*http_port[[:space:]]+[0-9]+[[:space:]]*$/) {
+                sub(/^[[:space:]]*http_port[[:space:]]+/, "", value)
+                sub(/[[:space:]]+$/, "", value)
+                print value
+                exit
+            }
+        }
+    ' "$1" 2>/dev/null
+}
+
+# Ports are compared as strings later on, so "080" must not sneak past a check
+# as something other than 80: drop the leading zeros the operator may type.
+norm_port() { # norm_port VALUE -> the value without leading zeros
+    printf '%s\n' "$1" | sed 's/^0*//'
+}
+
 caddy_set_http_port() { # caddy_set_http_port FILE PORT
     _cf=$1
     _cp=$2
@@ -298,14 +334,17 @@ while port_busy "$HTTPS_PORT"; do
         say "Caddy already listens on port $HTTPS_PORT with an activation site (for another address) -- keeping that port; the address mismatch is reported below."
         break
     fi
+    # Counted here, where the port is known to be busy: an answer that frees
+    # the port ends the loop below without a false "all ports are busy".
+    tries=$((tries + 1))
+    [ "$tries" -le 5 ] || die "all suggested ports are busy -- free one and run the script again"
     owner=$(port_owner "$HTTPS_PORT")
     say "Port $HTTPS_PORT is already listening${owner:+ (owned by $owner)} -- pick another outside HTTPS port."
     suggested=$(next_free_port 9443 || true)
     [ -n "$suggested" ] || die "no free outside HTTPS port found -- free one and re-run"
     ask HTTPS_PORT "Caddy HTTPS port (outside)" "$suggested"
     valid_port "$HTTPS_PORT" || die "port must be a number between 1 and 65535: $HTTPS_PORT"
-    tries=$((tries + 1))
-    [ "$tries" -lt 5 ] || die "all suggested ports are busy -- free one and run the script again"
+    HTTPS_PORT=$(norm_port "$HTTPS_PORT")
 done
 
 BACKEND_PORT=18080
@@ -329,14 +368,16 @@ while port_busy "$BACKEND_PORT"; do
         esac
         break
     fi
+    # Same as the HTTPS loop: only a still-busy port may run out of tries.
+    tries=$((tries + 1))
+    [ "$tries" -le 5 ] || die "all suggested ports are busy -- free one and run the script again"
     owner=$(port_owner "$BACKEND_PORT")
     say "Port $BACKEND_PORT is already listening${owner:+ (owned by $owner)} and is not the activation backend."
     suggested=$(next_free_port 18080 || true)
     [ -n "$suggested" ] || die "no free backend port found -- free one and re-run"
     ask BACKEND_PORT "Server backend port (127.0.0.1)" "$suggested"
     valid_port "$BACKEND_PORT" || die "port must be a number between 1 and 65535: $BACKEND_PORT"
-    tries=$((tries + 1))
-    [ "$tries" -lt 5 ] || die "all suggested ports are busy -- free one and run the script again"
+    BACKEND_PORT=$(norm_port "$BACKEND_PORT")
 done
 
 # Caddy's automatic HTTPS also listens on a plain-HTTP port -- 80 by default,
@@ -361,18 +402,55 @@ elif port_owned_by 80 caddy; then
 else
     owner=$(port_owner 80)
     say "Port 80 is already in use${owner:+ (owned by $owner)} -- this script will not stop it."
-    say "Caddy normally uses :80 for HTTP->HTTPS redirects and the ACME HTTP-01"
-    say "challenge. On another HTTP port HTTP-01 cannot work: the first certificate"
-    say "then relies on TLS-ALPN-01 (Caddy tries it on $HTTPS_PORT), on DNS-01, or"
-    say "on a certificate of your own -- see docs/server.md."
-    say "Inspect the owner with: ss -tlnp | grep ':80 '"
+    # A re-run on this same box must keep the port the previous run wrote into
+    # the Caddyfile, not offer +1 every time (and the operator should not have
+    # to retype it). Only OUR line counts (managed_http_port); a port that is
+    # busy with something that is not Caddy, or that collides with the other
+    # two ports, is not reused -- the question below then applies. When :80 is
+    # free again this whole branch is skipped on purpose: going back to 80 is
+    # what restores HTTP-01.
+    _prev=$(managed_http_port "$ETC/caddy/Caddyfile")
+    if [ -n "$_prev" ]; then
+        _prev=$(norm_port "$_prev")
+        if valid_port "$_prev" && [ "$_prev" != 80 ] &&
+            [ "$_prev" != "$HTTPS_PORT" ] && [ "$_prev" != "$BACKEND_PORT" ] &&
+            { ! port_busy "$_prev" || port_owned_by "$_prev" caddy; }; then
+            HTTP_PORT=$_prev
+            HTTP_PORT_OK=1
+            if [ -n "$owner" ]; then
+                say "previous run's port $HTTP_PORT reused (from $ETC/caddy/Caddyfile); :80 stays with $owner."
+            else
+                say "previous run's port $HTTP_PORT reused (from $ETC/caddy/Caddyfile); :80 stays with whoever holds it."
+            fi
+        fi
+    fi
+    if [ "$HTTP_PORT_OK" = 0 ]; then
+        say "Caddy normally uses :80 for HTTP->HTTPS redirects and the ACME HTTP-01"
+        say "challenge. On another HTTP port HTTP-01 cannot work: the first certificate"
+        say "then relies on TLS-ALPN-01 (Caddy tries it on $HTTPS_PORT), on DNS-01, or"
+        say "on a certificate of your own -- see docs/server.md."
+        say "Inspect the owner with: ss -tlnp | grep ':80 '"
+    fi
 fi
 tries=0
 while [ "$HTTP_PORT_OK" = 0 ]; do
+    # Counted before asking, so the fifth answer that is free still counts:
+    # this dies only when the port is (again) busy on the sixth pass.
+    tries=$((tries + 1))
+    [ "$tries" -le 5 ] || die "all suggested ports are busy -- free one and run the script again"
     suggested=$(next_free_port 8880 || true)
+    # The HTTP port must differ from the outside HTTPS port and from the
+    # backend port, so a suggestion equal to either is no suggestion at all
+    # (Caddy cannot bind one port twice, and the collision checks below would
+    # only stop the run after the operator typed the very default offered).
+    while [ -n "$suggested" ] &&
+        { [ "$suggested" = "$HTTPS_PORT" ] || [ "$suggested" = "$BACKEND_PORT" ]; }; do
+        suggested=$(next_free_port $((suggested + 1)) || true)
+    done
     [ -n "$suggested" ] || die "no free HTTP port found at or above 8880 -- free one and re-run"
     ask HTTP_PORT "Caddy HTTP port (outside)" "$suggested"
     valid_port "$HTTP_PORT" || die "port must be a number between 1 and 65535: $HTTP_PORT"
+    HTTP_PORT=$(norm_port "$HTTP_PORT")
     [ "$HTTP_PORT" != "$HTTPS_PORT" ] || die "Caddy HTTP port and outside HTTPS port are both $HTTP_PORT -- they must differ"
     [ "$HTTP_PORT" != "$BACKEND_PORT" ] || die "Caddy HTTP port and backend port are both $HTTP_PORT -- they must differ"
     if port_busy "$HTTP_PORT"; then
@@ -381,8 +459,6 @@ while [ "$HTTP_PORT_OK" = 0 ]; do
     else
         HTTP_PORT_OK=1
     fi
-    tries=$((tries + 1))
-    [ "$tries" -lt 5 ] || die "all suggested ports are busy -- free one and run the script again"
 done
 if [ "$HTTP_PORT" != 80 ]; then
     say "Caddy HTTP port: $HTTP_PORT (port 80 stays with whoever holds it)."

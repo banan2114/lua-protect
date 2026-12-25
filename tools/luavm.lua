@@ -13,7 +13,11 @@ local function read_compiler_source()
     if not file then return nil end
     local text = file:read("*a")
     file:close()
-    return text
+    -- A Windows checkout (no .gitattributes, core.autocrlf=true) ships the
+    -- tool sources with CRLF, and every pattern the emitters match against
+    -- them counts \n, not \r\n: normalize once so a checkout can never
+    -- change what gets embedded.
+    return (text:gsub("\r\n", "\n"))
 end
 local embedded_compiler_source = read_compiler_source()
 
@@ -26,7 +30,8 @@ local function read_tool_source(rel)
         if file then
             local text = file:read("*a")
             file:close()
-            return text
+            -- Same CRLF reason as read_compiler_source above.
+            return (text:gsub("\r\n", "\n"))
         end
     end
     return nil
@@ -1076,6 +1081,9 @@ local function pure_module_source(path, subs)
     end
     local text = file:read("*a")
     file:close()
+    -- The patterns below count \n; a CRLF checkout (core.autocrlf=true on
+    -- Windows, and this repo has no .gitattributes) would match nothing.
+    text = (text:gsub("\r\n", "\n"))
     for _, sub in ipairs(subs) do
         local want = sub.count or 1
         local probe = select(2, text:gsub(sub[1], ""))

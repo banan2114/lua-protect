@@ -312,8 +312,8 @@ done
 ask DAYS "Lease lifetime, days" "30"
 { num_ok "$DAYS" && [ "${#DAYS}" -le 6 ] && [ "$DAYS" -ge 1 ]; } ||
     die "lease lifetime must be a whole number of days between 1 and 999999: $DAYS"
-ask APPROVE_ANS "Approve new machines manually (approve)? y/N" "n"
-case "$APPROVE_ANS" in y|Y|yes|YES) APPROVE=approve ;; *) APPROVE=open ;; esac
+ask APPROVE_ANS "Approve new machines manually (approve)? Y/n" "y"
+case "$APPROVE_ANS" in n|N|no|NO) APPROVE=open ;; *) APPROVE=approve ;; esac
 
 say ""
 say "Resulting setup: https://$HOST:$HTTPS_PORT/activate -> Caddy -> 127.0.0.1:$BACKEND_PORT, $DAYS-day leases, approve=$APPROVE"

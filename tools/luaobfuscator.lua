@@ -717,6 +717,7 @@ function M.obfuscate(source, options)
             anti_emulator = options.anti_emulator,
             native = options.native,
             pure_online = options.pure_online,
+            secure_online = options.secure_online,
             superops = options.superops,
             dispatch = options.dispatch,
             self_hash = options.self_hash,

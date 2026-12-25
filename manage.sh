@@ -143,7 +143,7 @@ _status_capture() {
             _health=$(curl -fsS -m 1 "http://127.0.0.1:$_port/health" 2>/dev/null || true)
         fi
         if [ "$_health" = "ok" ]; then
-            say "  server:   running on port ${_port} (approve=${_mode:-open})"
+            say "  server:   running on port ${_port} (approve=${_mode:-approve})"
         else
             say "  server:   configured (port ${_port:-?}, approve=${_mode:-open}) but not answering"
         fi

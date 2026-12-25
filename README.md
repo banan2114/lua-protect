@@ -57,7 +57,7 @@ luajit tools/luaprotect.lua game/script.lua -o dist/script.lua --preset max \
     --native-lib native/libox.so --native-guard
 ```
 
-Flag reference by group: `--help`, `--help native`, `--help all` (all 117 flags).
+Flag reference by group: `--help`, `--help native`, `--help all` (all 119 flags).
 CLI exit codes: 0 — built, 1 — build failed, 2 — invalid command line.
 
 ## Presets
@@ -93,7 +93,7 @@ See [`docs/vm-select.md`](docs/vm-select.md) for boundary rules and measurements
 - `--bind-auto` / `--bind-probe EXPR --bind-expect V` — bind payload opening to the host environment.
 - `--anti-emulator` — checks against foreign Lua runtimes and sandboxes; run `luajit tools/hostcheck.lua` before shipping.
 - `--native-lib PATH` — keep keys inside `.so`/`.dll`; `--native-embed` packs it into one file, `--native-guard` adds tracer/DR/hook/HMAC checks, `--native-sealed` seals the code digest.
-- `--license @token.hex`, `--activate-url URL` — token or lease activation; `--activate-sign-key` enables Ed25519-signed leases.
+- `--license @token.hex`, `--activate-url URL` — token or lease activation; `--activate-sign-key` enables Ed25519-signed leases. `--secure-online` is the end-to-end encrypted mode (LPACT2): the payload never leaves the server in the clear.
 - `--cover off|light|full` — wraps the loader in a benign client module (enabled by default in VM builds).
 - `--stego shape` — formats the artifact as ordinary-looking Lua.
 - `--ai-decoys N` — decoy build manifests and marks ([`docs/anti-ai.md`](docs/anti-ai.md)).
@@ -136,6 +136,11 @@ release archives and notes from `CHANGELOG.md`.
 - A false positive in `libs.*` crashes the host process; in production consider
   `crash_on_detect = false` with reason logging.
 - Keep true secrets on your server.
+- **Embedded and offline payloads are obfuscation, not anti-piracy.** Anything
+  compiled into the artifact, or leased and cached on the machine, can be
+  recovered by whoever controls that machine. The secure online mode
+  (`--secure-online`, LPACT2) is the only one that keeps keys off the machine:
+  see [`docs/activation.md`](docs/activation.md).
 
 See [`docs/audit.md`](docs/audit.md) for measurements and rationale.
 

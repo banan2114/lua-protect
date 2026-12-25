@@ -18,6 +18,7 @@
 
 #if defined(_WIN32)
 #include <windows.h>
+#include <bcrypt.h>
 #elif defined(__APPLE__)
 /* macOS: no /proc, no prctl, and the raw-syscall numbers are BSD ones behind
  * a class offset (the syscall instruction itself is not the Linux door on
@@ -744,6 +745,18 @@ static const uint32_t g_sha_k[64] = {
 /* Ed25519 public key of the lease issuer for this build; all zero means
  * "signatures are not required" and the HMAC alone decides.  The builder
  * writes it when --activate-sign-key is given. */
+/* SHA-256 of this build's payload (LPACT2 binds the lease and the wrap to it).
+ * The builder writes it; all zero means "no payload digest was compiled in". */
+#ifndef OX_BUILD_DIGEST
+#define OX_BUILD_DIGEST {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, \
+                         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
+#endif
+/* 1 = secure-online build (LPACT2): the LPACT1 entry points refuse, and the
+ * payload mount needs a CK genuinely unwrapped from a signed lease v2. */
+#ifndef OX_SECURE_ONLINE
+#define OX_SECURE_ONLINE 0
+#endif
+
 #ifndef OX_BUILD_ED_PUB
 #define OX_BUILD_ED_PUB {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, \
                          0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
@@ -1359,6 +1372,216 @@ static void ox_sha512(const unsigned char *data, size_t n, unsigned char out[64]
     ox_sha512_update(&ctx, data, n);
     ox_sha512_final(&ctx, out);
 }
+
+/* ------------------------------------------------ randomness, X25519, HKDF --
+ * The secure-online handshake needs three things the module did not have: OS
+ * randomness for ephemeral keys and nonces, X25519 (RFC 7748) for the key
+ * agreement, and HKDF (RFC 5869) over the HMAC-SHA256 above. X25519 reuses the
+ * GF(2^255-19) helpers of the Ed25519 code (the same TweetNaCl field), so the
+ * module gains no new arithmetic to audit. */
+
+/* Fill buf from the OS. Fails closed: a failed read is an error, never a
+ * short or zero-filled key. */
+static int ox_os_random(unsigned char *buf, size_t n)
+{
+#if defined(_WIN32)
+    /* BCryptGenRandom with the system-preferred RNG (no handle needed). Built
+     * with -lbcrypt / bcrypt.lib; not exercised by the Linux test runner. */
+#  if defined(_MSC_VER)
+#    pragma comment(lib, "bcrypt.lib")
+#  endif
+    return BCryptGenRandom(NULL, buf, (ULONG)n,
+                           BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0 ? 0 : -1;
+#else
+    size_t got = 0;
+    int fd = open("/dev/urandom", O_RDONLY);
+    if (fd < 0) return -1;
+    while (got < n) {
+        ssize_t r = read(fd, buf + got, n - got);
+        if (r <= 0) { close(fd); return -1; }
+        got += (size_t)r;
+    }
+    close(fd);
+    return 0;
+#endif
+}
+
+/* RFC 7748 scalar multiplication, the TweetNaCl ladder over ox_ed_gf. The
+ * caller rejects an all-zero output; this function only computes it. */
+static void ox_x25519_ladder(unsigned char q[32], const unsigned char n_in[32],
+                             const unsigned char p[32])
+{
+    unsigned char z[32];
+    ox_ed_gf x, a, b, c, d, e, f, k121665;
+    int i;
+
+    memcpy(z, n_in, 32);
+    z[31] = (unsigned char)((z[31] & 127) | 64);
+    z[0] &= 248;
+
+    ox_ed_unpack25519(x, p);
+    for (i = 0; i < 16; ++i) {
+        b[i] = x[i];
+        d[i] = a[i] = c[i] = 0;
+    }
+    a[0] = d[0] = 1;
+    for (i = 0; i < 16; ++i) k121665[i] = 0;
+    k121665[0] = 0xDB41;
+    k121665[1] = 1;
+
+    for (i = 254; i >= 0; --i) {
+        int r = (z[i >> 3] >> (i & 7)) & 1;
+        ox_ed_sel25519(a, b, r);
+        ox_ed_sel25519(c, d, r);
+        ox_ed_A(e, a, c);
+        ox_ed_Z(a, a, c);
+        ox_ed_A(c, b, d);
+        ox_ed_Z(b, b, d);
+        ox_ed_S(d, e);
+        ox_ed_S(f, a);
+        ox_ed_M(a, c, a);
+        ox_ed_M(c, b, e);
+        ox_ed_A(e, a, c);
+        ox_ed_Z(a, a, c);
+        ox_ed_S(b, a);
+        ox_ed_Z(c, d, f);
+        ox_ed_M(a, c, k121665);
+        ox_ed_A(a, a, d);
+        ox_ed_M(c, c, a);
+        ox_ed_M(a, d, f);
+        ox_ed_M(d, b, x);
+        ox_ed_S(b, e);
+        ox_ed_sel25519(a, b, r);
+        ox_ed_sel25519(c, d, r);
+    }
+    ox_ed_inv25519(c, c);
+    ox_ed_M(a, a, c);
+    ox_ed_pack25519(q, a);
+
+    memset(z, 0, sizeof(z));
+    memset(x, 0, sizeof(x));
+    memset(a, 0, sizeof(a));
+    memset(b, 0, sizeof(b));
+    memset(c, 0, sizeof(c));
+    memset(d, 0, sizeof(d));
+    memset(e, 0, sizeof(e));
+    memset(f, 0, sizeof(f));
+}
+
+static int ox_all_zero(const unsigned char *p, size_t n)
+{
+    unsigned char acc = 0;
+    size_t i;
+    for (i = 0; i < n; ++i) acc |= p[i];
+    return acc == 0;
+}
+
+/* X25519 with the two checks the handshake needs: a zero peer key and a zero
+ * shared secret (the small-order points) are refused, not computed on.
+ * Returns 0, or -1 for either refusal. */
+static int ox_x25519(unsigned char shared[32], const unsigned char priv[32],
+                     const unsigned char peer[32])
+{
+    if (ox_all_zero(peer, 32)) return -1;
+    if (ox_all_zero(priv, 32)) return -1;
+    ox_x25519_ladder(shared, priv, peer);
+    if (ox_all_zero(shared, 32)) {
+        memset(shared, 0, 32);
+        return -1;
+    }
+    return 0;
+}
+
+/* Ephemeral client keypair: priv from the OS RNG, pub = priv * 9. */
+static int ox_x25519_keypair(unsigned char priv[32], unsigned char pub[32])
+{
+    static const unsigned char base[32] = {9};
+    if (ox_os_random(priv, 32) != 0) return -1;
+    ox_x25519_ladder(pub, priv, base);
+    if (ox_all_zero(pub, 32)) {
+        memset(priv, 0, 32);
+        return -1;
+    }
+    return 0;
+}
+
+/* RFC 5869 HKDF-SHA256. info is bounded so the expand step fits a stack
+ * buffer; every caller passes a fixed-length label, well under the bound. */
+#define OX_HKDF_INFO_MAX 512u
+static int ox_hkdf_sha256(const unsigned char *salt, size_t salt_len,
+                          const unsigned char *ikm, size_t ikm_len,
+                          const unsigned char *info, size_t info_len,
+                          unsigned char *out, size_t out_len)
+{
+    unsigned char zero_salt[32], prk[32], t[32], buf[32 + OX_HKDF_INFO_MAX + 1];
+    size_t done = 0, tlen = 0;
+    unsigned char counter = 1;
+
+    if (out_len == 0 || out_len > 255u * 32u) return -1;
+    if (info_len > OX_HKDF_INFO_MAX) return -1;
+    if (!ikm && ikm_len != 0) return -1;
+    if (!salt || salt_len == 0) {
+        memset(zero_salt, 0, sizeof(zero_salt));
+        salt = zero_salt;
+        salt_len = sizeof(zero_salt);
+    }
+    hmac_sha256(salt, salt_len, ikm, ikm_len, prk);
+    while (done < out_len) {
+        size_t n = 0, take;
+        if (tlen) { memcpy(buf, t, tlen); n = tlen; }
+        if (info_len) { memcpy(buf + n, info, info_len); n += info_len; }
+        buf[n++] = counter;
+        hmac_sha256(prk, 32, buf, n, t);
+        tlen = 32;
+        take = out_len - done < 32 ? out_len - done : 32;
+        memcpy(out + done, t, take);
+        done += take;
+        counter++;
+    }
+    memset(prk, 0, sizeof(prk));
+    memset(t, 0, sizeof(t));
+    memset(buf, 0, sizeof(buf));
+    return 0;
+}
+
+/* Constant-time-friendly zeroing that the optimiser may not drop. */
+static void ox_wipe(void *p, size_t n)
+{
+    volatile unsigned char *v = (volatile unsigned char *)p;
+    while (n--) *v++ = 0;
+}
+
+#if defined(OX_SELFTEST) && OX_SELFTEST
+/* Test-only entry points, compiled only into the vector build in
+ * tests/secure_online.lua. A shipped module has none of them. */
+OX_API int ox_selftest_x25519(unsigned char out[32], const unsigned char k[32],
+                              const unsigned char u[32])
+{
+    return ox_x25519(out, k, u);
+}
+OX_API int ox_selftest_x25519_keypair(unsigned char priv[32], unsigned char pub[32])
+{
+    return ox_x25519_keypair(priv, pub);
+}
+OX_API int ox_selftest_hkdf(const unsigned char *salt, size_t salt_len,
+                            const unsigned char *ikm, size_t ikm_len,
+                            const unsigned char *info, size_t info_len,
+                            unsigned char *out, size_t out_len)
+{
+    return ox_hkdf_sha256(salt, salt_len, ikm, ikm_len, info, info_len, out, out_len);
+}
+OX_API int ox_selftest_hmac(const unsigned char *key, size_t key_len,
+                            const unsigned char *msg, size_t msg_len,
+                            unsigned char out[32])
+{
+    hmac_sha256(key, key_len, msg, msg_len, out);
+    return 0;
+}
+OX_API int ox_selftest_random(unsigned char *out, size_t n)
+{
+    return ox_os_random(out, n);
+}
+#endif
 
 /* --------------------------------------------------------------- verify -- */
 /* Ed25519ph (RFC 8032 5.1): the message is SHA-512(message) before signing, so
@@ -3228,6 +3451,27 @@ static void ox_build_ed_pub(unsigned char out[32])
 
 static int g_lease_ok = 0;
 static uint32_t g_lease_expiry = 0;
+/* The fingerprint the accepted lease named. lease_verify() already refuses a
+ * lease for another build; the mount gate checks this copy again. */
+static unsigned char g_lease_fp[8];
+/* The last moment the accepted lease may be used: its expiry, or the expiry
+ * plus the offline grace on the cached path (the loader's start allowance).
+ * The mount gate checks this limit and leaves the lease state alone. */
+static uint32_t g_lease_limit = 0;
+/* LPACT2 secure state: CK, the per-activation key that wraps the payload.
+ * Lives in this process only; never written out, never returned to Lua. */
+static unsigned char g_ck[32];
+static int g_ck_ok = 0;
+static uint32_t g_ck_expiry = 0;
+/* The activation_id of the accepted secure lease (signed by the server at
+ * issuance). It is the HKDF salt of every key derived from CK, so the payload
+ * package cannot be opened with a CK from another activation. */
+static unsigned char g_lease_id[16];
+
+/* The payload key of this build: what ox_open() derives and what the frames of
+ * the package are scrambled with. Kept here so the secure mount can decode in
+ * C; the artifact never sees it. */
+static uint32_t g_open_key = 0;
 
 static void activation_key(unsigned char out[32])
 {
@@ -3351,6 +3595,231 @@ static int lease_expired(uint32_t now)
     return 1;
 }
 
+/* ------------------------------------------------ LPACT2: lease v2, unwrap --
+ * The secure-online handshake (docs/activation.md, "LPACT2"). The client makes
+ * an ephemeral X25519 key per activation and sends its public half with a
+ * 16-byte nonce. The server answers with a signed lease v2 and the CK wrapped
+ * under the ECDH secret, and forgets its own ephemeral private key. This code
+ * checks the lease, derives the wrap key, verifies the wrap tag BEFORE it
+ * unwraps anything (encrypt-then-MAC), and keeps CK in memory only.
+ *
+ * Lease v2 body, fixed length, every field at a fixed offset (161 bytes):
+ *    0  "LA2"           3   magic
+ *    3  version = 2     1
+ *    4  flags = 0       1   reserved, must be 0
+ *    5  expires         4   u32le, unix seconds
+ *    9  fingerprint     8   the build this lease is for
+ *   17  hwid           16   the machine it is for
+ *   33  build digest   32   SHA-256 of the payload blob
+ *   65  nonce          16   the client's request nonce
+ *   81  activation_id  16   server-minted, per issuance
+ *   97  client_pub     32   client ephemeral X25519 public key
+ *  129  server_pub     32   server ephemeral X25519 public key
+ * then the Ed25519ph signature (64 bytes): 225 bytes in all.
+ */
+#define OX_LEASE2_BODY 161u
+#define OX_LEASE2_SIGNED 225u
+
+static int lease2_verify(const unsigned char *lease, size_t n, uint32_t now,
+                         const unsigned char client_pub[32])
+{
+    unsigned char pk[32], hwid[16];
+    static const unsigned char fp[8] = OX_BUILD_FP;
+    static const unsigned char digest[32] = OX_BUILD_DIGEST;
+    uint32_t expires;
+
+    if (!lease || n != OX_LEASE2_SIGNED) return -2;
+    if (!ox_has_ed_pub()) return -2;         /* a secure build is always signed */
+    if (memcmp(lease, "LA2", 3) != 0) return -3;
+    if (lease[3] != 2 || lease[4] != 0) return -3;
+
+    ox_build_ed_pub(pk);
+    if (ox_ed25519_verify_ph(lease + OX_LEASE2_BODY, lease,
+                             (unsigned long long)OX_LEASE2_BODY, pk) != 0) {
+        memset(pk, 0, sizeof(pk));
+        return -11;
+    }
+    memset(pk, 0, sizeof(pk));
+
+    if (!constant_time_equal(lease + 9, fp, 8)) return -5;
+    if (ox_all_zero(digest, 32)) return -7;  /* no digest compiled in: refuse */
+    if (!constant_time_equal(lease + 33, digest, 32)) return -7;
+    if (!constant_time_equal(lease + 97, client_pub, 32)) return -9;
+
+    machine_id(hwid);
+    if (!g_machine_id_strong) return -8;
+    if (!constant_time_equal(hwid, lease + 17, 16)) return -6;
+
+    expires = load32_le(lease + 5);
+    if (expires == 0 || now == 0 || (uint64_t)now > (uint64_t)expires) return -8;
+    return 0;
+}
+
+/* info = label || fp || "|" || digest || "|" || client_pub || "|" || server_pub
+ * Every variable field is fixed length, so the concatenation is unambiguous. */
+static size_t lp2_wrap_info(unsigned char *out, const unsigned char *lease)
+{
+    static const char label[] = "lua-protect/lpact2/wrap/v1|";
+    size_t n = sizeof(label) - 1;
+    memcpy(out, label, n);
+    memcpy(out + n, lease + 9, 8); n += 8;
+    out[n++] = '|';
+    memcpy(out + n, lease + 33, 32); n += 32;
+    out[n++] = '|';
+    memcpy(out + n, lease + 97, 32); n += 32;
+    out[n++] = '|';
+    memcpy(out + n, lease + 129, 32); n += 32;
+    return n;
+}
+
+/* Unwrap CK from one LPACT2 reply. On success CK is in g_ck and the lease is
+ * accepted (g_lease_ok), so the mount gate opens. On any failure nothing is
+ * kept: keys are wiped and the state stays closed.
+ *   lease/n         -- the signed lease v2 (225 bytes)
+ *   now             -- unix time as the artifact sees it (must be nonzero)
+ *   client_priv/pub -- this activation's ephemeral keypair (zeroed by the
+ *                      caller after use; we never store them)
+ *   wrap_nonce      -- 16 bytes from the reply
+ *   wrapped_ck      -- 32 bytes from the reply
+ *   wrap_tag        -- 32 bytes from the reply
+ * Returns 0, or a negative code: -2 malformed, -3 bad magic/version, -5 wrong
+ * fingerprint, -6 wrong machine, -7 wrong digest, -8 expired/clock, -9 not
+ * this client's exchange, -11 bad signature, -12 LPACT1 build, -13 bad key
+ * exchange (zero or small-order key), -14 wrap tag mismatch. */
+OX_API int ox_secure_unwrap(const unsigned char *lease, size_t n, uint32_t now,
+                            const unsigned char client_priv[32],
+                            const unsigned char client_pub[32],
+                            const unsigned char wrap_nonce[16],
+                            const unsigned char wrapped_ck[32],
+                            const unsigned char wrap_tag[32])
+{
+    unsigned char shared[32], seed[64], enc_key[32], mac_key[32];
+    unsigned char info[27 + 8 + 1 + 32 + 1 + 32 + 1 + 32];
+    unsigned char tag_in[16 + OX_LEASE2_BODY + 16 + 32];
+    unsigned char tag[32], stream[32], ck[32];
+    unsigned char stream_in[19 + 16 + 4];
+    size_t info_n;
+    int rc;
+
+    if (g_guard < 0) return -1;
+    if (!lease || !client_priv || !client_pub || !wrap_nonce ||
+        !wrapped_ck || !wrap_tag) return -2;
+    rc = lease2_verify(lease, n, now, client_pub);
+    if (rc != 0) return rc;
+
+    if (ox_x25519(shared, client_priv, lease + 129) != 0) {
+        ox_wipe(shared, sizeof(shared));
+        return -13;
+    }
+    info_n = lp2_wrap_info(info, lease);
+    /* salt = activation_id (signed in the lease), IKM = the ECDH secret. */
+    if (ox_hkdf_sha256(lease + 81, 16, shared, 32, info, info_n, seed, 64) != 0) {
+        ox_wipe(shared, sizeof(shared));
+        ox_wipe(seed, sizeof(seed));
+        return -2;
+    }
+    ox_wipe(shared, sizeof(shared));
+    memcpy(enc_key, seed, 32);
+    memcpy(mac_key, seed + 32, 32);
+    ox_wipe(seed, sizeof(seed));
+
+    /* Encrypt-then-MAC: the tag covers the signed lease body, the nonce and
+     * the wrapped CK. It is checked before any byte of CK is produced. */
+    memcpy(tag_in, "LP2-WRAP-TAG-v1|", 16);
+    memcpy(tag_in + 16, lease, OX_LEASE2_BODY);
+    memcpy(tag_in + 16 + OX_LEASE2_BODY, wrap_nonce, 16);
+    memcpy(tag_in + 16 + OX_LEASE2_BODY + 16, wrapped_ck, 32);
+    hmac_sha256(mac_key, 32, tag_in, sizeof(tag_in), tag);
+    if (!constant_time_equal(tag, wrap_tag, 32)) {
+        ox_wipe(enc_key, sizeof(enc_key));
+        ox_wipe(mac_key, sizeof(mac_key));
+        ox_wipe(tag, sizeof(tag));
+        return -14;
+    }
+    ox_wipe(mac_key, sizeof(mac_key));
+
+    /* One 32-byte keystream block: HMAC(enc_key, label || nonce || be32(0)). */
+    memcpy(stream_in, "LP2-WRAP-STREAM-v1|", 19);
+    memcpy(stream_in + 19, wrap_nonce, 16);
+    stream_in[35] = 0; stream_in[36] = 0; stream_in[37] = 0; stream_in[38] = 0;
+    hmac_sha256(enc_key, 32, stream_in, sizeof(stream_in), stream);
+    {
+        size_t i;
+        for (i = 0; i < 32; ++i) ck[i] = wrapped_ck[i] ^ stream[i];
+    }
+    ox_wipe(enc_key, sizeof(enc_key));
+    ox_wipe(stream, sizeof(stream));
+
+    memcpy(g_ck, ck, 32);
+    ox_wipe(ck, sizeof(ck));
+    memcpy(g_lease_id, lease + 81, 16);
+    g_ck_ok = 1;
+    g_ck_expiry = load32_le(lease + 5);
+    g_lease_ok = 1;
+    g_lease_expiry = g_ck_expiry;
+    g_lease_limit = g_ck_expiry;
+    memcpy(g_lease_fp, lease + 9, 8);
+    return 0;
+}
+
+/* The client's ephemeral keypair for one activation. The private half stays
+ * with the caller, who zeroes it after the reply is unwrapped. */
+OX_API int ox_secure_keypair(unsigned char priv[32], unsigned char pub[32])
+{
+    if (g_guard < 0) return -1;
+    if (!priv || !pub) return -1;
+    return ox_x25519_keypair(priv, pub) == 0 ? 0 : -1;
+}
+
+/* A 16-byte nonce from the OS RNG (the request nonce for LPACT2). */
+OX_API int ox_secure_nonce(unsigned char out[16])
+{
+    if (!out) return -1;
+    return ox_os_random(out, 16) == 0 ? 0 : -1;
+}
+
+/* The mount gate, shared by every mount. Nothing is released to Lua before it
+ * passes: a lease that was accepted, is not expired, names this build, and in
+ * a secure build comes with a CK that was genuinely unwrapped. Returns 0 or
+ * -5. */
+static int ox_mount_gate(void)
+{
+    static const unsigned char fp[8] = OX_BUILD_FP;
+    static const unsigned char digest[32] = OX_BUILD_DIGEST;
+    uint32_t now = ox_now_seconds();
+    if (OX_REQUIRE_ACTIVATION) {
+        /* An activation-gated build mounts only behind an accepted lease: a
+         * lease that is not expired, names this build, and (secure builds)
+         * comes with a CK that was genuinely unwrapped. The limit is the
+         * verified one (expiry, plus grace on the cached path), so a cached
+         * lease the loader may start on offline still mounts. A lease past
+         * its limit is refused here; the state is not cleared, which is
+         * lease_expired()'s job on the running path. */
+        if (!g_lease_ok) return -5;
+        if (g_lease_limit != 0 && (uint64_t)now > (uint64_t)g_lease_limit) return -5;
+        if (!constant_time_equal(g_lease_fp, fp, 8)) return -5;
+    } else {
+        /* No activation compiled in: there is no lease to check, and the
+         * nested-stage path depends on it -- stage N+1 is mounted over a
+         * compiled-in stage N in a build the user never activation-gated
+         * (exactly what the pre-gate code did). The mount is still pinned
+         * to this build by the digest/frame checks below it. */
+        (void)fp;
+    }
+#if OX_SECURE_ONLINE
+    if (!g_ck_ok) return -5;
+    if (g_ck_expiry == 0 || (uint64_t)now > (uint64_t)g_ck_expiry) {
+        ox_wipe(g_ck, sizeof(g_ck));
+        g_ck_ok = 0;
+        return -5;
+    }
+    if (ox_all_zero(digest, 32)) return -5;
+#else
+    (void)digest;
+#endif
+    return 0;
+}
+
 /*
  * Accept a lease obtained from the activation server. Returns 0 on success; a
  * failure leaves the module without a grant, which is what ox_open() looks at.
@@ -3364,6 +3833,11 @@ OX_API int ox_activate(const unsigned char *lease, size_t n, uint32_t now,
     uint32_t exp;
     int rc;
     if (expiry) *expiry = 0;
+#if OX_SECURE_ONLINE
+    /* LPACT1 is a bearer lease: a secure build takes only LPACT2 (see
+     * ox_secure_unwrap). Refusing here means no fallback exists. */
+    return -12;
+#endif
     if (g_guard < 0) return -1;
     if (!lease || (n != OX_LEASE_LEN && n != OX_SIGNED_LEASE_LEN)) return -2;
     /* A build that demands signatures does not accept the short form: the
@@ -3374,7 +3848,9 @@ OX_API int ox_activate(const unsigned char *lease, size_t n, uint32_t now,
     rc = lease_verify(lease, n, now, exp, nonce);
     if (rc != 0) return rc;
     g_lease_ok = 1;
+    memcpy(g_lease_fp, lease + 12, 8);
     g_lease_expiry = exp;
+    g_lease_limit = exp;
     if (expiry) *expiry = exp;
     return 0;
 }
@@ -3390,6 +3866,9 @@ OX_API int ox_activate_cached(const unsigned char *lease, size_t n, uint32_t now
 {
     uint32_t exp, limit;
     int rc;
+#if OX_SECURE_ONLINE
+    return -12;
+#endif
     if (expiry) *expiry = 0;
     if (g_guard < 0) return -1;
     if (!lease || (n != OX_LEASE_LEN && n != OX_SIGNED_LEASE_LEN)) return -2;
@@ -3401,7 +3880,9 @@ OX_API int ox_activate_cached(const unsigned char *lease, size_t n, uint32_t now
     rc = lease_verify(lease, n, now, limit, (const unsigned char *)0);
     if (rc != 0) return rc;
     g_lease_ok = 1;
+    memcpy(g_lease_fp, lease + 12, 8);
     g_lease_expiry = exp;
+    g_lease_limit = limit;
     if (expiry) *expiry = exp;
     return 0;
 }
@@ -3475,6 +3956,9 @@ OX_API int ox_activate_cached2(const unsigned char *lease, size_t n, uint32_t no
                                const unsigned char *seal, uint32_t *expiry)
 {
     uint32_t exp, limit;
+#if OX_SECURE_ONLINE
+    return -12;
+#endif
     unsigned char mac[16];
     int rc;
 
@@ -3497,7 +3981,9 @@ OX_API int ox_activate_cached2(const unsigned char *lease, size_t n, uint32_t no
     rc = lease_verify(lease, n, now, limit, (const unsigned char *)0);
     if (rc != 0) return rc;
     g_lease_ok = 1;
+    memcpy(g_lease_fp, lease + 12, 8);
     g_lease_expiry = exp;
+    g_lease_limit = limit;
     if (expiry) *expiry = exp;
     return 0;
 }
@@ -3590,6 +4076,11 @@ OX_API int ox_open(const unsigned char *salt, size_t salt_len,
         (OX_REQUIRE_ACTIVATION && !g_lease_ok))
         k = (uint32_t)(((uint64_t)k * 7919u + 104729u) % OX_MOD);
     if (k == 0) k = 1;
+    /* The package frames are scrambled with this value (the builder's
+     * payload_key, mirrored here): remembering it is what lets
+     * ox_secure_payload_mount() unpack them without the artifact ever holding
+     * the key. */
+    g_open_key = k;
     *out = k;
     return 0;
 }
@@ -3991,7 +4482,12 @@ static uint32_t ox_rd32le(const unsigned char *p)
 
 OX_API int ox_payload_mount(const unsigned char *data, size_t len)
 {
+    static const unsigned char want[32] = OX_BUILD_DIGEST;
+    unsigned char got[32];
     if (!data || len < 12) return -1;
+    /* Gate first: a blob is not even parsed until a lease for this build has
+     * been accepted (and, in a secure build, CK unwrapped). */
+    if (ox_mount_gate() != 0) return -5;
     if (memcmp(data, "LPP1", 4) != 0) return -4;
     uint32_t count = ox_rd32le(data + 4);
     size_t header = 12 + (size_t)count * 8;
@@ -4004,6 +4500,13 @@ OX_API int ox_payload_mount(const unsigned char *data, size_t len)
         total += flen;
     }
     if (header + total != len) return -4;
+    /* The blob must be the one this build was made with: its SHA-256 is the
+     * digest the build compiled in (and the lease signed). A blob from another
+     * build fails here, before anything is copied. */
+    if (!ox_all_zero(want, 32) || OX_SECURE_ONLINE) {
+        sha256(data, len, got);
+        if (!constant_time_equal(got, want, 32)) return -7;
+    }
     unsigned char *copy = (unsigned char *)malloc(len);
     if (!copy) return -1;
     memcpy(copy, data, len);
@@ -4050,6 +4553,518 @@ static int ox_mount_frame(uint32_t index, unsigned char *out, size_t out_cap,
 }
 #endif
 
+
+/*
+ * --secure-online: the payload package, and how it is opened.
+ *
+ * The builder writes the frames of a secure build into one "LPS2" package and
+ * hands that file to the activation server. The artifact carries no frame, no
+ * frame key and no alphabet; the package lives on the server (0600, next to the
+ * payloads it serves) and reaches the client encrypted under keys derived from
+ * CK, the per-activation key ox_secure_unwrap() recovered. Three separate
+ * steps guard it, and each fails closed:
+ *
+ *   1. the wrap tag, over nonce || ciphertext, is checked before a byte is
+ *      decrypted (encrypt-then-MAC), so a tampered package costs nothing;
+ *   2. the plaintext's SHA-256 must equal the digest compiled into this module
+ *      -- the same digest the lease v2 body names and CK is derived from, so a
+ *      package from another build, or from another activation, is refused;
+ *   3. the frames are unpacked here, with the key ox_open() derived, so Lua
+ *      only ever sees the plaintext of the frame it asks for.
+ *
+ * Package layout (little endian, exactly this many bytes):
+ *
+ *   "LPS2"                      magic
+ *   u32le frames                count, 1 .. 65536
+ *   u32le digest_key            the frame digest key (not a secret: it only
+ *                               hashes, and the frames themselves need the key
+ *                               below)
+ *   u32le alphabet_len          64, or 65 with the separator
+ *   u32le blob_len              total encoded bytes
+ *   u32le payload_sum           the u32 ox_frames() reports
+ *   alphabet[alphabet_len]
+ *   frames * u32le              length of each frame's base64 text inside
+ *                               the blob (separators skipped when decoding)
+ *   frames * u32le              length of each frame's body, what the base64
+ *                               decodes to (what the artifact knows as __plen)
+ *   frames * u32le              digest of each frame's plaintext
+ *   blob[blob_len]              the encoded frames, in order
+ *
+ * The frame key is not in the package: it is ox_open()'s answer, i.e. what the
+ * module's embedded secret makes of the build's salt. A package plus a client's
+ * CK therefore still does not decode anything -- the module is the third part.
+ */
+#if defined(OX_SECURE_ONLINE) && OX_SECURE_ONLINE
+#define OX_PKG_MAGIC "LPS2"
+#define OX_PKG_HEAD 24u
+#define OX_PKG_MAX ((size_t)64u * 1024u * 1024u)
+#define OX_PKG_LABEL_PKG "lua-protect/lpact2/pkg/v1|"
+#define OX_PKG_LABEL_PAY "lua-protect/lpact2/pay/v1|"
+/* The three wire labels, spelled once: an off-by-one here is a tag that never
+ * matches, and sizeof - 1 keeps the length and the text in step. */
+#define OX_PAY_REQ_LABEL "LP2-PAY-REQ-v1|"
+#define OX_PKG_STREAM_LABEL "LP2-PKG-STREAM-v1|"
+#define OX_PKG_TAG_LABEL "LP2-PKG-TAG-v1|"
+
+static unsigned char *g_pkg_data = NULL;   /* decoded frames, one block */
+static size_t g_pkg_data_len = 0;
+static uint32_t *g_pkg_off = NULL;
+static uint32_t *g_pkg_len = NULL;
+static uint32_t g_pkg_count = 0;
+static uint32_t g_pkg_sum = 0;
+static int g_pkg_ready = 0;
+
+static uint32_t lp2_rd32le(const unsigned char *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+        ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+/* HMAC-SHA256 as a stream, so a tag over "label || nonce || ciphertext" costs
+ * no copy of the ciphertext (which is the payload, and can be megabytes). */
+typedef struct {
+    sha256_ctx inner;
+    unsigned char opad[64];
+} ox_hmac_ctx;
+
+static void ox_hmac_begin(ox_hmac_ctx *c, const unsigned char *key, size_t key_len)
+{
+    unsigned char block[64];
+    size_t i;
+    memset(block, 0, sizeof(block));
+    if (key_len > 64) sha256(key, key_len, block);
+    else memcpy(block, key, key_len);
+    for (i = 0; i < 64; ++i) {
+        c->opad[i] = (unsigned char)(block[i] ^ 0x5c);
+        block[i] ^= 0x36;
+    }
+    sha256_init(&c->inner);
+    sha256_update(&c->inner, block, 64);
+    memset(block, 0, sizeof(block));
+}
+
+static void ox_hmac_feed(ox_hmac_ctx *c, const unsigned char *p, size_t n)
+{
+    if (n) sha256_update(&c->inner, p, n);
+}
+
+static void ox_hmac_end(ox_hmac_ctx *c, unsigned char out[32])
+{
+    unsigned char inner[32];
+    sha256_ctx outer;
+    sha256_final(&c->inner, inner);
+    sha256_init(&outer);
+    sha256_update(&outer, c->opad, 64);
+    sha256_update(&outer, inner, 32);
+    sha256_final(&outer, out);
+    memset(inner, 0, sizeof(inner));
+    memset(c->opad, 0, sizeof(c->opad));
+}
+
+/* one 4-byte big-endian counter, the block index of every stream here */
+static void ox_be32(unsigned char out[4], uint32_t v)
+{
+    out[0] = (unsigned char)(v >> 24);
+    out[1] = (unsigned char)(v >> 16);
+    out[2] = (unsigned char)(v >> 8);
+    out[3] = (unsigned char)v;
+}
+
+/* seed = HKDF-SHA256(salt = activation_id, IKM = CK,
+ *          info = label || fp || "|" || digest)
+ * Every key this file derives from CK is a slice of that seed, and the
+ * activation_id salt is what ties it to one issuance: CK and the package of
+ * another activation do not mix. */
+static int lp2_derive(unsigned char *out, size_t out_len, const char *label,
+                      size_t label_len)
+{
+    static const unsigned char fp[8] = OX_BUILD_FP;
+    static const unsigned char digest[32] = OX_BUILD_DIGEST;
+    /* label (28) + fp (8) + '|' + digest (32), with room to spare */
+    unsigned char info[96];
+    size_t n = 0;
+    if (label_len + 8 + 1 + 32 > sizeof(info)) return -1;
+    memcpy(info, label, label_len); n += label_len;
+    memcpy(info + n, fp, 8); n += 8;
+    info[n++] = '|';
+    memcpy(info + n, digest, 32); n += 32;
+    if (ox_hkdf_sha256(g_lease_id, 16, g_ck, 32, info, n, out, out_len) != 0) {
+        memset(info, 0, sizeof(info));
+        return -1;
+    }
+    memset(info, 0, sizeof(info));
+    return 0;
+}
+
+/*
+ * The proof that the client of an activation is the one asking for the
+ * package. The server recomputes CK from the master key and the record it kept
+ * for this activation_id, so it can check the tag without ever storing CK:
+ *
+ *   pkey = HKDF-SHA256(salt = activation_id, IKM = CK, info = pay label)
+ *   tag  = HMAC(pkey, "LP2-PAY-REQ-v1|" || activation_id || fp || digest
+ *                    || nonce || be32(now))
+ *
+ * Returns 0, or -1 guard failed, -2 bad arguments, -5 no live CK.
+ */
+OX_API int ox_secure_pay_auth(const unsigned char nonce[16], uint32_t now,
+                              unsigned char tag[32])
+{
+    static const unsigned char fp[8] = OX_BUILD_FP;
+    static const unsigned char digest[32] = OX_BUILD_DIGEST;
+    unsigned char pkey[32];
+    unsigned char be[4];
+    ox_hmac_ctx h;
+    if (!nonce || !tag) return -2;
+    if (g_guard < 0) return -1;
+    /* The gate, not just g_ck_ok: an expired activation must not fetch a
+     * package it could no longer mount. */
+    if (ox_mount_gate() != 0) return -5;
+    if (lp2_derive(pkey, sizeof(pkey), OX_PKG_LABEL_PAY,
+                   sizeof(OX_PKG_LABEL_PAY) - 1) != 0) return -2;
+    ox_be32(be, now);
+    ox_hmac_begin(&h, pkey, sizeof(pkey));
+    ox_hmac_feed(&h, (const unsigned char *)OX_PAY_REQ_LABEL,
+                 sizeof(OX_PAY_REQ_LABEL) - 1);
+    ox_hmac_feed(&h, g_lease_id, 16);
+    ox_hmac_feed(&h, fp, 8);
+    ox_hmac_feed(&h, digest, 32);
+    ox_hmac_feed(&h, nonce, 16);
+    ox_hmac_feed(&h, be, 4);
+    ox_hmac_end(&h, tag);
+    memset(pkey, 0, sizeof(pkey));
+    return 0;
+}
+
+static void ox_pkg_clear(void)
+{
+    if (g_pkg_data) {
+        ox_wipe(g_pkg_data, g_pkg_data_len);
+        free(g_pkg_data);
+    }
+    free(g_pkg_off);
+    free(g_pkg_len);
+    g_pkg_data = NULL;
+    g_pkg_data_len = 0;
+    g_pkg_off = NULL;
+    g_pkg_len = NULL;
+    g_pkg_count = 0;
+    g_pkg_sum = 0;
+    g_pkg_ready = 0;
+}
+
+/* One frame: base64 with this build's alphabet, xorshift32 descramble keyed by
+ * the chained frame key, LZSS expand, then the frame digest -- byte for byte
+ * what the Lua runtime's __b64/__desc/__unblob/__dig used to do, so a package
+ * built for the Lua decoder would still open here (and vice versa). */
+static int lp2_frame_open(const unsigned char *b64, size_t n, size_t want,
+                          const signed char *map, signed char sep,
+                          uint32_t key, uint32_t digest_key, uint32_t digest,
+                          unsigned char *out, size_t out_cap, size_t *out_len)
+{
+    unsigned char *tmp;
+    size_t pos = 0, dec = 0, i;
+    uint32_t x;
+    int rc = -4;
+
+    if (want == 0 || want > OX_PKG_MAX) return -4;
+    tmp = (unsigned char *)malloc(want);
+    if (!tmp) return -1;
+    while (dec < want) {
+        uint64_t v = 0;
+        int got = 0;
+        while (got < 8) {
+            unsigned char c;
+            signed char d;
+            if (pos >= n) break;
+            c = b64[pos++];
+            if (sep >= 0 && (signed char)c == sep) continue;
+            d = map[c];
+            if (d < 0) goto done;
+            v = v * 64u + (uint64_t)d;
+            ++got;
+        }
+        if (got == 0) goto done;
+        while (got < 8) { v *= 64u; ++got; }
+        for (i = 0; i < 6 && dec < want; ++i)
+            tmp[dec++] = (unsigned char)(v >> (40 - 8 * i));
+    }
+    /* The descrambler restarts for every frame, exactly like __desc(). */
+    x = key % 4294967296u;
+    if (x == 0) x = 1;
+    {
+        size_t plain_len;
+        for (i = 0; i < want; ++i) {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            tmp[i] = (unsigned char)(tmp[i] ^ (unsigned char)(x & 0xFFu));
+        }
+        /* __unblob(): the first byte says whether the rest is an LZSS stream. */
+        if (tmp[0] == 1) {
+            size_t need = ox_lzss_size(tmp + 1, want - 1);
+            if (need == (size_t)-1) { rc = -4; goto done; }
+            plain_len = need;
+            if (out_cap < plain_len) { *out_len = plain_len; rc = OX_NEED_BUF; goto done; }
+            {
+                size_t src = 1, dst = 0;
+                while (src < want) {
+                    unsigned flags = tmp[src++];
+                    unsigned mask;
+                    for (mask = 128u; mask >= 1u && src < want; mask >>= 1) {
+                        if (flags >= mask) {
+                            flags -= mask;
+                            out[dst++] = tmp[src++];
+                        } else {
+                            unsigned b1, b2, len, mv;
+                            size_t off, start;
+                            if (src + 1 >= want) { rc = -4; goto done; }
+                            b1 = tmp[src]; b2 = tmp[src + 1];
+                            src += 2;
+                            off = (size_t)(b1 * 16u + (b2 - b2 % 16u) / 16u);
+                            if (dst < off) { rc = -4; goto done; }
+                            start = dst - off;
+                            len = (unsigned)(b2 % 16u) + 3u;
+                            for (mv = 0; mv < len; ++mv) out[dst++] = out[start + mv];
+                        }
+                    }
+                }
+                plain_len = dst;
+            }
+        } else {
+            plain_len = want - 1;
+            if (out_cap < plain_len) { *out_len = plain_len; rc = OX_NEED_BUF; goto done; }
+            memcpy(out, tmp + 1, plain_len);
+        }
+        /* __dig(plain, digest_key + index) against the digest the builder
+         * stored: a frame that decodes to something else stops the mount. */
+        if (ox_digest(out, plain_len, digest_key) != digest) { rc = -7; goto done; }
+        *out_len = plain_len;
+        rc = 0;
+    }
+done:
+    ox_wipe(tmp, want);
+    free(tmp);
+    return rc;
+}
+#endif
+
+#if defined(OX_SECURE_ONLINE) && OX_SECURE_ONLINE
+/*
+ * Mount one encrypted package. Everything is checked before anything is kept:
+ * the gate (lease, clock, CK), the wrap tag, the plaintext digest against
+ * OX_BUILD_DIGEST, the package layout, and every frame's own digest. A failure
+ * leaves no state behind -- the previous mount, if any, keeps serving, so a
+ * refused refresh cannot break a running process.
+ *
+ *   nonce     -- 16 bytes from the reply (fresh for every package)
+ *   tag       -- 32 bytes, HMAC over "LP2-PKG-TAG-v1|" || nonce || ciphertext
+ *   ct/ct_len -- the ciphertext body of the reply
+ *
+ * Returns 0, -1 bad arguments or out of memory, -4 malformed package, -5 gate
+ * (no live lease/CK, or ox_open() has not run), -7 digest mismatch, -14 wrap
+ * tag mismatch.
+ */
+OX_API int ox_secure_payload_mount(const unsigned char nonce[16],
+                                   const unsigned char tag[32],
+                                   const unsigned char *ct, size_t ct_len)
+{
+    static const unsigned char want[32] = OX_BUILD_DIGEST;
+    unsigned char seed[64], enc_key[32], mac_key[32], got[32], ks[32];
+    unsigned char be[4];
+    unsigned char *plain = NULL;
+    signed char map[256];
+    signed char sep = -1;
+    ox_hmac_ctx h;
+    size_t i, pos, blob_len, total;
+    uint32_t count, digest_key, alpha_len, sum, need;
+    unsigned char *data = NULL;
+    uint32_t *off = NULL, *len = NULL;
+    size_t head, cursor;
+    uint32_t key;
+    int rc = -4;
+
+    if (!nonce || !tag || !ct || ct_len == 0 || ct_len > OX_PKG_MAX) return -1;
+    if (ox_mount_gate() != 0) return -5;
+    if (g_open_key == 0) return -5;        /* ox_open() has not run yet */
+    if (ox_all_zero(want, 32)) return -5;  /* no digest compiled in: nothing to check against */
+    if (lp2_derive(seed, sizeof(seed), OX_PKG_LABEL_PKG,
+                   sizeof(OX_PKG_LABEL_PKG) - 1) != 0) return -2;
+    memcpy(enc_key, seed, 32);
+    memcpy(mac_key, seed + 32, 32);
+    ox_wipe(seed, sizeof(seed));
+
+    /* Encrypt-then-MAC: the tag is over the ciphertext, so nothing is
+     * decrypted before it verifies. */
+    ox_hmac_begin(&h, mac_key, sizeof(mac_key));
+    ox_hmac_feed(&h, (const unsigned char *)OX_PKG_TAG_LABEL,
+                 sizeof(OX_PKG_TAG_LABEL) - 1);
+    ox_hmac_feed(&h, nonce, 16);
+    ox_hmac_feed(&h, ct, ct_len);
+    ox_hmac_end(&h, got);
+    ox_wipe(mac_key, sizeof(mac_key));
+    if (!constant_time_equal(got, tag, 32)) {
+        ox_wipe(enc_key, sizeof(enc_key));
+        ox_wipe(got, sizeof(got));
+        return -14;
+    }
+
+    /* One HMAC keystream block per 32 bytes, counter in big endian. */
+    plain = (unsigned char *)malloc(ct_len);
+    if (!plain) { ox_wipe(enc_key, sizeof(enc_key)); return -1; }
+    for (pos = 0; pos < ct_len; pos += 32) {
+        size_t take = ct_len - pos < 32 ? ct_len - pos : 32;
+        ox_be32(be, (uint32_t)(pos / 32));
+        ox_hmac_begin(&h, enc_key, sizeof(enc_key));
+        ox_hmac_feed(&h, (const unsigned char *)OX_PKG_STREAM_LABEL,
+                     sizeof(OX_PKG_STREAM_LABEL) - 1);
+        ox_hmac_feed(&h, nonce, 16);
+        ox_hmac_feed(&h, be, 4);
+        ox_hmac_end(&h, ks);
+        for (i = 0; i < take; ++i) plain[pos + i] = (unsigned char)(ct[pos + i] ^ ks[i]);
+    }
+    ox_wipe(enc_key, sizeof(enc_key));
+    ox_wipe(ks, sizeof(ks));
+
+    /* The package must be this build's: its SHA-256 is the digest compiled in,
+     * named by the lease, and mixed into CK. Nothing is parsed before this. */
+    sha256(plain, ct_len, got);
+    if (!constant_time_equal(got, want, 32)) { rc = -7; goto done; }
+
+    if (ct_len < OX_PKG_HEAD) goto done;
+    if (memcmp(plain, OX_PKG_MAGIC, 4) != 0) goto done;
+    count = lp2_rd32le(plain + 4);
+    digest_key = lp2_rd32le(plain + 8);
+    alpha_len = lp2_rd32le(plain + 12);
+    blob_len = lp2_rd32le(plain + 16);
+    sum = lp2_rd32le(plain + 20);
+    if (count == 0 || count > 65536) goto done;
+    if (alpha_len != 64 && alpha_len != 65) goto done;
+    head = OX_PKG_HEAD + (size_t)alpha_len + (size_t)count * 12;
+    if (head > ct_len || blob_len != ct_len - head) goto done;
+    total = 0;
+    for (i = 0; i < count; ++i) {
+        uint32_t tlen = lp2_rd32le(plain + OX_PKG_HEAD + alpha_len + i * 4);
+        uint32_t blen = lp2_rd32le(plain + OX_PKG_HEAD + alpha_len
+                                   + (size_t)count * 4 + i * 4);
+        if (tlen == 0 || blen == 0) goto done;
+        total += tlen;
+    }
+    if (total != blob_len) goto done;
+
+    /* A duplicated symbol would make the alphabet ambiguous: refuse rather than
+     * decode into garbage, same rule as the Lua decoder. */
+    memset(map, -1, sizeof(map));
+    for (i = 0; i < 64; ++i) {
+        unsigned char sym = plain[OX_PKG_HEAD + i];
+        if (map[sym] != -1) goto done;
+        map[sym] = (signed char)i;
+    }
+    if (alpha_len == 65) sep = (signed char)plain[OX_PKG_HEAD + 64];
+
+    off = (uint32_t *)malloc(sizeof(uint32_t) * count);
+    len = (uint32_t *)malloc(sizeof(uint32_t) * count);
+    if (!off || !len) { rc = -1; goto done; }
+    /* A frame expands (LZSS) to more than its encoded length, so the sizes are
+     * asked for first: pass one decodes for the digest and the plaintext
+     * length, pass two fills the block. */
+    cursor = 0;
+    key = g_open_key;
+    total = 0;
+    for (need = 0; need < count; ++need) {
+        uint32_t flen = lp2_rd32le(plain + OX_PKG_HEAD + alpha_len + (size_t)need * 4);
+        uint32_t blen = lp2_rd32le(plain + OX_PKG_HEAD + alpha_len
+                                   + (size_t)count * 4 + (size_t)need * 4);
+        uint32_t fdig = lp2_rd32le(plain + OX_PKG_HEAD + alpha_len
+                                   + (size_t)count * 8 + (size_t)need * 4);
+        size_t got_len = 0;
+        int frc = lp2_frame_open(plain + head + cursor, flen, blen, map, sep,
+                                 key, digest_key + need + 1, fdig,
+                                 NULL, 0, &got_len);
+        if (frc != 0 && frc != OX_NEED_BUF) { rc = frc == -7 ? -7 : -4; goto done; }
+        if (got_len > OX_PKG_MAX || total + got_len > OX_PKG_MAX) goto done;
+        off[need] = (uint32_t)total;
+        len[need] = (uint32_t)got_len;
+        total += got_len;
+        cursor += flen;
+        /* frame i+1 is keyed by the plaintext digest of frame i */
+        key = (uint32_t)(((uint64_t)g_open_key + (uint64_t)fdig) % (uint64_t)OX_MOD);
+        if (key == 0) key = 1;
+    }
+    data = (unsigned char *)malloc(total ? total : 1);
+    if (!data) { rc = -1; goto done; }
+    {
+        size_t epos = 0;
+        uint32_t k = g_open_key;
+        for (need = 0; need < count; ++need) {
+            uint32_t flen = lp2_rd32le(plain + OX_PKG_HEAD + alpha_len + (size_t)need * 4);
+            uint32_t blen = lp2_rd32le(plain + OX_PKG_HEAD + alpha_len
+                                       + (size_t)count * 4 + (size_t)need * 4);
+            uint32_t fdig = lp2_rd32le(plain + OX_PKG_HEAD + alpha_len
+                                       + (size_t)count * 8 + (size_t)need * 4);
+            size_t got_len = 0;
+            if (lp2_frame_open(plain + head + epos, flen, blen, map, sep, k,
+                               digest_key + need + 1, fdig,
+                               data + off[need], len[need], &got_len) != 0) goto done;
+            if (got_len != len[need]) goto done;
+            epos += flen;
+            k = (uint32_t)(((uint64_t)g_open_key + (uint64_t)fdig) % (uint64_t)OX_MOD);
+            if (k == 0) k = 1;
+        }
+    }
+    rc = 0;
+done:
+    if (plain) { ox_wipe(plain, ct_len); free(plain); }
+    ox_wipe(got, sizeof(got));
+    if (rc != 0) {
+        if (data) { ox_wipe(data, total); free(data); }
+        free(off);
+        free(len);
+        return rc;
+    }
+    ox_pkg_clear();
+    g_pkg_data = data;
+    g_pkg_data_len = total;
+    g_pkg_off = off;
+    g_pkg_len = len;
+    g_pkg_count = count;
+    g_pkg_sum = sum;
+    g_pkg_ready = 1;
+    return 0;
+}
+
+/* Serving a decoded frame. Same contract as ox_frame(): out_len first, then
+ * the bytes, and a failed guard copies nothing. */
+static int ox_pkg_frames(uint32_t *count, uint32_t *digest)
+{
+    if (!count || !digest) return -1;
+    if (!g_pkg_ready) return -3;
+    *count = g_pkg_count;
+    *digest = g_pkg_sum;
+    return 0;
+}
+
+static int ox_pkg_frame(uint32_t index, unsigned char *out, size_t out_cap,
+                        size_t *out_len)
+{
+    if (!out_len) return -1;
+    if (!g_pkg_ready) { *out_len = 0; return -3; }
+    if ((size_t)index >= (size_t)g_pkg_count) return -2;
+    if (!out || out_cap < g_pkg_len[index]) {
+        *out_len = g_pkg_len[index];
+        return OX_NEED_BUF;
+    }
+    if (g_guard != 1) {
+        memset(out, 0, out_cap < 64 ? out_cap : 64);
+        *out_len = 0;
+        return 1;
+    }
+    memcpy(out, g_pkg_data + g_pkg_off[index], g_pkg_len[index]);
+    *out_len = g_pkg_len[index];
+    return 0;
+}
+#endif /* OX_SECURE_ONLINE: package mount */
+
 /*
  * --native-payload: the packed payload of this build, handed out one frame at
  * a time.
@@ -4077,6 +5092,11 @@ static int ox_mount_frame(uint32_t index, unsigned char *out, size_t out_cap,
  */
 OX_API int ox_frames(uint32_t *count, uint32_t *digest)
 {
+#if defined(OX_SECURE_ONLINE) && OX_SECURE_ONLINE
+    /* A secure build has no compiled-in payload: the frames arrive in the
+     * package, decoded, and this reports them. */
+    if (g_pkg_ready) return ox_pkg_frames(count, digest);
+#endif
 #if defined(OX_ONLINE_PAYLOAD) && OX_ONLINE_PAYLOAD
     if (g_mount) return ox_mount_frames(count, digest);
 #endif
@@ -4110,6 +5130,11 @@ OX_API int ox_frames(uint32_t *count, uint32_t *digest)
  */
 OX_API int ox_frame(uint32_t index, unsigned char *out, size_t out_cap, size_t *out_len)
 {
+#if defined(OX_SECURE_ONLINE) && OX_SECURE_ONLINE
+    /* In a secure build the frames are unpacked here, so this hands out the
+     * plaintext the runtime parses -- never the encoded text. */
+    if (g_pkg_ready) return ox_pkg_frame(index, out, out_cap, out_len);
+#endif
 #if defined(OX_ONLINE_PAYLOAD) && OX_ONLINE_PAYLOAD
     if (g_mount) return ox_mount_frame(index, out, out_cap, out_len);
 #endif

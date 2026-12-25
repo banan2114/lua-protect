@@ -23,6 +23,7 @@ TAG = bytes.fromhex("deadbeefcafebabe")
 FP = bytes.fromhex("1122334455667788")
 HWID = bytes.fromhex("ab" * 16)
 NONCE = bytes.fromhex("0011223344556677")
+SIGN_SEED = bytes(range(100, 132))
 
 
 def request_line(hwid=HWID, fp=FP, nonce=NONCE, tag=TAG, now=None):
@@ -331,10 +332,11 @@ class AdminAccess(unittest.TestCase):
     def test_the_admin_port_is_off_unless_asked_for(self):
         self.assertFalse(self.config().admin_enabled)
 
-    def test_approve_mode_is_parsed_and_unknown_values_mean_open(self):
+    def test_approve_mode_is_parsed_and_unknown_values_mean_approve(self):
         self.assertTrue(self.config(ACTIVATION_APPROVE="approve").approve)
         self.assertFalse(self.config(ACTIVATION_APPROVE="open").approve)
-        self.assertFalse(self.config(ACTIVATION_APPROVE="nonsense").approve)
+        # Unknown values fail closed: they read as approve, never as open.
+        self.assertTrue(self.config(ACTIVATION_APPROVE="nonsense").approve)
 
     def test_honeypot_tags_are_parsed(self):
         cfg = self.config(ACTIVATION_HONEYPOT_TAGS="0123456789abcdef, fedcba9876543210")
@@ -572,6 +574,263 @@ class Revocation(unittest.TestCase):
             os.environ["ACTIVATION_DENY_FP"] = bad
             with self.assertRaises(SystemExit):
                 server.Config()
+
+
+class SecureOnlineProbe(unittest.TestCase):
+    """LPACT2 over a real socket: activation, then one secure package fetch.
+
+    These are the server halves of T4 (a tampered wrap/package is refused), T5
+    (a replay is refused) and T6 (a machine nobody approved gets `pending`, no
+    lease and no CK), plus the RFC known-answer vectors the whole scheme rests
+    on. The client half -- unwrapping CK, decrypting, unpacking -- is the native
+    module's, and tests/secure_online.lua drives the real thing.
+    """
+
+    MASTER = bytes.fromhex("11" * 32)
+
+    def setUp(self):
+        import tempfile
+        import threading
+        import urllib.request  # noqa: F401 - used by _post below
+        self.dir = tempfile.mkdtemp(prefix="lpact2-probe-")
+        self.blob = b"LPS2" + bytes(range(64))
+        os.makedirs(os.path.join(self.dir, "payloads"))
+        with open(os.path.join(self.dir, "payloads", FP.hex() + ".bin"), "wb") as f:
+            f.write(self.blob)
+        with open(os.path.join(self.dir, "secret.key"), "wb") as f:
+            f.write(SECRET)
+        with open(os.path.join(self.dir, "sign.key"), "wb") as f:
+            f.write(SIGN_SEED)
+        names = ("ACTIVATION_SECRET", "ACTIVATION_STORE", "ACTIVATION_PAYLOADS",
+                 "ACTIVATION_HOST", "ACTIVATION_PORT", "ACTIVATION_ADMIN",
+                 "LP_MASTER_KEY_HEX", "LP_MASTER_KEY_FILE", "ACTIVATION_APPROVE",
+                 "ACTIVATION_SECURE", "ACTIVATION_SIGN_KEY", "ACTIVATION_DENY_FP",
+                 "ACTIVATION_HONEYPOT_TAGS", "ACTIVATION_REVOKE_FILE")
+        saved = {name: os.environ.pop(name, None) for name in names}
+        self.addCleanup(self._restore, saved)
+        os.environ.update(
+            ACTIVATION_SECRET=os.path.join(self.dir, "secret.key"),
+            ACTIVATION_STORE=os.path.join(self.dir, "store.json"),
+            ACTIVATION_PAYLOADS=os.path.join(self.dir, "payloads"),
+            ACTIVATION_HOST="127.0.0.1", ACTIVATION_PORT="0",
+            LP_MASTER_KEY_HEX=self.MASTER.hex(), ACTIVATION_APPROVE="approve",
+            ACTIVATION_SECURE="1",
+            ACTIVATION_SIGN_KEY=os.path.join(self.dir, "sign.key"))
+        self.httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+        server.Handler.config = server.Config()
+        # Approve is the default now: an operator lets the machine in first.
+        server.Handler.config.store.approve(HWID.hex(), known_only=False)
+        self.addCleanup(self.httpd.server_close)
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        self.addCleanup(self.httpd.shutdown)
+
+    def _restore(self, saved):
+        for name, value in saved.items():
+            os.environ.pop(name, None)
+            if value is not None:
+                os.environ[name] = value
+
+    def _post(self, body, path="/activate"):
+        import urllib.error
+        import urllib.request
+        port = self.httpd.server_address[1]
+        req = urllib.request.Request("http://127.0.0.1:%d%s" % (port, path),
+                                     data=body, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=5) as reply:
+                return reply.status, reply.read()
+        except urllib.error.HTTPError as bad:
+            return bad.code, bad.read()
+
+    # -- the client half of the protocol, so the tests can check the bytes ---
+
+    def _activate(self, hwid=HWID, fp=FP):
+        import hashlib
+        priv = os.urandom(32)
+        pub = server.x25519_public(priv)
+        nonce = os.urandom(16)
+        body = ("LPACT2 hwid=%s fp=%s nonce=%s tag=%s now=%d epk=%s"
+                % (hwid.hex(), fp.hex(), nonce.hex(), TAG.hex(),
+                   int(time.time()), pub.hex())).encode()
+        status, reply = self._post(body)
+        if status != 200:
+            return status, reply, None
+        lease = bytes.fromhex(reply.decode().split()[1].split("=", 1)[1])
+        fields = dict(item.split("=", 1) for item in reply.decode().split()[2:])
+        shared = server.x25519(priv, lease[129:161])
+        seed = server.hkdf_sha256(lease[81:97], shared,
+                                  server.lp2_wrap_info(fp, lease[33:65],
+                                                       pub, lease[129:161]), 64)
+        want = server.hmac.new(seed[32:], server.LP2_TAG_LABEL + lease[:161]
+                               + bytes.fromhex(fields["wnonce"])
+                               + bytes.fromhex(fields["wck"]),
+                               hashlib.sha256).digest()
+        assert want == bytes.fromhex(fields["wtag"]), "wrap tag mismatch"
+        stream = server.hmac.new(seed[:32], server.LP2_STREAM_LABEL
+                                 + bytes.fromhex(fields["wnonce"])
+                                 + server.struct.pack(">I", 0),
+                                 hashlib.sha256).digest()
+        ck = bytes(a ^ b for a, b in zip(bytes.fromhex(fields["wck"]), stream))
+        return status, reply, {"lease": lease, "ck": ck, "nonce": nonce}
+
+    def _fetch(self, act, tamper=False):
+        import hashlib
+        lease, ck = act["lease"], act["ck"]
+        aid, fp, digest = lease[81:97], lease[9:17], lease[33:65]
+        nonce = os.urandom(16)
+        tag = server.lp2_pay_tag(ck, aid, fp, digest, nonce, int(time.time()))
+        if tamper:
+            tag = bytes([tag[0] ^ 1]) + tag[1:]
+        body = ("LPACT2-PAY aid=%s nonce=%s tag=%s now=%d"
+                % (aid.hex(), nonce.hex(), tag.hex(),
+                   int(time.time()))).encode()
+        status, reply = self._post(body, "/payload")
+        if status != 200:
+            return status, reply, None
+        head, _, ciphertext = reply.partition(b"\n")
+        parts = head.decode().split()
+        assert parts[0] == "LPACT2PKG", head[:40]
+        fields = dict(item.split("=", 1) for item in parts[1:])
+        seed = server.lp2_pkg_seed(ck, aid, fp, digest)
+        got = server.hmac.new(seed[32:], server.LP2_PKG_TAG_LABEL
+                              + bytes.fromhex(fields["nonce"]) + ciphertext,
+                              hashlib.sha256).digest()
+        assert got == bytes.fromhex(fields["tag"]), "package tag mismatch"
+        stream = b"".join(
+            server.hmac.new(seed[:32], server.LP2_PKG_STREAM_LABEL
+                            + bytes.fromhex(fields["nonce"])
+                            + server.struct.pack(">I", index),
+                            hashlib.sha256).digest()
+            for index in range((len(ciphertext) + 31) // 32))
+        package = bytes(a ^ b for a, b in zip(ciphertext, stream))
+        return status, reply, package
+
+    # -- tests ---------------------------------------------------------------
+
+    def test_activation_returns_a_wrapped_lease_and_no_blob(self):
+        status, reply, act = self._activate()
+        self.assertEqual(status, 200, reply[:80])
+        self.assertTrue(reply.startswith(b"LPACT2 lease="), reply[:80])
+        self.assertIsNotNone(act)
+        # The build digest is in the signed lease, so the client can refuse a
+        # package from another build before it unpacks anything.
+        import hashlib
+        self.assertEqual(act["lease"][33:65], hashlib.sha256(self.blob).digest())
+        self.assertNotIn(self.blob, reply)
+
+    def test_payload_refuses_an_activation_body(self):
+        # /payload answers LPACT2-PAY only: an activation request replayed
+        # there must not be answered with a package.
+        body = ("LPACT2 hwid=%s fp=%s nonce=%s tag=%s now=%d epk=%s"
+                % (HWID.hex(), FP.hex(), (b"\x01" * 16).hex(), TAG.hex(),
+                   int(time.time()), (bytes([9]) + bytes(31)).hex())).encode()
+        status, reply = self._post(body, "/payload")
+        self.assertEqual(status, 403)
+        self.assertIn(b"error=malformed", reply)
+        self.assertNotIn(self.blob, reply)
+
+    def test_package_fetch_returns_this_build_s_encrypted_package(self):
+        import hashlib
+        status, _, act = self._activate()
+        self.assertEqual(status, 200)
+        status, reply, package = self._fetch(act)
+        self.assertEqual(status, 200, reply[:80])
+        # The stored package never travels in the clear: the reply is the
+        # ciphertext, and only this activation's CK opens it.
+        self.assertNotIn(self.blob, reply)
+        self.assertEqual(hashlib.sha256(package).digest(),
+                         hashlib.sha256(self.blob).digest())
+        self.assertEqual(package, self.blob)
+
+    def test_package_fetch_with_a_wrong_tag_is_refused(self):
+        status, _, act = self._activate()
+        self.assertEqual(status, 200)
+        status, reply, package = self._fetch(act, tamper=True)
+        self.assertEqual(status, 403)
+        self.assertIn(b"error=denied", reply)
+        self.assertIsNone(package)
+
+    def test_package_fetch_for_an_unknown_activation_is_refused(self):
+        # A well-formed request with a fresh activation_id and a plausible tag:
+        # no grant exists, so no package and no hint about which ids do.
+        aid = os.urandom(16)
+        body = ("LPACT2-PAY aid=%s nonce=%s tag=%s now=%d"
+                % (aid.hex(), os.urandom(16).hex(), os.urandom(32).hex(),
+                   int(time.time()))).encode()
+        status, reply = self._post(body, "/payload")
+        self.assertEqual(status, 403)
+        self.assertIn(b"error=denied", reply)
+
+    def test_replaying_an_activation_is_refused(self):
+        # T5: the request key is SHA256(nonce|fp), kept until the lease ends.
+        priv = os.urandom(32)
+        pub = server.x25519_public(priv)
+        nonce = os.urandom(16)
+        body = ("LPACT2 hwid=%s fp=%s nonce=%s tag=%s now=%d epk=%s"
+                % (HWID.hex(), FP.hex(), nonce.hex(), TAG.hex(),
+                   int(time.time()), pub.hex())).encode()
+        status, first = self._post(body)
+        self.assertEqual(status, 200, first[:80])
+        status, again = self._post(body)
+        self.assertEqual(status, 403)
+        self.assertIn(b"error=replay", again)
+
+    def test_unknown_machine_stays_pending_without_a_lease(self):
+        # T6: approve is the default; a machine nobody approved is a request,
+        # not a lease, and it never reaches a CK or a package.
+        stranger = bytes.fromhex("cd" * 16)
+        status, reply, act = self._activate(hwid=stranger)
+        self.assertEqual(status, 403)
+        self.assertIn(b"error=pending", reply)
+        self.assertIsNone(act)
+        self.assertNotIn(self.blob, reply)
+
+    def test_rfc7748_vector(self):
+        k = bytes.fromhex("a546e36bf0527c9d3b16154b82465edd"
+                          "62144c0ac1fc5a18506a2244ba449ac4")
+        u = bytes.fromhex("e6db6867583030db3594c1a424b15f7c"
+                          "726624ec26b3353b10a903a6d0ab1c4c")
+        self.assertEqual(server.x25519(k, u).hex(),
+                         "c3da55379de9c6908e94ea4df28d084f"
+                         "32eccf03491c71f754b4075577a28552")
+
+    def test_rfc7748_exchange_vector(self):
+        a = bytes.fromhex("77076d0a7318a57d3c16c17251b26645"
+                          "df4c2f87ebc0992ab177fba51db92c2a")
+        b = bytes.fromhex("5dab087e624a8a4b79e17f8b83800ee6"
+                          "6f3bb1292618b6fd1c2f8b27ff88e0eb")
+        apub, bpub = server.x25519_public(a), server.x25519_public(b)
+        self.assertEqual(apub.hex(),
+                         "8520f0098930a754748b7ddcb43ef75a"
+                         "0dbf3a0d26381af4eba4a98eaa9b4e6a")
+        self.assertEqual(bpub.hex(),
+                         "de9edb7d7b7dc1b4d35b61c2ece43537"
+                         "3f8343c85b78674dadfc7e146f882b4f")
+        self.assertEqual(server.x25519(a, bpub), server.x25519(b, apub))
+        self.assertEqual(server.x25519(a, bpub).hex(),
+                         "4a5d9d5ba4ce2de1728e3bf480350f25"
+                         "e07e21c947d19e3376f09b3c1e161742")
+
+    def test_x25519_refuses_a_zero_peer(self):
+        # The module refuses a zero key and a zero secret; the server must not
+        # wrap a CK under either, so both sides refuse the same exchange.
+        self.assertIsNone(server.x25519_checked(bytes(range(1, 33)), bytes(32)))
+        self.assertIsNone(server.x25519_checked(bytes(32), bytes([9]) + bytes(31)))
+
+    def test_hkdf_rfc5869_case_1(self):
+        ikm = bytes.fromhex("0b" * 22)
+        salt = bytes.fromhex("000102030405060708090a0b0c")
+        info = bytes.fromhex("f0f1f2f3f4f5f6f7f8f9")
+        self.assertEqual(
+            server.hkdf_sha256(salt, ikm, info, 42).hex(),
+            "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf"
+            "34007208d5b887185865")
+
+    def test_hmac_rfc4231_case_1(self):
+        key = b"\x0b" * 20
+        self.assertEqual(
+            server.hmac.new(key, b"Hi There", server.hashlib.sha256).digest().hex(),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7")
 
 
 class Listening(unittest.TestCase):
@@ -944,6 +1203,9 @@ class PayloadEndpoint(unittest.TestCase):
             "ACTIVATION_SECRET": secret,
             "ACTIVATION_PAYLOADS": payloads,
             "ACTIVATION_STORE": os.path.join(folder, "store.json"),
+            # These tests are about the payload path, not the approval queue,
+            # so they opt into open mode explicitly (the default is approve).
+            "ACTIVATION_APPROVE": "open",
         })
         try:
             with contextlib.redirect_stderr(io.StringIO()):

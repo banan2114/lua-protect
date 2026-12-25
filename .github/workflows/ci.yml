@@ -104,7 +104,7 @@ jobs:
           # last lines are what the annotation shows, which is useless if the
           # failing suite is not the one that printed them.
           failed=0
-          for suite in smoke luavm differential luaobfuscator luaprotect signatures libs shape embed activation reader stages online online-pure server telemetry numeric ai vmselect luau cfxlua lua52 lua53 dialect; do
+          for suite in smoke luavm differential luaobfuscator luaprotect signatures libs shape embed activation reader stages online online-pure secure_online secure_mock server telemetry numeric ai vmselect luau cfxlua lua52 lua53 dialect; do
             out="$(mktemp)"
             # stdbuf: a redirected stdout is block-buffered, so a crash loses the
             # last lines -- exactly the ones that name the failing test.
@@ -269,7 +269,7 @@ jobs:
           # ox.c keeps its Linux raw-syscall path and gains libc + dyld
           # twins under __APPLE__ (PT_DENY_ATTACH for the prctl drop,
           # sysctl P_TRACED for TracerPid, Mach-O walks for /proc).
-          for suite in smoke luavm differential luaobfuscator luaprotect signatures shape embed native activation online stages dialect; do
+          for suite in smoke luavm differential luaobfuscator luaprotect signatures shape embed native activation online secure_online secure_mock stages dialect; do
             log="/tmp/${suite}.log"
             # LP_TEST_TRACE prints every test name before it runs and flushes:
             # a suite that dies inside a C call takes its buffered output with
@@ -337,6 +337,12 @@ jobs:
       - name: host layer tests
         shell: bash
         run: |
+          # secure_online/secure_mock are deliberately absent here: both
+          # are POSIX loopback harnesses (cc + python3 proxy,
+          # cp/rm/nohup/kill) with no Windows port. Running them would
+          # skip, not pass, and a wired-but-skipping suite is how a
+          # platform gets credited for a thing it never ran. The suite's
+          # own guard says the same when executed on Windows.
           # Resolved here, not carried over from another step: an empty LUAJIT
           # fails as "command not found" on stderr, and the log stays empty.
           luajit_bin="$(command -v luajit || command -v lua)" || true

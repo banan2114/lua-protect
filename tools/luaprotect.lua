@@ -104,6 +104,7 @@ for _, key in ipairs({
     "license_tag", "activate_url", "activate_grace", "activate_cache", "activate_offline", "tamper_report",
     "activate_transport", "activate_bind", "activate_inc", "activate_sign_key",
     "online_payload", "online_payload_file",
+    "secure_online", "trust_host_transport",
     "name", "source_name", "validate", "stego", "cover", "allow_fallback",
     "mark_key", "customer",
 }) do
@@ -150,6 +151,21 @@ local function require_string(option, value)
     if value ~= nil and value ~= false and type(value) ~= "string" then
         error(option .. " must be a string", 2)
     end
+end
+
+-- The package endpoint: /activate's sibling, /payload, on the same origin.
+-- The activation URL is a literal in the artifact, so the swap happens here,
+-- where a URL it cannot apply to is a build error rather than a start that
+-- fetches the wrong path (a query, a fragment or a trailing slash are all
+-- refused by the caller's validation).
+local function secure_payload_url(url)
+    if type(url) ~= "string" or url == "" then return nil end
+    if url:find("[?#]") or url:sub(-1) == "/" then return nil end
+    -- One substitution, anchored on the slash: a bare "[^/]*$" also matches the
+    -- empty string at the end and would leave "/payloadpayload" behind.
+    local swapped = url:gsub("(/)[^/]*$", "%1payload")
+    if swapped == url or not swapped:find("/payload$") then return nil end
+    return swapped
 end
 
 local function resolve_options(options, source)
@@ -644,6 +660,65 @@ local function resolve_options(options, source)
     end
     if resolved.native_payload and not resolved.native_loader then
         error("native_payload needs native_loader: the bytes are decoded by ox_unpack", 2)
+    end
+    require_boolean("secure_online", resolved.secure_online)
+    require_boolean("trust_host_transport", resolved.trust_host_transport)
+    if resolved.trust_host_transport and not resolved.secure_online then
+        error("trust_host_transport only applies with secure_online (--trust-host-transport "
+            .. "is the explicit opt-in for the host callback in a secure build)", 2)
+    end
+    if resolved.secure_online then
+        -- --secure-online is LPACT2: a secure lease and CK wrapped under an
+        -- ephemeral X25519 key, for the online payload only. It implies
+        -- --online-payload and has no fallback to the LPACT1 bearer lease.
+        resolved.online_payload = true
+        if resolved.native_lib == nil then
+            -- The pure-Lua path has no X25519 and no constant-time module
+            -- primitives to unwrap CK with. Refused; never silently downgraded.
+            error("secure_online needs native_lib: pure-Lua builds (dialect host "
+                .. "without the module) cannot unwrap the LPACT2 key, and refusing "
+                .. "is the only alternative to a silent downgrade", 2)
+        end
+        if resolved.activate_sign_key == nil then
+            error("secure_online needs activate_sign_key (--activate-sign-key): a "
+                .. "secure lease is always signed and the build compiles the key in", 2)
+        end
+        if resolved.activate_url == nil then
+            error("secure_online needs activate_url: the reply comes from the "
+                .. "activation endpoint (the server's /activate, with ACTIVATION_SECURE=1)", 2)
+        end
+        if resolved.activate_transport == "host" and not resolved.trust_host_transport then
+            error("secure_online with activate_transport host needs "
+                .. "trust_host_transport (--trust-host-transport): the host callback "
+                .. "would see the ephemeral request and the reply", 2)
+        end
+        if resolved.native_embed then
+            error("secure_online does not combine with native_embed: the server holds "
+                .. "the payload", 2)
+        end
+        if resolved.native_cc == nil then
+            -- The module carries the package digest (OX_BUILD_DIGEST) and has to
+            -- be rebuilt once the package bytes exist. A module that was not
+            -- rebuilt from this build refuses every mount, which is a start-time
+            -- failure on a customer's machine -- so it is a build-time error.
+            error("secure_online needs native_cc: the module carries the package "
+                .. "digest and is rebuilt once the package exists; pass the "
+                .. "compiler command that builds it from native/ox.c", 2)
+        end
+        if secure_payload_url(resolved.activate_url) == nil then
+            error("secure_online needs an activate_url whose last path segment can "
+                .. "be swapped for /payload (the package endpoint): pass the full "
+                .. "https URL of /activate, without a query, a fragment or a "
+                .. "trailing slash", 2)
+        end
+        if (tonumber(resolved.payload_stages) or 1) > 1 then
+            -- Staged payloads mount an LPP1 blob per stage inside the same
+            -- process. A secure build has one package, fetched once, and its
+            -- frames are unpacked by the module; stacking stages over that is
+            -- not implemented, so it is refused instead of half-working.
+            error("secure_online does not combine with payload_stages: a secure "
+                .. "build fetches one package and the module unpacks it", 2)
+        end
     end
     require_boolean("online_payload", resolved.online_payload)
     if resolved.online_payload then
@@ -1167,6 +1242,7 @@ local function obfuscate_options(resolved, flow, dynamic_compiler, string_mode)
         anti_emulator = resolved.anti_emulator,
         native = resolved.native,
         pure_online = resolved.pure_online,
+        secure_online = resolved.secure_online or nil,
         native_key = resolved.native_key,
         name = resolved.name,
         entropy_keys = resolved.entropy_keys,
@@ -1544,6 +1620,38 @@ end
 -- module_probe_has: the verify runs right after a rebuild, and an in-process
 -- load answers for the module this process mapped before the rebuild. The
 -- child reads the symbol's address only -- calling it would need a blob.
+-- --secure-online: is this the module this build just made? The one export
+-- that answers it is ox_secure_payload_mount: a module compiled without
+-- OX_SECURE_ONLINE has no such symbol, and every start would die at the mount
+-- on a customer's machine. nil means "cannot tell" (foreign OS, no ffi).
+local function module_has_secure_mount(path, names)
+    local interp = probe_interpreter()
+    if not interp then return nil end
+    local alias = (names and names.ox_secure_payload_mount) or "ox_secure_payload_mount"
+    local script = table.concat({
+        'local ffi = require("ffi")',
+        'local ok, lib = pcall(ffi.load, ' .. string.format("%q", tostring(path)) .. ')',
+        'if not ok then io.write("?") return end',
+        'pcall(ffi.cdef, "int ' .. alias ..
+            '(const uint8_t*,size_t,const uint8_t*,const uint8_t*,const uint8_t*,size_t);")',
+        'local got = pcall(function() return lib[' .. string.format("%q", alias) .. '] end)',
+        'io.write(got and "1" or "0")',
+    }, "\n")
+    local file = os.tmpname()
+    local handle = io.open(file, "wb")
+    if not handle then return nil end
+    handle:write(script)
+    handle:close()
+    local pipe = io.popen("'" .. interp .. "' '" .. file .. "' 2>&1")
+    local out = pipe and pipe:read("*a") or ""
+    if pipe then pipe:close() end
+    os.remove(file)
+    local answer = tostring(out):match("([01?])")
+    if answer == "1" then return true end
+    if answer == "0" then return false end
+    return nil
+end
+
 local function module_has_mount(path, names)
     local interp = probe_interpreter()
     if not interp then return nil end
@@ -1927,6 +2035,7 @@ end
 -- the fingerprint of this very build) and rebuilds the module whenever the text
 -- changes, so the binary and the artifact can never disagree about who has to
 -- activate.
+
 local ACTIVATION_INC = "native/ox_build.inc"
 
 local function activation_inc(native)
@@ -1943,6 +2052,13 @@ local function activation_inc(native)
         "/* generated by tools/luaprotect.lua: rewritten on every build, do not edit */\n",
         "#define OX_REQUIRE_ACTIVATION 1\n",
         native.online and "#define OX_ONLINE_PAYLOAD 1\n" or "",
+        -- --secure-online: the module opens the package and unpacks the frames,
+        -- so it needs both the mode and the digest of the package (written by
+        -- the first pass; the build rewrites this header and rebuilds once the
+        -- package bytes exist).
+        native.secure and "#define OX_SECURE_ONLINE 1\n" or "",
+        native.secure and ("#define OX_BUILD_DIGEST "
+            .. bytes(native.build_digest or ("\0"):rep(32)) .. "\n") or "",
         "#define OX_ACTIVATION_GRACE ", tostring(native.grace), "u\n",
         -- The cap is compiled into the module, like the grace: the Lua half of
         -- the artifact is the half an attacker rewrites.
@@ -2717,6 +2833,12 @@ local function protect_impl(source, options)
                 fingerprint = fingerprint,
                 sign_public = resolved.activate_sign_public,
                 online = resolved.online_payload or nil,
+                -- --secure-online: the emitter builds the LPACT2 client, and
+                -- the package comes from the sibling /payload endpoint of the
+                -- activation URL (checked below: the URL has to allow that).
+                secure = resolved.secure_online or nil,
+                payload_url = resolved.secure_online and secure_payload_url(resolved.activate_url) or nil,
+                build_digest = nil,
             }
             if resolved.tamper_report then
                 -- The build is named by its salt: it is per build, it is
@@ -2856,6 +2978,12 @@ local function protect_impl(source, options)
             -- embedded blob; the loader fetches the blob with the lease and
             -- mounts it. info.payload_data carries the bytes to write out.
             native.online = true
+        end
+        if resolved.secure_online then
+            -- --secure-online: the same online shape, but the blob is the
+            -- encrypted package, the lease is LPACT2, and the module opens the
+            -- frames. See secure_activation_stanza() in tools/luavm.lua.
+            native.secure = true
         end
         if resolved.native_num then
             -- --native-num: the numeric regions of this build are compiled into
@@ -3062,11 +3190,40 @@ local function protect_impl(source, options)
                 end
                 bf:write(blob)
                 bf:close()
-                warnings[#warnings + 1] = "online_payload: payload blob written to "
+                warnings[#warnings + 1] = (resolved.secure_online
+                    and "secure_online: package written to " or
+                    "online_payload: payload blob written to ")
                     .. blob_path .. " -- copy it into the server's "
                     .. "ACTIVATION_PAYLOADS directory (the server names payloads "
                     .. "by build fingerprint: "
                     .. native_mod.hex(fp) .. ".bin)"
+                if resolved.secure_online then
+                    -- The module has to carry this package's digest, and the
+                    -- digest only exists now that the package does: rewrite the
+                    -- header and rebuild once, then check the module that came
+                    -- back. Everything up to here was built against a header
+                    -- with a zero digest, which refuses every mount -- so a
+                    -- failure here is loud instead of showing up as a start-time
+                    -- "damaged payload" on a customer's machine.
+                    local digest = require("tools.sha256").sha256(blob)
+                    native.activate.build_digest = digest
+                    local _, secure_warning = apply_native_activation(resolved, native.activate)
+                    if secure_warning then warnings[#warnings + 1] = secure_warning end
+                    local has = module_has_secure_mount(resolved.native_lib,
+                        resolved.native_names_map)
+                    if has == false then
+                        error("secure_online: " .. tostring(resolved.native_lib) ..
+                            " has no ox_secure_payload_mount, so it was not rebuilt " ..
+                            "with #define OX_SECURE_ONLINE 1 from native/ox_build.inc " ..
+                            "(check that --native-cc builds native/ox.c in place)", 2)
+                    elseif has == nil then
+                        warnings[#warnings + 1] = "secure_online: cannot verify that " ..
+                            tostring(resolved.native_lib) .. " was built with " ..
+                            "OX_SECURE_ONLINE (this builder cannot load a module for " ..
+                            "another OS); the build is complete, but run the artifact " ..
+                            "once on the target before shipping"
+                    end
+                end
             end
             local num_path = apply_native_num(resolved, native, info, warnings)
             if (inc_path or pl_path or num_path) and native.deferred_embed then
@@ -3388,7 +3545,7 @@ function M.protect(source, options)
     return output, info
 end
 
--- A flat list of 117 flags is a wall. `--help` prints the group a first build
+-- A flat list of 119 flags is a wall. `--help` prints the group a first build
 -- needs plus an index, `--help GROUP` prints one group, `--help all` prints
 -- everything. The flags themselves never depend on the grouping.
 local USAGE_HEADER = [[
@@ -3784,6 +3941,20 @@ local USAGE_GROUPS = {
                              transport is the host's __lp_activate or curl.
                              docs/server.md
   --online-payload-file PATH   where to write the server blob
+  --secure-online             LPACT2 secure online payload (implies --online-payload;
+                              needs --native-lib, --activate-sign-key, --activate-url
+                              ending in /activate, --native-cc, and a payload_stages of
+                              1). The build writes the LPACT2 package next to the
+                              artifact, compiles the package digest into the module and
+                              rebuilds the module once, so the module and the artifact
+                              must not be shipped apart. Refuses at build time: pure-Lua
+                              builds, missing --native-cc or --activate-sign-key,
+                              --native-embed, --activate-transport host without
+                              --trust-host-transport, and payload_stages > 1.
+                              docs/activation.md
+  --trust-host-transport      allow the host __lp_activate callback in a secure build
+                              (with --activate-transport host). Warning: the host sees
+                              the request and the reply; use only for hosts you control
 ]],
     },
     {
@@ -4139,6 +4310,8 @@ local function cli_main()
         elseif a == "--native-runtime" then opts.native_runtime = true
         elseif a == "--native-payload" then opts.native_payload = true
         elseif a == "--online-payload" then opts.online_payload = true
+        elseif a == "--secure-online" then opts.secure_online = true
+        elseif a == "--trust-host-transport" then opts.trust_host_transport = true
         elseif a == "--online-payload-file" then
             opts.online_payload_file = need_value(i, a); i = i + 1
         elseif a == "--native-payload-inc" then

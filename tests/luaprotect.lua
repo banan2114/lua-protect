@@ -1399,5 +1399,55 @@ test("anti_tamper runs cleanly in normal env and supports source and VM modes", 
     end
 end)
 
+-- T7: --secure-online builder refusals. Each invalid combination must refuse
+-- with its own reason (a refusal for the wrong reason would hide a hole).
+local function refusal(extra)
+    local opts = {
+        preset = "balanced", native_lib = "/tmp/lp-t7-x.so", native_secret = "/tmp/lp-t7-s.key",
+        activate_url = "https://lic.example.com/activate", activate_sign_key = "/tmp/lp-t7-k",
+        secure_online = true,
+    }
+    -- `false` removes the key: the builder sees the option as unset.
+    for k, v in pairs(extra) do
+        if v == false then opts[k] = nil else opts[k] = v end
+    end
+    local ok, err = pcall(protect.protect, "print(1)", opts)
+    return ok, tostring(err)
+end
+
+test("T7 secure: no signer is refused by name", function()
+    local ok, err = refusal({ activate_sign_key = false })
+    assert(not ok and err:find("activate_sign_key", 1, true), "accepted or wrong reason: " .. err)
+end)
+
+test("T7 secure: pure-Lua dialect is refused, never downgraded", function()
+    local ok, err = refusal({ native_lib = false, native_secret = false, dialect = "luau" })
+    assert(not ok and err:find("needs native_lib", 1, true), "accepted or wrong reason: " .. err)
+end)
+
+test("T7 secure: missing activate_url is refused by name", function()
+    local ok, err = refusal({ activate_url = false })
+    assert(not ok and err:find("activate_url", 1, true), "accepted or wrong reason: " .. err)
+end)
+
+test("T7 secure: host transport without trust is refused", function()
+    local ok, err = refusal({ activate_transport = "host" })
+    assert(not ok and err:find("trust_host_transport", 1, true), "accepted or wrong reason: " .. err)
+end)
+
+test("T7 secure: native_embed is refused", function()
+    local ok, err = refusal({ native_embed = true })
+    assert(not ok and err:find("native_embed", 1, true), "accepted or wrong reason: " .. err)
+end)
+
+test("T7 trust_host_transport without secure_online is refused", function()
+    local ok, err = pcall(protect.protect, "print(1)", {
+        preset = "balanced", native_lib = "/tmp/lp-t7-x.so", native_secret = "/tmp/lp-t7-s.key",
+        secure_online = false, trust_host_transport = true,
+    })
+    assert(not ok and tostring(err):find("only applies with secure_online", 1, true),
+        "accepted or wrong reason: " .. tostring(err))
+end)
+
 print(string.format("\n%d/%d luaprotect tests passed", total - failed, total))
 if failed > 0 then os.exit(1) end

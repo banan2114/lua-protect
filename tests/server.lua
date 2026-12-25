@@ -191,9 +191,13 @@ else
         local data = DIR .. "/live"
         local port, admin_port = free_port(), free_port()
         assert(port and admin_port, "no free port found")
+        -- --open on purpose: this test drives the lease plumbing, and the
+        -- default init now queues new machines for approval instead of
+        -- leasing them on request (the approval flow has its own test).
         assert(sh(SERVER_LUA .. " init --dir " .. data
+            .. " --open"
             .. " --port " .. port .. " --admin-port " .. admin_port
-            .. " >/dev/null 2>&1"), "init failed")
+            .. " >/dev/null 2>&1"), "init --open failed")
         local ok, err = pcall(function()
             assert(start_server(data), "server did not start")
             assert(wait_health(port), "server never answered /health; log:\n"
@@ -264,9 +268,12 @@ else
         local data = DIR .. "/revoke"
         local port, admin_port = free_port(), free_port()
         assert(port and admin_port, "no free port found")
+        -- --open on purpose (see above): the machine must lease before the
+        -- fingerprint lands in revoked.txt.
         assert(sh(SERVER_LUA .. " init --dir " .. data
+            .. " --open"
             .. " --port " .. port .. " --admin-port " .. admin_port
-            .. " >/dev/null 2>&1"), "init failed")
+            .. " >/dev/null 2>&1"), "init --open failed")
         local ok, err = pcall(function()
             assert(start_server(data), "server did not start")
             assert(wait_health(port), "server never answered /health")

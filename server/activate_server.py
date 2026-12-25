@@ -550,6 +550,351 @@ class Limiter:
                     del self.buckets[old]
             return True
 
+# ------------------------------------------------------------------ LPACT2 --
+# Secure online activation. The wire, the key schedule and the lease layout are
+# the ones the module checks (native/ox.c, "LPACT2"): every field is fixed
+# length, every label ends in "|", and the module refuses anything else. The
+# primitives are here in the standard library: X25519 (RFC 7748) as a Montgomery
+# ladder, HKDF (RFC 5869) over hmac/sha256. Both are pinned by vectors in
+# server/test_activate_server.py, and the module pins the same vectors in C.
+
+LP2_LEASE_BODY = 161          # "LA2" | ver | flags | expires | fp | hwid | digest | nonce | aid | cpub | spub
+LP2_SIGNED_LEASE = 225        # body + Ed25519ph signature
+LP2_CK_LABEL = b"lua-protect/lpact2/ck/v1|"
+LP2_WRAP_LABEL = b"lua-protect/lpact2/wrap/v1|"
+LP2_TAG_LABEL = b"LP2-WRAP-TAG-v1|"
+LP2_STREAM_LABEL = b"LP2-WRAP-STREAM-v1|"
+LP2_PKG_LABEL = b"lua-protect/lpact2/pkg/v1|"
+LP2_PAY_LABEL = b"lua-protect/lpact2/pay/v1|"
+LP2_PKG_STREAM_LABEL = b"LP2-PKG-STREAM-v1|"
+LP2_PKG_TAG_LABEL = b"LP2-PKG-TAG-v1|"
+LP2_PAY_REQ_LABEL = b"LP2-PAY-REQ-v1|"
+X25519_BASE = (9).to_bytes(32, "little")
+_P25519 = 2 ** 255 - 19
+_A24 = 121665
+
+E_SECURE_OFF = "secure-disabled"
+
+
+def x25519(scalar: bytes, u: bytes) -> bytes:
+    """RFC 7748 X25519: clamped scalar times the u-coordinate `u`."""
+    if len(scalar) != 32 or len(u) != 32:
+        raise ValueError("x25519 wants 32-byte scalar and u-coordinate")
+    k = bytearray(scalar)
+    k[0] &= 248
+    k[31] &= 127
+    k[31] |= 64
+    k = int.from_bytes(bytes(k), "little")
+    x1 = int.from_bytes(u, "little") & ((1 << 255) - 1)
+    p = _P25519
+    x2, z2, x3, z3 = 1, 0, x1, 1
+    swap = 0
+    for t in reversed(range(255)):
+        bit = (k >> t) & 1
+        swap ^= bit
+        if swap:
+            x2, x3 = x3, x2
+            z2, z3 = z3, z2
+        swap = bit
+        a = (x2 + z2) % p
+        aa = a * a % p
+        b = (x2 - z2) % p
+        bb = b * b % p
+        e = (aa - bb) % p
+        c = (x3 + z3) % p
+        d = (x3 - z3) % p
+        da = d * a % p
+        cb = c * b % p
+        x3 = (da + cb) ** 2 % p
+        z3 = x1 * (da - cb) ** 2 % p
+        x2 = aa * bb % p
+        z2 = e * (aa + _A24 * e) % p
+    if swap:
+        x2, x3 = x3, x2
+        z2, z3 = z3, z2
+    return (x2 * pow(z2, p - 2, p) % p).to_bytes(32, "little")
+
+
+def x25519_checked(scalar: bytes, peer: bytes) -> bytes | None:
+    """X25519 with the module's two refusals: zero peer key, zero secret."""
+    if not any(peer) or not any(scalar):
+        return None
+    shared = x25519(scalar, peer)
+    return shared if any(shared) else None
+
+
+def x25519_public(scalar: bytes) -> bytes:
+    return x25519(scalar, X25519_BASE)
+
+
+def hkdf_sha256(salt: bytes, ikm: bytes, info: bytes, length: int) -> bytes:
+    """RFC 5869 HKDF-SHA256."""
+    if not salt:
+        salt = bytes(32)
+    prk = hmac.new(salt, ikm, hashlib.sha256).digest()
+    out, block, counter = b"", b"", 1
+    while len(out) < length:
+        block = hmac.new(prk, block + info + bytes([counter]), hashlib.sha256).digest()
+        out += block
+        counter += 1
+    return out[:length]
+
+
+def lp2_lease_body(expires: int, fp: bytes, hwid: bytes, digest: bytes,
+                   nonce: bytes, activation_id: bytes,
+                   client_pub: bytes, server_pub: bytes) -> bytes:
+    """The 161-byte signed body of a lease v2 (layout: native/ox.c)."""
+    sizes = ((fp, 8), (hwid, 16), (digest, 32), (nonce, 16),
+             (activation_id, 16), (client_pub, 32), (server_pub, 32))
+    for value, size in sizes:
+        if len(value) != size:
+            raise ValueError("lease v2 field has the wrong length")
+    if not 0 <= expires < 2 ** 32:
+        raise ValueError("lease v2 expiry out of range")
+    body = (b"LA2" + bytes([2, 0]) + struct.pack("<I", expires) + fp + hwid
+            + digest + nonce + activation_id + client_pub + server_pub)
+    assert len(body) == LP2_LEASE_BODY
+    return body
+
+
+def lp2_ck(master: bytes, activation_id: bytes, fp: bytes, digest: bytes,
+           hwid: bytes, expires: int) -> bytes:
+    """CK = HKDF(salt=activation_id, IKM=master, info=label|fp|digest|hwid|expiry)."""
+    info = (LP2_CK_LABEL + fp + b"|" + digest + b"|" + hwid + b"|"
+            + struct.pack(">I", expires))
+    return hkdf_sha256(activation_id, master, info, 32)
+
+
+def lp2_wrap_info(fp: bytes, digest: bytes, client_pub: bytes, server_pub: bytes) -> bytes:
+    return (LP2_WRAP_LABEL + fp + b"|" + digest + b"|" + client_pub + b"|"
+            + server_pub)
+
+
+def lp2_wrap(ck: bytes, shared: bytes, activation_id: bytes, fp: bytes,
+             digest: bytes, client_pub: bytes, server_pub: bytes,
+             body: bytes, wrap_nonce: bytes) -> tuple[bytes, bytes]:
+    """Wrap CK under the ECDH secret. Returns (wrapped_ck, wrap_tag)."""
+    seed = hkdf_sha256(activation_id, shared,
+                       lp2_wrap_info(fp, digest, client_pub, server_pub), 64)
+    enc_key, mac_key = seed[:32], seed[32:]
+    stream = hmac.new(enc_key, LP2_STREAM_LABEL + wrap_nonce + struct.pack(">I", 0),
+                      hashlib.sha256).digest()
+    wrapped = bytes(a ^ b for a, b in zip(ck, stream))
+    tag = hmac.new(mac_key, LP2_TAG_LABEL + body + wrap_nonce + wrapped,
+                   hashlib.sha256).digest()
+    return wrapped, tag
+
+
+def lp2_pkg_seed(ck: bytes, activation_id: bytes, fp: bytes, digest: bytes,
+                 length: int = 64) -> bytes:
+    """Everything the package needs, derived from one CK.
+
+    salt = activation_id, IKM = CK, info = label|fp|digest. The salt is what
+    ties the keys to one issuance: a package fetched with another activation's
+    CK does not open.
+    """
+    return hkdf_sha256(activation_id, ck,
+                       LP2_PKG_LABEL + fp + b"|" + digest, length)
+
+
+def lp2_pkg_encrypt(package: bytes, ck: bytes, activation_id: bytes, fp: bytes,
+                    digest: bytes, nonce: bytes | None = None):
+    """Encrypt the package under CK. Returns (nonce, tag, ciphertext).
+
+    Encrypt-then-MAC: the tag is over the ciphertext, so a client verifies it
+    before decrypting a byte. The stream is one HMAC block per 32 bytes, the
+    same shape the module implements in C.
+    """
+    if nonce is None:
+        nonce = os.urandom(16)
+    seed = lp2_pkg_seed(ck, activation_id, fp, digest)
+    enc_key, mac_key = seed[:32], seed[32:]
+    blocks = []
+    for index in range((len(package) + 31) // 32):
+        blocks.append(hmac.new(enc_key, LP2_PKG_STREAM_LABEL + nonce
+                               + struct.pack(">I", index),
+                               hashlib.sha256).digest())
+    stream = b"".join(blocks)
+    ciphertext = bytes(a ^ b for a, b in zip(package, stream))
+    tag = hmac.new(mac_key, LP2_PKG_TAG_LABEL + nonce + ciphertext,
+                   hashlib.sha256).digest()
+    return nonce, tag, ciphertext
+
+
+def lp2_pay_tag(ck: bytes, activation_id: bytes, fp: bytes, digest: bytes,
+                nonce: bytes, now: int) -> bytes:
+    """The client's proof that it holds CK for this activation.
+
+    pkey = HKDF(salt=activation_id, IKM=CK, info=pay label|fp|digest)
+    tag  = HMAC(pkey, "LP2-PAY-REQ-v1|" || activation_id || fp || digest
+                     || nonce || be32(now))
+    """
+    pkey = hkdf_sha256(activation_id, ck,
+                       LP2_PAY_LABEL + fp + b"|" + digest, 32)
+    return hmac.new(pkey, LP2_PAY_REQ_LABEL + activation_id + fp + digest
+                    + nonce + struct.pack(">I", now), hashlib.sha256).digest()
+
+
+def parse_pay_request(line: bytes):
+    """LPACT2-PAY aid=<32 hex> nonce=<32 hex> tag=<64 hex> now=<unix>.
+
+    Strict, like the activation request: exactly these four fields, each once.
+    Raises ValueError(E_MALFORMED).
+    """
+    try:
+        text = line.decode("ascii").strip()
+    except UnicodeDecodeError:
+        raise ValueError(E_MALFORMED)
+    parts = text.split()
+    if len(parts) != 5 or parts[0] != "LPACT2-PAY":
+        raise ValueError(E_MALFORMED)
+    fields = {}
+    for item in parts[1:]:
+        key, sep, value = item.partition("=")
+        if not sep or key in fields:
+            raise ValueError(E_MALFORMED)
+        fields[key] = value
+    if set(fields) != {"aid", "nonce", "tag", "now"}:
+        raise ValueError(E_MALFORMED)
+
+    def raw(name, size):
+        value = fields[name]
+        if len(value) != size * 2:
+            raise ValueError(E_MALFORMED)
+        try:
+            return bytes.fromhex(value)
+        except ValueError:
+            raise ValueError(E_MALFORMED)
+
+    try:
+        now = int(fields["now"])
+    except ValueError:
+        raise ValueError(E_MALFORMED)
+    return {"activation_id": raw("aid", 16), "nonce": raw("nonce", 16),
+            "tag": raw("tag", 32), "now": now}
+
+
+def parse_request2(line: bytes):
+    """LPACT2 hwid=<32 hex> fp=<16 hex> nonce=<32 hex> tag=<16 hex> epk=<64 hex> now=<unix>.
+
+    Strict: exactly these six fields, each once, each at its length.
+    Raises ValueError(E_MALFORMED).
+    """
+    try:
+        text = line.decode("ascii").strip()
+    except UnicodeDecodeError:
+        raise ValueError(E_MALFORMED)
+    parts = text.split()
+    if len(parts) != 7 or parts[0] != "LPACT2":
+        raise ValueError(E_MALFORMED)
+    fields = {}
+    for item in parts[1:]:
+        key, sep, value = item.partition("=")
+        if not sep or key in fields:
+            raise ValueError(E_MALFORMED)
+        fields[key] = value
+    if set(fields) != {"hwid", "fp", "nonce", "tag", "epk", "now"}:
+        raise ValueError(E_MALFORMED)
+
+    def raw(name, size):
+        value = fields[name]
+        if len(value) != size * 2:
+            raise ValueError(E_MALFORMED)
+        try:
+            return bytes.fromhex(value)
+        except ValueError:
+            raise ValueError(E_MALFORMED)
+
+    try:
+        now = int(fields["now"])
+    except ValueError:
+        raise ValueError(E_MALFORMED)
+    return {
+        "hwid": raw("hwid", 16),
+        "fingerprint": raw("fp", 8),
+        "nonce": raw("nonce", 16),
+        "tag": raw("tag", 8),
+        "client_pub": raw("epk", 32),
+        "now": now,
+    }
+
+
+def lp2_reply_line(lease: bytes, wrap_nonce: bytes, wrapped: bytes, tag: bytes) -> bytes:
+    return (b"LPACT2 lease=" + lease.hex().encode("ascii")
+            + b" wnonce=" + wrap_nonce.hex().encode("ascii")
+            + b" wck=" + wrapped.hex().encode("ascii")
+            + b" wtag=" + tag.hex().encode("ascii"))
+
+
+def issue_lpact2(master: bytes, signer: bytes, digest: bytes, request: dict,
+                 expires: int, nonce_src=None):
+    """One LPACT2 issuance: returns (reply line, activation_id), or raises ValueError.
+
+    The server's ephemeral private key is generated here, used once, and
+    dropped on return. `nonce_src` (bytes, 48) is injectable for the vectors:
+    activation_id (16), server ephemeral private key (32); the wrap nonce is
+    drawn from the OS in production. Tests pass all of it explicitly.
+    """
+    fp, hwid = request["fingerprint"], request["hwid"]
+    client_pub = request["client_pub"]
+    if nonce_src is None:
+        activation_id = os.urandom(16)
+        server_priv = os.urandom(32)
+        wrap_nonce = os.urandom(16)
+    else:
+        activation_id, server_priv, wrap_nonce = nonce_src
+    server_pub = x25519_public(server_priv)
+    shared = x25519_checked(server_priv, client_pub)
+    if shared is None:
+        raise ValueError(E_MALFORMED)
+    body = lp2_lease_body(expires, fp, hwid, digest, request["nonce"],
+                          activation_id, client_pub, server_pub)
+    ck = lp2_ck(master, activation_id, fp, digest, hwid, expires)
+    wrapped, tag = lp2_wrap(ck, shared, activation_id, fp, digest,
+                            client_pub, server_pub, body, wrap_nonce)
+    lease = sign_lease(signer, body)
+    assert len(lease) == LP2_SIGNED_LEASE
+    # Forget the ephemeral private key and every secret derived from it.
+    server_priv = bytes(32)
+    shared = bytes(32)
+    ck = bytes(32)
+    return lp2_reply_line(lease, wrap_nonce, wrapped, tag), activation_id
+
+
+def _load_master_key():
+    """LP_MASTER_KEY_HEX (64+ hex) or LP_MASTER_KEY_FILE (0600, >= 32 bytes)."""
+    hex_key = os.environ.get("LP_MASTER_KEY_HEX")
+    key_file = os.environ.get("LP_MASTER_KEY_FILE")
+    if hex_key and key_file:
+        raise SystemExit("activate: set LP_MASTER_KEY_HEX or LP_MASTER_KEY_FILE, not both")
+    if hex_key is not None:
+        text = hex_key.strip()
+        try:
+            key = bytes.fromhex(text)
+        except ValueError:
+            raise SystemExit("activate: LP_MASTER_KEY_HEX is not hex")
+    elif key_file:
+        try:
+            mode = os.stat(key_file).st_mode & 0o777
+            with open(key_file, "rb") as handle:
+                raw = handle.read()
+        except OSError as bad:
+            raise SystemExit("activate: cannot read LP_MASTER_KEY_FILE %s: %s"
+                             % (key_file, bad.strerror or bad))
+        if mode & 0o077:
+            raise SystemExit("activate: LP_MASTER_KEY_FILE %s must be mode 0600 "
+                             "(it is %o)" % (key_file, mode))
+        text = raw.strip()
+        try:
+            key = bytes.fromhex(text.decode("ascii")) if len(text) == 64 else raw
+        except (ValueError, UnicodeDecodeError):
+            key = raw
+    else:
+        return None
+    if len(key) < 32:
+        raise SystemExit("activate: the master key must be at least 32 bytes")
+    return key
+
 
 class Config:
     def __init__(self):
@@ -634,8 +979,12 @@ class Config:
         # answer; "open" is the old behaviour (the HMAC, quota and deny list
         # decide). Named `open` rather than `off` so the log line reads as what
         # it is.
-        self.approve = os.environ.get("ACTIVATION_APPROVE", "open").lower() in (
-            "1", "true", "yes", "on", "approve")
+        # Approve is the default. "open" must be typed: a deployment that
+        # forgets the variable gets the queue, not a server that leases every
+        # machine that asks. Any value that is not "open" is read as approve.
+        approve_mode = os.environ.get("ACTIVATION_APPROVE", "approve").strip().lower()
+        self.approve = approve_mode != "open"
+        self.open_mode = not self.approve
         self._start_revocation_watch()
         # The admin API listens on its own socket, and that socket may only be
         # loopback: the contract for it is the same plain HTTP as the public
@@ -677,13 +1026,17 @@ class Config:
             except OSError as bad:
                 raise SystemExit("activate: cannot read ACTIVATION_SIGN_KEY %s: %s"
                                  % (signer_path, bad.strerror or bad))
-            seed = seed.strip()
-            if len(seed) == 64:
-                try:
-                    seed = bytes.fromhex(seed.decode("ascii"))
-                except (ValueError, UnicodeDecodeError):
-                    raise SystemExit("activate: ACTIVATION_SIGN_KEY is neither "
-                                     "32 raw bytes nor 64 hex digits")
+            # Raw 32 bytes are taken as they are: stripping them would eat a
+            # seed whose first or last byte happens to be whitespace. Only the
+            # hex form (64 digits, with a trailing newline allowed) is decoded.
+            if len(seed) != 32:
+                text = seed.strip()
+                if len(text) == 64:
+                    try:
+                        seed = bytes.fromhex(text.decode("ascii"))
+                    except (ValueError, UnicodeDecodeError):
+                        raise SystemExit("activate: ACTIVATION_SIGN_KEY is neither "
+                                         "32 raw bytes nor 64 hex digits")
             if len(seed) != 32:
                 raise SystemExit("activate: the signer key must be 32 bytes")
             self.signer = seed
@@ -701,6 +1054,32 @@ class Config:
                 not os.path.isdir(self.payloads_dir):
             raise SystemExit("activate: ACTIVATION_PAYLOADS %s is not a "
                              "directory" % self.payloads_dir)
+
+        # Secure mode (LPACT2). Off by default; when on, it refuses to start
+        # without the master key (CK is derived from it) and without the
+        # issuer key (a secure lease is always signed). No fallback: a secure
+        # deployment never answers LPACT1 from a secure build's client.
+        self.secure = os.environ.get("ACTIVATION_SECURE", "").strip().lower() in (
+            "1", "true", "yes", "on")
+        self.master = _load_master_key()
+        if self.secure:
+            if self.master is None:
+                raise SystemExit("activate: secure mode (ACTIVATION_SECURE=1) "
+                                 "refuses to start: set LP_MASTER_KEY_HEX or "
+                                 "LP_MASTER_KEY_FILE (32+ bytes)")
+            if self.signer is None:
+                raise SystemExit("activate: secure mode needs ACTIVATION_SIGN_KEY: "
+                                 "a secure lease is always signed")
+        # Replay state for LPACT2: SHA256(nonce|fp) and every issued
+        # activation_id, each kept until its lease ends plus the clock skew.
+        # Two replay tables, both pruned by expiry: `lp2_seen` holds the
+        # request keys (SHA256(nonce|fp)) and the issued activation_ids, so a
+        # replayed activation is refused; `lp2_grants` keeps, per activation,
+        # what the package fetch has to know to recompute CK -- never CK
+        # itself, which is derived from the master key on demand.
+        self.lp2_seen = {}
+        self.lp2_grants = {}
+        self.lp2_lock = threading.Lock()
 
 
     # The revocation file exists so that the one thing an operator has to be
@@ -811,6 +1190,186 @@ class Handler(BaseHTTPRequestHandler):
         except OSError:
             return None
 
+    def _lp2_prune(self, now: int) -> None:
+        cfg = self.config
+        for key in [k for k, until in cfg.lp2_seen.items() if until < now]:
+            del cfg.lp2_seen[key]
+        for key in [k for k, grant in cfg.lp2_grants.items()
+                    if grant["until"] < now]:
+            del cfg.lp2_grants[key]
+
+    def _handle_lpact2(self, raw: bytes, want_payload: bool) -> None:
+        """Secure activation. Every refusal happens before a CK exists.
+
+        Order: secure mode on, request well-formed, clock, deny list, honeypot,
+        approval (pending means no CK), blob present for the build, replay,
+        quota, then issuance. The blob is read only to take its digest; it is
+        never sent on this path (the package goes out on /payload only, and
+        only after the lease checks pass).
+        """
+        cfg = self.config
+
+        def refuse(code: int, reason: str) -> None:
+            self._reply(code, "LPACT2 error=" + reason)
+
+        if want_payload:
+            refuse(403, E_MALFORMED)      # /payload answers LPACT2-PAY, not LPACT2
+            return
+        if not cfg.secure:
+            refuse(403, E_SECURE_OFF)
+            return
+        try:
+            request = parse_request2(raw)
+        except ValueError as bad:
+            refuse(403, str(bad))
+            return
+        now = int(time.time())
+        if abs(request["now"] - now) > cfg.max_skew:
+            refuse(403, E_CLOCK)
+            return
+        build = request["fingerprint"].hex()
+        if build in cfg.deny or cfg.is_revoked(build):
+            refuse(403, E_REVOKED)
+            return
+        if request["tag"].hex() in cfg.honeypots:
+            cfg.store.note_honeypot(request["tag"], request["hwid"],
+                                    request["fingerprint"], now)
+            refuse(403, E_DENIED)
+            return
+        cfg.store.note_request(request["hwid"], request["fingerprint"],
+                               request["tag"], now)
+        verdict = cfg.store.decision(request["hwid"], request["fingerprint"], now)
+        if cfg.approve:
+            if verdict:
+                refuse(403, verdict)
+                return
+        elif verdict in (E_DENIED, E_REVOKED, E_EXPIRED):
+            refuse(403, verdict)
+            return
+        blob = self._payload_blob(build)
+        if blob is None:
+            refuse(403, "unavailable")
+            return
+        digest = hashlib.sha256(blob).digest()
+        expires = now + int(cfg.days * 86400)
+        subscription_end = cfg.store.subscription_end(request["hwid"])
+        if subscription_end and subscription_end < expires:
+            expires = subscription_end
+        key = hashlib.sha256(request["nonce"] + request["fingerprint"]).digest()
+        with cfg.lp2_lock:
+            self._lp2_prune(now)
+            if key in cfg.lp2_seen:
+                refuse(403, E_REPLAY)
+                return
+            cfg.lp2_seen[key] = expires + cfg.max_skew
+        error = cfg.store.accept(request["nonce"], request["hwid"],
+                                 cfg.max_machines, now)
+        if error:
+            refuse(403, error)
+            return
+        try:
+            line, activation_id = issue_lpact2(cfg.master, cfg.signer, digest,
+                                               request, expires)
+        except ValueError as bad:
+            refuse(403, str(bad))
+            return
+        with cfg.lp2_lock:
+            if activation_id in cfg.lp2_seen:
+                refuse(403, E_REPLAY)
+                return
+            cfg.lp2_seen[activation_id] = expires + cfg.max_skew
+            # What /payload needs to recompute CK: the signed facts of this
+            # activation. Not CK: a copy of it on disk or in memory is what
+            # the master key is there to avoid (it is derived again on demand).
+            cfg.lp2_grants[activation_id] = {
+                "fp": request["fingerprint"],
+                "digest": digest,
+                "hwid": request["hwid"],
+                "expires": expires,
+                "until": expires + cfg.max_skew,
+            }
+        self._reply(200, line.decode("ascii"))
+
+    def _handle_lpact2_payload(self, raw: bytes) -> None:
+        """One secure package fetch: /payload for a client that holds CK.
+
+        Nothing here is trusted from the request except the activation_id (a
+        signed, single-issuance value) and a tag that proves the caller derived
+        CK for it. The digest, fingerprint and expiry come from the server's
+        own record, so a client cannot ask for another build's package, and the
+        package is re-encrypted for this activation only.
+
+        The reply is `LPACT2PKG nonce=<hex> tag=<hex>` and a newline, then the
+        ciphertext. The client checks the tag before decrypting, and the
+        plaintext's SHA-256 must equal the digest compiled into the module.
+        """
+        cfg = self.config
+
+        def refuse(code: int, reason: str) -> None:
+            self._reply(code, "LPACT2PKG error=" + reason)
+
+        if not cfg.secure:
+            refuse(403, E_SECURE_OFF)
+            return
+        try:
+            request = parse_pay_request(raw)
+        except ValueError as bad:
+            refuse(403, str(bad))
+            return
+        now = int(time.time())
+        if abs(request["now"] - now) > cfg.max_skew:
+            refuse(403, E_CLOCK)
+            return
+        aid = request["activation_id"]
+        with cfg.lp2_lock:
+            self._lp2_prune(now)
+            grant = cfg.lp2_grants.get(aid)
+            if grant is not None:
+                grant = dict(grant)
+        if grant is None:
+            # Never issued, already pruned, or from another server process.
+            # Same answer in all three cases: an unknown activation is not a
+            # hint about which ones exist.
+            refuse(403, E_DENIED)
+            return
+        if grant["expires"] < now:
+            refuse(403, E_EXPIRED)
+            return
+        build = grant["fp"].hex()
+        if build in cfg.deny or cfg.is_revoked(build):
+            refuse(403, E_REVOKED)
+            return
+        ck = lp2_ck(cfg.master, aid, grant["fp"], grant["digest"], grant["hwid"],
+                    grant["expires"])
+        want = lp2_pay_tag(ck, aid, grant["fp"], grant["digest"],
+                           request["nonce"], request["now"])
+        if not hmac.compare_digest(want, request["tag"]):
+            ck = bytes(32)
+            # A wrong tag means the caller does not hold CK for this
+            # activation: no package, and no detail about why not.
+            refuse(403, E_DENIED)
+            return
+        blob = self._payload_blob(build)
+        if blob is None:
+            refuse(403, "unavailable")
+            return
+        if hashlib.sha256(blob).digest() != grant["digest"]:
+            # The file was replaced after this build was issued. Answering
+            # `unavailable` keeps a probe from learning which side differs;
+            # the operator gets the detail on stderr.
+            sys.stderr.write("activate: payload %s was replaced after issuance "
+                             "(digest mismatch)\n" % build)
+            refuse(403, "unavailable")
+            return
+        nonce, tag, ciphertext = lp2_pkg_encrypt(blob, ck, aid, grant["fp"],
+                                                 grant["digest"])
+        # CK is derived again per request and dropped here: nothing keeps it,
+        # so a dump of this process cannot open a package the client still has.
+        ck = bytes(32)
+        self._reply_bytes(200, b"LPACT2PKG nonce=" + nonce.hex().encode("ascii")
+                          + b" tag=" + tag.hex().encode("ascii")
+                          + b"\n" + ciphertext)
+
     def do_GET(self):                        # noqa: N802 - http.server API
         # For the container healthcheck and for a load balancer. It answers only
         # that the process is up: no secret, no store contents, no version.
@@ -835,7 +1394,18 @@ class Handler(BaseHTTPRequestHandler):
             self._reply(400, PREFIX.decode() + " error=" + E_MALFORMED)
             return
         try:
-            request = parse_request(self.rfile.read(length))
+            raw = self.rfile.read(length)
+        except OSError:
+            self._reply(400, PREFIX.decode() + " error=" + E_MALFORMED)
+            return
+        if raw.startswith(b"LPACT2-PAY "):
+            self._handle_lpact2_payload(raw)
+            return
+        if raw.startswith(b"LPACT2 "):
+            self._handle_lpact2(raw, want_payload)
+            return
+        try:
+            request = parse_request(raw)
         except ValueError as bad:
             self._reply(403, PREFIX.decode() + " error=" + str(bad))
             return
@@ -1137,6 +1707,14 @@ def main():
           % (config.host, config.port, config.days,
              config.max_machines or "no",
              "required" if config.approve else "open"),
+          file=sys.stderr)
+    if config.open_mode:
+        print("activate: WARNING: ACTIVATION_APPROVE=open -- every machine with a "
+              "good HMAC gets a lease without your approval (quota and deny list "
+              "still apply). Use approve unless that is what you mean.",
+              file=sys.stderr)
+    print("activate: secure mode (LPACT2) %s"
+          % ("ON: master key and signer loaded" if config.secure else "off"),
           file=sys.stderr)
     if config.host not in ("127.0.0.1", "localhost", "::1"):
         print("activate: reachable from other hosts -- terminate TLS in front",

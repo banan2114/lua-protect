@@ -4532,7 +4532,7 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         "," .. (step_base and "__step" or "nil") ..
         "," .. (native_strings and "__nx,__ff" or "nil,nil") ..
         "," .. ((options.native and options.native.reader) and "__taint" or "nil") ..
-        "," .. ((native and native.activate) and "__lapsed" or "nil") .. ",__fetch"
+        "," .. ((native and native.activate) and "__lapsed" or "nil") .. (sliced and ",__fetch" or "")
     -- The frame pass-through flag: true only in a secure build, where the
     -- frames arrive decoded from ox_frame() instead of encoded.
     mk_args = mk_args .. (options.secure_online and ",true" or ",nil")

@@ -65,6 +65,23 @@ local B64_POOL = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789
     -- alphabet char and is drawn outside the symbol pool.
 local B64_SEPS = { "-", "_", ".", "~", "=", "!" }
 
+    -- The pool descriptor packs three fixed-width fields: the offset (32
+    -- bits), the length (13 bits) and the mask byte (8 bits); the three
+    -- tile the low 53 bits of an exact double. Which of the six field orders
+    -- is used is per-build; widths and the exact-double range stay as they
+    -- are. Any tiling fits an exact double: the widest field is the 32-bit
+    -- offset at bit 21 (the historic order), and even the "largest possible"
+    -- descriptor (8191 in the 13-bit field next to a 32-bit field) stays
+    -- below 2^53, so every order packs exactly.
+local DESC_PERMS = {
+    { 0, 8, 21 },    -- sel, ln, off  (the historic order)
+    { 13, 0, 21 },   -- ln, sel, off
+    { 0, 40, 8 },    -- sel, off, ln
+    { 45, 0, 13 },   -- ln, off, sel
+    { 32, 40, 0 },   -- off, sel, ln
+    { 45, 32, 0 },   -- off, ln, sel
+}
+
 -- ABI version exported by native/ox.c (ox_abi()). Bump both together when the
 -- exports or the KDF change: a stale module must be rejected, not misread.
 local NATIVE_ABI = 0x00020017
@@ -683,7 +700,7 @@ local function __append_program(program,name)
         args[#args+1]=v
       end
       local stored=(id-((pc*pk)%__NOPS)-1)%__NOPS+1
-      local r={string.char(stored,(#args+__ARGB)%256)}
+      local r=(__LAY_OP==2) and {string.char((#args+__ARGB)%256,stored)} or {string.char(stored,(#args+__ARGB)%256)}
       for _,v in ipairs(args) do
         if type(v)=='number' then r[#r+1]=string.char(__TAG_NUM); __writeu(r,v)
         elseif type(v)=='table' then r[#r+1]=string.char(__TAG_TAB); __writeu(r,#v); for _,x in ipairs(v) do __writeu(r,x) end
@@ -730,7 +747,7 @@ end)()
 -- function to wrap and log. The pool entry is a packed descriptor
 -- (offset, length, per-string selector); decoys sit next to real entries.
 local STR_BODY = "local d=__vdesc[a] local c=__vcache[a] " ..
-    "if c==nil then local sel=d%256 local q=(d-sel)/256 local ln=q%8192 local off=(q-ln)/8192 " ..
+    "if c==nil then local sel=math.floor(d/__DSS)%256 local ln=math.floor(d/__DLN)%8192 local off=math.floor(d/__DOFF)%4294967296 " ..
     "local s=__vpool:sub(off+1,off+ln) local t={} " ..
     "for j=1,ln do t[j]=string.char((s:byte(j)-sel-((off+j)*11)%256)%256) end " ..
     "c=table.concat(t) __vcache[a]=c __vq[#__vq+1]=a " ..
@@ -738,7 +755,7 @@ local STR_BODY = "local d=__vdesc[a] local c=__vcache[a] " ..
 
 -- Same rebuild, but without the cache: nothing decoded survives the
 -- instruction, so a dump taken after the program ran holds no clear text.
-local STR_BODY_TRANSIENT = "local d=__vdesc[a] local sel=d%256 local q=(d-sel)/256 local ln=q%8192 local off=(q-ln)/8192 " ..
+local STR_BODY_TRANSIENT = "local d=__vdesc[a] local sel=math.floor(d/__DSS)%256 local ln=math.floor(d/__DLN)%8192 local off=math.floor(d/__DOFF)%4294967296 " ..
     "local s=__vpool:sub(off+1,off+ln) local t={} " ..
     "for j=1,ln do t[j]=string.char((s:byte(j)-sel-((off+j)*11)%256)%256) end " ..
     "push(table.concat(t))"
@@ -759,7 +776,7 @@ local function rename_native_calls(text, names)
     end))
 end
 
-local STR_NATIVE_DECODE = "local sel=d%256 local q=(d-sel)/256 local ln=q%8192 local off=(q-ln)/8192 " ..
+local STR_NATIVE_DECODE = "local sel=math.floor(d/__DSS)%256 local ln=math.floor(d/__DLN)%8192 local off=math.floor(d/__DOFF)%4294967296 " ..
     "if __vcap==nil or __vcap<ln then __vcap=ln>0 and ln or 1 __vbuf=__ffi.new('uint8_t[?]',__vcap) " ..
     "__vlen=__ffi.new('size_t[1]') end " ..
     "if __nx.ox_vstr(__vpool,#__vpool,off,ln,sel,__vbuf,__vcap,__vlen)~=0 then error('damaged payload') end "
@@ -1725,6 +1742,13 @@ local function emit(program, source_name, options)
     -- The arity byte is shifted by a per-build constant: a decoder written
     -- for another release reads the wrong operand count.
     local arg_bias = rand(256) - 1
+    -- Instruction layout is per-build too, from the same RNG: the order of the
+    -- two header bytes (opcode/arity), the byte order of the operand varints
+    -- and the bit positions of the pool descriptor fields. Same seed draws
+    -- the same layout every time; no other source of randomness is involved.
+    -- One table, not six locals: emit() sits at LuaJIT's 200-local ceiling.
+    local layout = { hdr = rand(2) - 1, vord = rand(2) - 1 }
+    layout.sel, layout.ln, layout.off = unpack(DESC_PERMS[rand(6)])
 
     local names={}
     for name in pairs(handlers) do names[#names+1]=name end
@@ -1809,6 +1833,15 @@ local function emit(program, source_name, options)
         source = source:gsub("__MIX_I", tostring(mix_i))
         source = source:gsub("__MIX_OFF", tostring(mix_off))
         source = source:gsub("__ARGB", tostring(arg_bias))
+        -- Per-build instruction layout, emitted as plain numbers: the two
+        -- header byte indices, and the bit positions of the pool descriptor
+        -- fields as powers of two. A decoder built from these moves with the
+        -- build; no legacy constant is baked in.
+        source = source:gsub("__LAY_OP", tostring(layout.hdr == 1 and 2 or 1))
+        source = source:gsub("__LAY_ABIT", tostring(layout.hdr == 1 and 1 or 2))
+        source = source:gsub("__DSS", tostring(2 ^ layout.sel))
+        source = source:gsub("__DLN", tostring(2 ^ layout.ln))
+        source = source:gsub("__DOFF", tostring(2 ^ layout.off))
         -- The carry register only exists in builds that offer a carry pair:
         -- with --no-superops the runtime text stays exactly as it was.
         source = source:gsub("__CRDECL", carry_decl)
@@ -1841,6 +1874,22 @@ local function emit(program, source_name, options)
     local function put_varint(out,value)
         value=math.floor(value)
         if value~=value or value<0 or value>2^53 then error('varint value out of range: '..tostring(value),3) end
+        if layout.vord == 1 then
+            -- Reversed group order (most significant group first): the same
+            -- 7-bit groups, emitted the other way round and folded Horner-style
+            -- by the reader. Widths and the exact-double range are unchanged.
+            local groups = {}
+            repeat
+                groups[#groups+1] = value % 128
+                value = math.floor(value / 128)
+            until value == 0
+            for i = #groups, 1, -1 do
+                local b = groups[i]
+                if i > 1 then b = b + 128 end
+                out[#out+1] = string.char(b)
+            end
+            return
+        end
         repeat
             local b=value%128; value=math.floor(value/128)
             if value>0 then b=b+128 end
@@ -1995,7 +2044,7 @@ local function emit(program, source_name, options)
     else
         variants.STR = { STR_BODY,
             "local c=__vcache[a] local d=__vdesc[a] " ..
-            "if c==nil then local sel=d%256 local q=(d-sel)/256 local ln=q%8192 local off=(q-ln)/8192 " ..
+            "if c==nil then local sel=math.floor(d/__DSS)%256 local ln=math.floor(d/__DLN)%8192 local off=math.floor(d/__DOFF)%4294967296 " ..
             "local s=__vpool:sub(off+1,off+ln) local t={} " ..
             "for j=1,ln do t[j]=string.char((s:byte(j)-sel-((off+j)*11)%256)%256) end " ..
             "c=table.concat(t) __vcache[a]=c __vq[#__vq+1]=a " ..
@@ -2071,11 +2120,12 @@ local function emit(program, source_name, options)
 
     local vpool, vdesc, vid_of = "", {}, {}
     if strings_vm then
-        -- A descriptor packs the length in 13 bits next to the offset and the
-        -- mask byte (see the `2097152` below and the `%8192` in the handlers),
-        -- so a string of 8192 bytes or more cannot be described: it used to be
-        -- truncated into the offset field, which surfaced as a wrong value at
-        -- 8192..~16k and "bad payload" beyond that. Long literals stay in the
+        -- A descriptor packs the length in 13 bits, the offset above it and
+        -- the mask byte below (bit positions per-build -- see the __DSS/__DLN/
+        -- __DOFF substitutions), so a string of 8192 bytes or more cannot be
+        -- described: it used to be truncated into the offset field, which surfaced
+        -- as a wrong value at 8192..~16k and "bad payload" beyond that. Long
+        -- literals stay in the constant table instead, masked like every other
         -- constant table instead, masked like every other constant -- the pool
         -- is an optimisation for the short ones, not a requirement.
         local POOL_MAX = 8191
@@ -2121,7 +2171,7 @@ local function emit(program, source_name, options)
                 masked[j] = string.char((text:byte(j) + sel + (offset * 11) % 256) % 256)
             end
             parts[#parts + 1] = table.concat(masked)
-            vdesc[#vdesc + 1] = { id, (offset - length) * 2097152 + length * 256 + sel }
+            vdesc[#vdesc + 1] = { id, (offset - length) * 2 ^ layout.off + length * 2 ^ layout.ln + sel * 2 ^ layout.sel }
             -- A few random bytes between strings: the pool has no readable
             -- boundaries even if the masks were known.
             local gap = rand(4) - 1
@@ -2134,7 +2184,7 @@ local function emit(program, source_name, options)
             local tail = math.max(1, math.min(offset, rand(64)))
             local start = offset > tail and rand(offset - tail) or 0
             vdesc[#vdesc + 1] = { take_id(),
-                start * 2097152 + tail * 256 + (rand(255) - 1) }
+                start * 2 ^ layout.off + tail * 2 ^ layout.ln + (rand(255) - 1) * 2 ^ layout.sel }
         end
         vpool = table.concat(parts)
     end
@@ -2551,7 +2601,9 @@ local function emit(program, source_name, options)
             -- decoder only knows the token), not by the execution index.
             local token=perm[pc]
             local stored=opid[op]-delta-((token*pk)%nops); stored=(stored-1)%nops+1
-            local record={string.char(stored,(#args+arg_bias)%256)}
+            local record=(layout.hdr == 1)
+                and {string.char((#args+arg_bias)%256, stored)}
+                or {string.char(stored,(#args+arg_bias)%256)}
             for ai,v in ipairs(args) do
                 -- A leftover literal here means some operand kind was not
                 -- translated for this opcode; say which one instead of a bare
@@ -2573,7 +2625,9 @@ local function emit(program, source_name, options)
             local victim = rand(count)
             local extra = {}
             for _ = 1, tail do
-                extra[#extra + 1] = string.char(1 + rand(nops), (1 + rand(2) + arg_bias) % 256)
+                extra[#extra + 1] = (layout.hdr == 1)
+                    and string.char((1 + rand(2) + arg_bias) % 256, 1 + rand(nops))
+                    or string.char(1 + rand(nops), (1 + rand(2) + arg_bias) % 256)
                 for _ = 1, rand(2) do extra[#extra + 1] = string.char(rand(255)) end
             end
             records[victim] = records[victim] .. table.concat(extra)
@@ -2633,11 +2687,14 @@ local function emit(program, source_name, options)
             local fdelta = from.delta or 0
             local fpk = (fdelta * 7 + from.id * 13) % nops
             local npk = (fdelta * 7 + id * 13) % nops
+            local op_pos = layout.hdr == 1 and 2 or 1
             for token = 1, #raw do
                 local rec = raw[token]
-                local opid = (rec:byte(1) - 1 + fdelta + (token * fpk) % nops) % nops + 1
+                local opid = (rec:byte(op_pos) - 1 + fdelta + (token * fpk) % nops) % nops + 1
                 local stored = (opid - fdelta - ((token * npk) % nops) - 1) % nops + 1
-                code[token] = string.char(stored, rec:byte(2)) .. rec:sub(3)
+                code[token] = (op_pos == 1)
+                    and string.char(stored, rec:byte(2)) .. rec:sub(3)
+                    or string.char(rec:byte(1), stored) .. rec:sub(3)
             end
             -- Decoys sit between real ids, and the runtime walks ids in order,
             -- so a decoy has to decrypt like a real prototype.
@@ -3012,7 +3069,15 @@ local function emit(program, source_name, options)
         " return function() if __LAPSE() then error('damaged payload') end end end)()\n",
     })
     local __u_open, __u_close = loop_form("__lp")
-    local __readu_open, __readu_close = loop_form("__lp")
+    -- The legacy __u reader caps a run of continuation groups at 2^49 (up to
+    -- 8 groups, values up to 2^53): the per-build pool descriptor can carry
+    -- fields in the upper bits now, so the old 2^31 cap (5 groups, 2^35)
+    -- rejected valid payloads. Decoding stays exact -- every value the
+    -- builder writes is an exact double.
+    -- Operand varints decode the other way round in builds with reversed
+    -- group order; the legacy body stays byte-for-byte for builds that draw
+    -- it. Chosen once at emit time, in place -- no extra local (the
+    -- 200-local ceiling), no runtime branch on the hot path.
     local __loop_open, __loop_close = loop_form("__lp")
     local __load_open, __load_close = loop_form("__lp")
     -- Lazy slices: the interpreter text is cut into a dispatcher slice (the
@@ -3116,7 +3181,7 @@ local function emit(program, source_name, options)
         LAPSE_CHECK_SOURCE,
         spelled_decode_source, ((step_base or proto_chain) and ((options.dialect == "lua52" or options.dialect == "lua53" or options.dialect == "cfxlua") and STEP_XOR_SOURCE_CFX or STEP_XOR_SOURCE) or ""),
         (native_strings and "local __vbuf,__vlen,__vcap\n" or ""),
-        [[local function __u(s,p) local v,m=0,1; ]] .. __u_open .. [[ local b=s:byte(p); if not b then error('bad payload') end; p=p+1; v=v+(b%128)*m; if b<128 then return v,p end; m=m*128; if m>2147483648 then error('bad payload') end]] .. __u_close .. [[ end
+        [[local function __u(s,p) local v,m=0,1; ]] .. __u_open .. [[ local b=s:byte(p); if not b then error('bad payload') end; p=p+1; v=v+(b%128)*m; if b<128 then return v,p end; m=m*128; if m>562949953421312 then error('bad payload') end]] .. __u_close .. [[ end
 local function __str(s,p) local n; n,p=__u(s,p); return s:sub(p,p+n-1),p+n end
 -- Frames, not a stream. The payload arrives one frame at a time (the loader
 -- hands out a frame's text and drops it; with --native-payload the module does
@@ -3289,8 +3354,10 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
 ]],
         "local __unpack=unpack\nlocal function __pack(...) return {n=select('#',...),...} end\n",
         getconst_src,
-        "local function __readu(s,p) local v,m=0,1; " .. __readu_open .. " local b=string.byte(s,p); if not b then error('truncated bytecode') end; p=p+1; v=v+(b%128)*m; if b<128 then return v,p end; m=m*128; if m>2147483648 then error('bad bytecode integer') end" .. __readu_close .. " end\n",
-        "local function __decode(proto,pc,code) local s=code[pc]; if not s then return nil end; local op,n=string.byte(s,1,2); local p=3; n=(n-__ARGB)%256; local a={}; for i=1,n do local tag=string.byte(s,p); p=p+1; if tag==__TAG_NUM then a[i],p=__readu(s,p) elseif tag==__TAG_TAB then local len; len,p=__readu(s,p); local xs={}; for j=1,len do xs[j],p=__readu(s,p) end; a[i]=xs else error('bad bytecode operand') end end; return op,a end\n",
+        (layout.vord == 1)
+            and ("local function __readu(s,p) local v,n=0,0; " .. __u_open .. " local b=string.byte(s,p); if not b then error('truncated bytecode') end; p=p+1; n=n+1; if n>7 then error('bad bytecode integer') end; v=v*128+(b%128); if b<128 then return v,p end" .. __u_close .. " end\n")
+            or ("local function __readu(s,p) local v,m=0,1; " .. __u_open .. " local b=string.byte(s,p); if not b then error('truncated bytecode') end; p=p+1; v=v+(b%128)*m; if b<128 then return v,p end; m=m*128; if m>562949953421312 then error('bad bytecode integer') end" .. __u_close .. " end\n"),
+        "local function __decode(proto,pc,code) local s=code[pc]; if not s then return nil end local op=string.byte(s,__LAY_OP); local abit=string.byte(s,__LAY_ABIT); local p=3; local n=(abit-__ARGB)%256; local a={}; for i=1,n do local tag=string.byte(s,p); p=p+1; if tag==__TAG_NUM then a[i],p=__readu(s,p) elseif tag==__TAG_TAB then local len; len,p=__readu(s,p); local xs={}; for j=1,len do xs[j],p=__readu(s,p) end; a[i]=xs else error('bad bytecode operand') end end; return op,a end\n",
         "local __code_cache=setmetatable({}, {__mode='k'}); local __code_order={}; local __code_used={}; "
         .. "local __CODE_LIMIT=" .. tostring(code_cache_limit) .. "; "
         .. chain_state
@@ -3520,7 +3587,9 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
             .. "__host_pcall(__make_closure(ids[__i],__env,{},{steps=0,cap=" .. tostring(decoy_cap) .. "})) "
             .. "end end\n") or "",
         dynamic_compiler and ((sliced and "" or "local __dynamic_compiler; ") .. "if __host_loadstring then local chunk=__host_loadstring(__compiler_source," .. quote(embedded_name) .. "); if chunk then __dynamic_compiler=chunk() end end\n") or "",
-        dynamic_compiler and "local function __writeu(out,v) v=math.floor(v); repeat local b=v%128; v=math.floor(v/128); if v>0 then b=b+128 end; out[#out+1]=string.char(b) until v==0 end\n" or "",
+        dynamic_compiler and ((layout.vord == 1)
+            and "local function __writeu(out,v) v=math.floor(v); local g={}; repeat g[#g+1]=v%128; v=math.floor(v/128) until v==0; for i=#g,1,-1 do local b=g[i]; if i>1 then b=b+128 end; out[#out+1]=string.char(b) end end\n"
+            or "local function __writeu(out,v) v=math.floor(v); repeat local b=v%128; v=math.floor(v/128); if v>0 then b=b+128 end; out[#out+1]=string.char(b) until v==0 end\n") or "",
         dynamic_compiler and ((sliced and "" or "local __append_program; ") .. "if __host_loadstring then local __af=__host_loadstring(__append_source," .. quote(append_chunk_name) .. "); if __af then local __mk=__af(); if __mk then __append_program=__mk(__protos,__constants,__opcodes,__seed,__debug_symbols,__writeu,__mk_i64) end end end\n") or "",
         sliced and (dynamic_compiler and inst2_piece or "") or table.concat(chunk2_pieces),
         (dynamic_compiler and "" or "local function __disabled_loader() return nil,'dynamic compilation disabled' end; __vm_loadstring=__disabled_loader; __vm_load=__disabled_loader; __vm_loadfile=__disabled_loader\n"),

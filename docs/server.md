@@ -160,6 +160,42 @@ offline limit: a lease already cached on the customer's machine stays usable
 until it expires (plus the build's `--activate-grace`, if any) -- the
 subscription end is enforced when the artifact next talks to the server.
 
+### If the store file cannot be read
+
+`ACTIVATION_STORE` holds the deny/revoke lists, the approvals and the replay
+window -- the only state a restart cannot rebuild. A missing file starts
+empty (first run, or no `ACTIVATION_STORE` at all). A file that exists but
+cannot be read is fatal on purpose: starting empty would forget every
+`deny`/`revoke` (a revoked build would lease again) and the replay window.
+
+```sh
+$ python3 server/activate_server.py
+activate: FATAL: the store /var/lib/licence/store.json is unreadable: not valid JSON: Expecting value: line 1 column 9 (char 8)
+activate: FATAL: a byte-for-byte copy is at /var/lib/licence/store.json.corrupt-1766620800 -- the original was not touched
+activate: FATAL: refusing to start empty: that forgets the deny/revoke lists and the replay window, so a revoked build would lease again.
+activate: restore it from /var/lib/licence/store.json.bak, or delete the broken file to start empty on purpose.
+$ echo $?
+1
+```
+
+The broken file is copied to `<store>.corrupt-<unix time>` before the
+refusal (the original is left exactly where it is), so there is something to
+inspect or hand to a bug report. Two ways out:
+
+- **Restore the backup.** Every save keeps one generation in
+  `<store>.bak` -- the exact bytes the previous save wrote -- so
+  `mv store.json.bak store.json` brings back the last known-good state
+  (losing only the writes since then) and the server starts on it.
+- **Start empty, deliberately.** `rm store.json` (and the `.corrupt-*` copy
+  if you do not want it) and start again: the store is rebuilt from nothing,
+  every machine is un-decided again, and previously revoked builds are valid
+  once more unless you re-add them.
+
+Writes are `tmp` + fsync + `os.replace` with the directory fsynced, and the
+backup is written the same way, so a torn file means the disk, a full
+filesystem, or an editor -- not a normal shutdown. `--purge-data` in
+`server/uninstall.sh` removes the whole data directory, store included.
+
 On Windows, `server\start-windows.bat` runs the same server and
 `server\smoke.ps1` verifies it signs leases with the expected key.
 

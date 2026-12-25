@@ -26,6 +26,7 @@ import hmac
 import json
 import math
 import os
+import shutil
 import struct
 import sys
 import threading
@@ -248,6 +249,56 @@ def parse_request(line: bytes):
     }
 
 
+class StoreCorrupt(RuntimeError):
+    """The store file exists but is not a store.
+
+    Raised instead of starting with an empty store (see `Store._load`): an
+    empty store forgets the deny/revoke lists and the replay window, so a
+    revoked build would lease again and a captured request could be replayed.
+    `path` is the broken file, `copy_path` the quarantine copy of it (None
+    when even the copy failed, e.g. an unreadable file), `reason` why it is
+    considered broken. `main()` turns this into stderr + exit 1.
+    """
+
+    def __init__(self, path: str, copy_path: str | None, reason: str):
+        self.path = path
+        self.copy_path = copy_path
+        self.reason = reason
+        super().__init__("store %s is unreadable (%s); a copy is at %s"
+                         % (path, reason, copy_path or "(none: the copy failed)"))
+
+
+def _store_fatal(broken: StoreCorrupt) -> str:
+    """What the operator sees when the store cannot be read."""
+    lines = ["activate: FATAL: the store %s is unreadable: %s"
+             % (broken.path, broken.reason)]
+    if broken.copy_path:
+        lines.append("activate: FATAL: a byte-for-byte copy is at %s -- the "
+                     "original was not touched" % broken.copy_path)
+    lines.append("activate: FATAL: refusing to start empty: that forgets the "
+                 "deny/revoke lists and the replay window, so a revoked build "
+                 "would lease again.")
+    lines.append("activate: restore it from %s.bak, or delete the broken file "
+                 "to start empty on purpose." % broken.path)
+    return "\n".join(lines)
+
+
+def _fsync_dir(folder: str) -> None:
+    """Make a rename in `folder` durable. Best effort: not every platform or
+    filesystem lets a directory be fsynced, and failing to is no reason to
+    refuse the write that already happened."""
+    try:
+        handle = os.open(folder, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(handle)
+    except OSError:
+        return
+    finally:
+        os.close(handle)
+
+
 class Store:
     """Machine quota + replay window.
 
@@ -256,6 +307,15 @@ class Store:
     store (Redis, a table) with the same two operations, not a different
     contract: `seen(nonce)` must answer "this nonce was accepted before", and
     `machines(hwid)` must answer "how many live leases has this machine".
+
+    Two rules keep that file from costing you a release:
+
+    * A missing file starts empty (first run); a file that exists but cannot be
+      read is fatal (`StoreCorrupt`) -- never a silent empty start, which would
+      forget denied/revoked builds. The broken file is copied to
+      `<path>.corrupt-<unix time>` first, byte for byte, and left in place.
+    * Every save keeps exactly one previous generation in `<path>.bak` (see
+      `_save`), so "restore it from the backup" is a real answer.
     """
 
     def __init__(self, path: str | None, window: int):
@@ -286,12 +346,45 @@ class Store:
         self.honeypot_hits: dict[str, dict] = {}
         self._load()
 
+    def _corrupt(self, reason: str) -> StoreCorrupt:
+        """Keep a byte-for-byte copy of the broken file and describe it.
+
+        The copy is what an operator can inspect (or hand to a bug report)
+        without the next start touching it again; the original stays exactly
+        where it is so the documented fix -- restore from `.bak`, or delete it
+        on purpose -- works on the real file.
+        """
+        stamp = int(time.time())
+        copy_path = "%s.corrupt-%d" % (self.path, stamp)
+        serial = 1
+        while os.path.exists(copy_path):
+            copy_path = "%s.corrupt-%d.%d" % (self.path, stamp, serial)
+            serial += 1
+        try:
+            shutil.copyfile(self.path, copy_path)
+        except OSError as failed:
+            return StoreCorrupt(self.path, None,
+                                "%s; keeping a copy failed too: %s"
+                                % (reason, failed.strerror or failed))
+        return StoreCorrupt(self.path, copy_path, reason)
+
     def _load(self):
         if not self.path or not os.path.exists(self.path):
             return
         try:
             with open(self.path, "r", encoding="utf-8") as handle:
                 data = json.load(handle)
+        except ValueError as bad:
+            # json.JSONDecodeError is a ValueError; a half-written or truncated
+            # file lands here.
+            raise self._corrupt("not valid JSON: %s" % bad) from bad
+        except OSError as bad:
+            raise self._corrupt("cannot read it: %s"
+                                % (bad.strerror or bad)) from bad
+        if not isinstance(data, dict):
+            raise self._corrupt("the root is %s, not a JSON object"
+                                % type(data).__name__)
+        try:
             self.nonces = {k: int(v) for k, v in data.get("nonces", {}).items()}
             self.machines = {k: int(v) for k, v in data.get("machines", {}).items()}
             # Approvals used to be a bare list of machine ids; since timed
@@ -314,26 +407,58 @@ class Store:
             self.requests = dict(data.get("requests", {}))
             self.honeypot_hits = {k: dict(v) for k, v in
                                   data.get("honeypots", {}).items()}
-        except (OSError, ValueError, TypeError):
-            # A corrupt store is not a reason to hand out leases. Start empty and
-            # say so: the operator can see it in the log.
-            print("activate: ignoring an unreadable store", file=sys.stderr)
+        except (AttributeError, TypeError, ValueError) as bad:
+            # Right shape at the root, unusable values below it (a list where a
+            # map belongs, and so on). Same rule as above: say it, do not guess.
+            raise self._corrupt("unexpected structure: %s" % bad) from bad
 
     def _save(self):
+        """Write the store so a crash cannot leave a half-written file.
+
+        The bytes are validated (`json.loads` on the payload) before any file
+        is touched, then: payload -> `<path>.tmp`, flushed and fsynced; if a
+        store already exists, it is copied to `<path>.bak` (tmp + replace +
+        fsync, so the backup is never a half-written file either);
+        `<path>.tmp` is renamed over `<path>`; the directory is fsynced.
+
+        One generation of backup on purpose: `.bak` always holds exactly the
+        state the previous save wrote, which is what "restore the backup after
+        a corrupt write" needs. Rotating more would only add stale copies
+        nobody can tell apart.
+        """
         if not self.path:
             return
+        payload = json.dumps({
+            "nonces": self.nonces,
+            "machines": self.machines,
+            "approvals": {k: self.approvals[k] for k in sorted(self.approvals)},
+            "denied": sorted(self.denied),
+            "revoked": sorted(self.revoked),
+            "requests": self.requests,
+            "honeypots": self.honeypot_hits,
+        })
+        # What is about to become the file, parsed back: a store that cannot be
+        # read is what this class refuses to start on, so it must never write
+        # one. (json.dumps of plain dicts/lists/ints is always readable; this
+        # is the guard that keeps it that way if the payload ever grows.)
+        json.loads(payload)
+        folder = os.path.dirname(os.path.abspath(self.path))
         tmp = self.path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as handle:
-            json.dump({
-                "nonces": self.nonces,
-                "machines": self.machines,
-                "approvals": {k: self.approvals[k] for k in sorted(self.approvals)},
-                "denied": sorted(self.denied),
-                "revoked": sorted(self.revoked),
-                "requests": self.requests,
-                "honeypots": self.honeypot_hits,
-            }, handle)
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if os.path.exists(self.path):
+            bak = self.path + ".bak"
+            bak_tmp = bak + ".tmp"
+            with open(self.path, "rb") as source, open(bak_tmp, "wb") as target:
+                shutil.copyfileobj(source, target)
+                target.flush()
+                os.fsync(target.fileno())
+            os.replace(bak_tmp, bak)
+            _fsync_dir(folder)
         os.replace(tmp, self.path)
+        _fsync_dir(folder)
 
     # ------------------------------------------------------------- approvals --
     def note_request(self, hwid: bytes, fingerprint: bytes, tag: bytes,
@@ -1675,7 +1800,14 @@ class LoopbackServer(ThreadingHTTPServer):
 
 
 def main():
-    config = Config()
+    try:
+        config = Config()
+    except StoreCorrupt as broken:
+        # A store that cannot be read is not a reason to start empty: that is
+        # how a revoked build becomes valid again. Say what happened, where the
+        # copy is, and how to get back -- then exit 1.
+        print(_store_fatal(broken), file=sys.stderr)
+        raise SystemExit(1) from broken
     Handler.config = config
     try:
         server = ThreadingHTTPServer((config.host, config.port), Handler)

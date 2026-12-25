@@ -9,8 +9,13 @@ test hands the server's lease to the real module.
     python3 server/test_activate_server.py
 """
 
+import contextlib
+import io
+import json
 import os
+import shutil
 import sys
+import tempfile
 import time
 import unittest
 
@@ -462,15 +467,161 @@ class Store(unittest.TestCase):
         second = server.Store(path, window=600)
         self.assertEqual(second.accept(NONCE, HWID, 0, self.now), server.E_REPLAY)
 
-    def test_a_corrupt_store_does_not_hand_out_leases(self):
+    def test_a_corrupt_store_refuses_to_start(self):
         import tempfile
         path = os.path.join(tempfile.mkdtemp(), "store.json")
         with open(path, "wb") as handle:
             handle.write(b"{not json")
-        store = server.Store(path, window=600)
-        # It starts empty and accepts -- but it says so on stderr, and the window
-        # is empty rather than trusted. The test pins the "does not crash" part.
-        self.assertIsNone(store.accept(NONCE, HWID, 0, self.now))
+        # Failing closed is the point: starting empty would forget the deny and
+        # revoke lists (a revoked build leases again) and the replay window.
+        with self.assertRaises(server.StoreCorrupt):
+            server.Store(path, window=600)
+
+
+class StoreDurability(unittest.TestCase):
+    """The store file is the one thing a restart cannot rebuild: deny/revoke
+    decisions, approvals and the replay window live only there. So a file that
+    exists but cannot be read must stop the server (with a copy kept for the
+    operator), and every save must leave one usable previous generation."""
+
+    def setUp(self):
+        self.folder = tempfile.mkdtemp()
+        self.path = os.path.join(self.folder, "store.json")
+        self.addCleanup(shutil.rmtree, self.folder, True)
+
+    def write(self, payload):
+        with open(self.path, "wb") as handle:
+            handle.write(payload)
+
+    def read(self, path):
+        with open(path, "rb") as handle:
+            return handle.read()
+
+    def quarantined(self):
+        return sorted(name for name in os.listdir(self.folder)
+                      if ".corrupt-" in name)
+
+    def test_a_truncated_store_refuses_to_start_and_is_quarantined(self):
+        broken = b'{"nonces": {"0011223344556677": 1000}, "approvals": ["ab'
+        self.write(broken)
+        with self.assertRaises(server.StoreCorrupt) as caught:
+            server.Store(self.path, window=600)
+        copy_path = caught.exception.copy_path
+        self.assertTrue(copy_path and os.path.exists(copy_path))
+        self.assertTrue(os.path.basename(copy_path).startswith("store.json.corrupt-"))
+        # Byte for byte, and the original is still exactly where it was.
+        self.assertEqual(self.read(copy_path), broken)
+        self.assertEqual(self.read(self.path), broken)
+        self.assertEqual(self.quarantined(), [os.path.basename(copy_path)])
+
+    def test_json_that_is_not_an_object_refuses_to_start(self):
+        for payload in (b'["abababababababababababababababab"]', b'"approvals"',
+                        b"42", b"null", b"true"):
+            with self.subTest(payload=payload):
+                self.write(payload)
+                with self.assertRaises(server.StoreCorrupt) as caught:
+                    server.Store(self.path, window=600)
+                self.assertIn("root", caught.exception.reason)
+                self.assertEqual(self.read(caught.exception.copy_path), payload)
+
+    def test_a_root_object_with_unusable_fields_refuses_to_start(self):
+        payload = b'{"nonces": ["0011223344556677"]}'
+        self.write(payload)
+        with self.assertRaises(server.StoreCorrupt) as caught:
+            server.Store(self.path, window=600)
+        self.assertIn("structure", caught.exception.reason)
+        self.assertEqual(self.read(caught.exception.copy_path), payload)
+
+    def test_an_unreadable_store_refuses_to_start(self):
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            self.skipTest("root reads a mode-000 file; the OSError branch needs a normal user")
+        self.write(b'{"approvals": ["abababababababababababababababab"]}')
+        os.chmod(self.path, 0)
+        self.addCleanup(os.chmod, self.path, 0o600)
+        with self.assertRaises(server.StoreCorrupt) as caught:
+            server.Store(self.path, window=600)
+        # The copy cannot be made from a file we may not read; that is said in
+        # the reason rather than being allowed to mask the refusal.
+        self.assertIsNone(caught.exception.copy_path)
+        self.assertIn("copy failed", caught.exception.reason)
+
+    def test_a_missing_store_starts_empty_and_writes_nothing(self):
+        store = server.Store(self.path, window=600)
+        self.assertEqual((store.nonces, store.machines, store.approvals), ({}, {}, {}))
+        self.assertEqual((store.denied, store.revoked, store.requests), (set(), set(), {}))
+        self.assertFalse(os.path.exists(self.path))
+
+    def test_the_backup_holds_the_previous_state_byte_for_byte(self):
+        store = server.Store(self.path, window=600)
+        store.note_request(HWID, FP, TAG, 1000)          # save 1
+        first = self.read(self.path)
+        store.approve(HWID.hex())                        # save 2
+        second = self.read(self.path)
+        self.assertNotEqual(first, second)
+        self.assertEqual(self.read(self.path + ".bak"), first)
+        store.revoke(FP.hex())                            # save 3
+        # One generation only: .bak is save 2, nothing older is kept around.
+        self.assertEqual(self.read(self.path + ".bak"), second)
+        self.assertEqual([n for n in os.listdir(self.folder) if n.endswith(".bak")],
+                         ["store.json.bak"])
+
+    def test_the_saved_file_is_valid_json_and_says_what_it_holds(self):
+        store = server.Store(self.path, window=600)
+        store.note_request(HWID, FP, TAG, 1000)
+        store.approve(HWID.hex())
+        data = json.loads(self.read(self.path))
+        self.assertIn(HWID.hex(), data["approvals"])
+        self.assertIn(HWID.hex(), data["requests"])
+        self.assertFalse([n for n in os.listdir(self.folder) if n.endswith(".tmp")])
+
+    def test_a_restored_backup_starts_and_keeps_the_approvals(self):
+        store = server.Store(self.path, window=600)
+        store.note_request(HWID, FP, TAG, 1000)
+        store.approve(HWID.hex())
+        store.note_request(HWID, FP, TAG, 1100)          # so .bak carries the approval
+        self.write(b'{"nonces": {"0011')                 # crash mid-write, say
+        with self.assertRaises(server.StoreCorrupt):
+            server.Store(self.path, window=600)
+        os.replace(self.path + ".bak", self.path)        # the documented fix
+        restored = server.Store(self.path, window=600)
+        self.assertIn(HWID.hex(), restored.approvals)
+        self.assertIsNone(restored.decision(HWID, FP))   # approved: no refusal
+
+    def test_main_exits_1_on_a_corrupt_store_without_serving(self):
+        secret = os.path.join(self.folder, "secret.key")
+        with open(secret, "wb") as handle:
+            handle.write(bytes(range(32)))
+        self.write(b'{"nonces":')
+        # Every ACTIVATION_* knob: earlier tests in this suite leave some of
+        # them set, and main() must be reached with only the ones this test
+        # means to set.
+        saved = {name: os.environ.pop(name) for name in list(os.environ)
+                 if name.startswith("ACTIVATION_")}
+
+        def restore():
+            for name, value in saved.items():
+                os.environ.pop(name, None)
+                if value is not None:
+                    os.environ[name] = value
+        self.addCleanup(restore)
+        os.environ["ACTIVATION_SECRET"] = secret
+        os.environ["ACTIVATION_STORE"] = self.path
+        # Ports that would fail loudly if the server got as far as binding.
+        os.environ["ACTIVATION_HOST"] = "127.0.0.1"
+        os.environ["ACTIVATION_PORT"] = "1"
+        os.environ["ACTIVATION_ADMIN_PORT"] = "0"
+        os.environ["ACTIVATION_APPROVE"] = "open"
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            with self.assertRaises(SystemExit) as caught:
+                server.main()
+        self.assertEqual(caught.exception.code, 1)
+        text = err.getvalue()
+        copy_path = os.path.join(self.folder, self.quarantined()[0])
+        self.assertIn(self.path, text)
+        self.assertIn(copy_path, text)
+        self.assertIn("%s.bak" % self.path, text)
+        self.assertIn("refusing to start empty", text)
 
 
 class NonceWindow(unittest.TestCase):

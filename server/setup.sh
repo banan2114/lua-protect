@@ -98,6 +98,102 @@ set_env() { # set_env FILE KEY VALUE
     fi
 }
 
+# A global http_port option has to be the first block of a Caddyfile and there
+# can be only one, so it cannot be appended like the site block. Our own copy
+# is marked and rewritten on every run; a global block the operator wrote is
+# respected -- the option goes inside it, and an http_port already set there to
+# something else stops the run instead of fighting over the port silently.
+strip_managed_http_port() { # our marked http_port bits out of a Caddyfile on stdin
+    awk '
+        skip_next { skip_next = 0; next }
+        /^# lua-protect http_port \(managed by/ { skip_next = 1; next }
+        /^# lua-protect http_port \(added by/ { in_block = 1; next }
+        in_block { if ($0 ~ /^}[[:space:]]*$/) in_block = 0; next }
+        { print }
+    '
+}
+
+managed_http_port() { # value of OUR http_port line in a Caddyfile (empty if none)
+    # Only the two shapes this script writes count: the standalone block
+    # ("added by", the value is the line after the opening brace) and the line
+    # with our marker inside a global block the operator wrote ("managed by").
+    # An unmanaged http_port is deliberately not read -- caddy_set_http_port
+    # reports that conflict by itself. No Caddyfile yet: nothing to reuse.
+    [ -f "$1" ] || return 0
+    awk '
+        /^# lua-protect http_port \(added by/ {
+            getline
+            getline value
+            if (value ~ /^[[:space:]]*http_port[[:space:]]+[0-9]+[[:space:]]*$/) {
+                sub(/^[[:space:]]*http_port[[:space:]]+/, "", value)
+                sub(/[[:space:]]+$/, "", value)
+                print value
+                exit
+            }
+        }
+        /^# lua-protect http_port \(managed by/ {
+            getline value
+            if (value ~ /^[[:space:]]*http_port[[:space:]]+[0-9]+[[:space:]]*$/) {
+                sub(/^[[:space:]]*http_port[[:space:]]+/, "", value)
+                sub(/[[:space:]]+$/, "", value)
+                print value
+                exit
+            }
+        }
+    ' "$1" 2>/dev/null
+}
+
+# Ports are compared as strings later on, so "080" must not sneak past a check
+# as something other than 80: drop the leading zeros the operator may type.
+norm_port() { # norm_port VALUE -> the value without leading zeros
+    printf '%s\n' "$1" | sed 's/^0*//'
+}
+
+caddy_set_http_port() { # caddy_set_http_port FILE PORT
+    _cf=$1
+    _cp=$2
+    [ -f "$_cf" ] || : > "$_cf"
+    _body="$_cf.lp-body.$$"
+    _new="$_cf.lp-new.$$"
+    strip_managed_http_port < "$_cf" > "$_body" || { rm -f "$_body"; die "could not read $CADDYFILE"; }
+    if [ "$(awk '/^[[:space:]]*#/ { next } /^[[:space:]]*$/ { next } { print; exit }' "$_body")" = "{" ]; then
+        _have=$(awk '/^[[:space:]]*http_port([[:space:]]|$)/ { print $2; exit }' "$_body")
+        if [ -n "$_have" ] && [ "$_have" != "$_cp" ]; then
+            rm -f "$_body"
+            say "WARNING: $CADDYFILE sets http_port $_have in its own global options:"
+            grep -n '^[[:space:]]*http_port' "$_cf" | sed 's/^/    /'
+            say "This run needs http_port $_cp -- change that line and re-run the script."
+            die "Caddyfile http_port $_have conflicts with the chosen HTTP port $_cp"
+        fi
+        if [ -n "$_have" ]; then
+            cat "$_body" > "$_cf"
+            rm -f "$_body"
+            say "Caddyfile already sets http_port $_have in its global options."
+            return 0
+        fi
+        awk -v port="$_cp" '
+            !inserted && /^[[:space:]]*\{[[:space:]]*$/ {
+                print
+                print "# lua-protect http_port (managed by server/setup.sh)"
+                print "\thttp_port " port
+                inserted = 1
+                next
+            }
+            { print }
+        ' "$_body" > "$_new" && cat "$_new" > "$_cf" || { rm -f "$_body" "$_new"; die "could not add http_port to $CADDYFILE"; }
+        rm -f "$_body" "$_new"
+        say "Set http_port $_cp inside the Caddyfile's existing global options."
+        return 0
+    fi
+    {
+        printf '# lua-protect http_port (added by server/setup.sh; must stay the first block)\n'
+        printf '{\n\thttp_port %s\n}\n' "$_cp"
+        cat "$_body"
+    } > "$_new" && cat "$_new" > "$_cf" || { rm -f "$_body" "$_new"; die "could not write http_port into $CADDYFILE"; }
+    rm -f "$_body" "$_new"
+    say "Caddyfile: global option http_port $_cp."
+}
+
 wait_url() { # wait_url URL SECONDS -- bounded wait for a body of exactly "ok" (our /health), never forever
     _t=0
     while [ "$_t" -lt "$2" ]; do
@@ -216,28 +312,6 @@ case "$HOST" in
         ;;
 esac
 
-# Caddy's automatic HTTPS also listens on :80 (HTTP->HTTPS redirects and the
-# ACME HTTP-01 challenge that proves the name for the first certificate).
-# Check it before anything is installed or written: stepping on whoever
-# owns :80 would break Caddy's start and the certificate issuance.
-if port_busy 80; then
-    if port_owned_by 80 caddy; then
-        if command -v systemctl >/dev/null 2>&1 && ! systemctl cat caddy >/dev/null 2>&1; then
-            die "a Caddy process owns :80 but there is no systemd caddy unit (Docker or a manual run?). This script manages Caddy as a systemd service -- stop that instance, or add the site block by hand (docs/server.md)."
-        fi
-        say "Port 80 is already listening, owned by Caddy -- reused for redirects/ACME."
-    else
-        owner=$(port_owner 80)
-        say "Port 80 is already in use${owner:+ (owned by $owner)}."
-        say "Caddy needs :80 for HTTP->HTTPS redirects and ACME HTTP-01 validation."
-        say "Free it first (stop or move that service), then re-run this script."
-        say "Inspect it with: ss -tlnp | grep ':80 '"
-        die "port 80 is busy; nothing has been installed or changed yet"
-    fi
-else
-    say "Port 80 is free -- Caddy will use it for redirects and ACME validation."
-fi
-
 # Installed but switched off (by the operator, or a previous crashed run)?
 # Say so now; both services are (re)started at the end regardless.
 if command -v systemctl >/dev/null 2>&1; then
@@ -260,14 +334,17 @@ while port_busy "$HTTPS_PORT"; do
         say "Caddy already listens on port $HTTPS_PORT with an activation site (for another address) -- keeping that port; the address mismatch is reported below."
         break
     fi
+    # Counted here, where the port is known to be busy: an answer that frees
+    # the port ends the loop below without a false "all ports are busy".
+    tries=$((tries + 1))
+    [ "$tries" -le 5 ] || die "all suggested ports are busy -- free one and run the script again"
     owner=$(port_owner "$HTTPS_PORT")
     say "Port $HTTPS_PORT is already listening${owner:+ (owned by $owner)} -- pick another outside HTTPS port."
     suggested=$(next_free_port 9443 || true)
     [ -n "$suggested" ] || die "no free outside HTTPS port found -- free one and re-run"
     ask HTTPS_PORT "Caddy HTTPS port (outside)" "$suggested"
     valid_port "$HTTPS_PORT" || die "port must be a number between 1 and 65535: $HTTPS_PORT"
-    tries=$((tries + 1))
-    [ "$tries" -lt 5 ] || die "all suggested ports are busy -- free one and run the script again"
+    HTTPS_PORT=$(norm_port "$HTTPS_PORT")
 done
 
 BACKEND_PORT=18080
@@ -291,22 +368,113 @@ while port_busy "$BACKEND_PORT"; do
         esac
         break
     fi
+    # Same as the HTTPS loop: only a still-busy port may run out of tries.
+    tries=$((tries + 1))
+    [ "$tries" -le 5 ] || die "all suggested ports are busy -- free one and run the script again"
     owner=$(port_owner "$BACKEND_PORT")
     say "Port $BACKEND_PORT is already listening${owner:+ (owned by $owner)} and is not the activation backend."
     suggested=$(next_free_port 18080 || true)
     [ -n "$suggested" ] || die "no free backend port found -- free one and re-run"
     ask BACKEND_PORT "Server backend port (127.0.0.1)" "$suggested"
     valid_port "$BACKEND_PORT" || die "port must be a number between 1 and 65535: $BACKEND_PORT"
-    tries=$((tries + 1))
-    [ "$tries" -lt 5 ] || die "all suggested ports are busy -- free one and run the script again"
+    BACKEND_PORT=$(norm_port "$BACKEND_PORT")
 done
 
+# Caddy's automatic HTTPS also listens on a plain-HTTP port -- 80 by default,
+# for HTTP->HTTPS redirects and for the ACME HTTP-01 challenge that proves the
+# name for the first certificate. On a shared box :80 often already belongs to
+# something else (xray, a panel, an older web server), and this script never
+# stops or kills that process: Caddy just gets another HTTP port instead.
+# The honest cost of that: without :80 the HTTP-01 challenge cannot work at
+# all, so the first certificate depends on TLS-ALPN-01 (Caddy attempts it on
+# $HTTPS_PORT during issuance), on DNS-01, or on a certificate of your own.
+HTTP_PORT=80
+HTTP_PORT_OK=0
+if ! port_busy 80; then
+    say "Port 80 is free -- Caddy will use it for redirects and ACME validation."
+    HTTP_PORT_OK=1
+elif port_owned_by 80 caddy; then
+    if command -v systemctl >/dev/null 2>&1 && ! systemctl cat caddy >/dev/null 2>&1; then
+        die "a Caddy process owns :80 but there is no systemd caddy unit (Docker or a manual run?). This script manages Caddy as a systemd service -- stop that instance, or add the site block by hand (docs/server.md)."
+    fi
+    say "Port 80 is already listening, owned by Caddy -- reused for redirects/ACME."
+    HTTP_PORT_OK=1
+else
+    owner=$(port_owner 80)
+    say "Port 80 is already in use${owner:+ (owned by $owner)} -- this script will not stop it."
+    # A re-run on this same box must keep the port the previous run wrote into
+    # the Caddyfile, not offer +1 every time (and the operator should not have
+    # to retype it). Only OUR line counts (managed_http_port); a port that is
+    # busy with something that is not Caddy, or that collides with the other
+    # two ports, is not reused -- the question below then applies. When :80 is
+    # free again this whole branch is skipped on purpose: going back to 80 is
+    # what restores HTTP-01.
+    _prev=$(managed_http_port "$ETC/caddy/Caddyfile")
+    if [ -n "$_prev" ]; then
+        _prev=$(norm_port "$_prev")
+        if valid_port "$_prev" && [ "$_prev" != 80 ] &&
+            [ "$_prev" != "$HTTPS_PORT" ] && [ "$_prev" != "$BACKEND_PORT" ] &&
+            { ! port_busy "$_prev" || port_owned_by "$_prev" caddy; }; then
+            HTTP_PORT=$_prev
+            HTTP_PORT_OK=1
+            if [ -n "$owner" ]; then
+                say "previous run's port $HTTP_PORT reused (from $ETC/caddy/Caddyfile); :80 stays with $owner."
+            else
+                say "previous run's port $HTTP_PORT reused (from $ETC/caddy/Caddyfile); :80 stays with whoever holds it."
+            fi
+        fi
+    fi
+    if [ "$HTTP_PORT_OK" = 0 ]; then
+        say "Caddy normally uses :80 for HTTP->HTTPS redirects and the ACME HTTP-01"
+        say "challenge. On another HTTP port HTTP-01 cannot work: the first certificate"
+        say "then relies on TLS-ALPN-01 (Caddy tries it on $HTTPS_PORT), on DNS-01, or"
+        say "on a certificate of your own -- see docs/server.md."
+        say "Inspect the owner with: ss -tlnp | grep ':80 '"
+    fi
+fi
+tries=0
+while [ "$HTTP_PORT_OK" = 0 ]; do
+    # Counted before asking, so the fifth answer that is free still counts:
+    # this dies only when the port is (again) busy on the sixth pass.
+    tries=$((tries + 1))
+    [ "$tries" -le 5 ] || die "all suggested ports are busy -- free one and run the script again"
+    suggested=$(next_free_port 8880 || true)
+    # The HTTP port must differ from the outside HTTPS port and from the
+    # backend port, so a suggestion equal to either is no suggestion at all
+    # (Caddy cannot bind one port twice, and the collision checks below would
+    # only stop the run after the operator typed the very default offered).
+    while [ -n "$suggested" ] &&
+        { [ "$suggested" = "$HTTPS_PORT" ] || [ "$suggested" = "$BACKEND_PORT" ]; }; do
+        suggested=$(next_free_port $((suggested + 1)) || true)
+    done
+    [ -n "$suggested" ] || die "no free HTTP port found at or above 8880 -- free one and re-run"
+    ask HTTP_PORT "Caddy HTTP port (outside)" "$suggested"
+    valid_port "$HTTP_PORT" || die "port must be a number between 1 and 65535: $HTTP_PORT"
+    HTTP_PORT=$(norm_port "$HTTP_PORT")
+    [ "$HTTP_PORT" != "$HTTPS_PORT" ] || die "Caddy HTTP port and outside HTTPS port are both $HTTP_PORT -- they must differ"
+    [ "$HTTP_PORT" != "$BACKEND_PORT" ] || die "Caddy HTTP port and backend port are both $HTTP_PORT -- they must differ"
+    if port_busy "$HTTP_PORT"; then
+        owner=$(port_owner "$HTTP_PORT")
+        say "Port $HTTP_PORT is already in use${owner:+ (owned by $owner)} -- pick another."
+    else
+        HTTP_PORT_OK=1
+    fi
+done
+if [ "$HTTP_PORT" != 80 ]; then
+    say "Caddy HTTP port: $HTTP_PORT (port 80 stays with whoever holds it)."
+    say "ACME HTTP-01 cannot succeed on $HTTP_PORT: the certificate must come from"
+    say "TLS-ALPN-01 on $HTTPS_PORT (automatic, but that port has to be reachable"
+    say "from the internet), from DNS-01, or from your own certificate. To get"
+    say "HTTP-01 back, free :80 and re-run -- see docs/server.md."
+fi
+
 # The prompts see one port at a time, and a port that is free right now can
-# still be the wrong choice twice over: 80 is Caddy's HTTP/ACME listener,
-# and the outside HTTPS port must differ from the backend port (Caddy
-# cannot proxy to itself -- every lease request would loop).
-[ "$HTTPS_PORT" != 80 ] || die "outside HTTPS port 80 conflicts with Caddy's HTTP/ACME listener -- free the default port or pick another outside port"
-[ "$BACKEND_PORT" != 80 ] || die "backend port 80 conflicts with Caddy's HTTP/ACME listener -- pick another backend port"
+# still be the wrong choice: Caddy's HTTP port must differ from the outside
+# HTTPS port (one process cannot listen twice on one port) and from the
+# backend port, and the outside HTTPS port must differ from the backend port
+# (Caddy cannot proxy to itself -- every lease request would loop).
+[ "$HTTPS_PORT" != "$HTTP_PORT" ] || die "outside HTTPS port and Caddy HTTP port are both $HTTPS_PORT -- they must differ"
+[ "$BACKEND_PORT" != "$HTTP_PORT" ] || die "backend port and Caddy HTTP port are both $BACKEND_PORT -- pick another backend port"
 [ "$HTTPS_PORT" != "$BACKEND_PORT" ] || die "outside HTTPS port and backend port are both $HTTPS_PORT -- they must differ (Caddy proxies outside -> backend)"
 
 ask DAYS "Lease lifetime, days" "30"
@@ -365,6 +533,7 @@ fi
 
 CADDYFILE="$ETC/caddy/Caddyfile"
 mkdir -p "$ETC/caddy"
+caddy_set_http_port "$CADDYFILE" "$HTTP_PORT"
 if grep -q "lua-protect activation" "$CADDYFILE" 2>/dev/null; then
     if grep -q "https://$HOST:$HTTPS_PORT" "$CADDYFILE" &&
         grep -q "reverse_proxy 127.0.0.1:$BACKEND_PORT" "$CADDYFILE"; then
@@ -397,33 +566,160 @@ fi
 
 if command -v ufw >/dev/null 2>&1; then
     ufw allow "$HTTPS_PORT/tcp" >/dev/null 2>&1 || true
-    ufw allow 80/tcp >/dev/null 2>&1 || true
-    say "Firewall: ports $HTTPS_PORT and 80 opened (if ufw is active)."
+    ufw allow "$HTTP_PORT/tcp" >/dev/null 2>&1 || true
+    say "Firewall: ports $HTTPS_PORT and $HTTP_PORT opened (if ufw is active)."
 fi
 
 # ------------------------------------------------------------- activation
+# The backend is a lease signer: it has no business running as root, so the
+# systemd unit drops to its own system user and gets a sandbox around it
+# (below). The nohup fallback further down is untouched -- without systemd
+# there is no unit, no service user and no sandbox, only the same two
+# background processes as before.
 UNIT="$ETC/systemd/system/lua-protect-activate.service"
-if [ ! -f "$UNIT" ]; then
-    mkdir -p "$ETC/systemd/system"
-    {
-        printf '[Unit]\nDescription=lua-protect activation backend\nAfter=network-online.target\n\n'
-        printf '[Service]\nType=simple\nWorkingDirectory=%s\n' "$ROOT"
-        printf 'ExecStart=%s %s/tools/server.lua run --dir %s/server-data\n' "$LUAJIT" "$ROOT" "$ROOT"
-        printf 'Restart=on-failure\nRestartSec=2\n\n[Install]\nWantedBy=multi-user.target\n'
-    } > "$UNIT"
-    say "Created the lua-protect-activate systemd unit."
-else
-    if grep -q "^WorkingDirectory=$ROOT$" "$UNIT" && grep -q "tools/server.lua run" "$UNIT"; then
-        say "systemd unit already exists and points at this checkout -- leaving it alone."
-    else
-        say "WARNING: an existing lua-protect-activate unit points elsewhere:"
-        grep -E '^(WorkingDirectory|ExecStart)=' "$UNIT" | sed 's/^/    /'
-        say "This checkout is $ROOT. Fix those lines in $UNIT, or remove the unit and re-run."
-        die "stale systemd unit from another checkout (or a moved repo)"
-    fi
-fi
+SERVICE_USER=lua-protect
+
+# The sandbox lines, one per line, in the order they go into [Service].
+# ReadWritePaths is the data directory (the store and the keys); everything
+# else on the filesystem is read-only to the service. ProtectHome is
+# read-only rather than true on purpose: a checkout under a home directory
+# still has to be readable for WorkingDirectory/ExecStart to work.
+unit_hardening() {
+    cat <<HARDENING
+User=$SERVICE_USER
+Group=$SERVICE_USER
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+ReadWritePaths=$DATA
+ProtectKernelTunables=true
+ProtectControlGroups=true
+CapabilityBoundingSet=
+HARDENING
+}
 
 if command -v systemctl >/dev/null 2>&1; then
+    # ---- the service user, idempotently
+    command -v useradd >/dev/null 2>&1 \
+        || die "no useradd to create the $SERVICE_USER service account. Create it by hand (useradd --system --no-create-home --shell /usr/sbin/nologin $SERVICE_USER), then re-run this script."
+    if id "$SERVICE_USER" >/dev/null 2>&1; then
+        say "The $SERVICE_USER system user already exists."
+    else
+        useradd --system --no-create-home --shell /usr/sbin/nologin "$SERVICE_USER" \
+            || die "useradd could not create the $SERVICE_USER service account"
+        say "Created the $SERVICE_USER system user (system account, no home, nologin)."
+    fi
+    # Every run, not only the first: an existing installation made by an
+    # older version of this script has server-data/ owned by root, and the
+    # service user has to be able to write its store there.
+    chown -R "$SERVICE_USER:$SERVICE_USER" "$DATA" \
+        || die "could not give $DATA to $SERVICE_USER"
+    say "Data directory $DATA belongs to $SERVICE_USER:$SERVICE_USER."
+
+    # ---- can the service user actually reach this checkout?
+    # Probed before the unit is written or started: a checkout under /root,
+    # or under a $HOME with mode 700, is unreadable to the service user, and
+    # the unit would then restart-loop instead of saying why. No chmod of
+    # $HOME here -- the fix is to move the repository, not to open the home
+    # directory up.
+    command -v runuser >/dev/null 2>&1 \
+        || die "no runuser (util-linux) to check what $SERVICE_USER can reach. Install util-linux and re-run this script."
+    unreachable=""
+    runuser -u "$SERVICE_USER" -- test -x "$ROOT" 2>/dev/null || unreachable="$ROOT"
+    runuser -u "$SERVICE_USER" -- test -r "$ROOT/tools/server.lua" 2>/dev/null \
+        || unreachable="${unreachable:-$ROOT/tools/server.lua}"
+    runuser -u "$SERVICE_USER" -- test -x "$LUAJIT" 2>/dev/null \
+        || unreachable="${unreachable:-$LUAJIT}"
+    if [ -n "$unreachable" ]; then
+        say "ERROR: $SERVICE_USER cannot reach this checkout (first failure: $unreachable)."
+        say "The unit runs the server as $SERVICE_USER, so a repository under /root --"
+        say "or under a \$HOME directory with mode 700 -- cannot work: the service"
+        say "would start and die on WorkingDirectory/ExecStart."
+        say "Move the repository where the service user can read it, for example:"
+        say "    mv $ROOT /opt/lua-protect"
+        say "    cd /opt/lua-protect && sudo sh server/setup.sh"
+        die "checkout is not reachable by $SERVICE_USER -- move it to /opt/lua-protect and re-run"
+    fi
+    say "$SERVICE_USER can reach $ROOT and its tools/server.lua."
+    # Readable is not the same as writable: with ProtectHome=read-only the
+    # checkout stays readable, but systemd does not honour ReadWritePaths=
+    # entries below /home, so the store could not be written from a home
+    # directory. Say it now instead of at the first lease.
+    case "$DATA" in
+        /home/*)
+            say "WARNING: $DATA is under /home. The unit can read the checkout there,"
+            say "but ProtectHome=read-only also covers ReadWritePaths= below /home, so"
+            say "the service may not be able to write its store. /opt/lua-protect is"
+            say "the location this script expects -- move the repository there."
+            ;;
+    esac
+
+    # ---- the unit itself
+    if [ ! -f "$UNIT" ]; then
+        mkdir -p "$ETC/systemd/system"
+        {
+            printf '[Unit]\nDescription=lua-protect activation backend\nAfter=network-online.target\n\n'
+            printf '[Service]\nType=simple\nWorkingDirectory=%s\n' "$ROOT"
+            printf 'ExecStart=%s %s/tools/server.lua run --dir %s/server-data\n' "$LUAJIT" "$ROOT" "$ROOT"
+            unit_hardening
+            printf 'Restart=on-failure\nRestartSec=2\n\n[Install]\nWantedBy=multi-user.target\n'
+        } > "$UNIT"
+        say "Created the lua-protect-activate systemd unit (runs as $SERVICE_USER)."
+    else
+        if grep -q "^WorkingDirectory=$ROOT$" "$UNIT" && grep -q "tools/server.lua run" "$UNIT"; then
+            # Same checkout: an older unit (root, no sandbox) is patched in
+            # place. WorkingDirectory and ExecStart are left exactly as they
+            # are; the hardening lines go in after [Service], once each, and
+            # a key the operator already set differently is never rewritten.
+            missing=""
+            conflict=0
+            while IFS= read -r pair; do
+                [ -n "$pair" ] || continue
+                key=${pair%%=*}
+                have=$(awk -v k="$key" 'index($0, k "=") == 1 { print; exit }' "$UNIT")
+                if [ -z "$have" ]; then
+                    missing="$missing$pair
+"
+                elif [ "$have" != "$pair" ]; then
+                    say "WARNING: the unit already sets '$have', this version would use '$pair' -- leaving the existing value alone."
+                    say "         If that user cannot write $DATA, the service will fail to keep its store."
+                    conflict=1
+                fi
+            done <<EOF
+$(unit_hardening)
+EOF
+            if [ -n "$missing" ]; then
+                cp "$UNIT" "$UNIT.bak.$(date +%s)"
+                if awk -v keys="$missing" '
+                    !inserted && /^\[Service\][[:space:]]*$/ {
+                        print
+                        n = split(keys, lines, "\n")
+                        for (i = 1; i <= n; i++) if (lines[i] != "") print lines[i]
+                        inserted = 1
+                        next
+                    }
+                    { print }
+                    END { if (!inserted) exit 3 }
+                ' "$UNIT" > "$UNIT.new.$$" && cat "$UNIT.new.$$" > "$UNIT"; then
+                    rm -f "$UNIT.new.$$"
+                    say "Patched the existing unit: added $(printf '%s' "$missing" | tr '\n' ' ')(backup: $UNIT.bak.*)."
+                else
+                    rm -f "$UNIT.new.$$"
+                    die "could not add the hardening lines to $UNIT (no [Service] section?), the original is untouched and backed up next to it"
+                fi
+            fi
+            if [ -z "$missing" ] && [ "$conflict" = 0 ]; then
+                say "systemd unit already exists and already has the service user and sandbox -- leaving it alone."
+            fi
+        else
+            say "WARNING: an existing lua-protect-activate unit points elsewhere:"
+            grep -E '^(WorkingDirectory|ExecStart)=' "$UNIT" | sed 's/^/    /'
+            say "This checkout is $ROOT. Fix those lines in $UNIT, or remove the unit and re-run."
+            die "stale systemd unit from another checkout (or a moved repo)"
+        fi
+    fi
+
     systemctl daemon-reload >/dev/null 2>&1 || true
     systemctl enable --now lua-protect-activate >/dev/null 2>&1 \
         || die "systemctl could not start lua-protect-activate: systemctl status lua-protect-activate"
@@ -450,12 +746,19 @@ say "Waiting for the server and the certificate to come up..."
 wait_url "http://127.0.0.1:$BACKEND_PORT/health" 20 \
     || die "server does not answer on 127.0.0.1:$BACKEND_PORT/health. Check: journalctl -u lua-protect-activate -n 30 --no-pager"
 wait_url "https://$HOST:$HTTPS_PORT/health" 180 \
-    || die "HTTPS on https://$HOST:$HTTPS_PORT/health does not answer (first certificate issuance for an IP can take minutes; ACME validates over inbound port 80). Check: journalctl -u caddy -n 50 --no-pager; and open ports $HTTPS_PORT and 80 in your provider firewall too"
+    || die "HTTPS on https://$HOST:$HTTPS_PORT/health does not answer (first certificate issuance can take minutes; Caddy validates over port $HTTP_PORT -- HTTP-01 needs :80, TLS-ALPN-01 needs $HTTPS_PORT reachable from the internet). Check: journalctl -u caddy -n 50 --no-pager; and open ports $HTTPS_PORT and $HTTP_PORT in your provider firewall too"
 
 # ----------------------------------------------------------------- summary
 say ""
 say "================================================"
 say "DONE. Activation URL: https://$HOST:$HTTPS_PORT/activate"
+if [ "$HTTP_PORT" != 80 ]; then
+    say ""
+    say "Note: Caddy's plain-HTTP listener is on port $HTTP_PORT, not 80 (something"
+    say "else holds :80 and was left alone). HTTP-01 validation is therefore off the"
+    say "table: the certificate came from TLS-ALPN-01 on $HTTPS_PORT, or must come"
+    say "from DNS-01 / your own certificate. Free :80 and re-run for HTTP-01."
+fi
 if [ "$FIRST_SECRET" = "1" ]; then
     say ""
     say "WARNING: a NEW server-data/secret.key was just created."

@@ -17,10 +17,13 @@ sudo sh server/setup.sh
 
 It prints the finished `--activate-url` and the matching build command.
 Before installing or writing anything it inventories the ports it needs
-(80 for Caddy's redirects/ACME, the outside HTTPS port, the backend
-port), names whoever already listens there, refuses to step on a
-non-Caddy process on :80, and suggests the next free port elsewhere.
-The manual way below does the same steps by hand and is unchanged:
+(the HTTP port -- 80 by default --, the outside HTTPS port, the backend
+port) and names whoever already listens there. It never stops a process
+it did not start: a non-Caddy owner of :80 (xray, a panel, an older web
+server) is reported, the next free port from 8880 is offered, and the
+answer goes into the Caddyfile as the global `http_port` option and into
+ufw instead of 80. The manual way below does the same steps by hand and
+is unchanged:
 
 ```sh
 make server-init     # creates keys and server-data/config.env
@@ -43,6 +46,94 @@ Defaults worth knowing before you go to production:
 - The admin API (default port 8081) is loopback-only by design and wants
   the bearer token from `config.env`; it is never reachable from outside.
 
+### The service runs as `lua-protect`, not root
+
+The backend is the one process on the box that holds the signing key and
+mints the leases: give it root and a bug in a request parser is a root bug.
+So `setup.sh` creates a system account and the systemd unit drops to it:
+
+```sh
+id lua-protect || useradd --system --no-create-home --shell /usr/sbin/nologin lua-protect
+```
+
+and the unit carries the same user plus systemd's own sandbox:
+
+```ini
+User=lua-protect
+Group=lua-protect
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+ReadWritePaths=/opt/lua-protect/server-data
+ProtectKernelTunables=true
+ProtectControlGroups=true
+CapabilityBoundingSet=
+```
+
+`ProtectSystem=strict` makes the whole filesystem read-only to the service
+and `ReadWritePaths` opens exactly one directory again: `server-data/`
+(`$DATA`), which holds the keys, `store.json` and its `.bak`. Everything
+else -- the checkout itself -- is read-only, which is all a lease signer
+needs. `ProtectHome=read-only` rather than `true` is deliberate: `true`
+would hide `/home` completely, and a checkout under a home directory would
+stop being readable. `CapabilityBoundingSet=` is empty because the backend
+listens on a high port (18080 by default); binding a port below 1024 would
+need `CAP_NET_BIND_SERVICE` back.
+
+`server-data/` belongs to `lua-protect:lua-protect`: `setup.sh` runs
+`chown -R` on every run, so an installation made by an older version of the
+script (where the service ran as root and wrote root-owned files) migrates
+by simply re-running it. Root keeps read access, so the admin commands and
+`doctor` still work from your shell.
+
+Keep the repository **outside `/home`** -- `/opt/lua-protect` is what this
+documentation assumes. A checkout under a home directory stays readable
+(that is why `ProtectHome` is `read-only` and not `true`), but systemd does
+not honour `ReadWritePaths=` entries below `/home` while `ProtectHome` is
+set, so `server-data/` would not be writable inside the sandbox and the
+store would stop being saved. `setup.sh` warns when it sees that layout.
+
+**The checkout has to be readable by that user.** Before writing or
+starting the unit, `setup.sh` asks the service user itself:
+
+```sh
+runuser -u lua-protect -- test -x /opt/lua-protect
+runuser -u lua-protect -- test -r /opt/lua-protect/tools/server.lua
+runuser -u lua-protect -- test -x /usr/local/bin/luajit
+```
+
+A repository under `/root`, or under a `$HOME` whose mode is `700`, fails
+that probe and the run stops there:
+
+```
+ERROR: lua-protect cannot reach this checkout (first failure: /root/lua-protect).
+ERROR: checkout is not reachable by lua-protect -- move it to /opt/lua-protect and re-run
+```
+
+The fix is to move the repository, not to open up your home directory:
+
+```sh
+mv /root/lua-protect /opt/lua-protect
+cd /opt/lua-protect && sudo sh server/setup.sh
+```
+
+Re-running also migrates an existing unit: if it already points at this
+checkout but has none of the lines above, the script copies it to
+`<unit>.bak.<unix time>` and inserts the missing keys after `[Service]`
+once each. `WorkingDirectory` and `ExecStart` are never touched, and a key
+that is already there with a different value (say `User=otheruser`) is left
+alone and reported, because the operator's choice outranks ours — though a
+different user usually cannot write `server-data/` and the service will
+then fail to keep its store.
+
+To roll back to a root service: stop it, restore the unit from the
+`.bak.<unix time>` copy (or delete the `User=`, `Group=` and the sandbox
+lines by hand), `systemctl daemon-reload`, then `chown -R root:root
+server-data` so root owns what it writes again, and start it. The
+no-systemd fallback (`nohup`, for boxes without systemd) does not switch
+users at all -- there is no unit there to do it.
+
 ## Building against this server
 
 Three things must line up, or every lease is refused:
@@ -63,9 +154,53 @@ journal), which clients refuse -- the first lease request fails TLS
 verification even though Caddy looks healthy. Point a real domain at the
 server, or use a wildcard-DNS name such as `1.2.3.4.nip.io` (the setup
 script offers it automatically when the host answer is an IP literal).
-The first Let's Encrypt issuance for a new name validates over inbound
-port 80, so that port must reach Caddy from the internet -- the setup
-script opens it in ufw; provider firewalls are yours to open.
+
+### When port 80 belongs to something else
+
+Caddy's automatic HTTPS listens on :80 for two things: `http://` ->
+`https://` redirects, and the ACME **HTTP-01** challenge that proves the
+name for the first certificate. On a box that already runs xray, a panel
+or another web server, :80 is taken and the setup script will not touch
+that process (no `fuser -k`, no `kill`).
+
+```
+Port 80 is already in use (owned by xray) -- this script will not stop it.
+Caddy HTTP port (outside) [8880]:
+```
+
+Accept the suggestion (anything free at or above 8880) and the script:
+
+- writes `http_port <port>` into the Caddyfile's global options block --
+  that block has to be the first block in the file and there can be only
+  one, so the script keeps its own marked copy on top, or adds the line
+  inside a global block you wrote yourself; an `http_port` already set
+  there to a different value stops the run instead of being overridden;
+- opens that port in ufw instead of 80;
+- validates the answer: a number 1-65535 that differs from the outside
+  HTTPS port and the backend port, otherwise it stops (leading zeros are
+  dropped first, so `080` is port 80, not a new port);
+- on a re-run with :80 still taken, keeps the port it wrote last time
+  instead of asking again (`previous run's port 8880 reused`) -- as long
+  as that port is still free or Caddy's own. A port someone else grabbed
+  in the meantime is not reused; the question comes back.
+
+Be clear about what that costs: **HTTP-01 cannot work without :80**. The
+first certificate then has to come from one of these instead:
+
+- **TLS-ALPN-01** -- Caddy tries it automatically on the outside HTTPS
+  port (`9443` by default), so that port must be reachable from the
+  internet (ufw and your provider's firewall). This is the usual answer,
+  and the only one the script relies on.
+- **DNS-01** -- a DNS provider plugin in a custom Caddy build; works even
+  with every port closed, and is the way to get a wildcard certificate.
+- **Your own certificate** -- `tls /path/cert.pem /path/key.pem` in the
+  site block, or Caddy's internal CA for clients you control.
+
+If issuance fails in that setup, the health check at the end says so; the
+fix is to free :80 (stop or move that service) and re-run `setup.sh` --
+it rewrites its own `http_port` line, so Caddy goes back to 80 and
+HTTP-01 works again. Provider firewalls are yours to open either way: the
+script only opens the local ufw.
 
 On Linux/macOS/Windows (Git Bash), `sh tools/protect.sh app.lua` (or
 `make protect`) runs exactly the steps below for you -- secret alignment,
@@ -113,6 +248,42 @@ offline limit: a lease already cached on the customer's machine stays usable
 until it expires (plus the build's `--activate-grace`, if any) -- the
 subscription end is enforced when the artifact next talks to the server.
 
+### If the store file cannot be read
+
+`ACTIVATION_STORE` holds the deny/revoke lists, the approvals and the replay
+window -- the only state a restart cannot rebuild. A missing file starts
+empty (first run, or no `ACTIVATION_STORE` at all). A file that exists but
+cannot be read is fatal on purpose: starting empty would forget every
+`deny`/`revoke` (a revoked build would lease again) and the replay window.
+
+```sh
+$ python3 server/activate_server.py
+activate: FATAL: the store /var/lib/licence/store.json is unreadable: not valid JSON: Expecting value: line 1 column 9 (char 8)
+activate: FATAL: a byte-for-byte copy is at /var/lib/licence/store.json.corrupt-1766620800 -- the original was not touched
+activate: FATAL: refusing to start empty: that forgets the deny/revoke lists and the replay window, so a revoked build would lease again.
+activate: restore it from /var/lib/licence/store.json.bak, or delete the broken file to start empty on purpose.
+$ echo $?
+1
+```
+
+The broken file is copied to `<store>.corrupt-<unix time>` before the
+refusal (the original is left exactly where it is), so there is something to
+inspect or hand to a bug report. Two ways out:
+
+- **Restore the backup.** Every save keeps one generation in
+  `<store>.bak` -- the exact bytes the previous save wrote -- so
+  `mv store.json.bak store.json` brings back the last known-good state
+  (losing only the writes since then) and the server starts on it.
+- **Start empty, deliberately.** `rm store.json` (and the `.corrupt-*` copy
+  if you do not want it) and start again: the store is rebuilt from nothing,
+  every machine is un-decided again, and previously revoked builds are valid
+  once more unless you re-add them.
+
+Writes are `tmp` + fsync + `os.replace` with the directory fsynced, and the
+backup is written the same way, so a torn file means the disk, a full
+filesystem, or an editor -- not a normal shutdown. `--purge-data` in
+`server/uninstall.sh` removes the whole data directory, store included.
+
 On Windows, `server\start-windows.bat` runs the same server and
 `server\smoke.ps1` verifies it signs leases with the expected key.
 
@@ -122,7 +293,10 @@ On Windows, `server\start-windows.bat` runs the same server and
 `lua-protect-activate` service, deletes only our marked block from the
 Caddyfile (backed up first, Caddy restarted after), removes that host's
 certificates from Caddy's storage and closes its firewall port. It is
-idempotent -- re-running reports what is already gone.
+idempotent -- re-running reports what is already gone. One gap: it closes
+port 80, not a custom `http_port` from `setup.sh` -- close that one by
+hand (`ufw delete allow 8880/tcp`), and drop the marked `http_port` block
+if you no longer want it in the Caddyfile.
 
 `server-data/` is **kept** by default, deliberately: it holds the keys every
 already-built artifact activates against, and a domain move does not need it

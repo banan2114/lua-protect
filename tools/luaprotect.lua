@@ -869,7 +869,14 @@ local function resolve_options(options, source)
         -- nobody to intercept it; everywhere else the exchange needs TLS, and a
         -- build that asks for http is a configuration a user cannot repair at
         -- run time. Refusing at build time is the only moment it is cheap.
-        local scheme, host = resolved.activate_url:match("^(%a[%w+.-]*)://([^/:?#]+)")
+        -- A bracketed IPv6 literal is one host, colons and all; Lua
+        -- patterns have no alternation, so the bracketed match comes
+        -- first (two statements: the `a or b` of two calls would keep
+        -- only the first captured value and lose the host).
+        local scheme, host = resolved.activate_url:match("^(%a[%w+.-]*)://(%[[^%]]-%])")
+        if scheme == nil then
+            scheme, host = resolved.activate_url:match("^(%a[%w+.-]*)://([^/:?#]+)")
+        end
         if scheme ~= "https" then
             local loopback = host ~= nil and (host == "127.0.0.1" or host == "localhost"
                 or host == "::1" or host == "[::1]")

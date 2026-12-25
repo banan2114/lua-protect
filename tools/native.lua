@@ -1383,22 +1383,48 @@ end
 
 --- Machine id of this box, computed exactly like machine_id() in native/ox.c
 --- for the current platform (Windows uses the module instead).
+-- OSX host UUID, probed once per process. Mirrors machine_id() in native/ox.c:
+-- the same gethostuuid source, the same bytes, so a licence token built here and
+-- the module's own check can never drift apart on the same machine. (The old
+-- path parsed `ioreg`'s IOPlatformUUID -- a second, unsynchronized source that
+-- disagrees with the module whenever one of the two cannot answer.) The arity
+-- is picked by the Darwin release: macOS 14 (Darwin 23) gave gethostuuid a
+-- second out-parameter, and calling the other form corrupts the stack. The
+-- uname struct name is deliberately not `utsname`: a host program may have its
+-- own layout for the same tag and the FFI takes the last declaration it sees.
+local macos_hostuuid -- nil = not probed; false = unavailable; string = material
+local function macos_host_uuid()
+    if macos_hostuuid ~= nil then return macos_hostuuid or nil end
+    local ffi_ok, ffi = pcall(require, "ffi")
+    if not ffi_ok or ffi.os ~= "OSX" then
+        macos_hostuuid = false
+        return nil
+    end
+    local ok, material = pcall(function()
+        ffi.cdef("struct lp_utsname { char sysname[256]; char nodename[256]; char release[256]; char version[256]; char machine[256]; };")
+        ffi.cdef("int uname(struct lp_utsname *);")
+        local uts = ffi.new("struct lp_utsname")
+        if ffi.C.uname(uts) ~= 0 then return nil end
+        local darwin = tonumber((ffi.string(uts.release) or ""):match("^(%d+)")) or 0
+        local uuid = ffi.new("uint8_t[16]")
+        if darwin >= 23 then
+            ffi.cdef("int gethostuuid(unsigned char *id, const void *waitp);")
+            if ffi.C.gethostuuid(uuid, nil) ~= 0 then return nil end
+        else
+            ffi.cdef("int gethostuuid(unsigned char *id);")
+            if ffi.C.gethostuuid(uuid) ~= 0 then return nil end
+        end
+        return ffi.string(uuid, 16)
+    end)
+    macos_hostuuid = (ok and material) or false
+    return macos_hostuuid or nil
+end
+
 function M.machine_hwid()
     local material
     local ffi_ok, ffi = pcall(require, "ffi")
     if ffi_ok and ffi.os == "OSX" then
-        local pipe = io.popen("ioreg -rd1 -c IOPlatformExpertDevice 2>/dev/null")
-        local text = pipe and pipe:read("*a") or ""
-        if pipe then pipe:close() end
-        local uuid = text:match('"IOPlatformUUID"%s*=%s*"([0-9A-Fa-f-]+)"')
-        if uuid then
-            local hex = uuid:gsub("-", "")
-            if #hex == 32 then
-                material = (hex:gsub("..", function(h)
-                    return string.char(tonumber(h, 16))
-                end))
-            end
-        end
+        material = macos_host_uuid()
     end
     for _, path in ipairs({ "/etc/machine-id", "/var/lib/dbus/machine-id" }) do
         if material then break end

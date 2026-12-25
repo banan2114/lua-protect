@@ -10,20 +10,27 @@
 # you to the right door, and (for `doctor` with no server yet) telling
 # you which prerequisites are missing:
 #
-# The menu is two screens: Protection > (Online Mode / Lease only /
-# Offline / Back) and Server > (Status / Approve a machine / Run server
-# here / Set up the server / Revoke a build / Back). Doctor and Clean
-# stay on the main screen. The user never sees a builder flag: each
-# flow builds for this machine, decides everything else from
-# server-data/config.env (creating it with defaults when missing),
-# asks at most one question (Online Mode: the domain; every mode: which
-# file), and drops the result in dist/<name>/ with a RUN.txt.
+# The menu is three screens deep: Protection > (Online Mode / Lease
+# only / Offline / Back), then "Build for: Windows" (the default) /
+# "This computer" / Back, and Server > (Status / Approve a machine /
+# Run server here / Set up the server / Revoke a build / Back). Doctor
+# and Clean stay on the main screen. The user never sees a builder
+# flag: each flow builds for the target picked on the "Build for"
+# screen, decides everything else from server-data/config.env (creating
+# it with defaults when missing), asks at most one question per screen
+# (which file; Windows or this computer), and drops the result in
+# dist/<name>-<target>/ with a RUN.txt.
 #
 #   protect [script] [--embed]  tools/protect.sh      (build a protected,
 #                               activation-gated, optionally one-file app)
-#   protect --online  [script]  Protection > Online Mode, from the CLI
-#   protect --lease   [script]  Protection > Lease only, from the CLI
-#   protect --offline [script]  Protection > Offline, from the CLI
+#   protect --online  [script] [--target windows|host]
+#                             Protection > Online Mode, from the CLI
+#   protect --lease   [script] [--target windows|host]
+#                             Protection > Lease only, from the CLI
+#   protect --offline [script] [--target windows|host]
+#                             Protection > Offline, from the CLI
+#                             (--target picks the computer the app will
+#                             run on; Enter/no flag = Windows)
 #   clean [--dry-run] [--yes]   tools/clean.sh        (build garbage out;
 #                               server-data/ and tracked files survive)
 #   server-setup                server/setup.sh       (first install /
@@ -52,13 +59,15 @@ usage: sh manage.sh [command] [args]
 
   (no command)        interactive menu (loops until you quit)
 
-  protect --online  [script]
-  protect --lease   [script]
-  protect --offline [script]
+  protect --online  [script] [--target windows|host]
+  protect --lease   [script] [--target windows|host]
+  protect --offline [script] [--target windows|host]
                       the three protection flows from the CLI (same as
                       the Protection menu; without [script] they list
                       the root-level .lua files and ask once). Output:
-                      dist/<name>/ with the artifact (+ module + RUN.txt)
+                      dist/<name>-<target>/ with the artifact (+ module
+                      + RUN.txt). --target picks the computer the app
+                      will run on; no flag = Windows (the default).
   protect [script] [--embed|--no-embed] [--yes]
                       build a protected, activation-gated artifact the
                       long way (tools/protect.sh; one file with --embed)
@@ -82,7 +91,9 @@ usage: sh manage.sh [command] [args]
 
 Every command keeps the flags of the script it delegates to; run e.g.
 `sh manage.sh protect --help`. LP_MENU=numbers picks the plain numbered
-menu (also used when there is no terminal). LP_LUAJIT picks the luajit
+menu (also used when there is no terminal). LP_TARGET=windows|host
+picks the build target for the protection flows when --target is not
+given (no flag = Windows, the default). LP_LUAJIT picks the luajit
 binary where one is needed.
 EOF
 }
@@ -444,7 +455,9 @@ print_art() { # variant + padding decided by render_menu (centering)
 # ==================================================== build flows (menu)
 # Everything below is what the menu screens call. The user never edits
 # config.env, never sees a builder flag and never picks a preset: each
-# flow builds for THIS machine with sensible internals, from
+# flow builds for a target the user picks on the "Build for" screen
+# (Windows, the default, or this computer), with the internal preset
+# and flags the user never has to see. The rest comes from
 # server-data/config.env (created with defaults when missing).
 #
 # Vocabulary kept user-facing: no protocol names, no key names. Lines
@@ -459,23 +472,51 @@ _os_id() {
     esac
 }
 
+# The suffix of the output folder is the target's own name, never the
+# host's: a Windows build from a Linux box lands in dist/<name>-windows/.
+# TARGET is windows|host; a host builds for this machine.
+target_suffix() {
+    case "$1" in
+        windows) printf 'windows' ;;
+        *) case "$(_os_id)" in
+               windows) printf 'windows' ;;
+               darwin) printf 'macos' ;;
+               *) printf 'linux' ;;
+           esac ;;
+    esac
+}
+
+# Human label, monkey-facing: no flag names.
+target_label() {
+    case "$1" in
+        windows) printf 'Windows' ;;
+        *) printf 'this computer' ;;
+    esac
+}
+
+# module_name TARGET -- the module file the artifact loads.
 module_name() {
-    case "$(_os_id)" in
+    case "$1" in
         windows) printf 'native/ox.dll' ;;
-        darwin) printf 'native/libox.dylib' ;;
-        *) printf 'native/libox.so' ;;
+        *) case "$(_os_id)" in
+               windows) printf 'native/ox.dll' ;;
+               darwin) printf 'native/libox.dylib' ;;
+               *) printf 'native/libox.so' ;;
+           esac ;;
     esac
 }
 
 # The builder's --native-cc value: the command that rebuilds the module
 # from native/ox.c (the secure build does it twice -- once against a
-# placeholder, once with the real payload digest).
+# placeholder, once with the real payload digest). A Windows target -- or
+# a Windows host -- goes through native/build-windows.sh.
 module_cc() {
-    if [ "$(_os_id)" = "windows" ]; then printf 'sh native/build-windows.sh'; else printf 'make native-force'; fi
+    if [ "$1" = "windows" ] || [ "$(_os_id)" = "windows" ]; then printf 'sh native/build-windows.sh'; else printf 'make native-force'; fi
 }
 
+# The 32-bit twin flag -- only ever meaningful for a Windows module.
 lib32_flag() {
-    if [ "$(_os_id)" = "windows" ] && [ -f native/ox32.dll ]; then printf ' --native-lib32 native/ox32.dll'; fi
+    if { [ "$1" = "windows" ] || [ "$(_os_id)" = "windows" ]; } && [ -f native/ox32.dll ]; then printf ' --native-lib32 native/ox32.dll'; fi
 }
 
 need_make() {
@@ -588,9 +629,37 @@ package_to_server() {
     fi
 }
 
-# rebuild_module -- native module for this OS, with one-line guidance
-# when the toolchain is missing
+# ensure_windows_modules -- an explicit Windows target requires BOTH
+# modules: ox.dll (x64) and ox32.dll (x86). The MinGW-w64 cross build
+# (native/build-windows.sh) produces them; on a fresh build machine the
+# cross compilers may be absent, so when apt-get is at hand and we run
+# as root they are installed first. Otherwise one line with the exact
+# command -- never a multi-step hunt, and never a silent x64-only ship.
+ensure_windows_modules() {
+    say "Building the Windows modules (native/build-windows.sh)..."
+    sh native/build-windows.sh || true
+    if [ ! -f native/ox.dll ] || [ ! -f native/ox32.dll ]; then
+        if command -v apt-get >/dev/null 2>&1 && [ "$(id -u 2>/dev/null || echo 1)" = "0" ]; then
+            say "MinGW-w64 cross compilers missing -- installing them (apt-get, one time only)..."
+            apt-get update -qq || true
+            apt-get install -y -qq gcc-mingw-w64-x86-64 gcc-mingw-w64-i686 || true
+            sh native/build-windows.sh || true
+        fi
+    fi
+    if [ ! -f native/ox.dll ] || [ ! -f native/ox32.dll ]; then
+        say "Windows cross compilers missing -- install them with: sudo apt install gcc-mingw-w64-x86-64 gcc-mingw-w64-i686"
+        return 1
+    fi
+}
+
+# rebuild_module TARGET -- native module for the target, with one-line
+# guidance when the toolchain is missing
 rebuild_module() {
+    _rt=$1
+    if [ "$_rt" = "windows" ]; then
+        ensure_windows_modules || return 1
+        return 0
+    fi
     if [ "$(_os_id)" = "windows" ]; then
         say "Building the Windows module (native/build-windows.sh)..."
         if ! sh native/build-windows.sh; then
@@ -615,6 +684,48 @@ fresh_module_key() {
         return 0
     fi
     chmod 600 native/secret.key 2>/dev/null || true
+}
+
+# ------------------------------------------------------- target resolver
+# resolve_target [TARGET] -- which computer this build is for. Windows
+# is the default everywhere: "Build for [Windows]:" with Enter meaning
+# Windows, `this` or `host` meaning this computer. Resolution order:
+# the explicit argument (menu screen / --target flag), then $LP_TARGET,
+# then (on a terminal) the question, then the default. Anything that is
+# not windows/host -- or the this/host synonyms -- is an error outside
+# the question (where the user is asked again instead).
+resolve_target() {
+    _t=${1:-}
+    if [ -z "$_t" ]; then _t=${LP_TARGET:-}; fi
+    if [ -z "$_t" ] && [ -t 0 ]; then
+        while :; do
+            printf 'Build for [Windows]: ' >&2
+            IFS= read -r _t || { _t=windows; break; }
+            case "$(printf '%s' "$_t" | tr 'A-Z' 'a-z' | tr -d '[:space:]')" in
+                ''|windows) _t=windows; break ;;
+                this|host|thiscomputer|computer) _t=host; break ;;
+                *) printf '%s\n' "Windows, or this computer -- Enter takes Windows." >&2 ;;
+            esac
+        done
+        printf '%s' "$_t"; return 0
+    fi
+    case "$(printf '%s' "$_t" | tr 'A-Z' 'a-z' | tr -d '[:space:]')" in
+        ''|windows) printf 'windows' ;;
+        this|host|thiscomputer|computer) printf 'host' ;;
+        *) printf 'Unknown build target: %s (want: windows or host)\n' "$_t" >&2; return 1 ;;
+    esac
+}
+
+# module_files_present DIR TARGET -- prints the module file(s) that make
+# sense for the target and exist in DIR (space separated, trailing space).
+module_files_present() {
+    _d=$1; _t=$2
+    if [ "$_t" = "windows" ] || [ "$(_os_id)" = "windows" ]; then
+        for _m in ox.dll ox32.dll; do [ -f "$_d/$_m" ] && printf '%s ' "$_m"; done
+        return 0
+    fi
+    _m=$(basename "$(module_name "$_t")")
+    [ -f "$_d/$_m" ] && printf '%s' "$_m"
 }
 
 # --------------------------------------------------- the one question
@@ -664,8 +775,13 @@ pick_lua_file() {
 }
 
 # ------------------------------------------------------- RUN.txt writer
-write_run_txt() { # write_run_txt DIR NAME MODE
-    _dir=$1; _name=$2; _mode=$3
+write_run_txt() { # write_run_txt DIR NAME MODE TARGET
+    _dir=$1; _name=$2; _mode=$3; _tw=${4:-host}
+    _mods=$(module_files_present "$_dir" "$_tw" | sed 's/ $//;s/ / and /')
+    _module_line="Keep the module file(s) in this folder next to ${_name}.lua"
+    if [ -n "$_mods" ]; then
+        _module_line="Keep the module file(s) in this folder next to ${_name}.lua: ${_mods}"
+    fi
     case "$_mode" in
         online)
             cat > "$_dir/RUN.txt" <<EOF
@@ -680,7 +796,7 @@ approve it there. Once they approve it, run the app again.
 
 The app needs internet every time it starts.
 
-Keep the module file in this folder next to ${_name}.lua.
+$_module_line
 Windows: luajit is luajit.exe in Git Bash / MSYS2.
 EOF
             ;;
@@ -697,7 +813,14 @@ it there. Once they approve it, run the app again.
 
 After that first check it works without internet until
 the subscription ends.
+EOF
+            if [ -n "$_mods" ]; then
+                cat >> "$_dir/RUN.txt" <<EOF
 
+$_module_line
+EOF
+            fi
+            cat >> "$_dir/RUN.txt" <<EOF
 Windows: luajit is luajit.exe in Git Bash / MSYS2.
 EOF
             ;;
@@ -709,10 +832,10 @@ How to run
 
 No server, no activation -- just run it.
 EOF
-            if [ -f "$_dir/$(module_name | xargs basename)" ]; then
+            if [ -n "$_mods" ]; then
                 cat >> "$_dir/RUN.txt" <<EOF
 
-Keep the module file in this folder next to ${_name}.lua.
+$_module_line
 EOF
             fi
             ;;
@@ -732,35 +855,46 @@ menu_pause() {
 }
 
 # ========================================================= the builds
-# All three flows build for THIS machine, with the internal preset and
-# flags the user never has to see. Output is dist/<name>/ with the
+# All three flows build for the target the user picks on the "Build
+# for" screen -- Windows (the default) or this computer -- with the
+# internal preset and flags the user never has to see. Output is
+# dist/<name>-<target>/ with the artifact (+ the module when it is not
+# packed in) and a RUN.txt.
 # artifact (+ the module when it is not packed in) and a RUN.txt.
 
-build_online() { # build_online INPUT
-    _input=$1
+build_online() { # build_online INPUT TARGET
+    _input=$1; _target=${2-}
+    _target=$(resolve_target "$_target") || return 1
     [ -f "$_input" ] || { say "No such file: $_input"; return 1; }
     need_luajit || return 1
-    need_make || return 1
-    need_cc || return 1
+    if [ "$_target" = "host" ]; then
+        need_make || return 1
+        need_cc || return 1
+    fi
     need_python3 || return 1
     _name=$(basename "$_input" .lua)
-    _out=dist/$_name
+    _out=dist/$_name-$(target_suffix "$_target")
     mkdir -p "$_out" || { say "cannot create $_out"; return 1; }
     ensure_server_data || return 1
     _url=$(resolve_activate_url online) || return 1
     [ -f server-data/signer.key ] || { say "server-data/signer.key is missing -- fix server-data first (sh manage.sh doctor)"; return 1; }
     fresh_module_key
-    rebuild_module || return 1
-    _lib=$(module_name)
+    rebuild_module "$_target" || return 1
+    _lib=$(module_name "$_target")
     _outname="$_out/$_name.lua"
     _before=$(mktemp) || return 1
     package_snapshot > "$_before"
-    say "Building Online Mode: $_input -> $_outname"
+    say "Building Online Mode for $(target_label "$_target"): $_input -> $_outname"
+    if [ "$_target" = "windows" ]; then
+        _lib32=" --native-lib32 native/ox32.dll"
+    else
+        _lib32=$(lib32_flag "$_target")
+    fi
     if ! "$LUAJIT_BIN" tools/luaprotect.lua "$_input" -o "$_outname" \
         --preset max \
-        --native-lib "$_lib"$(lib32_flag) \
+        --native-lib "$_lib"$_lib32 \
         --native-secret native/secret.key \
-        --native-cc "$(module_cc)" \
+        --native-cc "$(module_cc "$_target")" \
         --activate-url "$_url" \
         --activate-sign-key server-data/signer.key \
         --secure-online \
@@ -778,41 +912,50 @@ build_online() { # build_online INPUT
         say "cannot copy the module next to the artifact ($_lib)"
         return 1
     fi
-    write_run_txt "$_out" "$_name" online
+    if [ "$_target" = "windows" ] && ! cp native/ox32.dll "$_out/"; then
+        say "cannot copy the 32-bit module next to the artifact (native/ox32.dll)"
+        return 1
+    fi
+    write_run_txt "$_out" "$_name" online "$_target"
     say ""
     say "Done: $_out/ -- ship the whole folder (artifact + module)."
     say "First run on a new machine stays pending until you approve it:"
     say "  Server > Approve a machine"
 }
 
-build_lease() { # build_lease INPUT -- license check on first run, then offline
-    _input=$1
+build_lease() { # build_lease INPUT TARGET -- license check on first run, then offline
+    _input=$1; _target=${2-}
+    _target=$(resolve_target "$_target") || return 1
     [ -f "$_input" ] || { say "No such file: $_input"; return 1; }
     need_luajit || return 1
-    need_make || return 1
-    need_cc || return 1
+    if [ "$_target" = "host" ]; then
+        need_make || return 1
+        need_cc || return 1
+    fi
     _name=$(basename "$_input" .lua)
-    _out=dist/$_name
+    _out=dist/$_name-$(target_suffix "$_target")
     mkdir -p "$_out" || { say "cannot create $_out"; return 1; }
     ensure_server_data || return 1
     _url=$(resolve_activate_url lease) || return 1
     _outname="$_out/$_name.lua"
-    say "Building Lease only: $_input -> $_outname"
+    say "Building Lease only for $(target_label "$_target"): $_input -> $_outname"
     # One file where the platform allows it; the module beside the
     # artifact otherwise. protect.sh does the heavy lifting (secret
     # alignment, module rebuild, embed) with its prompts answered.
     if LP_INPUT="$_input" LP_URL="$_url" LP_YES=1 LP_PRESET=max LP_EMBED=1 \
+        LP_TARGET="$_target" \
         LP_OUTPUT="$_outname" sh tools/protect.sh; then
         :
     else
         say "The one-file build did not work out -- leaving the module next to the artifact instead."
         if ! LP_INPUT="$_input" LP_URL="$_url" LP_YES=1 LP_PRESET=max LP_EMBED=0 \
+            LP_TARGET="$_target" \
             LP_OUTPUT="$_outname" sh tools/protect.sh; then
             say "The build failed -- see the message above."
             return 1
         fi
     fi
-    write_run_txt "$_out" "$_name" lease
+    write_run_txt "$_out" "$_name" lease "$_target"
     say ""
     say "Done: $_out/"
     if [ -f "$_outname" ] && ls "$_out"/*.so "$_out"/*.dylib "$_out"/*.dll >/dev/null 2>&1; then
@@ -825,28 +968,40 @@ build_lease() { # build_lease INPUT -- license check on first run, then offline
     say "  first run on a new machine stays pending until you approve it: Server > Approve a machine"
 }
 
-build_offline() { # build_offline INPUT -- no server anywhere; just hides the code
-    _input=$1
+build_offline() { # build_offline INPUT TARGET -- no server anywhere; just hides the code
+    _input=$1; _target=${2-}
+    _target=$(resolve_target "$_target") || return 1
     [ -f "$_input" ] || { say "No such file: $_input"; return 1; }
     need_luajit || return 1
-    need_make || return 1
-    need_cc || return 1
+    if [ "$_target" = "host" ]; then
+        need_make || return 1
+        need_cc || return 1
+    fi
     _name=$(basename "$_input" .lua)
-    _out=dist/$_name
+    _out=dist/$_name-$(target_suffix "$_target")
     mkdir -p "$_out" || { say "cannot create $_out"; return 1; }
     fresh_module_key
-    rebuild_module || return 1
-    _lib=$(module_name)
+    rebuild_module "$_target" || return 1
+    _lib=$(module_name "$_target")
     _outname="$_out/$_name.lua"
-    say "Building Offline: $_input -> $_outname"
+    say "Building Offline for $(target_label "$_target"): $_input -> $_outname"
+    if [ "$_target" = "windows" ]; then
+        # Windows target: both bitnesses travel in the artifact; the
+        # loader picks by host bitness.
+        set -- --native-lib native/ox.dll --native-lib32 native/ox32.dll \
+            --native-secret native/secret.key \
+            --native-cc "$(module_cc windows)"
+    else
+        set -- --native-lib "$_lib"$(lib32_flag "$_target") \
+            --native-secret native/secret.key \
+            --native-cc "$(module_cc "$_target")"
+    fi
     if "$LUAJIT_BIN" tools/luaprotect.lua "$_input" -o "$_outname" \
         --preset max \
-        --native-lib "$_lib"$(lib32_flag) \
-        --native-secret native/secret.key \
-        --native-cc "$(module_cc)" \
+        "$@" \
         --native-embed \
         --quiet; then
-        write_run_txt "$_out" "$_name" offline
+        write_run_txt "$_out" "$_name" offline "$_target"
         say ""
         say "Done: $_out/ -- one file: $_outname (the module is packed in)."
         say "No server, no activation. Note: this mode only hides the code;"
@@ -856,26 +1011,32 @@ build_offline() { # build_offline INPUT -- no server anywhere; just hides the co
     say "Could not pack everything into one file -- leaving the module next to the artifact instead."
     if ! "$LUAJIT_BIN" tools/luaprotect.lua "$_input" -o "$_outname" \
         --preset max \
-        --native-lib "$_lib"$(lib32_flag) \
-        --native-secret native/secret.key \
-        --native-cc "$(module_cc)"$(lib32_flag) \
+        "$@" \
         --quiet; then
         say "The build failed -- see the message above."
         return 1
     fi
     cp "$_lib" "$_out/" || { say "cannot copy the module next to the artifact ($_lib)"; return 1; }
-    write_run_txt "$_out" "$_name" offline
+    if [ "$_target" = "windows" ]; then
+        # The sidecar keeps both bitnesses (the one-file build failed or
+        # was asked off); the artifact loads ox.dll, the twin rides along.
+        cp native/ox32.dll "$_out/" || { say "cannot copy the 32-bit module next to the artifact (native/ox32.dll)"; return 1; }
+    fi
+    write_run_txt "$_out" "$_name" offline "$_target"
     say ""
     say "Done: $_out/ -- ship the whole folder (artifact + module)."
     say "No server, no activation. Note: this mode only hides the code;"
     say "it is not a license system."
 }
 
-# build_flow MODE -- the shared shape of the three protection flows:
-# one question (which file), then build. LP_INPUT (or a file passed by
-# the CLI alias) skips the question.
+# build_flow MODE [TARGET] -- the shared shape of the three protection
+# flows: one question (which file), then build. The target comes from
+# the menu's "Build for" screen, or from --target/LP_TARGET; with
+# neither (and no terminal) the default is Windows. LP_INPUT (or a
+# file passed by the CLI alias) skips the file question.
 build_flow() {
     _mode=$1
+    _target=$(resolve_target "${2:-}") || return 1
     if [ -n "${LP_INPUT:-}" ]; then
         _f=$LP_INPUT
     elif ! pick_lua_file; then
@@ -884,9 +1045,9 @@ build_flow() {
         _f=$PICKED
     fi
     case "$_mode" in
-        online) build_online "$_f" ;;
-        lease) build_lease "$_f" ;;
-        offline) build_offline "$_f" ;;
+        online) build_online "$_f" "$_target" ;;
+        lease) build_lease "$_f" "$_target" ;;
+        offline) build_offline "$_f" "$_target" ;;
     esac
 }
 
@@ -939,8 +1100,10 @@ server_action() { # server_action N
 
 # =================================== screens: one list, two renderers
 # The arrow menu and the numbered fallback walk the same screens in the
-# same order. Screen stack: main -> protection|server. Back pops; the
-# main screen's Back is Quit. quit asks the caller to leave the menu
+# same order. Screen stack: main -> protection|server; after a mode is
+# picked, protection -> target (Windows first, this computer, Back) ->
+# build, and the build pops back to protection. Back pops; the main
+# screen's Back is Quit. quit asks the caller to leave the menu
 # (returns 10 from menu_action).
 _MENU_SCREEN=main
 _SCREEN_STACK=""
@@ -949,6 +1112,7 @@ screen_question() {
     case "$_MENU_SCREEN" in
         main) printf '%s' "What do you want to do?" ;;
         protection) printf '%s' "Protection -- pick a mode" ;;
+        target) printf '%s' "Where will the app run?" ;;
         server) printf '%s' "Server -- pick an action" ;;
     esac
 }
@@ -957,6 +1121,7 @@ screen_count() {
     case "$_MENU_SCREEN" in
         main) printf '5' ;;
         protection) printf '4' ;;
+        target) printf '3' ;;
         server) printf '6' ;;
     esac
 }
@@ -984,6 +1149,9 @@ screen_item_label() { # screen_item_label N
         protection:2) printf '%s' "Lease only   -- checks the license once, then offline until it expires" ;;
         protection:3) printf '%s' "Offline      -- no server, no activation; just hides the code (weak)" ;;
         protection:4) printf '%s' "Back" ;;
+        target:1) printf '%s' "Build for: Windows" ;;
+        target:2) printf '%s' "This computer" ;;
+        target:3) printf '%s' "Back" ;;
         server:1) printf '%s' "Status (who is waiting, subscriptions)" ;;
         server:2) printf '%s' "Approve a machine (let a waiting computer in)" ;;
         server:3) printf '%s' "Run the server here (Ctrl-C stops it)" ;;
@@ -1030,10 +1198,17 @@ menu_action() {
             ;;
         protection)
             case "$_n" in
-                1) build_flow online || true ;;
-                2) build_flow lease || true ;;
-                3) build_flow offline || true ;;
+                1) _SELECTED_MODE=online; menu_push target ;;
+                2) _SELECTED_MODE=lease; menu_push target ;;
+                3) _SELECTED_MODE=offline; menu_push target ;;
                 4) menu_pop || true ;;
+            esac
+            ;;
+        target)
+            case "$_n" in
+                1) build_flow "$_SELECTED_MODE" windows || true; menu_pop || true; _screen_before=$_MENU_SCREEN ;;
+                2) build_flow "$_SELECTED_MODE" host || true; menu_pop || true; _screen_before=$_MENU_SCREEN ;;
+                3) menu_pop || true ;;
             esac
             ;;
         server)
@@ -1068,6 +1243,10 @@ numbered_menu() {
         printf 'Choice: ' >&2
         _choice=""
         IFS= read -r _choice || _choice=""
+        # Enter means the default on the Build for screen: Windows.
+        if [ "$_choice" = "" ] && [ "$_MENU_SCREEN" = "target" ]; then
+            _choice=1
+        fi
         case "$_choice" in
             0|q|Q|"")
                 if ! menu_quit_or_back; then say "Bye."; return 0; fi
@@ -1434,16 +1613,31 @@ case "$_command" in
         case "${1:-}" in
             --online|--lease|--offline)
                 _mode=${1#--}; shift
-                _file=${1:-}
+                _file=""; _target=""
+                while [ "$#" -gt 0 ]; do
+                    case "$1" in
+                        --target)
+                            shift
+                            [ "$#" -gt 0 ] || die "--target needs a value: windows or host"
+                            _target=$1 ;;
+                        --target=*) _target=${1#--target=} ;;
+                        *) if [ -z "$_file" ]; then _file=$1; else die "unexpected argument '$1' (one script, plus optional --target windows|host)"; fi ;;
+                    esac
+                    shift
+                done
+                case "$_target" in
+                    ""|windows|host) ;;
+                    *) die "--target must be windows or host (got: $_target)" ;;
+                esac
                 if [ -z "$_file" ]; then
                     if ! pick_lua_file; then die "no file given"; fi
                     _file=$PICKED
                 fi
                 [ -f "$_file" ] || die "no such file: $_file"
                 case "$_mode" in
-                    online) build_online "$_file" ;;
-                    lease) build_lease "$_file" ;;
-                    offline) build_offline "$_file" ;;
+                    online) build_online "$_file" "$_target" ;;
+                    lease) build_lease "$_file" "$_target" ;;
+                    offline) build_offline "$_file" "$_target" ;;
                 esac
                 exit $?
                 ;;

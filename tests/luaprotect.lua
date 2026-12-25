@@ -1350,9 +1350,11 @@ test("option validation keeps its order and its message", function()
             "validation order changed: expected " .. case[2] .. ", got " .. got)
     end
 
-    -- native_lib32 without embed: refused like embed_sign without embed.
+    -- native_lib32 without native_lib: refused like embed_sign without embed.
+    -- (A sidecar pair, with native_lib, is a build: both DLLs ship side by
+    -- side and the loader picks by ffi.arch.)
     local got = message({ native_lib32 = "ox32.dll" })
-    assert(got:find("native_lib32 only applies with native_embed", 1, true),
+    assert(got:find("native_lib32 needs native_lib", 1, true),
         "lib32 refusal lost: " .. got)
 end)
 

@@ -473,6 +473,10 @@ local function resolve_options(options, source)
         or resolved.native_lib32 == "") then
         error("native_lib32 must be a module path", 2)
     end
+    if resolved.native_lib32 and not resolved.native_lib then
+        error("native_lib32 needs native_lib: the pair is one x64 and one x86 " ..
+            "module", 2)
+    end
     if resolved.native_secret ~= nil and type(resolved.native_secret) ~= "string" then
         error("native_secret must be a path or \"auto\"", 2)
     end
@@ -628,10 +632,10 @@ local function resolve_options(options, source)
         error("native_embed_sign only applies with native_embed: there is no "
             .. "embedded blob to authenticate", 2)
     end
-    if resolved.native_lib32 and not resolved.native_embed then
-        error("native_lib32 only applies with native_embed: a sidecar build " ..
-            "loads one module path, embed carries both bitnesses", 2)
-    end
+    -- --native-lib32 without --native-embed is legal: a sidecar build ships
+    -- both DLLs side by side (the loader picks by ffi.arch), the same as
+    -- with --secure-online. Embed carries both bitnesses inside the file;
+    -- a sidecar pair carries them next to it.
     require_boolean("tamper_report", resolved.tamper_report)
     if resolved.tamper_report and resolved.activate_url == nil then
         error("tamper_report needs --activate-url: the report travels over the "
@@ -1957,6 +1961,51 @@ local function apply_stego(output, resolved)
     return skinned, metrics
 end
 
+-- Read and validate a Windows dual-bitness pair (--native-lib32): one x64
+-- DLL, one x86 DLL, assigned by PE machine type so the two flags cannot be
+-- swapped by mistake. Both sides of the build (the embed path and the
+-- secure_online sidecar path) run the same checks; the pair either is an
+-- x64+x86 PE pair or the build refuses it.
+local function read_module_bytes(path, what)
+    local module_file, module_err = io.open(path, "rb")
+    if not module_file then
+        error(what .. " (" .. path .. "): " .. tostring(module_err), 2)
+    end
+    local data = module_file:read("*a")
+    module_file:close()
+    if not data or #data < 64 then
+        error("native module looks empty: " .. path, 2)
+    end
+    return data
+end
+
+local function pe_pair_bytes(resolved, native_mod, what)
+    what = what or "native_lib32"
+    local bytes = read_module_bytes(resolved.native_lib, what)
+    local bytes32 = read_module_bytes(resolved.native_lib32, what)
+    local x64, x86 = 0x8664, 0x014c
+    local mach = native_mod.pe_machine(bytes)
+    local mach32 = native_mod.pe_machine(bytes32)
+    if not mach then
+        error("native_lib32 needs a Windows PE native_lib (no MZ/PE header): " ..
+            resolved.native_lib, 2)
+    end
+    if not mach32 then
+        error("native_lib32 must be a Windows PE module (no MZ/PE header): " ..
+            resolved.native_lib32, 2)
+    end
+    if mach == mach32 then
+        error(string.format("native_lib and native_lib32 are both PE machine 0x%04x; " ..
+            "ship one x64 and one x86 DLL", mach), 2)
+    end
+    local by_mach = { [mach] = bytes, [mach32] = bytes32 }
+    if not by_mach[x64] or not by_mach[x86] then
+        error(string.format("unsupported PE machine pair 0x%04x/0x%04x " ..
+            "(expected x64 0x8664 + x86 0x014c)", mach, mach32), 2)
+    end
+    return by_mach[x64], by_mach[x86]
+end
+
 -- Bytes of the module for --native-embed. Separate because with --native-runtime
 -- the module only exists after the build that generates its header, so the same
 -- helper runs between the two passes.
@@ -1977,33 +2026,10 @@ local function embed_native_module(native, resolved, native_mod)
     local bytes = read_module(resolved.native_lib)
     local bytes32
     if resolved.native_lib32 then
-        bytes32 = read_module(resolved.native_lib32)
-        -- A Windows pair: one x64 DLL, one x86 DLL, assigned by PE machine
-        -- type so the two flags cannot be swapped by mistake. Both blobs
-        -- travel in the artifact and the loader picks by ffi.arch: most
-        -- Windows LuaJITs are 32-bit and refuse an x64 DLL outright, which
-        -- used to surface as a bare "native module cannot be loaded".
-        local x64, x86 = 0x8664, 0x014c
-        local mach = native_mod.pe_machine(bytes)
-        local mach32 = native_mod.pe_machine(bytes32)
-        if not mach then
-            error("native_lib32 needs a Windows PE native_lib (no MZ/PE header): " ..
-                resolved.native_lib, 2)
-        end
-        if not mach32 then
-            error("native_lib32 must be a Windows PE module (no MZ/PE header): " ..
-                resolved.native_lib32, 2)
-        end
-        if mach == mach32 then
-            error(string.format("native_lib and native_lib32 are both PE machine 0x%04x; " ..
-                "embed one x64 and one x86 DLL", mach), 2)
-        end
-        local by_mach = { [mach] = bytes, [mach32] = bytes32 }
-        if not by_mach[x64] or not by_mach[x86] then
-            error(string.format("unsupported PE machine pair 0x%04x/0x%04x " ..
-                "(expected x64 0x8664 + x86 0x014c)", mach, mach32), 2)
-        end
-        bytes, bytes32 = by_mach[x64], by_mach[x86]
+        -- The loader picks by ffi.arch: most Windows LuaJITs are 32-bit and
+        -- refuse an x64 DLL outright, which used to surface as a bare
+        -- "native module cannot be loaded".
+        bytes, bytes32 = pe_pair_bytes(resolved, native_mod, "native_embed")
     end
     native.embedded = bytes
     if bytes32 then native.embedded32 = bytes32 end
@@ -2106,20 +2132,43 @@ local function apply_native_activation(resolved, native)
     -- cannot answer either way: that is "cannot tell", the same verdict every
     -- other probe gives a foreign module, so it warns instead of refusing --
     -- the cc command is the build's own, and the artifact still checks the gate
-    -- at run time on its target. A module that loads and answers other than 1
-    -- still refuses.
+    -- at run time on its target.
     local gate, gate_why = module_activation(resolved.native_lib, resolved.native_names_map)
-    if gate ~= 1 then
-        if gate == nil and (gate_why == "load" or gate_why == "ffi") then
-            return path, "activate: cannot verify that " .. tostring(resolved.native_lib) ..
-                " compiled in the activation gate: this builder cannot load a module " ..
-                "for another OS" .. (gate_why == "ffi" and " (no ffi in the builder)" or "") ..
-                ". Make sure the --native-cc command rebuilds native/ox.c with " .. path ..
-                " next to it, and run the artifact once on the target OS before shipping"
+    if native then
+        -- A lease/activate build needs the gate compiled into the module. A
+        -- module that loads and answers other than 1 still refuses.
+        if gate ~= 1 then
+            if gate == nil and (gate_why == "load" or gate_why == "ffi") then
+                return path, "activate: cannot verify that " .. tostring(resolved.native_lib) ..
+                    " compiled in the activation gate: this builder cannot load a module " ..
+                    "for another OS" .. (gate_why == "ffi" and " (no ffi in the builder)" or "") ..
+                    ". Make sure the --native-cc command rebuilds native/ox.c with " .. path ..
+                    " next to it, and run the artifact once on the target OS before shipping"
+            end
+            error("activate: `" .. resolved.native_cc .. "` did not produce a module that " ..
+                "requires activation: rebuild " .. tostring(resolved.native_lib) ..
+                " from " .. path .. " (the header must sit next to native/ox.c)", 2)
         end
-        error("activate: `" .. resolved.native_cc .. "` did not produce a module that " ..
-            "requires activation: rebuild " .. tostring(resolved.native_lib) ..
-            " from " .. path .. " (the header must sit next to native/ox.c)", 2)
+        return path
+    end
+    -- An offline build rewrote the header to activation-off: what must not ship
+    -- is a module that still demands a lease (every start would die with "bad
+    -- payload"), and the rebuild is the only thing that decides it. A module
+    -- this builder cannot load cannot answer either way -- warn, the same
+    -- verdict as above, and let the artifact check the gate at run time.
+    if gate == 1 then
+        error("activate: `" .. resolved.native_cc .. "` rewrote " .. path ..
+            " to activation off, but " .. tostring(resolved.native_lib) ..
+            " still requires activation: the rebuild did not take effect. " ..
+            "Rebuild it (make native-force, or delete " .. tostring(resolved.native_lib) ..
+            " and run make native)", 2)
+    end
+    if gate == nil and (gate_why == "load" or gate_why == "ffi") then
+        return path, "activate: cannot verify that " .. tostring(resolved.native_lib) ..
+            " no longer requires activation: this builder cannot load a module " ..
+            "for another OS" .. (gate_why == "ffi" and " (no ffi in the builder)" or "") ..
+            ". Make sure the --native-cc command rebuilds native/ox.c with " .. path ..
+            " next to it, and run the artifact once on the target OS before shipping"
     end
     return path
 end
@@ -2674,6 +2723,12 @@ local function protect_impl(source, options)
     local native
     if resolved.native_lib then
         local native_mod = require("tools.native")
+        if resolved.native_lib32 and not resolved.native_embed then
+            -- A sidecar dual pair (secure_online): the module travels beside
+            -- the artifact, so the same x64+x86 PE checks run here instead of
+            -- in embed_native_module. The loader picks the DLL by ffi.arch.
+            pe_pair_bytes(resolved, native_mod, "native_lib32")
+        end
         -- The export map is drawn and written before the secret is resolved:
         -- --native-secret auto recompiles the module on the spot, and with
         -- -DOX_HAS_NAMES in the command a missing ox_names.h is a compile
@@ -2701,6 +2756,10 @@ local function protect_impl(source, options)
             -- to the artifact first, so a release stays relocatable and the
             -- builder's directory layout never ends up in the .lua.
             lib = resolved.native_lib:match("[^/\\]+$"),
+            -- The 32-bit twin of a Windows pair (sidecar builds ship both and
+            -- the loader picks by ffi.arch; embedded builds carry the bytes).
+            lib32 = resolved.native_lib32 and resolved.native_lib32:match("[^/\\]+$") or nil,
+            lib_path32 = resolved.native_lib32,
             -- Kept only as the last candidate at run time (see the loader):
             -- trees that keep the module outside the artifact's directory.
             lib_path = resolved.native_lib,
@@ -3745,11 +3804,13 @@ local USAGE_GROUPS = {
   --native-lib PATH            native key holder (ox.so/ox.dll); the payload key
                              lives there, not in the artifact. With --vm off it
                              holds the string decoder's key instead
-  --native-lib32 PATH          32-bit (x86) Windows module embedded beside the
+  --native-lib32 PATH          32-bit (x86) Windows module paired with the
                              64-bit --native-lib (ox.dll + ox32.dll from the
                              Windows build scripts): the loader picks by host
                              bitness, because most Windows LuaJITs are 32-bit
-                             and refuse an x64 DLL. Needs --native-embed
+                             and refuse an x64 DLL. Embedded builds carry both
+                             inside the artifact; sidecar builds ship both DLLs
+                             next to it (--secure-online does the same)
   --native-bundle             the whole native set in one switch: loader,
                              payload and runtime in the module, guard, sealed,
                              per-build names/marks/junk/mutated fold/CFF,

@@ -62,9 +62,11 @@ rem DLL, not next to gcc.
 rem -fno-ident: no "GCC: (Rev...)" string in the image. The rest of the flags
 rem drop the unwind tables, the build-id note and the section that names the
 rem compiler, so a byte scan of the DLL says nothing about how it was built.
+rem -ladvapi32 is RegGetValueA (the machine id), -lbcrypt is ox_os_random
+rem (BCryptGenRandom): without it the link dies at "undefined symbol".
 gcc -shared -O2 -fvisibility=hidden -static-libgcc -fno-ident -Wno-multichar ^
     -fno-asynchronous-unwind-tables -fno-unwind-tables -Wl,--build-id=none ^
-    -DOX_BUILD_EXPIRES=%EXPIRES% -o ox.dll ox.c -ladvapi32 || goto :error
+    -DOX_BUILD_EXPIRES=%EXPIRES% -o ox.dll ox.c -ladvapi32 -lbcrypt || goto :error
 strip --remove-section=.comment ox.dll 2>nul
 echo built native\ox.dll with MinGW
 rem Best-effort 32-bit twin (see the MSVC path above for why).
@@ -76,7 +78,7 @@ if not defined GCC32 (
     del .ox32probe.c .ox32probe.dll 2>nul
 )
 if defined GCC32 (
-    %GCC32% -shared -O2 -fvisibility=hidden -static-libgcc -fno-ident -Wno-multichar -fno-asynchronous-unwind-tables -fno-unwind-tables -Wl,--build-id=none -DOX_BUILD_EXPIRES=%EXPIRES% -o ox32.dll ox.c -ladvapi32
+    %GCC32% -shared -O2 -fvisibility=hidden -static-libgcc -fno-ident -Wno-multichar -fno-asynchronous-unwind-tables -fno-unwind-tables -Wl,--build-id=none -DOX_BUILD_EXPIRES=%EXPIRES% -o ox32.dll ox.c -ladvapi32 -lbcrypt
     if not errorlevel 1 (
         strip --remove-section=.comment ox32.dll 2>nul
         echo built native\ox32.dll with MinGW (32-bit)

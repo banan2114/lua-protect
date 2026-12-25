@@ -372,11 +372,12 @@ mkdir -p "$OUTDIR"
 # native/build-windows.sh. On a fresh build VM the MinGW-w64 cross
 # compilers are simply absent; when apt-get is at hand and we run as
 # root, install them instead of dying -- the Protect action is the
-# no-experience path and must not turn into a package hunt. Only an
-# explicit --target windows build insists on the twin: a 64-bit-only
-# artifact is dead on arrival in the 32-bit LuaJIT hosts most Windows
-# users have, which is the exact trap that opened this feature. The
-# plain Windows-host flow keeps warning-and-continuing as before.
+# no-experience path and must not turn into a package hunt. An explicit
+# --target windows build insists on the twin, embed or not: a
+# 64-bit-only artifact is dead on arrival in the 32-bit LuaJIT hosts
+# most Windows users have, which is the exact trap that opened this
+# feature. The plain Windows-host flow keeps warning-and-continuing as
+# before.
 ensure_windows_modules() {
     say "Building the Windows module (native/build-windows.sh)..."
     sh native/build-windows.sh || true
@@ -389,8 +390,8 @@ ensure_windows_modules() {
         fi
     fi
     [ -f native/ox.dll ] || die "Windows module build failed (native/build-windows.sh) -- see its output above. Debian/Ubuntu: sudo apt install gcc-mingw-w64-x86-64 gcc-mingw-w64-i686; macOS: brew install mingw-w64"
-    if [ "$TARGET" = "windows" ] && [ "$EMBED" = "1" ] && [ ! -f native/ox32.dll ]; then
-        die "no 32-bit Windows module (native/ox32.dll) -- a 64-bit-only artifact will not load in 32-bit LuaJIT hosts (most Windows LuaJITs). Install a 32-bit MinGW gcc and re-run: Debian/Ubuntu (as root): apt-get install -y gcc-mingw-w64-i686; macOS: brew install mingw-w64"
+    if [ "$TARGET" = "windows" ] && [ ! -f native/ox32.dll ]; then
+        die "no 32-bit Windows module (native/ox32.dll) -- a 64-bit-only artifact will not load in 32-bit LuaJIT hosts (most Windows LuaJITs). Install a 32-bit MinGW gcc and re-run: Debian/Ubuntu (as root): apt install gcc-mingw-w64-i686; macOS: brew install mingw-w64"
     fi
 }
 
@@ -416,14 +417,17 @@ set -- "$LUAJIT_BIN" tools/luaprotect.lua "$INPUT" -o "$OUTPUT" \
 if [ "$EMBED" = "1" ]; then
     set -- "$@" --native-embed
 fi
-# Windows dual-bitness embed: when the 32-bit twin was built, carry it too --
+# Windows dual-bitness pair: when the 32-bit twin was built, carry it too --
 # the loader picks by host bitness (most Windows LuaJITs are 32-bit and refuse
-# an x64 DLL outright, which used to look like a dead artifact).
-if [ "$WINBUILD" = "1" ] && [ "$EMBED" = "1" ]; then
+# an x64 DLL outright, which used to look like a dead artifact). An embed
+# build packs both into the file; a sidecar build ships both next to it.
+if [ "$WINBUILD" = "1" ]; then
     if [ -f native/ox32.dll ]; then
         set -- "$@" --native-lib32 native/ox32.dll
-    else
+    elif [ "$EMBED" = "1" ]; then
         say "note: no 32-bit module (native/ox32.dll) -- this artifact will not load in 32-bit LuaJIT hosts (most Windows LuaJITs, GMod included). Install a 32-bit MinGW gcc (package gcc-mingw-w64-i686) and rebuild to embed both, or use --target windows on a machine with both cross compilers."
+    else
+        say "note: no 32-bit module (native/ox32.dll) ships next to the artifact -- 32-bit LuaJIT hosts (most Windows LuaJITs, GMod included) will refuse ox.dll. Install a 32-bit MinGW gcc (package gcc-mingw-w64-i686) and rebuild, or use --target windows on a machine with both cross compilers."
     fi
 fi
 if [ -f "$DATA/signer.key" ]; then
@@ -447,11 +451,22 @@ if [ "$EMBED" = "1" ]; then
         rm -f "$_stale"
         say "Removed stale sidecar $_stale left by an earlier non-embed build."
     fi
+    # Same for the 32-bit twin of a Windows pair (a one-file artifact carries
+    # both; a stray ox32.dll beside it is the same kind of leftover).
+    _stale32="$OUTDIR/ox32.dll"
+    if [ "$WINBUILD" = "1" ] && [ -f "$_stale32" ]; then
+        rm -f "$_stale32"
+        say "Removed stale sidecar $_stale32 left by an earlier non-embed build."
+    fi
 else
     # The artifact loads the module from beside itself; leave the copy there
     # so the first run does not die with a loader error that reads like
-    # tampering.
+    # tampering. A Windows build ships both bitnesses (the one-file build
+    # embeds them; the sidecar layout keeps both).
     cp "$LIB" "$OUTDIR/"
+    if [ "$WINBUILD" = "1" ] && [ -f native/ox32.dll ] && [ "$LIB" != "native/ox32.dll" ]; then
+        cp native/ox32.dll "$OUTDIR/"
+    fi
 fi
 
 # ------------------------------------------------------------------ finish
@@ -459,6 +474,8 @@ say ""
 say "Done: $OUTPUT"
 if [ "$EMBED" = "1" ]; then
     say "  single file: the module is embedded -- ship this file alone"
+elif [ "$WINBUILD" = "1" ] && [ -f native/ox32.dll ]; then
+    say "  module copied beside it: $OUTDIR/$(basename "$LIB") + $OUTDIR/ox32.dll (ship both files)"
 else
     say "  module copied beside it: $OUTDIR/$(basename "$LIB") (ship both files)"
 fi

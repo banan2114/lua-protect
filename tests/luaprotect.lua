@@ -914,6 +914,112 @@ test("activation-only flags are refused without activate_url", function()
     end
 end)
 
+test("activate_url off loopback: plain http needs the opt-in", function()
+    -- Before --allow-insecure-http existed the builder refused any plain
+    -- http outside loopback; the guided build could not produce an artifact
+    -- for a bare-IP server at all. The gate itself stays: without the flag
+    -- the same refusal, now naming the escape hatch.
+    local refused, err = pcall(protect.protect, "return 1", {
+        preset = "fast", activate_url = "http://203.0.113.7:8080/activate",
+    })
+    assert(not refused, "plain http off loopback was accepted without the flag")
+    assert(tostring(err):find("allow%-insecure%-http"),
+        "refusal does not name --allow-insecure-http: " .. tostring(err))
+
+    -- With the opt-in the url check passes and the build moves on to the
+    -- next validation (activate_url needs native_lib). Loopback is
+    -- unaffected either way.
+    local opted, err2 = pcall(protect.protect, "return 1", {
+        preset = "fast", activate_url = "http://203.0.113.7:8080/activate",
+        allow_insecure_http = true,
+    })
+    assert(not opted and tostring(err2):find("native_lib", 1, true),
+        "http+flag did not get past the url check: " .. tostring(err2))
+    local loopback, err3 = pcall(protect.protect, "return 1", {
+        preset = "fast", activate_url = "http://127.0.0.1:8080/activate",
+    })
+    assert(not loopback and tostring(err3):find("native_lib", 1, true),
+        "loopback http broke: " .. tostring(err3))
+
+    -- The opt-in is exactly plain http off loopback and nothing else:
+    -- another scheme is the same refusal, flag or no flag.
+    local ftp, err4 = pcall(protect.protect, "return 1", {
+        preset = "fast", activate_url = "ftp://203.0.113.7:8080/activate",
+        allow_insecure_http = true,
+    })
+    assert(not ftp and tostring(err4):find("activate_url must be https://", 1, true),
+        "ftp+flag was not refused with the https message: " .. tostring(err4))
+
+    -- A bracketed IPv6 literal is one host, colons and all: the
+    -- bracketed loopback passes the gate with or without a port, and
+    -- an off-loopback IPv6 literal keeps the refusal unless the flag is
+    -- given.
+    local v61, err5 = pcall(protect.protect, "return 1", {
+        preset = "fast", activate_url = "http://[::1]:8080/activate",
+    })
+    assert(not v61 and tostring(err5):find("native_lib", 1, true),
+        "[::1] with port did not get past the gate: " .. tostring(err5))
+    local v62, err6 = pcall(protect.protect, "return 1", {
+        preset = "fast", activate_url = "http://[::1]/activate",
+    })
+    assert(not v62 and tostring(err6):find("native_lib", 1, true),
+        "[::1] without port did not get past the gate: " .. tostring(err6))
+    local v63, err7 = pcall(protect.protect, "return 1", {
+        preset = "fast", activate_url = "http://[2001:db8::1]:8080/activate",
+    })
+    assert(not v63 and tostring(err7):find("activate_url must be https://", 1, true),
+        "IPv6 off-loopback http was not refused: " .. tostring(err7))
+    local v64, err8 = pcall(protect.protect, "return 1", {
+        preset = "fast", activate_url = "http://[2001:db8::1]:8080/activate",
+        allow_insecure_http = true,
+    })
+    assert(not v64 and tostring(err8):find("native_lib", 1, true),
+        "IPv6 off-loopback http+flag did not get past the gate: " .. tostring(err8))
+
+    -- With the flag on a loopback url the loopback branch answers, not
+    -- the opt-in one: the insecure-http warning is absent from a build
+    -- that completes. Plain pure-Lua luau builds are used because they
+    -- need no native module.
+    local native = require("tools.native")
+    -- The seed lives in a directory we can actually write. Windows hands out
+    -- several temp hints and none of them is trustworthy on its own: TMPDIR
+    -- under git-bash is "/tmp" (a drive-relative path that usually does not
+    -- exist), and os.tmpname() returns a bare drive-relative name whose
+    -- directory cannot be derived portably. Probe each candidate for real.
+    local function writable_tmpdir()
+        for _, dir in ipairs({ os.getenv("TMP"), os.getenv("TEMP"), os.getenv("TMPDIR"), "." }) do
+            if dir and dir ~= "" then
+                local d = (dir:gsub("[/\\]+$", ""))
+                local probe = d .. "/.luaprotect-write-probe"
+                local f = io.open(probe, "wb")
+                if f then
+                    f:close()
+                    os.remove(probe)
+                    return d
+                end
+            end
+        end
+        return "."
+    end
+    local SEED = writable_tmpdir() .. "/luaprotect-test-signer.key"
+    if not native.read_signer(SEED) then assert(native.write_signer(SEED)) end
+    local function insecure_warning(url)
+        local _, info = protect.protect("return 1", {
+            preset = "balanced", dialect = "luau", seed = 3,
+            online_payload = true, activate_url = url,
+            activate_sign_key = SEED, allow_insecure_http = true,
+        })
+        for _, w in ipairs(info.warnings or {}) do
+            if w:find("plain HTTP off loopback", 1, true) then return true end
+        end
+        return false
+    end
+    assert(not insecure_warning("http://[::1]:8080/activate"),
+        "loopback with the flag set the insecure-http marker")
+    assert(insecure_warning("http://[2001:db8::1]:8080/activate"),
+        "off-loopback http+flag did not set the insecure-http marker")
+end)
+
 test("native strings need the module and a boolean flag", function()
     local ok, err = pcall(protect.protect, "return 1", { preset = "max", native_strings = true })
     assert(not ok and tostring(err):find("native_lib", 1, true),

@@ -44,6 +44,12 @@
 #               MinGW-w64 from any host; the menu's Protect action
 #               always passes --target windows)
 #   LP_SERVER_DATA  server data dir (default: server-data)
+#   LP_ALLOW_INSECURE_HTTP=1
+#               pass --allow-insecure-http to the builder: lets a plain
+#               http activation URL off loopback through the https
+#               check. Own network only -- the lease is a bearer
+#               token; for anything facing the internet use a domain
+#               with TLS (server setup). Also: --allow-insecure-http
 #   LP_YES=1    never ask for confirmation (create server-data/, align
 #               secrets, ...)
 #
@@ -62,7 +68,7 @@ die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 usage() {
     cat <<'EOF'
 usage: sh tools/protect.sh [script.lua] [--yes] [--embed|--no-embed]
-       [--target windows|host]
+       [--target windows|host] [--allow-insecure-http]
 
 Asks for the script, activation URL and preset, sets the module secret
 (fresh per-build for signed leases, aligned with server-data/ for
@@ -76,7 +82,10 @@ ox.dll + ox32.dll and both are embedded together (the menu's Protect
 action always passes it; missing cross compilers are installed with
 apt-get when run as root on Debian/Ubuntu). Answers can be
 preset with LP_INPUT, LP_OUTPUT, LP_URL, LP_PRESET, LP_EMBED,
-LP_TARGET, LP_SERVER_DATA, LP_LUAJIT and LP_YES=1; see the header.
+LP_TARGET, LP_SERVER_DATA, LP_LUAJIT, LP_ALLOW_INSECURE_HTTP and
+LP_YES=1; see the header. --allow-insecure-http lets a plain http
+activation URL off loopback through the builder's https check (own
+network only: the lease is a bearer token).
 EOF
 }
 
@@ -120,6 +129,10 @@ cfg_value() { # cfg_value KEY FILE -- first KEY=value, or empty
 POS1=""
 EMBED=0
 EMBED_SET=""
+ALLOW_INSECURE_HTTP=0
+case "${LP_ALLOW_INSECURE_HTTP:-}" in
+    1|true|yes|on|YES) ALLOW_INSECURE_HTTP=1 ;;
+esac
 case "${LP_EMBED:-}" in
     1|true|yes|on|YES) EMBED=1; EMBED_SET=1 ;;
     0|false|no|off|NO) EMBED=0; EMBED_SET=1 ;;
@@ -136,6 +149,7 @@ while [ "$#" -gt 0 ]; do
             [ "$#" -gt 0 ] || die "--target needs a value: windows or host"
             TARGET=$1 ;;
         --target=*) TARGET=${1#--target=} ;;
+        --allow-insecure-http) ALLOW_INSECURE_HTTP=1 ;;
         *) if [ -z "$POS1" ]; then POS1=$1; fi ;;
     esac
     shift
@@ -439,6 +453,13 @@ if [ "$TARGET" = "windows" ] && [ "$IS_WINDOWS" = "0" ]; then
     # The cross-build caveats luaprotect would print (cannot load the
     # module here to check its ABI / activation gate), as one line.
     say "note: cross-built module -- this builder cannot load it to double-check the ABI and activation gate; run the artifact once on Windows before shipping."
+fi
+# Plain http off loopback: the builder refuses it without an explicit
+# opt-in (the lease is a bearer token); LP_ALLOW_INSECURE_HTTP=1 /
+# --allow-insecure-http is how a bare-IP server on your own network gets
+# its artifact built.
+if [ "$ALLOW_INSECURE_HTTP" = "1" ]; then
+    set -- "$@" --allow-insecure-http
 fi
 "$@"
 

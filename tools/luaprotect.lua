@@ -105,7 +105,7 @@ for _, key in ipairs({
     "activate_transport", "activate_bind", "activate_inc", "activate_sign_key",
     "online_payload", "online_payload_file",
     "secure_online", "trust_host_transport",
-    "name", "source_name", "validate", "stego", "cover", "allow_fallback",
+    "name", "source_name", "validate", "stego", "cover", "allow_fallback", "allow_insecure_http",
     "mark_key", "customer",
 }) do
     OPTION_KEYS[key] = true
@@ -636,6 +636,7 @@ local function resolve_options(options, source)
     -- both DLLs side by side (the loader picks by ffi.arch), the same as
     -- with --secure-online. Embed carries both bitnesses inside the file;
     -- a sidecar pair carries them next to it.
+    require_boolean("allow_insecure_http", resolved.allow_insecure_http)
     require_boolean("tamper_report", resolved.tamper_report)
     if resolved.tamper_report and resolved.activate_url == nil then
         error("tamper_report needs --activate-url: the report travels over the "
@@ -868,14 +869,32 @@ local function resolve_options(options, source)
         -- nobody to intercept it; everywhere else the exchange needs TLS, and a
         -- build that asks for http is a configuration a user cannot repair at
         -- run time. Refusing at build time is the only moment it is cheap.
-        local scheme, host = resolved.activate_url:match("^(%a[%w+.-]*)://([^/:?#]+)")
+        -- A bracketed IPv6 literal is one host, colons and all; Lua
+        -- patterns have no alternation, so the bracketed match comes
+        -- first (two statements: the `a or b` of two calls would keep
+        -- only the first captured value and lose the host).
+        local scheme, host = resolved.activate_url:match("^(%a[%w+.-]*)://(%[[^%]]-%])")
+        if scheme == nil then
+            scheme, host = resolved.activate_url:match("^(%a[%w+.-]*)://([^/:?#]+)")
+        end
         if scheme ~= "https" then
-            local loopback = host == "127.0.0.1" or host == "localhost"
-                or host == "::1" or host == "[::1]"
-            if scheme ~= "http" or not loopback then
-                error("activate_url must be https:// (plain http only for " ..
-                    "127.0.0.1/localhost): the lease travels as a bearer token, " ..
-                    "and the request carries the machine id", 2)
+            local loopback = host ~= nil and (host == "127.0.0.1" or host == "localhost"
+                or host == "::1" or host == "[::1]")
+            if scheme == "http" and loopback then
+                -- Plain HTTP on loopback: nobody to intercept, no opt-in needed.
+                resolved.insecure_http = false
+            elseif scheme == "http" and resolved.allow_insecure_http == true then
+                -- Opt-in, explicitly asked for, and only for plain http off
+                -- loopback: let the URL through and mark it so protect_impl
+                -- can say out loud that the lease travels in the clear. Any
+                -- other scheme -- or a URL the pattern cannot shape at all --
+                -- is the same refusal as without the flag.
+                resolved.insecure_http = true
+            else
+                error("activate_url must be https:// (plain http only for "
+                    .. "127.0.0.1/localhost), or --allow-insecure-http if you "
+                    .. "need plain HTTP on your own network: the lease travels "
+                    .. "as a bearer token, and the request carries the machine id", 2)
             end
         end
         if resolved.native_lib == nil then
@@ -2609,6 +2628,11 @@ local function protect_impl(source, options)
     local resolved = resolve_options(options, source)
     -- Things the build can tell the human but not refuse (see below).
     local warnings = {}
+    if resolved.insecure_http then
+        warnings[#warnings + 1] = "activate_url is plain HTTP off loopback "
+            .. "(--allow-insecure-http): the lease travels as a bearer token in "
+            .. "the clear -- fine on your own network, not for the internet"
+    end
     if resolved.dialect_reason then
         warnings[#warnings + 1] = "dialect auto-detected as " .. resolved.dialect ..
             " (" .. resolved.dialect_reason .. "); pass --dialect " .. resolved.dialect ..
@@ -3604,7 +3628,7 @@ function M.protect(source, options)
     return output, info
 end
 
--- A flat list of 119 flags is a wall. `--help` prints the group a first build
+-- A flat list of 120 flags is a wall. `--help` prints the group a first build
 -- needs plus an index, `--help GROUP` prints one group, `--help all` prints
 -- everything. The flags themselves never depend on the grouping.
 local USAGE_HEADER = [[
@@ -3956,6 +3980,13 @@ local USAGE_GROUPS = {
                              out the payload key without one. Implies a rebuild
                              of the module (pass --native-cc), see
                              docs/activation.md for the wire contract
+  --allow-insecure-http       let a plain http activate_url off loopback
+                             through the https check. Opt-in, per build, and
+                             only for your own network: the lease is a bearer
+                             token and the request carries the machine id, so
+                             anything off loopback without TLS is readable by
+                             everyone on the path. A build that gets through
+                             this way carries a warning
   --activate-grace SECONDS   how long a cached lease may be reused after it
                              expired (default 0: online every start)
   --activate-offline N        how many starts a cached lease pays for while the
@@ -4231,6 +4262,8 @@ local function cli_main()
             opts.vm_fns = need_value(i, a); i = i + 1
         elseif a == "--allow-fallback" then
             opts.allow_fallback = true
+        elseif a == "--allow-insecure-http" then
+            opts.allow_insecure_http = true
         elseif a == "--seed" then
             opts.seed = need_number(i, a); i = i + 1
         elseif a == "--junk" then

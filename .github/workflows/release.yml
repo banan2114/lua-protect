@@ -17,17 +17,17 @@ jobs:
     name: tag -> archive
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
 
       - name: LuaJIT and luarocks
-        uses: leafo/gh-actions-lua@v13
+        uses: leafo/gh-actions-lua@32909a2dea0a48c433aec79e7fcd31b4cd55800f # v13
         with:
           luaVersion: "luajit-2.1"
           buildCache: "false"
 
-      - uses: leafo/gh-actions-luarocks@v6.1.1
+      - uses: leafo/gh-actions-luarocks@1c4a92caecc8f6850f673cbadfd57b3e555417ce # v6.1.1
 
       - name: the tag, the rock and the builder must agree
         run: |

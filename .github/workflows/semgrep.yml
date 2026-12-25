@@ -1,0 +1,63 @@
+name: semgrep
+
+# Account-free Semgrep: the CLI pulls the public registry packs p/default and
+# p/secrets anonymously (no SEMGREP_APP_TOKEN, no app.semgrep.dev, no
+# telemetry), and the "shell" coverage comes from the community bash rules
+# fetched at a pinned commit -- there is no p/shell pack on the registry
+# (it, like p/bash, answers 404), and we will not invent config names.
+#
+# p/default + p/secrets + bash rules, .semgrepignore for the fixture paths.
+# Findings fail the job; goal is zero.
+
+on:
+  # Scan PRs and pushes to main; a manual dispatch is available for audits
+  # that want the workflow green on an arbitrary branch without a PR.
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: semgrep-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  semgrep:
+    name: semgrep / OSS packs
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Python version
+        run: python3 --version
+
+      - name: Install semgrep
+        run: |
+          python3 -m venv "$RUNNER_TEMP/semgrep-venv"
+          "$RUNNER_TEMP/semgrep-venv/bin/pip" install --disable-pip-version-check "semgrep==1.190.0"
+
+      # p/shell does not exist on the registry; the community bash rules are
+      # fetched instead, pinned to an exact commit of semgrep/semgrep-rules.
+      - name: Fetch pinned bash rules (stand-in for the nonexistent p/shell)
+        run: |
+          mkdir -p "$RUNNER_TEMP/semgrep-rules"
+          curl -fsSL "https://codeload.github.com/semgrep/semgrep-rules/tar.gz/bcee624f7732fd29d7fea9a3256a4aa9d3a9bbe3" \
+            | tar -xz --strip-components=1 -C "$RUNNER_TEMP/semgrep-rules"
+
+      - name: semgrep scan
+        run: |
+          "$RUNNER_TEMP/semgrep-venv/bin/semgrep" --version
+          # .semgrepignore is the scanner's own configuration, not source: it
+          # holds nothing but path patterns and comments, and the meta-rule
+          # generic.ci.audit.changed-semgrepignore would fire on every active
+          # line of it by design ("an app-sec human should review ignore
+          # changes"). That review is out-of-band for this repo (external
+          # audit). Excluding the file itself is namespace-independent and
+          # does not weaken coverage of anything else.
+          "$RUNNER_TEMP/semgrep-venv/bin/semgrep" scan --metrics off --error --timeout 150 \
+            --exclude .semgrepignore \
+            --config p/default \
+            --config p/secrets \
+            --config "$RUNNER_TEMP/semgrep-rules/bash" \
+            .

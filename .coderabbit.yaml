@@ -1,0 +1,24 @@
+# CodeRabbit configuration.
+# Schema verified against the Configuration V2 reference
+# (docs.coderabbit.ai/reference/configuration, last updated 2026-12-22) and
+# the machine-readable schema it links to:
+# https://www.coderabbit.ai/integrations/schema.v2.json
+# Unknown keys are rejected by the schema (additionalProperties: false), so
+# only documented keys are used here.
+
+# Reviews in English.
+language: "en-US"
+
+reviews:
+  # Review only these paths; with git sparse-checkout semantics, anything not
+  # matched here is not reviewed (and is not checked out for the review).
+  path_filters:
+    - "manage.sh"
+    - "tools/**"
+    - "native/**"
+    - "server/**"
+    - "tests/**"
+    # Defensive exclusions, already implied by the include list above; they
+    # keep generated output out even if the list is widened later.
+    - "!examples/protected-app/dist/**"   # builder output, not source
+    - "!**/dist/**"                       # generated artifacts elsewhere

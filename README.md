@@ -1,6 +1,7 @@
 # lua-protect
 
 [![CI](https://github.com/banan2114/lua-protect/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/banan2114/lua-protect/actions/workflows/ci.yml)
+[![semgrep](https://github.com/banan2114/lua-protect/actions/workflows/semgrep.yml/badge.svg?branch=main)](https://github.com/banan2114/lua-protect/actions/workflows/semgrep.yml)
 [![release](https://img.shields.io/github/v/release/banan2114/lua-protect)](https://github.com/banan2114/lua-protect/releases)
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![LuaJIT 2.1+](https://img.shields.io/badge/LuaJIT-2.1%2B-black.svg)](https://luajit.org)

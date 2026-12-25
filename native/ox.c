@@ -16,6 +16,12 @@
 #include <time.h>
 #include <math.h>
 
+/* Secure zero: bytes are written through a volatile pointer so the
+ * optimiser may not drop the stores the way it drops plain memset()
+ * (CWE-14). Defined next to the secret machinery below; declared before
+ * first use. */
+static void ox_wipe(void *p, size_t n);
+
 #if defined(_WIN32)
 #include <windows.h>
 #include <bcrypt.h>
@@ -855,8 +861,8 @@ static void chacha_block(const unsigned char key[32], const unsigned char nonce[
         for (j = 0; j < 4; ++j) out[4 * i + j] = (unsigned char)(word >> (8 * j));
     }
     /* Do not leave the block state on the stack longer than necessary. */
-    memset(state, 0, sizeof(state));
-    memset(initial, 0, sizeof(initial));
+    ox_wipe(state, sizeof(state));
+    ox_wipe(initial, sizeof(initial));
 }
 
 /* --------------------------------------------------------------- key ladder */
@@ -892,7 +898,7 @@ static uint32_t ox_kdf(const unsigned char salt[16])
             state = OX_CFF_S4;
             break;
         case OX_CFF_S4:
-            memset(block, 0, sizeof(block));
+            ox_wipe(block, sizeof(block));
             if (k == 0) k = 1;
             state = OX_CFF_END;
             break;
@@ -917,7 +923,7 @@ static uint32_t ox_kdf(const unsigned char salt[16])
     w2 = load32_le(block + 4);
     k = w1 % OX_MOD;
     k = (uint32_t)(((uint64_t)k * 131u + (w2 % OX_MOD)) % OX_MOD);
-    memset(block, 0, sizeof(block));
+    ox_wipe(block, sizeof(block));
     if (k == 0) k = 1;
     return k;
 }
@@ -963,7 +969,7 @@ static void sha256_block(sha256_ctx *ctx, const unsigned char *block)
     }
     ctx->h[0] += a; ctx->h[1] += b; ctx->h[2] += c; ctx->h[3] += d;
     ctx->h[4] += e; ctx->h[5] += f; ctx->h[6] += g; ctx->h[7] += h;
-    memset(w, 0, sizeof(w));
+    ox_wipe(w, sizeof(w));
 }
 
 static void sha256_init(sha256_ctx *ctx)
@@ -994,7 +1000,7 @@ static void sha256_final(sha256_ctx *ctx, unsigned char out[32])
     size_t pad_len = (ctx->used < 56) ? (56 - ctx->used) : (120 - ctx->used);
     int i;
 
-    memset(pad, 0, sizeof(pad));
+    ox_wipe(pad, sizeof(pad));
     pad[0] = 0x80;
     for (i = 0; i < 8; ++i) pad[pad_len + i] = (unsigned char)(bits >> (56 - 8 * i));
     sha256_update(ctx, pad, pad_len + 8);
@@ -1004,7 +1010,7 @@ static void sha256_final(sha256_ctx *ctx, unsigned char out[32])
         out[4 * i + 2] = (unsigned char)(ctx->h[i] >> 8);
         out[4 * i + 3] = (unsigned char)(ctx->h[i]);
     }
-    memset(ctx, 0, sizeof(*ctx));
+    ox_wipe(ctx, sizeof(*ctx));
 }
 
 static void sha256(const unsigned char *data, size_t n, unsigned char out[32])
@@ -1023,7 +1029,7 @@ static void hmac_sha256(const unsigned char *key, size_t key_len,
     sha256_ctx ctx;
     size_t i;
 
-    memset(block, 0, sizeof(block));
+    ox_wipe(block, sizeof(block));
     if (key_len > 64) sha256(key, key_len, block);
     else memcpy(block, key, key_len);
 
@@ -1040,8 +1046,8 @@ static void hmac_sha256(const unsigned char *key, size_t key_len,
     sha256_final(&ctx, outer);
 
     memcpy(out, outer, 32);
-    memset(block, 0, sizeof(block));
-    memset(inner, 0, sizeof(inner));
+    ox_wipe(block, sizeof(block));
+    ox_wipe(inner, sizeof(inner));
 }
 
 typedef long long ox_ed_i64;
@@ -1458,14 +1464,14 @@ static void ox_x25519_ladder(unsigned char q[32], const unsigned char n_in[32],
     ox_ed_M(a, a, c);
     ox_ed_pack25519(q, a);
 
-    memset(z, 0, sizeof(z));
-    memset(x, 0, sizeof(x));
-    memset(a, 0, sizeof(a));
-    memset(b, 0, sizeof(b));
-    memset(c, 0, sizeof(c));
-    memset(d, 0, sizeof(d));
-    memset(e, 0, sizeof(e));
-    memset(f, 0, sizeof(f));
+    ox_wipe(z, sizeof(z));
+    ox_wipe(x, sizeof(x));
+    ox_wipe(a, sizeof(a));
+    ox_wipe(b, sizeof(b));
+    ox_wipe(c, sizeof(c));
+    ox_wipe(d, sizeof(d));
+    ox_wipe(e, sizeof(e));
+    ox_wipe(f, sizeof(f));
 }
 
 static int ox_all_zero(const unsigned char *p, size_t n)
@@ -1486,7 +1492,7 @@ static int ox_x25519(unsigned char shared[32], const unsigned char priv[32],
     if (ox_all_zero(priv, 32)) return -1;
     ox_x25519_ladder(shared, priv, peer);
     if (ox_all_zero(shared, 32)) {
-        memset(shared, 0, 32);
+        ox_wipe(shared, 32);
         return -1;
     }
     return 0;
@@ -1499,7 +1505,7 @@ static int ox_x25519_keypair(unsigned char priv[32], unsigned char pub[32])
     if (ox_os_random(priv, 32) != 0) return -1;
     ox_x25519_ladder(pub, priv, base);
     if (ox_all_zero(pub, 32)) {
-        memset(priv, 0, 32);
+        ox_wipe(priv, 32);
         return -1;
     }
     return 0;
@@ -1521,7 +1527,7 @@ static int ox_hkdf_sha256(const unsigned char *salt, size_t salt_len,
     if (info_len > OX_HKDF_INFO_MAX) return -1;
     if (!ikm && ikm_len != 0) return -1;
     if (!salt || salt_len == 0) {
-        memset(zero_salt, 0, sizeof(zero_salt));
+        ox_wipe(zero_salt, sizeof(zero_salt));
         salt = zero_salt;
         salt_len = sizeof(zero_salt);
     }
@@ -1538,9 +1544,9 @@ static int ox_hkdf_sha256(const unsigned char *salt, size_t salt_len,
         done += take;
         counter++;
     }
-    memset(prk, 0, sizeof(prk));
-    memset(t, 0, sizeof(t));
-    memset(buf, 0, sizeof(buf));
+    ox_wipe(prk, sizeof(prk));
+    ox_wipe(t, sizeof(t));
+    ox_wipe(buf, sizeof(buf));
     return 0;
 }
 
@@ -1869,8 +1875,8 @@ static void signing_key(unsigned char out[32])
         case OX_CFF_S1: memcpy(material, ox_key(), 32); state = OX_CFF_S2; break;
         case OX_CFF_S2: memcpy(material + 32, label, n); state = OX_CFF_S3; break;
         case OX_CFF_S3: sha256(material, 32 + n, out); state = OX_CFF_S4; break;
-        case OX_CFF_S4: memset(material, 0, sizeof(material)); state = OX_CFF_END; break;
-        default: memset(material, 0, sizeof(material)); state = OX_CFF_END; break;
+        case OX_CFF_S4: ox_wipe(material, sizeof(material)); state = OX_CFF_END; break;
+        default: ox_wipe(material, sizeof(material)); state = OX_CFF_END; break;
         }
     }
 }
@@ -1883,7 +1889,7 @@ static void signing_key(unsigned char out[32])
     memcpy(material, ox_key(), 32);
     memcpy(material + 32, label, n);
     sha256(material, 32 + n, out);
-    memset(material, 0, sizeof(material));
+    ox_wipe(material, sizeof(material));
 }
 #endif
 
@@ -1973,7 +1979,7 @@ static void machine_id(unsigned char out[16])
              * fields mean "wait indefinitely", which completes immediately on
              * any booted machine. */
             struct timespec wait_ts;
-            memset(&wait_ts, 0, sizeof(wait_ts));
+            ox_wipe(&wait_ts, sizeof(wait_ts));
             have_uuid = (gethostuuid(uuid, &wait_ts) == 0);
 #else
             have_uuid = (gethostuuid(uuid) == 0);
@@ -2013,8 +2019,8 @@ static void machine_id(unsigned char out[16])
     }
     sha256(material, used, digest);
     memcpy(out, digest, 16);
-    memset(material, 0, sizeof(material));
-    memset(digest, 0, sizeof(digest));
+    ox_wipe(material, sizeof(material));
+    ox_wipe(digest, sizeof(digest));
 }
 
 /*
@@ -2035,10 +2041,10 @@ static uint32_t token_ticket(const unsigned char *token, size_t n)
     memcpy(buf + 4, token, n);
     signing_key(key);
     hmac_sha256(key, 32, buf, sizeof(buf), mac);
-    memset(key, 0, sizeof(key));
-    memset(buf, 0, sizeof(buf));
+    ox_wipe(key, sizeof(key));
+    ox_wipe(buf, sizeof(buf));
     ticket = load32_le(mac);
-    memset(mac, 0, sizeof(mac));
+    ox_wipe(mac, sizeof(mac));
     return ticket ? ticket : 1u;
 }
 
@@ -2076,10 +2082,10 @@ static uint32_t step_base_from(const unsigned char *salt, size_t n)
     memcpy(buf + 6, salt, 16);
     signing_key(key);
     hmac_sha256(key, 32, buf, sizeof(buf), mac);
-    memset(key, 0, sizeof(key));
-    memset(buf, 0, sizeof(buf));
+    ox_wipe(key, sizeof(key));
+    ox_wipe(buf, sizeof(buf));
     base = load32_le(mac);
-    memset(mac, 0, sizeof(mac));
+    ox_wipe(mac, sizeof(mac));
     return base ? base : 1u;
 }
 
@@ -2096,7 +2102,7 @@ static int license_valid(const unsigned char *token, size_t n,
 
     signing_key(key);
     hmac_sha256(key, 32, token, 32, mac);
-    memset(key, 0, sizeof(key));
+    ox_wipe(key, sizeof(key));
     if (!constant_time_equal(mac, token + 32, 32)) return -4;
 
     if (!constant_time_equal(token + 8, tag, 8)) return -5;
@@ -2357,7 +2363,7 @@ static OX_NOINLINE void ox_text_hmac(unsigned int k, const unsigned char *slice,
     store32_le(buf, k);
     memcpy(buf + 4, slice, OX_TEXT_SLICE);
     hmac_sha256(key, 32, buf, sizeof(buf), mac);
-    memset(key, 0, sizeof(key));
+    ox_wipe(key, sizeof(key));
 }
 
 #ifdef OX_TEXT_SEAL
@@ -2396,7 +2402,7 @@ static int ox_text_seal_check(const unsigned char *base, size_t len)
     int i, bad = 0;
 
     memcpy(key, ox_secret(), 32);
-    memset(pad, 0, sizeof(pad));
+    ox_wipe(pad, sizeof(pad));
     memcpy(pad, key, 32);
     for (i = 0; i < 64; ++i) {
         ipad[i] = (unsigned char)(pad[i] ^ 0x36);
@@ -2424,8 +2430,8 @@ static int ox_text_seal_check(const unsigned char *base, size_t len)
     sha256_update(&outer, opad, sizeof(opad));
     sha256_update(&outer, mac, 32);
     sha256_final(&outer, mac);
-    memset(key, 0, sizeof(key));
-    memset(pad, 0, sizeof(pad));
+    ox_wipe(key, sizeof(key));
+    ox_wipe(pad, sizeof(pad));
     for (i = 0; i < 32; ++i)
         bad |= (unsigned char)(OX_TEXT_SEAL_MAC[i] ^ ox_seal_mask((unsigned int)i)) ^ mac[i];
     return bad == 0 ? 0 : -1;
@@ -2607,7 +2613,7 @@ static int ox_data_seal_check(void)
         return 0;
     }
     memcpy(key, ox_secret(), 32);
-    memset(pad, 0, sizeof(pad));
+    ox_wipe(pad, sizeof(pad));
     memcpy(pad, key, 32);
     for (i = 0; i < 64; ++i) {
         ipad[i] = (unsigned char)(pad[i] ^ 0x36);
@@ -2622,7 +2628,7 @@ static int ox_data_seal_check(void)
         uint64_t done = 0, sz;
         int b;
         if ((load32_le(sec + 36) & 0x20000000u) || rawsize == 0) continue;
-        memset(le8, 0, sizeof(le8));
+        ox_wipe(le8, sizeof(le8));
         sz = rawsize;
         for (b = 0; b < 8; ++b) {
             le8[b] = (unsigned char)(sz & 0xff);
@@ -2664,7 +2670,7 @@ static int ox_data_seal_check(void)
     sha256_update(&outer, mac, 32);
     sha256_final(&outer, mac);
     fclose(file);
-    memset(key, 0, sizeof(key));
+    ox_wipe(key, sizeof(key));
     for (i = 0; i < 32; ++i)
         bad |= (unsigned char)(OX_SEAL_MAC2[i] ^ ox_seal_mask2((unsigned int)i)) ^ mac[i];
     return bad == 0 ? 0 : -1;
@@ -2742,7 +2748,7 @@ static int ox_data_seal_check(void)
         return 0;
     }
     memcpy(key, ox_secret(), 32);
-    memset(pad, 0, sizeof(pad));
+    ox_wipe(pad, sizeof(pad));
     memcpy(pad, key, 32);
     for (i = 0; i < 64; ++i) {
         ipad[i] = (unsigned char)(pad[i] ^ 0x36);
@@ -2765,7 +2771,7 @@ static int ox_data_seal_check(void)
             memcmp(seg->segname, "__LINKEDIT", 11) != 0) {
             off = seg->fileoff;
             filesz = seg->filesize;
-            memset(le8, 0, sizeof(le8));
+            ox_wipe(le8, sizeof(le8));
             for (b = 0; b < 8; ++b) {
                 le8[b] = (unsigned char)(filesz & 0xff);
                 filesz >>= 8;
@@ -2802,7 +2808,7 @@ static int ox_data_seal_check(void)
     sha256_update(&outer, mac, 32);
     sha256_final(&outer, mac);
     fclose(file);
-    memset(key, 0, sizeof(key));
+    ox_wipe(key, sizeof(key));
     for (i = 0; i < 32; ++i)
         bad |= (unsigned char)(OX_SEAL_MAC2[i] ^ ox_seal_mask2((unsigned int)i)) ^ mac[i];
     return bad == 0 ? 0 : -1;
@@ -2938,7 +2944,7 @@ static int ox_data_seal_check(void)
             return 0;
         }
         memcpy(key, ox_secret(), 32);
-        memset(pad, 0, sizeof(pad));
+        ox_wipe(pad, sizeof(pad));
         memcpy(pad, key, 32);
         for (i = 0; i < 64; ++i) {
             ipad[i] = (unsigned char)(pad[i] ^ 0x36);
@@ -2952,7 +2958,7 @@ static int ox_data_seal_check(void)
             uint64_t off = ox_rd64_le(ph + 8), filesz = ox_rd64_le(ph + 32), done = 0;
             int b;
             if (load32_le(ph) != 1 || (load32_le(ph + 4) & 1u)) continue;   /* PT_LOAD, !PF_X */
-            memset(le8, 0, sizeof(le8));
+            ox_wipe(le8, sizeof(le8));
             for (b = 0; b < 8; ++b) {
                 le8[b] = (unsigned char)(filesz & 0xff);
                 filesz >>= 8;
@@ -2988,7 +2994,7 @@ static int ox_data_seal_check(void)
         sha256_final(&outer, mac);
     }
     fclose(file);
-    memset(key, 0, sizeof(key));
+    ox_wipe(key, sizeof(key));
     for (i = 0; i < 32; ++i)
         bad |= (unsigned char)(OX_SEAL_MAC2[i] ^ ox_seal_mask2((unsigned int)i)) ^ mac[i];
     return bad == 0 ? 0 : -1;
@@ -3200,7 +3206,7 @@ static int hardware_breakpoints(void)
     if (!g_api.OpenThread || !g_api.GetThreadContext) return 0;
     thread = g_api.OpenThread(THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, thread_id);
     if (!thread) return 0;
-    memset(&ctx, 0, sizeof(ctx));
+    ox_wipe(&ctx, sizeof(ctx));
     ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
     hit = g_api.GetThreadContext(thread, &ctx) ? 1 : 0;
     CloseHandle(thread);
@@ -3299,7 +3305,7 @@ static int debugger_present(void)
     struct kinfo_proc info;
     size_t len = sizeof(info);
     int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, (int)getpid() };
-    memset(&info, 0, sizeof(info));
+    ox_wipe(&info, sizeof(info));
     if (sysctl(mib, 4, &info, &len, NULL, 0) != 0 || len < sizeof(info)) return 0;
     return (info.kp_proc.p_flag & P_TRACED) != 0;
 #else
@@ -3350,7 +3356,7 @@ OX_API int ox_check(const unsigned char *token, size_t n,
     g_license = (rc == 0) ? 1 : -1;
     g_expiry = (rc == 0) ? load32_le(token + 4) : 0;
     g_ticket = (rc == 0) ? token_ticket(token, n) : 0;
-    memset(g_tag, 0, sizeof(g_tag));
+    ox_wipe(g_tag, sizeof(g_tag));
     if (rc == 0) memcpy(g_tag, tag, 8);
     if (rc == 0) g_last_seen = 0;
     return rc;
@@ -3499,7 +3505,7 @@ static void activation_key(unsigned char out[32])
     memcpy(material + n, tag, 8);
     n += 8;
     sha256(material, n, out);
-    memset(material, 0, sizeof(material));
+    ox_wipe(material, sizeof(material));
 }
 
 /* Checks shared by the online and the cached path. `limit` is the last moment
@@ -3547,14 +3553,14 @@ static int lease_verify(const unsigned char *lease, size_t n, uint32_t now,
         ox_build_ed_pub(pk);
         if (ox_ed25519_verify_ph(lease + OX_LEASE_LEN, lease,
                                  (unsigned long long)OX_LEASE_LEN, pk) != 0) {
-            memset(pk, 0, sizeof(pk));
+            ox_wipe(pk, sizeof(pk));
             return -11;
         }
-        memset(pk, 0, sizeof(pk));
+        ox_wipe(pk, sizeof(pk));
     } else {
         activation_key(key);
         hmac_sha256(key, 32, lease, 44, mac);
-        memset(key, 0, sizeof(key));
+        ox_wipe(key, sizeof(key));
         if (!constant_time_equal(mac, lease + 44, 32)) return -4;
         /* A build without a key does not look at the tail of the long
          * form. It cannot tell a signature from random bytes, so the
@@ -3647,10 +3653,10 @@ static int lease2_verify(const unsigned char *lease, size_t n, uint32_t now,
     ox_build_ed_pub(pk);
     if (ox_ed25519_verify_ph(lease + OX_LEASE2_BODY, lease,
                              (unsigned long long)OX_LEASE2_BODY, pk) != 0) {
-        memset(pk, 0, sizeof(pk));
+        ox_wipe(pk, sizeof(pk));
         return -11;
     }
-    memset(pk, 0, sizeof(pk));
+    ox_wipe(pk, sizeof(pk));
 
     if (!constant_time_equal(lease + 9, fp, 8)) return -5;
     if (ox_all_zero(digest, 32)) return -7;  /* no digest compiled in: refuse */
@@ -3927,7 +3933,7 @@ static void cache_state_mac(const unsigned char *lease, size_t n,
     store32_le(buf + len, epoch); len += 4;
     activation_key(key);
     hmac_sha256(key, 32, buf, len, mac);
-    memset(key, 0, sizeof(key));
+    ox_wipe(key, sizeof(key));
     memcpy(out, mac, 16);
 }
 
@@ -4044,8 +4050,8 @@ OX_API int ox_activation_nonce(unsigned char *out)
     for (i = 0; i < 4; ++i) material[n++] = (unsigned char)(counter >> (8 * i));
     sha256(material, n, digest);
     memcpy(out, digest, 8);
-    memset(material, 0, sizeof(material));
-    memset(digest, 0, sizeof(digest));
+    ox_wipe(material, sizeof(material));
+    ox_wipe(digest, sizeof(digest));
     return 0;
 }
 
@@ -4188,14 +4194,14 @@ static int unpack_core(const unsigned char *blob, size_t blob_len,
 
     /* A failed guard must not decode anything: same silent poison as ox_open. */
     if (g_guard != 1) {
-        memset(out, 0, out_cap < 64 ? out_cap : 64);
+        ox_wipe(out, out_cap < 64 ? out_cap : 64);
         return 1;
     }
 
     /* Case carries information in base64, so the map is keyed by the byte as
        written. A duplicated symbol would make the alphabet ambiguous: reject it
        instead of decoding it into garbage. */
-    memset(map, -1, sizeof(map));
+    memset(map, -1, sizeof(map)); /* nosemgrep: c.lang.security.insecure-use-memset -- int sentinel array (-1 = symbol absent), not secret material */
     for (i = 0; i < 64; ++i) {
         unsigned char sym = (unsigned char)alphabet[i];
         if (map[sym] != -1) return -1;
@@ -4344,7 +4350,7 @@ OX_API int ox_runtime_chunk(uint32_t slice, unsigned char *out, size_t out_cap,
     if (!out_len || !digest) return -1;
     if (slice >= (uint32_t)OX_RT_SLICES) return -2;
     if (g_guard != 1) {
-        if (out && out_cap) memset(out, 0, out_cap < 64 ? out_cap : 64);
+        if (out && out_cap) ox_wipe(out, out_cap < 64 ? out_cap : 64);
         return 1;
     }
     /* A NULL buffer is a size query: force the capacity down, so the decoder
@@ -4554,7 +4560,7 @@ static int ox_mount_frame(uint32_t index, unsigned char *out, size_t out_cap,
         return OX_NEED_BUF;
     }
     if (g_guard != 1) {
-        memset(out, 0, out_cap < 64 ? out_cap : 64);
+        ox_wipe(out, out_cap < 64 ? out_cap : 64);
         *out_len = 0;
         return 1;
     }
@@ -4642,7 +4648,7 @@ static void ox_hmac_begin(ox_hmac_ctx *c, const unsigned char *key, size_t key_l
 {
     unsigned char block[64];
     size_t i;
-    memset(block, 0, sizeof(block));
+    ox_wipe(block, sizeof(block));
     if (key_len > 64) sha256(key, key_len, block);
     else memcpy(block, key, key_len);
     for (i = 0; i < 64; ++i) {
@@ -4651,7 +4657,7 @@ static void ox_hmac_begin(ox_hmac_ctx *c, const unsigned char *key, size_t key_l
     }
     sha256_init(&c->inner);
     sha256_update(&c->inner, block, 64);
-    memset(block, 0, sizeof(block));
+    ox_wipe(block, sizeof(block));
 }
 
 static void ox_hmac_feed(ox_hmac_ctx *c, const unsigned char *p, size_t n)
@@ -4668,8 +4674,8 @@ static void ox_hmac_end(ox_hmac_ctx *c, unsigned char out[32])
     sha256_update(&outer, c->opad, 64);
     sha256_update(&outer, inner, 32);
     sha256_final(&outer, out);
-    memset(inner, 0, sizeof(inner));
-    memset(c->opad, 0, sizeof(c->opad));
+    ox_wipe(inner, sizeof(inner));
+    ox_wipe(c->opad, sizeof(c->opad));
 }
 
 /* one 4-byte big-endian counter, the block index of every stream here */
@@ -4700,10 +4706,10 @@ static int lp2_derive(unsigned char *out, size_t out_len, const char *label,
     info[n++] = '|';
     memcpy(info + n, digest, 32); n += 32;
     if (ox_hkdf_sha256(g_lease_id, 16, g_ck, 32, info, n, out, out_len) != 0) {
-        memset(info, 0, sizeof(info));
+        ox_wipe(info, sizeof(info));
         return -1;
     }
-    memset(info, 0, sizeof(info));
+    ox_wipe(info, sizeof(info));
     return 0;
 }
 
@@ -4743,7 +4749,7 @@ OX_API int ox_secure_pay_auth(const unsigned char nonce[16], uint32_t now,
     ox_hmac_feed(&h, nonce, 16);
     ox_hmac_feed(&h, be, 4);
     ox_hmac_end(&h, tag);
-    memset(pkey, 0, sizeof(pkey));
+    ox_wipe(pkey, sizeof(pkey));
     return 0;
 }
 
@@ -4965,7 +4971,7 @@ OX_API int ox_secure_payload_mount(const unsigned char nonce[16],
 
     /* A duplicated symbol would make the alphabet ambiguous: refuse rather than
      * decode into garbage, same rule as the Lua decoder. */
-    memset(map, -1, sizeof(map));
+    memset(map, -1, sizeof(map)); /* nosemgrep: c.lang.security.insecure-use-memset -- int sentinel array (-1 = symbol absent), not secret material */
     for (i = 0; i < 64; ++i) {
         unsigned char sym = plain[OX_PKG_HEAD + i];
         if (map[sym] != -1) goto done;
@@ -5066,7 +5072,7 @@ static int ox_pkg_frame(uint32_t index, unsigned char *out, size_t out_cap,
         return OX_NEED_BUF;
     }
     if (g_guard != 1) {
-        memset(out, 0, out_cap < 64 ? out_cap : 64);
+        ox_wipe(out, out_cap < 64 ? out_cap : 64);
         *out_len = 0;
         return 1;
     }
@@ -5158,7 +5164,7 @@ OX_API int ox_frame(uint32_t index, unsigned char *out, size_t out_cap, size_t *
         return OX_NEED_BUF;
     }
     if (g_guard != 1) {
-        memset(out, 0, out_cap < 64 ? out_cap : 64);
+        ox_wipe(out, out_cap < 64 ? out_cap : 64);
         *out_len = 0;
         return 1;
     }
@@ -5544,7 +5550,7 @@ static void erase_host_headers(void)
     size = (SIZE_T)dos->e_lfanew + sizeof(IMAGE_NT_HEADERS);
     if (size > 0x1000u) size = 0x1000u;        /* never touch the first section */
     if (!VirtualProtect(host, size, PAGE_READWRITE, &old)) return;
-    memset(host, 0, size);
+    ox_wipe(host, size);
     VirtualProtect(host, size, old, &old);
     FlushInstructionCache(GetCurrentProcess(), host, size);
 }
@@ -5650,7 +5656,7 @@ static void ox_strkey_words(const unsigned char salt[16], uint32_t key[8])
     int i;
     chacha_block(ox_key(), salt, load32_le(salt + 12) ^ OX_STRK_DOMAIN, block);
     for (i = 0; i < 8; ++i) key[i] = load32_le(block + 4 * i);
-    memset(block, 0, sizeof(block));
+    ox_wipe(block, sizeof(block));
 }
 
 OX_API uint32_t ox_strkey(const unsigned char *salt, size_t salt_len, uint32_t index)
@@ -5662,7 +5668,7 @@ OX_API uint32_t ox_strkey(const unsigned char *salt, size_t salt_len, uint32_t i
         return 0x9E3779B9u ^ (index * 0x85EBCA6Bu);
     ox_strkey_words(salt, key);
     word = key[index];
-    memset(key, 0, sizeof(key));
+    ox_wipe(key, sizeof(key));
     return word;
 }
 

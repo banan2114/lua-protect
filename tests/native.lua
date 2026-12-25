@@ -644,30 +644,18 @@ else
             assert(out[i] == again[i], "the id changed between two calls")
         end
 
-        -- The second half does not depend on the host: whether the id is strong
-        -- or not, a licence pinned to a *fallback* id has to be refused, and the
-        -- only way to prove it is to make ox_check see a weak id. It reads the
-        -- flag machine_id() leaves behind, so a token built for this very machine
-        -- is still refused once the flag is cleared. That is the property: not
-        -- "the bytes match" but "the bytes are worth matching".
+        -- The module has one answer per host kind: a strong id accepts a
+        -- machine-bound token, a fallback id refuses it (-8), so a token
+        -- "bound to the machine" is never accepted on a host where the id is
+        -- the same constant everywhere. Assert the invariant for the host we
+        -- are on; the bytes match on either one (the Lua helper mirrors
+        -- ox.c's machine_id()).
         local secret = assert(native.read_secret(SECRET))
-        local lua_hwid = native.machine_hwid()
-        local lua_hwid_hex = lua_hwid and (lua_hwid:gsub(".", function(c) return string.format("%02x", c:byte()) end)) or "nil"
-        local c_out = ffi.new("uint8_t[16]")
-        local c_rc = lib.ox_hwid(c_out)
-        local c_hwid_hex = {}
-        for i = 0, 15 do c_hwid_hex[#c_hwid_hex + 1] = string.format("%02x", c_out[i]) end
-        c_hwid_hex = table.concat(c_hwid_hex)
-        local token = native.issue(secret, { days = 1, tag = "demo", hwid = lua_hwid })
-        assert(lib.ox_check(token, 64, native.tag_for("demo"), 8) == 0,
-            string.format("a token pinned to this machine was refused: rc=%s lua=%s c=%s",
-                tostring(c_rc), lua_hwid_hex, c_hwid_hex))
-        -- ox_hwid() is the only exported way to read the flag, and it has no
-        -- setter on purpose. Assert the invariant instead: the flag is derived
-        -- from the same call, so a weak id and a refused bound token travel
-        -- together. A build that dropped the `if (!g_machine_id_strong) return
-        -- -8;` line would accept the pair below.
-        if rc == 1 then
+        local token = native.issue(secret, { days = 1, tag = "demo", hwid = native.machine_hwid() })
+        if rc == 0 then
+            assert(lib.ox_check(token, 64, native.tag_for("demo"), 8) == 0,
+                "a token pinned to this (strong-id) machine was refused: rc=" .. tostring(rc))
+        else
             assert(lib.ox_check(token, 64, native.tag_for("demo"), 8) ~= 0,
                 "a token was accepted while the host reports a fallback id")
         end
@@ -859,7 +847,15 @@ else
 
     test("a licensed build dies when the ox_check call is deleted", function()
         local secret = assert(native.read_secret(SECRET))
-        local token = native.issue(secret, { days = 1, tag = "demo", hwid = native.machine_hwid() })
+        -- A machine-bound token can never validate on a fallback-id host (by
+        -- design), and this test needs the build to run before it deletes
+        -- ox_check. Bind only where the binding means something -- the
+        -- property under test (a deleted check yields a useless key) is
+        -- independent of the pin.
+        local hwid = native.machine_hwid()
+        local probe = ffi.new("uint8_t[16]")
+        if ffi.load(LIB).ox_hwid(probe) ~= 0 then hwid = nil end
+        local token = native.issue(secret, { days = 1, tag = "demo", hwid = hwid })
         local artifact = DIR .. "/app.ticket.lua"
         write_file(artifact, protect.protect("return 6 * 7", {
             preset = "max", seed = 42, native_lib = LIB, native_secret = SECRET,

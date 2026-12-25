@@ -62,5 +62,5 @@ server/*.lease
 # builder's transient payload package, moved into server-data/payloads/ by
 # the Online Mode flow.
 server-data/
-dist/
+/dist/
 payload-*.bin

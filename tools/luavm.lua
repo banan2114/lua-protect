@@ -3355,7 +3355,7 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         "local __unpack=unpack\nlocal function __pack(...) return {n=select('#',...),...} end\n",
         getconst_src,
         (layout.vord == 1)
-            and ("local function __readu(s,p) local v,n=0,0; " .. __u_open .. " local b=string.byte(s,p); if not b then error('truncated bytecode') end; p=p+1; n=n+1; if n>7 then error('bad bytecode integer') end; v=v*128+(b%128); if b<128 then return v,p end" .. __u_close .. " end\n")
+            and ("local function __readu(s,p) local v,n=0,0; " .. __u_open .. " local b=string.byte(s,p); if not b then error('truncated bytecode') end; p=p+1; n=n+1; if n>8 then error('bad bytecode integer') end; v=v*128+(b%128); if b<128 then return v,p end" .. __u_close .. " end\n")
             or ("local function __readu(s,p) local v,m=0,1; " .. __u_open .. " local b=string.byte(s,p); if not b then error('truncated bytecode') end; p=p+1; v=v+(b%128)*m; if b<128 then return v,p end; m=m*128; if m>562949953421312 then error('bad bytecode integer') end" .. __u_close .. " end\n"),
         "local function __decode(proto,pc,code) local s=code[pc]; if not s then return nil end local op=string.byte(s,__LAY_OP); local abit=string.byte(s,__LAY_ABIT); local p=3; local n=(abit-__ARGB)%256; local a={}; for i=1,n do local tag=string.byte(s,p); p=p+1; if tag==__TAG_NUM then a[i],p=__readu(s,p) elseif tag==__TAG_TAB then local len; len,p=__readu(s,p); local xs={}; for j=1,len do xs[j],p=__readu(s,p) end; a[i]=xs else error('bad bytecode operand') end end; return op,a end\n",
         "local __code_cache=setmetatable({}, {__mode='k'}); local __code_order={}; local __code_used={}; "

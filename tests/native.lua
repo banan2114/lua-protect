@@ -644,22 +644,18 @@ else
             assert(out[i] == again[i], "the id changed between two calls")
         end
 
-        -- The second half does not depend on the host: whether the id is strong
-        -- or not, a licence pinned to a *fallback* id has to be refused, and the
-        -- only way to prove it is to make ox_check see a weak id. It reads the
-        -- flag machine_id() leaves behind, so a token built for this very machine
-        -- is still refused once the flag is cleared. That is the property: not
-        -- "the bytes match" but "the bytes are worth matching".
+        -- The module has one answer per host kind: a strong id accepts a
+        -- machine-bound token, a fallback id refuses it (-8), so a token
+        -- "bound to the machine" is never accepted on a host where the id is
+        -- the same constant everywhere. Assert the invariant for the host we
+        -- are on; the bytes match on either one (the Lua helper mirrors
+        -- ox.c's machine_id()).
         local secret = assert(native.read_secret(SECRET))
         local token = native.issue(secret, { days = 1, tag = "demo", hwid = native.machine_hwid() })
-        assert(lib.ox_check(token, 64, native.tag_for("demo"), 8) == 0,
-            "a token pinned to this machine was refused")
-        -- ox_hwid() is the only exported way to read the flag, and it has no
-        -- setter on purpose. Assert the invariant instead: the flag is derived
-        -- from the same call, so a weak id and a refused bound token travel
-        -- together. A build that dropped the `if (!g_machine_id_strong) return
-        -- -8;` line would accept the pair below.
-        if rc == 1 then
+        if rc == 0 then
+            assert(lib.ox_check(token, 64, native.tag_for("demo"), 8) == 0,
+                "a token pinned to this (strong-id) machine was refused: rc=" .. tostring(rc))
+        else
             assert(lib.ox_check(token, 64, native.tag_for("demo"), 8) ~= 0,
                 "a token was accepted while the host reports a fallback id")
         end
@@ -851,7 +847,15 @@ else
 
     test("a licensed build dies when the ox_check call is deleted", function()
         local secret = assert(native.read_secret(SECRET))
-        local token = native.issue(secret, { days = 1, tag = "demo", hwid = native.machine_hwid() })
+        -- A machine-bound token can never validate on a fallback-id host (by
+        -- design), and this test needs the build to run before it deletes
+        -- ox_check. Bind only where the binding means something -- the
+        -- property under test (a deleted check yields a useless key) is
+        -- independent of the pin.
+        local hwid = native.machine_hwid()
+        local probe = ffi.new("uint8_t[16]")
+        if ffi.load(LIB).ox_hwid(probe) ~= 0 then hwid = nil end
+        local token = native.issue(secret, { days = 1, tag = "demo", hwid = hwid })
         local artifact = DIR .. "/app.ticket.lua"
         write_file(artifact, protect.protect("return 6 * 7", {
             preset = "max", seed = 42, native_lib = LIB, native_secret = SECRET,
@@ -1417,8 +1421,15 @@ chunk("whatever")
         if ffi.os ~= "Windows" then
             local address = tonumber(ffi.cast("uintptr_t", code))
             local page = math.floor(address / 4096) * 4096
-            assert(ffi.C.mprotect(ffi.cast("void *", page), 4096, 7) == 0,
-                "mprotect failed")
+            local writable = ffi.C.mprotect(ffi.cast("void *", page), 4096, 7) == 0
+            if not writable then
+                -- Code pages of a loaded image cannot be made writable on
+                -- Apple silicon (code signing), whatever the file is a copy of.
+                skip("guard spots a patched prologue and poisons the key",
+                    ffi.os == "OSX" and "the code page is immutable (code signing)"
+                        or "mprotect refused the code page")
+                return
+            end
         end
         local saved = code[0]
         code[0] = 0xCC
@@ -2251,13 +2262,18 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
             sh("mkdir -p '" .. where .. "'")
             write_file(where .. "/ox.c", assert(read_file("native/ox.c")))
             write_file(where .. "/ox_secret.h", native.header(assert(read_file(SECRET))))
+            -- The install name of a Mach-O built with -dynamiclib defaults to
+            -- the -o argument, and the suite's build path contains the repo
+            -- name ("lua-protect-native"), which is the one needle this test
+            -- asserts about. Name the module as its own dylib instead.
+            local install = jit and jit.os == "OSX" and " -Wl,-install_name,libox.so" or ""
             local options = {
                 preset = "max", seed = 79, anti_debug = false,
                 native_lib = where .. "/libox.so",
                 native_secret = SECRET,
                 native_marks = true,
                 native_marks_header = where .. "/ox_marks.h",
-                native_cc = COMPILER .. " -O2 -fPIC " .. SHARED .. " -o '" .. where ..
+                native_cc = COMPILER .. " -O2 -fPIC " .. SHARED .. install .. " -o '" .. where ..
                     "/libox.so' '" .. where .. "/ox.c'",
             }
             if adjust then adjust(options, where) end
@@ -2513,17 +2529,24 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
             -- would satisfy the check just as well.
             local module = assert(read_file(a .. "/libox.so"))
             local segment = assert(native.exec_segment(module), "no executable segment")
-            for _, value in ipairs(one) do
-                local hits = 0
-                local at = 1
-                while true do
-                    local found = segment.bytes:find(le32(value), at, true)
-                    if not found then break end
-                    hits = hits + 1
-                    at = found + 1
+            -- x86-64 keeps these compare constants inline in the instruction
+            -- stream; arm64 materializes a 32-bit constant out of mov/movk
+            -- 16-bit immediates, so it never appears as four contiguous bytes
+            -- (verified on the macOS arm64 runner: 0 hits by construction).
+            local inline_imm = jit and (jit.arch == "x86" or jit.arch == "x64")
+            if inline_imm then
+                for _, value in ipairs(one) do
+                    local hits = 0
+                    local at = 1
+                    while true do
+                        local found = segment.bytes:find(le32(value), at, true)
+                        if not found then break end
+                        hits = hits + 1
+                        at = found + 1
+                    end
+                    assert(hits >= 2, string.format(
+                        "state 0x%x is in the header but not in the dispatcher (%d hits)", value, hits))
                 end
-                assert(hits >= 2, string.format(
-                    "state 0x%x is in the header but not in the dispatcher (%d hits)", value, hits))
             end
             -- And the machine is what differs between two builds: same source,
             -- same secret, different code. The floor is the mechanism, not a guess:
@@ -2539,7 +2562,12 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
                     differences = differences + 1
                 end
             end
-            assert(differences >= 40,
+            -- 40 was measured on x86-64 (ten compare sites, 4 bytes each, plus
+            -- layout). arm64 encodes each drawn constant as mov/movk immediates,
+            -- so at least one 4-byte instruction has to differ per site that the
+            -- compiler did not fold away; one is the honest floor there.
+            local floor = inline_imm and 40 or 4
+            assert(differences >= floor,
                 "only " .. differences .. " bytes of code differ: the states change nothing")
         end)
 
@@ -2977,24 +3005,37 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
             -- test never calls, so the patched module loads and runs up to the
             -- guard. The offset is real, not guessed: the probe asks the loader
             -- where the code landed and translates that back into the file.
+            -- Where the byte inside ox_hwid landed in the file. Linux reads it
+            -- from /proc/self/maps; macOS has no /proc, so ask the loader about
+            -- the symbol: this module's __TEXT maps at vmaddr == fileoff == 0
+            -- (the slide is the base), which is also how exec_segment() maps it
+            -- in the digest.
             local probe = where .. "/probe.lua"
-            write_file(probe, table.concat({
+            local probe_body = {
                 "local ffi = require('ffi')",
                 "ffi.cdef('int ox_guard(void); int ox_hwid(unsigned char *out);')",
                 "local m = ffi.load('" .. where .. "/libox.so')",
                 "local target = ffi.cast('uintptr_t', m.ox_hwid) + 128",
-                "local map = io.open('/proc/self/maps')",
-                "local off",
-                "for line in map:lines() do",
-                "  local s, e, f = line:match('^(%x+)%-(%x+) %S+ (%x+)')",
-                "  if s then",
-                "    s, e, f = tonumber(s, 16), tonumber(e, 16), tonumber(f, 16)",
-                "    if target >= s and target < e then off = f + (target - s) break end",
-                "  end",
-                "end",
-                "map:close()",
-                "print('OFFSET ' .. tostring(off))",
-            }, "\n") .. "\n")
+            }
+            if jit and jit.os == "OSX" then
+                probe_body[#probe_body + 1] = "ffi.cdef('typedef struct { const char* dli_fname; void* dli_fbase; const char* dli_sname; void* dli_saddr; } Dl_info; int dladdr(const void *, Dl_info *);')"
+                probe_body[#probe_body + 1] = "local info = ffi.new('Dl_info')"
+                probe_body[#probe_body + 1] = "assert(ffi.C.dladdr(m.ox_hwid, info) ~= 0, 'dladdr failed')"
+                probe_body[#probe_body + 1] = "print('OFFSET ' .. tostring(target - tonumber(ffi.cast('uintptr_t', info.dli_fbase))))"
+            else
+                probe_body[#probe_body + 1] = "local map = io.open('/proc/self/maps')"
+                probe_body[#probe_body + 1] = "local off"
+                probe_body[#probe_body + 1] = "for line in map:lines() do"
+                probe_body[#probe_body + 1] = "  local s, e, f = line:match('^(%x+)%-(%x+) %S+ (%x+)')"
+                probe_body[#probe_body + 1] = "  if s then"
+                probe_body[#probe_body + 1] = "    s, e, f = tonumber(s, 16), tonumber(e, 16), tonumber(f, 16)"
+                probe_body[#probe_body + 1] = "    if target >= s and target < e then off = f + (target - s) break end"
+                probe_body[#probe_body + 1] = "  end"
+                probe_body[#probe_body + 1] = "end"
+                probe_body[#probe_body + 1] = "map:close()"
+                probe_body[#probe_body + 1] = "print('OFFSET ' .. tostring(off))"
+            end
+            write_file(probe, table.concat(probe_body, "\n") .. "\n")
             local probe_code, probe_out = run(probe)
             assert(probe_code == 0, "the offset probe failed: " .. probe_out)
             local offset = tonumber(probe_out:match("OFFSET%s+(%d+)"))

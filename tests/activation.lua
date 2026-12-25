@@ -979,7 +979,10 @@ else
             write_file(POISON .. "/curl",
                 "#!/bin/sh\ntouch \"$HOME/curl-was-called\"\nexit 99\n")
             sh("chmod +x '" .. POISON .. "/curl'")
+            -- This test is about the transport, not the approval queue: the
+            -- server runs in open mode (the default is approve) on purpose.
             sh("setsid env ACTIVATION_SECRET='" .. SECRET_PATH .. "' ACTIVATION_HOST=127.0.0.1"
+                .. " ACTIVATION_APPROVE=open"
                 .. " ACTIVATION_PORT=" .. port .. " ACTIVATION_STORE='" .. FFIDIR .. "/store.json'"
                 .. " python3 server/activate_server.py >'" .. FFIDIR .. "/server.log' 2>&1 & echo $! > '"
                 .. FFIDIR .. "/server.pid'")

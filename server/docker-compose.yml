@@ -43,7 +43,7 @@ services:
       # Approval flow: "open" (default) or "approve" (every new machine waits
       # for the operator). ACTIVATION_ADMIN turns the admin API on; it needs a
       # token, and it refuses to start without one.
-      ACTIVATION_APPROVE: "${ACTIVATION_APPROVE:-open}"
+      ACTIVATION_APPROVE: "${ACTIVATION_APPROVE:-approve}"
       ACTIVATION_ADMIN: "${ACTIVATION_ADMIN:-}"
       ACTIVATION_ADMIN_TOKEN: "${ACTIVATION_ADMIN_TOKEN:-}"
       ACTIVATION_ADMIN_HOST: "127.0.0.1"

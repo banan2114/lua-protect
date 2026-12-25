@@ -1,12 +1,13 @@
 # Activation Protocol
 
-`lua-protect` supports lease-based activation and online payload delivery with the native module (`--dialect lua51` + `--native-lib`), and online payload delivery without the module on dialect hosts (`--dialect luau|lua52|lua53|cfxlua`, pure Lua — see below).
+`lua-protect` supports lease-based activation and online payload delivery with the native module (`--dialect lua51` + `--native-lib`), online payload delivery without the module on dialect hosts (`--dialect luau|lua52|lua53|cfxlua`, pure Lua — see below), and the LPACT2 secure online mode (`--secure-online`, see the last section).
 
 ## Wire Format
 
 - **Request**: `LPACT1 <hwid> <fp> <nonce> <tag> <now>`.
 - **Lease**: 76 bytes (+ 64-byte Ed25519 signature when `--activate-sign-key` is used).
 - **Online payload blob**: `"LPP1"` + u32le frame count + 4-byte digest (bytes 9..12, 1-based) + frame lengths + offsets + encrypted bytes.
+- **Secure request**: `LPACT2 <hwid> <fp> <nonce> <tag> <epk> <now>` (see the last section).
 - `--activate-url` enforces HTTPS (HTTP allowed only for loopback testing).
 
 ## Transport
@@ -46,3 +47,142 @@ A `--dialect luau|lua52|lua53|cfxlua` build with `--online-payload` and no `--na
 `tests/online-pure.lua` covers serve, offline-cached, deny, forged-blob, bad-signature and unsigned-lease cases per dialect.
 
 See [`server.md`](server.md) and [`getting-started.md`](getting-started.md) to run the reference server.
+
+## Secure online (LPACT2): status and migration
+
+**Status: built and tested end to end.** `--secure-online` produces an
+activation-gated artifact that keeps the frame keys, the package and every
+decoded frame inside the native module; neither the artifact nor the network
+ever sees plaintext. It implies `--online-payload` and has no LPACT1
+fallback.
+
+### How it works
+
+Build time:
+
+- The payload is packed as a one-file **package** instead of the LPP1 blob:
+  `"LPS2"` + u32le frame count + u32le digest key + u32le alphabet length +
+  u32le blob length + u32le build digest + the base64 alphabet, then per frame
+  the text length, the body length and the digest, then the encoded bytes. The
+  frame key is *not* in it: the module derives it from its own embedded secret
+  when `ox_open()` runs (`ox_secure_payload_mount()` in `native/ox.c`). A
+  package plus a client's CK therefore opens nothing -- the module is the
+  third part. The package is written to `payload-<fp>.bin` (or
+  `--online-payload-file`); copy it into the server's `ACTIVATION_PAYLOADS`
+  directory as `<fp>.bin`. The plaintext package is yours to keep (mode 0600).
+- The package's SHA-256 is compiled into the module as `OX_BUILD_DIGEST`; the
+  builder rebuilds the module once the package exists, and refuses to ship if
+  the rebuilt module is missing `ox_secure_payload_mount` (with a cross-built
+  module it warns instead, since the builder cannot load a foreign binary --
+  run the artifact once on the target OS before shipping). The module and the
+  artifact must not be shipped apart.
+- The loader carries the LPACT2 client (`secure_activation_stanza()` in
+  `tools/luavm.lua`): two requests, all cryptography in the module.
+
+Run time, per start:
+
+1. `POST /activate` with
+   `LPACT2 hwid=<32 hex> fp=<16 hex> nonce=<32 hex> tag=<16 hex> epk=<64 hex> now=<unix>`,
+   where `epk` is a fresh ephemeral X25519 public key drawn by the module.
+   The server checks the deny list, honeypots and approval first; a machine
+   waiting for approval gets `pending` and no lease. It signs a lease v2
+   (Ed25519ph, 161-byte body, fixed offsets: see `native/ox.c`, "LPACT2"),
+   derives CK from the master key with HKDF, wraps CK under an ephemeral
+   X25519 secret (encrypt-then-MAC) and drops the server's ephemeral private
+   key. Reply: `LPACT2 lease=<450 hex> wnonce=<32 hex> wck=<64 hex> wtag=<64 hex>`.
+2. `ox_secure_unwrap()` verifies the lease v2 signature, fingerprint, digest,
+   HWID, expiry and the client key, then the wrap tag, and only then unwraps
+   CK. LPACT1 entry points return `-12` in secure builds: no fallback.
+3. `POST /payload` (the sibling `/payload` of the activation URL, last path
+   segment swapped at build time) with
+   `LPACT2-PAY aid=<activation id> nonce=<32 hex> tag=<64 hex> now=<unix>`,
+   where the tag is an HMAC ox_secure_pay_auth() computes from the CK inside
+   the module -- only this activation can ask. The server looks the activation
+   up by `aid` (nothing trusts the request beyond the single-issuance value
+   and the tag), re-derives CK per request, checks the tag, re-checks the
+   stored package's SHA-256 against the digest recorded at issuance (a file
+   swapped after issuance is refused), re-encrypts it under fresh keys derived
+   from CK, and answers `LPACT2PKG nonce=<32 hex> tag=<64 hex>` + newline +
+   ciphertext.
+4. `ox_secure_payload_mount()` verifies the tag before decrypting, checks the
+   plaintext SHA-256 against `OX_BUILD_DIGEST`, unpacks each frame in C, and
+   the frame reader refuses to hand Lua `ox_frames()` until a payload is
+   mounted. Any failure on any step -- refused activation, bad wrap, bad tag,
+   wrong digest -- is the same silent `damaged payload` as a corrupted build.
+
+A secure build does not read or write the lease cache: every start is a live
+`/activate` + `/payload` exchange. A machine with no route to the server
+never starts; an already-running process whose lease lapses loses it the
+same way an expired licence token does (`ox_lease_lapsed`, in C).
+
+### Build-time rules that are enforced now (`tools/luaprotect.lua`)
+
+`--secure-online` implies `--online-payload` and needs `--native-lib` (refused
+for pure-Lua builds, with no silent downgrade), `--activate-sign-key`,
+`--activate-url` whose last path segment can be swapped for `/payload` (no
+query, fragment or trailing slash; the typical value is the server's
+`/activate`), `--native-cc` (the module carries the
+package digest and is rebuilt once the package exists; a module that was not
+rebuilt refuses every mount, so it is a build-time error), and a
+`payload_stages` of 1 (a secure build fetches one package; stacking stages is
+refused, not half-working). `--activate-transport host` needs
+`--trust-host-transport` (the host callback sees the request and the reply;
+use only for hosts you control). `--trust-host-transport` without
+`--secure-online` is an error. The default `ffi` transport keeps its
+`_G.__lp_activate`-first order with the in-process POST as the fallback, as
+do the LPACT1 builds; every byte of it is checked inside the module, so the
+worst a hostile callback can do is refuse to answer.
+
+### Server side
+
+Secure mode is `ACTIVATION_SECURE=1` with `LP_MASTER_KEY_HEX` or
+`LP_MASTER_KEY_FILE` (mode 0600, 32+ bytes) and `ACTIVATION_SIGN_KEY`; secure
+mode refuses to start without them. The package the builder wrote goes into
+`ACTIVATION_PAYLOADS` as `<fp>.bin`, exactly like an `--online-payload`
+blob. Replay: `SHA256(nonce|fp)` and each issued `activation_id` are kept
+until the lease ends plus the clock skew; `/payload` re-derives CK per
+request and drops it, so a dump of the server process opens nothing.
+
+### What is tested
+
+- `tests/secure_online.lua` -- the native module against the server's own
+  issuance code: 14 LPACT2 scenarios (genuine, wrong private key, tampered
+  wrap nonce/CK/wrap tag/expiry/signature, unsigned lease, wrong fingerprint,
+  digest mismatch, expired, other/tampered blob), plus LPACT1 refused with
+  `-12`, plus RFC 7748 / 5869 / 4231 vectors.
+- `tests/secure_mock.lua` -- artifact-level, end to end: builds a real secure
+  artifact with the real builder, runs it once live against the real server
+  (a logging proxy captures both exchanges), then reruns it against a native
+  boundary mocked to open/unwrap/mount successfully but answer the frame
+  accessors with garbage; the payload never executes, and no plaintext frame,
+  package byte or `LPS2` magic crosses the boundary. Wired into `make test`
+  and both CI jobs (Linux and macOS). POSIX-only harness (cc/clang, python3
+  on loopback, `cp`/`rm`/`nohup`/`kill`); anywhere else it skips with the
+  reason printed -- there is no silent green on an unsupported platform.
+- `server/test_activate_server.py` -- `SecureOnlineProbe`: live HTTP checks
+  for `/activate` and `/payload` (issuance of a wrapped lease and no blob on
+  `/activate`, `/payload` refusing an activation body, the package fetch,
+  wrong tag, unknown activation, replayed activation, pending machines) plus
+  the cryptography vectors.
+- `tests/luaprotect.lua` -- the `T7` builder refusals: each invalid
+  `--secure-online` combination refuses with its own reason, never a silent
+  downgrade.
+
+**Migration.**
+
+1. Deploy the server first, with `ACTIVATION_SECURE=1`, `LP_MASTER_KEY_*` and
+   `ACTIVATION_SIGN_KEY` set. Nothing else changes for existing clients.
+2. Existing embedded (`native_embed`, `native_payload`) and LPACT1 online builds
+   are unaffected. They still speak LPACT1 to a server that is not in secure
+   mode.
+3. A secure client cannot use LPACT1. Once a build is secure, the module refuses
+   the bearer lease, so the server must answer LPACT2 for it.
+4. `ACTIVATION_APPROVE` now defaults to `approve`. Set `ACTIVATION_APPROVE=open`
+   to keep the old behaviour; the server prints a warning when it starts.
+
+**Embedded and offline modes are obfuscation, not anti-piracy.** A payload
+compiled into the artifact, or a lease cached on the machine, can be recovered by
+someone who controls that machine. These modes make casual copying and reading
+harder. They are not a licence-enforcement boundary. Only the online secure mode
+keeps the keys off the machine; even there, a hostile host can deny service, but
+it cannot read the payload or forge a start.

@@ -178,9 +178,11 @@ the script is safe.
 
 ## Approving machines (the operator's side)
 
-By default the service decides by itself: a good HMAC, inside the quota, not on
-the deny list. Set `ACTIVATION_APPROVE=approve` and every machine that has never
-been seen becomes a **request** instead:
+By default every machine that has never been seen becomes a **request** for the
+operator (`ACTIVATION_APPROVE=approve`, the default). Nothing is leased, and no
+key is handed out, until you approve it. Only `ACTIVATION_APPROVE=open` lets the
+service decide by itself (a good HMAC, inside the quota, not on the deny list);
+that is an explicit opt-in and the server prints a warning when it starts:
 
 ```
 artifact  → POST /activate   →  403 LPACT1 error=pending
@@ -405,7 +407,9 @@ artifact loads.
 | `ACTIVATION_DENY_FP` | — | revoked build fingerprints, comma separated 16-hex; their requests get `error=revoked` |
 | `ACTIVATION_HONEYPOT_TAGS` | — | canary tags planted by `--honeypot` builds (16-hex, comma separated); presenting one is logged under `honeypots` in `/admin/status` and refused like a denial, never leased |
 | `ACTIVATION_STORE` | — | JSON file for nonces and machines; unset = memory only |
-| `ACTIVATION_APPROVE` | `open` | `approve` = every new machine waits for the operator (see above) |
+| `ACTIVATION_APPROVE` | `approve` | every new machine waits for the operator (see above). `open` is opt-in: machines activate on their own, and the server prints a warning at startup |
+| `ACTIVATION_SECURE` | off | `1` turns on secure mode (LPACT2). It refuses to start without `LP_MASTER_KEY_HEX` or `LP_MASTER_KEY_FILE` (32+ bytes) and without `ACTIVATION_SIGN_KEY` |
+| `LP_MASTER_KEY_HEX` / `LP_MASTER_KEY_FILE` | — | the server master key, from which each activation's CK is derived. Never commit it. The file must be mode 0600 |
 | `ACTIVATION_ADMIN` | off | `1` turns the admin API on; needs `ACTIVATION_ADMIN_TOKEN` |
 | `ACTIVATION_ADMIN_TOKEN` | — | bearer token for the admin API, 16+ characters |
 | `ACTIVATION_ADMIN_HOST` | `127.0.0.1` | must be loopback; anything else is refused at startup |

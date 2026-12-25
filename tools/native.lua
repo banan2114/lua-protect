@@ -340,6 +340,14 @@ function M.junk_header(opts)
         string.format("#define OX_JUNK_LEN %du", len),
         string.format("#define OX_JUNK_SEED 0x%08Xu", seed),
         "",
+        -- __attribute__((used)): clang at -O2 can fold the strided stir loop into
+        -- one volatile store, which leaves this array with no references and
+        -- deletes it -- the build then ships a module without the junk, and the
+        -- --native-junk test cannot find the bytes it was promised. The attribute
+        -- is the builder-side guarantee that the table reaches the file.
+        "#if defined(__GNUC__)",
+        "__attribute__((used))",
+        "#endif",
         "static const unsigned char ox_junk_bytes[OX_JUNK_LEN] = {",
     }
     local line = {}
@@ -918,6 +926,14 @@ function M.text_header(bytes, secret, mac, mac2)
         "",
         "#define OX_TEXT_SEAL 1",
         "",
+        -- On Apple, a plain `static const` with no relocations lands in
+        -- __TEXT,__const. The text seal covers __TEXT verbatim (only the
+        -- LC_UUID is blanked), so slots there change with every link and the
+        -- seal can never match. __DATA_CONST is hashed by the data seal with
+        -- the slots zeroed -- where ELF keeps .rodata and PE keeps .rdata.
+        "#if defined(__APPLE__)",
+        "__attribute__((section(\"__DATA_CONST,__const\")))",
+        "#endif",
         "static const unsigned char OX_TEXT_SEAL_MAC[32] = {",
     }
     for _, line in ipairs(masked_lines(digest, 0x4f585458)) do parts[#parts + 1] = line end
@@ -926,6 +942,9 @@ function M.text_header(bytes, secret, mac, mac2)
         parts[#parts + 1] = ""
         parts[#parts + 1] = "#define OX_SEAL_DATA 1"
         parts[#parts + 1] = ""
+        parts[#parts + 1] = "#if defined(__APPLE__)"
+        parts[#parts + 1] = "__attribute__((section(\"__DATA_CONST,__const\")))"
+        parts[#parts + 1] = "#endif"
         parts[#parts + 1] = "static const unsigned char OX_SEAL_MAC2[32] = {"
         for _, line in ipairs(masked_lines(mac2, M.DATA_SEAL_DOMAIN)) do parts[#parts + 1] = line end
         parts[#parts + 1] = "};"
@@ -1383,22 +1402,53 @@ end
 
 --- Machine id of this box, computed exactly like machine_id() in native/ox.c
 --- for the current platform (Windows uses the module instead).
+-- OSX host UUID, probed once per process. Mirrors machine_id() in native/ox.c:
+-- the same gethostuuid source, the same bytes, so a licence token built here and
+-- the module's own check can never drift apart on the same machine. (The old
+-- path parsed `ioreg`'s IOPlatformUUID -- a second, unsynchronized source that
+-- disagrees with the module whenever one of the two cannot answer.) The arity
+-- is picked by the Darwin release: macOS 14 (Darwin 23) gave gethostuuid a
+-- second out-parameter, and calling the other form corrupts the stack. The
+-- uname struct name is deliberately not `utsname`: a host program may have its
+-- own layout for the same tag and the FFI takes the last declaration it sees.
+local macos_hostuuid -- nil = not probed; false = unavailable; string = material
+local function macos_host_uuid()
+    if macos_hostuuid ~= nil then return macos_hostuuid or nil end
+    local ffi_ok, ffi = pcall(require, "ffi")
+    if not ffi_ok or ffi.os ~= "OSX" then
+        macos_hostuuid = false
+        return nil
+    end
+    local ok, material = pcall(function()
+        ffi.cdef("struct lp_utsname { char sysname[256]; char nodename[256]; char release[256]; char version[256]; char machine[256]; };")
+        ffi.cdef("int uname(struct lp_utsname *);")
+        local uts = ffi.new("struct lp_utsname")
+        if ffi.C.uname(uts) ~= 0 then return nil end
+        local darwin = tonumber((ffi.string(uts.release) or ""):match("^(%d+)")) or 0
+        local uuid = ffi.new("uint8_t[16]")
+        if darwin >= 23 then
+            -- gethostuuid() fails with EFAULT when the timespec pointer is not
+            -- valid memory (NULL), so hand it a zeroed one: zeroed fields mean
+            -- "wait indefinitely", complete on any booted machine.
+            ffi.cdef("struct lp_timespec { int64_t tv_sec; int64_t tv_nsec; };")
+            ffi.cdef("int gethostuuid(unsigned char *id, const struct lp_timespec *waitp);")
+            local wait = ffi.new("struct lp_timespec")
+            if ffi.C.gethostuuid(uuid, wait) ~= 0 then return nil end
+        else
+            ffi.cdef("int gethostuuid(unsigned char *id);")
+            if ffi.C.gethostuuid(uuid) ~= 0 then return nil end
+        end
+        return ffi.string(uuid, 16)
+    end)
+    macos_hostuuid = (ok and material) or false
+    return macos_hostuuid or nil
+end
+
 function M.machine_hwid()
     local material
     local ffi_ok, ffi = pcall(require, "ffi")
     if ffi_ok and ffi.os == "OSX" then
-        local pipe = io.popen("ioreg -rd1 -c IOPlatformExpertDevice 2>/dev/null")
-        local text = pipe and pipe:read("*a") or ""
-        if pipe then pipe:close() end
-        local uuid = text:match('"IOPlatformUUID"%s*=%s*"([0-9A-Fa-f-]+)"')
-        if uuid then
-            local hex = uuid:gsub("-", "")
-            if #hex == 32 then
-                material = (hex:gsub("..", function(h)
-                    return string.char(tonumber(h, 16))
-                end))
-            end
-        end
+        material = macos_host_uuid()
     end
     for _, path in ipairs({ "/etc/machine-id", "/var/lib/dbus/machine-id" }) do
         if material then break end

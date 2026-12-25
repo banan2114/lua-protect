@@ -460,7 +460,13 @@ __nx=(function(__bd)
    local __dp=__C.mkdtemp(__buf)
    if __dp~=nil then
     __dir=__ff.string(__dp) __file=__dir..'/'..__nm
-    local __fd=__C.open(__file,193,__ff.cast('int',448))
+    -- O_WRONLY|O_CREAT|O_EXCL: 193 on Linux (1|64|128). The BSDs use different
+    -- values (macOS/FreeBSD: 1|0x0200|0x0800); a wrong mask there never creates
+    -- a partial file (the flag set without O_CREAT cannot open a nonexistent
+    -- file), so try this platform's first, then the other.
+    local __fl=(__ff.os=='Linux') and 193 or 2561
+    local __fd=__C.open(__file,__fl,__ff.cast('int',448))
+    if not __fd or __fd<0 then __fd=__C.open(__file,(__fl==193) and 2561 or 193,__ff.cast('int',448)) end
     if __fd and __fd>=0 then __wr(__fd,__bd) __C.close(__fd) else __err='cannot create temp file in '..__dir end
    else __err='cannot create temp dir' end
   end
@@ -1012,6 +1018,39 @@ local function render_payload_blob(texts, digest)
     return table.concat(parts)
 end
 
+-- --secure-online: the package the activation server holds and sends.
+--
+-- Same frames, lengths and digests the Lua decoder would have used, plus the
+-- digest key and the base64 alphabet, in one file. What is *not* in it is the
+-- frame key: that is the payload key, which the module derives from its own
+-- embedded secret when ox_open() runs (see ox_secure_payload_mount() in
+-- native/ox.c). A package plus a client's CK therefore still opens nothing --
+-- the module is the third part -- and the artifact holds no frame at all.
+--
+--   "LPS2"  u32le frames  u32le digest_key  u32le alphabet_len
+--   u32le blob_len  u32le payload_sum  alphabet  frames*u32le text lengths
+--   frames*u32le body lengths  frames*u32le digests  blob
+--
+-- The decoder needs both lengths per frame: the text length to slice the
+-- base64 (separators are skipped, so the count is what bounds the read), and
+-- the body length to size the descramble/LZSS passes and to know when the
+-- decode is done. The body length is what the artifact also keeps as
+-- __plen (it trims the base64 padding with it).
+local function render_secure_package(texts, text_lens, lens, digests, digest_key, alphabet, digest)
+    local function le32(v)
+        return string.char(v % 256, math.floor(v / 256) % 256,
+            math.floor(v / 65536) % 256, math.floor(v / 16777216) % 256)
+    end
+    local blob = table.concat(texts)
+    local parts = { "LPS2", le32(#texts), le32(digest_key), le32(#alphabet),
+        le32(#blob), le32(digest), alphabet }
+    for i = 1, #text_lens do parts[#parts + 1] = le32(text_lens[i]) end
+    for i = 1, #lens do parts[#parts + 1] = le32(lens[i]) end
+    for i = 1, #digests do parts[#parts + 1] = le32(digests[i]) end
+    parts[#parts + 1] = blob
+    return table.concat(parts)
+end
+
 -- the native module): the artifact carries the two issuer-side modules
 -- (SHA-512, Ed25519ph verify) as text, with the LuaJIT `bit` calls replaced
 -- by arithmetic primitives below. One implementation everywhere: the shapes
@@ -1229,6 +1268,116 @@ local function http_xfer_source()
         " end",
         " return function(__url,__body) if not __load() then return nil end local __ok,__v=pcall(__mode=='winhttp' and __dowinhttp or __docurl,__url,__body) if __ok then return __v end return nil end",
         "end)()",
+    }, "\n")
+end
+
+-- --secure-online: the LPACT2 client, as one loader statement.
+--
+-- Two requests, both to the activation server: /activate for the signed lease
+-- v2 and the wrapped CK, then /payload for the package encrypted under keys
+-- derived from CK. Every byte of cryptography is in the module -- the artifact
+-- builds the request text, moves buffers into ffi arrays and hands the reply
+-- over. It never holds CK, the package keys, the frame key or a decoded frame;
+-- the second request's proof is a tag ox_secure_pay_auth() computes from the
+-- CK inside the module (see native/ox.c).
+--
+-- The mount itself happens right after ox_open() (see emit(): `__pkg` is called
+-- there), because the frames are unpacked with the key ox_open derives. A
+-- failure on any step leaves __pkg nil, and the loader refuses the build the
+-- same way it refuses a corrupted one -- "damaged payload", with no detail
+-- about which check failed.
+local function secure_activation_stanza(act)
+    -- The transport half is the same three paths the LPACT1 stanza offers,
+    -- parameterised by the URL expression and the variable that receives the
+    -- reply. `url` is a literal here: the payload endpoint is derived at build
+    -- time (refused when the activation URL cannot be turned into it).
+    local function post(url_expr, body_var, reply_var)
+        if act.transport == "ffi" then
+            return table.concat({
+                -- Host callback first (a sandboxed host may be the only network
+                -- there is), then the in-process POST.
+                "  local __fn=rawget(_G,'__lp_activate') if type(__fn)=='function' then",
+                "   local __ok,__v=pcall(__fn,", url_expr, ",", body_var, ")",
+                "   if __ok and type(__v)=='string' then ", reply_var, "=__v end end",
+                "  if not ", reply_var, " then local __ok2,__v2=pcall(__xfer,", url_expr, ",",
+                body_var, ")",
+                "   if __ok2 and type(__v2)=='string' then ", reply_var, "=__v2 end end",
+            })
+        elseif act.transport == "curl" then
+            return table.concat({
+                -- The body carries the hwid: a private temp file (mkstemp is
+                -- 0600), removed on every path, never written next to the lease.
+                "  local __tmp=select(2,pcall(os.tmpname))",
+                "  if __tmp then do local __f=io.open(__tmp,'wb')",
+                "   if __f then __f:write(", body_var, ") __f:close()",
+                "    local __p=io.popen(string.format('curl -sS -m 10 --data-binary @%q %q',__tmp,",
+                url_expr, "))",
+                "    if __p then ", reply_var, "=__p:read('*a') __p:close() end",
+                "   end",
+                "   os.remove(__tmp) end end",
+            })
+        end
+        return table.concat({
+            "  local __fn=rawget(_G,'__lp_activate') if type(__fn)=='function' then",
+            "   local __ok,__v=pcall(__fn,", url_expr, ",", body_var, ")",
+            "   if __ok and type(__v)=='string' then ", reply_var, "=__v end end",
+        })
+    end
+    return table.concat({
+        "__gran=0",
+        " do local __hn=__ff.new('uint8_t[16]') local __nn=__ff.new('uint8_t[16]')",
+        " local __pv=__ff.new('uint8_t[32]') local __pb=__ff.new('uint8_t[32]')",
+        " if __nx.ox_hwid(__hn)==0 and __nx.ox_secure_nonce(__nn)==0 and __nx.ox_secure_keypair(__pv,__pb)==0 then",
+        "  local function __hx(s) return (s:gsub('.',function(c) return string.format('%02x',c:byte()) end)) end",
+        "  local function __ux(s) return (s:gsub('%x%x',function(h) return string.char(tonumber(h,16)) end)) end",
+        "  local __fp=", quote(act.fingerprint), " local __tg=", quote(act.tag),
+        "  local __now0=os.time()",
+        -- epk is the client's ephemeral public key: the server encrypts CK to
+        -- it, and the private half never leaves this function's buffer.
+        "  local __body='LPACT2 hwid='..__hx(__ff.string(__hn,16))..' fp='..__hx(__fp)",
+        "   ..' nonce='..__hx(__ff.string(__nn,16))..' tag='..__hx(__tg)",
+        "   ..' epk='..__hx(__ff.string(__pb,32))..' now='..__now0",
+        "  local __reply=nil",
+        (act.transport == "ffi") and http_xfer_source() or "",
+        post(quote(act.url), "__body", "__reply"),
+        "  if __reply then",
+        "   local __h,__wn,__wc,__wt=__reply:match('^LPACT2%s+lease=(%x+)%s+wnonce=(%x+)%s+wck=(%x+)%s+wtag=(%x+)%s*$')",
+        "   if __h and #__h==450 and #__wn==32 and #__wc==64 and #__wt==64 then",
+        "    local __ls=__ux(__h) local __w1=__ux(__wn) local __w2=__ux(__wc) local __w3=__ux(__wt)",
+        -- The lease, the fingerprint, the digest and the machine are checked in
+        -- C; the wrap tag is checked before CK is produced. A refusal here is
+        -- the same silence as an absent one.
+        "    if __nx.ox_secure_unwrap(__ls,#__ls,__now0,__pv,__pb,__w1,__w2,__w3)==0 then",
+        "     __gran=1 __ff.fill(__pv,32,0)",
+        -- Second request. nonce and tag come from the module: the tag is an
+        -- HMAC under a key derived from CK, so only this activation can ask.
+        "     local __pn2=__ff.new('uint8_t[16]') local __pt=__ff.new('uint8_t[32]')",
+        "     if __nx.ox_secure_nonce(__pn2)==0 and __nx.ox_secure_pay_auth(__pn2,__now0,__pt)==0 then",
+        -- activation_id is bytes 81..96 of the lease (0-based), i.e. hex
+        -- characters 163..194 of the signed 450-character line.
+        "      local __pbody='LPACT2-PAY aid='..__h:sub(163,194)",
+        "       ..' nonce='..__hx(__ff.string(__pn2,16))..' tag='..__hx(__ff.string(__pt,32))..' now='..__now0",
+        "      local __prep=nil",
+        post(quote(act.payload_url), "__pbody", "__prep"),
+        "      if __prep then",
+        "       local __nl=__prep:find(string.char(10),1,true)",
+        "       local __ln=__nl and __prep:sub(1,__nl-1)",
+        "       local __ct=__nl and __prep:sub(__nl+1)",
+        "       local __p1,__p2 if __ln then __p1,__p2=__ln:match('^LPACT2PKG%s+nonce=(%x+)%s+tag=(%x+)%s*$') end",
+        "       if __p1 and #__p1==32 and #__p2==64 and __ct and #__ct>0 then",
+        "        local __mn=__ux(__p1) local __mt=__ux(__p2)",
+        -- Deferred: the package keys are CK-derived, but the frames are
+        -- unpacked with ox_open()'s key, which does not exist yet.
+        "        __pkg=function() local __b=__ff.new('uint8_t[?]',#__ct) __ff.copy(__b,__ct,#__ct)",
+        "         local __rc=__nx.ox_secure_payload_mount(__mn,__mt,__b,#__ct)",
+        "         __ff.fill(__b,#__ct,0) return __rc end",
+        "       end",
+        "      end",
+        "     end",
+        "    end",
+        "   end",
+        "  end",
+        " end end",
     }, "\n")
 end
 
@@ -2948,7 +3097,7 @@ local function emit(program, source_name, options)
         (options.dialect == "lua52" or options.dialect == "lua53" or options.dialect == "cfxlua") and DECODE_SOURCE_CFX or DECODE_SOURCE)
 
     local runtime=table.concat({
-        "return function(__NF,__G,__L,__RD,__ENV,__CHUNK,__BEAT,__STEP,__nx,__ffi,__TAINT,__LAPSE" .. (sliced and ",__FETCH" or "") .. ")\nlocal __alpha=",
+        "return function(__NF,__G,__L,__RD,__ENV,__CHUNK,__BEAT,__STEP,__nx,__ffi,__TAINT,__LAPSE" .. (sliced and ",__FETCH" or "") .. ",__PLAIN)\nlocal __alpha=",
         b64_literal(b64_alphabet),
         ((options.dialect == "lua52" or options.dialect == "lua53" or options.dialect == "cfxlua") and "\nlocal unpack=table.unpack or unpack" or ""),
         "\nlocal __blob_key=" .. mba_add(tostring(runtime_key_base), "__RD") .. "\nif __blob_key==0 then __blob_key=1 end\nlocal __dig_key=", tostring(payload_digest_key), "\n",
@@ -2972,6 +3121,10 @@ local function __frames(fetch)
     index = index + 1
     local text = fetch(index)
     if not text then return nil end
+    -- --secure-online: the module already unpacked this frame (the package
+    -- never reaches Lua encoded, and the keys are the module's), so there is
+    -- nothing left to decode here. Every other mode decodes as below.
+    if __PLAIN then return text end
     local key = (__blob_key + prev) % 2147483647
     if key == 0 then key = 1 end
     local plain = __unblob(__desc(__b64(text, __alpha):sub(1, __L[index]), key))
@@ -3761,6 +3914,21 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
             cdef[#cdef + 1] = "int ox_frames(uint32_t*,uint32_t*);"
             cdef[#cdef + 1] = "int ox_frame(uint32_t,uint8_t*,size_t,size_t*);"
         end
+        if native.secure then
+            -- --secure-online: the whole LPACT2 exchange is these five calls.
+            -- Every key stays on the module's side of them.
+            cdef[#cdef + 1] = "int ox_secure_nonce(uint8_t*);"
+            cdef[#cdef + 1] = "int ox_secure_keypair(uint8_t*,uint8_t*);"
+            cdef[#cdef + 1] =
+                "int ox_secure_unwrap(const uint8_t*,size_t,uint32_t," ..
+                "const uint8_t*,const uint8_t*,const uint8_t*,const uint8_t*," ..
+                "const uint8_t*);"
+            cdef[#cdef + 1] =
+                "int ox_secure_pay_auth(const uint8_t*,uint32_t,uint8_t*);"
+            cdef[#cdef + 1] =
+                "int ox_secure_payload_mount(const uint8_t*,const uint8_t*," ..
+                "const uint8_t*,size_t);"
+        end
         if native.num then
             cdef[#cdef + 1] = "int ox_num_info(uint32_t*,uint32_t*);"
             cdef[#cdef + 1] = "int ox_num(uint32_t,double*,uint32_t,uint32_t,uint32_t*);"
@@ -4082,7 +4250,7 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
                     "    end end end",
                 })
             end
-            loader_stmts[#loader_stmts + 1] = table.concat({
+            loader_stmts[#loader_stmts + 1] = act.secure and secure_activation_stanza(act) or table.concat({
                 "__gran=0",
                 " do local __hn=__ff.new('uint8_t[16]') local __nn=__ff.new('uint8_t[8]')",
                 " if __nx.ox_hwid(__hn)==0 and __nx.ox_activation_nonce(__nn)==0 then",
@@ -4254,6 +4422,19 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
                 "if __poisoned then error('damaged payload') end " or "") ..
                 "if __nx.ox_step(i,__st)~=0 then error('damaged payload') end return tonumber(__st[0]) end",
         })
+        if native.activate and native.activate.secure then
+            -- --secure-online: the package is opened here, after ox_open,
+            -- because unpacking it needs the payload key ox_open derives. A nil
+            -- __pkg means an activation that did not finish: the same refusal
+            -- as a mount that failed, with no hint about which check said no.
+            -- The mount lands the package inside the module; the frame reader
+            -- refuses to touch ox_frames() until told a payload is mounted.
+            -- The LPACT1 block sets __pom in its reply stanza; the secure
+            -- block mounts here, after ox_open, so it has to say so here.
+            loader_stmts[#loader_stmts + 1] =
+                " if not __pkg or __pkg()~=0 then error('damaged payload') end __pkg=nil"
+                    .. (native.online and " __pom=1" or "")
+        end
         if native.license or native.guard then
             local beat = { "__beat=function()" }
             if native.guard then
@@ -4357,7 +4538,12 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         "," .. (step_base and "__step" or "nil") ..
         "," .. (native_strings and "__nx,__ff" or "nil,nil") ..
         "," .. ((options.native and options.native.reader) and "__taint" or "nil") ..
-        "," .. ((native and native.activate) and "__lapsed" or "nil") .. ",__fetch"
+        "," .. ((native and native.activate) and "__lapsed" or "nil") .. (sliced and ",__fetch" or "")
+    -- The frame pass-through flag: true only in a secure build, where the
+    -- frames arrive decoded from ox_frame() instead of encoded.
+    mk_args = mk_args .. (options.secure_online and ",true" or ",nil")
+    -- The frame pass-through flag: true only in a secure build, where the
+    -- frames arrive decoded from ox_frame() instead of encoded.
     local loader_tail = "return __mk(" .. mk_args .. ")(...)\n"
     if options.payload_stages > 1 then
         -- __lp_stage (the bootstrap's only door): collect frames 2..(last-1)
@@ -4481,7 +4667,7 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
     local loader_locals = ",__fetch" .. (native_runtime and "" or ",__so,__sc,__sk,__bo,__fmask")
     local loader = ((options.dialect == "luau" or options.dialect == "lua52" or options.dialect == "lua53" or options.dialect == "cfxlua") and "local unpack = table.unpack or unpack local getfenv = getfenv or function() return _G end local setfenv = setfenv or function(f) return f end\n" or "") ..
         ((options.native_lib and (options.dialect == "lua52" or options.dialect == "lua53" or options.dialect == "cfxlua")) and string.format("local __ox_fn,__ox_err=package.loadlib(%q,'luaopen_ox') local __ox=__ox_fn and __ox_fn() or require('ox') if not __ox or not __ox.open then error('failed to load native ox module: '..tostring(__ox_err),0) end\n", options.native_lib) or "") ..
-        "local __r,__a,__k,__n,__g,__p,__dk,__d,__rd,__ld,__mk,__env,__cfn,__t,__s,__pc,__er,__ex," ..
+        "local __r,__a,__k,__n,__g,__p,__dk,__d,__rd,__ld,__mk,__env,__cfn,__t,__s,__pc,__er,__ex,__pkg," ..
         "__ff,__nx,__ns,__nk,__np,__nb,__nt,__ne,__tk,__tg,__beat,__st," ..
         "__nf,__pg,__plen,__ptl,__pt,__po,__pn" ..
         ((options.native and options.native.key_base) and ",__nq" or "") ..
@@ -4548,9 +4734,18 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         payload_inc = render_payload_inc(payload_texts, payload_sum, options.payload_stages > 1)
     end
     if (native and native.online) or options.pure_online then
-        payload_data = render_payload_blob(payload_texts, payload_sum)
+        -- A secure build hands the server the "LPS2" package (frames, lengths,
+        -- digests, digest key and alphabet, no frame key) instead of the LPP1
+        -- blob the artifact used to mount itself.
+        payload_data = options.secure_online and (function()
+            local text_lens = {}
+            for i = 1, #payload_texts do text_lens[i] = #payload_texts[i] end
+            return render_secure_package(payload_texts, text_lens, payload_lens,
+                payload_digests, payload_digest_key, b64_alphabet, payload_sum)
+        end)() or
+            render_payload_blob(payload_texts, payload_sum)
     end
-    if native_inc or payload_inc or num_table or options.pure_online then
+    if native_inc or payload_inc or num_table or options.pure_online or payload_data then
         -- payload_digest is what the module has to hand back: the builder
         -- compares it after the compiler ran, so a module left over from an
         -- earlier build is a build error instead of a "damaged payload" at

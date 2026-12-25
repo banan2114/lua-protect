@@ -10,8 +10,20 @@
 # you to the right door, and (for `doctor` with no server yet) telling
 # you which prerequisites are missing:
 #
+# The menu is two screens: Protection > (Online Mode / Lease only /
+# Offline / Back) and Server > (Status / Approve a machine / Run server
+# here / Set up the server / Revoke a build / Back). Doctor and Clean
+# stay on the main screen. The user never sees a builder flag: each
+# flow builds for this machine, decides everything else from
+# server-data/config.env (creating it with defaults when missing),
+# asks at most one question (Online Mode: the domain; every mode: which
+# file), and drops the result in dist/<name>/ with a RUN.txt.
+#
 #   protect [script] [--embed]  tools/protect.sh      (build a protected,
 #                               activation-gated, optionally one-file app)
+#   protect --online  [script]  Protection > Online Mode, from the CLI
+#   protect --lease   [script]  Protection > Lease only, from the CLI
+#   protect --offline [script]  Protection > Offline, from the CLI
 #   clean [--dry-run] [--yes]   tools/clean.sh        (build garbage out;
 #                               server-data/ and tracked files survive)
 #   server-setup                server/setup.sh       (first install /
@@ -39,10 +51,17 @@ usage() {
 usage: sh manage.sh [command] [args]
 
   (no command)        interactive menu (loops until you quit)
+
+  protect --online  [script]
+  protect --lease   [script]
+  protect --offline [script]
+                      the three protection flows from the CLI (same as
+                      the Protection menu; without [script] they list
+                      the root-level .lua files and ask once). Output:
+                      dist/<name>/ with the artifact (+ module + RUN.txt)
   protect [script] [--embed|--no-embed] [--yes]
-                      build a protected, activation-gated artifact
-                      (tools/protect.sh; one file with --embed, the
-                      Windows default)
+                      build a protected, activation-gated artifact the
+                      long way (tools/protect.sh; one file with --embed)
   clean [--dry-run] [--yes]
                       remove generated build garbage (tools/clean.sh;
                       server-data/ and tracked files are never touched)
@@ -62,8 +81,9 @@ usage: sh manage.sh [command] [args]
                       shorthand for `server <verb> ...`
 
 Every command keeps the flags of the script it delegates to; run e.g.
-`sh manage.sh protect --help`. LP_LUAJIT picks the luajit binary where
-one is needed.
+`sh manage.sh protect --help`. LP_MENU=numbers picks the plain numbered
+menu (also used when there is no terminal). LP_LUAJIT picks the luajit
+binary where one is needed.
 EOF
 }
 
@@ -143,7 +163,7 @@ _status_capture() {
             _health=$(curl -fsS -m 1 "http://127.0.0.1:$_port/health" 2>/dev/null || true)
         fi
         if [ "$_health" = "ok" ]; then
-            say "  server:   running on port ${_port} (approve=${_mode:-open})"
+            say "  server:   running on port ${_port} (approve=${_mode:-approve})"
         else
             say "  server:   configured (port ${_port:-?}, approve=${_mode:-open}) but not answering"
         fi
@@ -421,61 +441,283 @@ print_art() { # variant + padding decided by render_menu (centering)
     if [ "${_BIGART:-0}" = "1" ]; then print_art_big; else print_art_small; fi
 }
 
-item_label() {
-    case "$1" in
-        1) printf '%s' "Protect a script -- ONE FILE (module embedded)" ;;
-        2) printf '%s' "Doctor (prerequisites / server health check)" ;;
-        3) printf '%s' "Set up the activation server (first time / new domain)" ;;
-        4) printf '%s' "Server status (who is waiting, subscriptions)" ;;
-        5) printf '%s' "Approve a machine (add --days for a subscription)" ;;
-        6) printf '%s' "Run the server here (Ctrl-C stops it)" ;;
-        7) printf '%s' "Clean build garbage" ;;
-        8) printf '%s' "Roll back the activation server" ;;
-        9) printf '%s' "Smoke test (quick sanity check)" ;;
+# ==================================================== build flows (menu)
+# Everything below is what the menu screens call. The user never edits
+# config.env, never sees a builder flag and never picks a preset: each
+# flow builds for THIS machine with sensible internals, from
+# server-data/config.env (created with defaults when missing).
+#
+# Vocabulary kept user-facing: no protocol names, no key names. Lines
+# printed to the user talk about: the server, the machine id, approval,
+# the subscription, "this computer only".
+
+_os_id() {
+    case "$(uname -s 2>/dev/null || printf unknown)" in
+        MINGW*|MSYS*|CYGWIN*) printf 'windows' ;;
+        Darwin) printf 'darwin' ;;
+        *) printf 'linux' ;;
     esac
 }
 
-# run_action N -- do menu item N and return (the loops own the pause and
-# the next screen; delegates run with the terminal back in cooked mode).
-# need_config -- 0 when a server config exists; otherwise say so in
-# menu language (the raw server.lua error is for the CLI, not here).
-need_config() {
-    if [ -f server-data/config.env ]; then return 0; fi
-    say "Server not set up yet -- item 3 (Set up the activation server) creates"
-    say "server-data/, item 2 (Doctor) checks the prerequisites."
+module_name() {
+    case "$(_os_id)" in
+        windows) printf 'native/ox.dll' ;;
+        darwin) printf 'native/libox.dylib' ;;
+        *) printf 'native/libox.so' ;;
+    esac
+}
+
+# The builder's --native-cc value: the command that rebuilds the module
+# from native/ox.c (the secure build does it twice -- once against a
+# placeholder, once with the real payload digest).
+module_cc() {
+    if [ "$(_os_id)" = "windows" ]; then printf 'sh native/build-windows.sh'; else printf 'make native-force'; fi
+}
+
+lib32_flag() {
+    if [ "$(_os_id)" = "windows" ] && [ -f native/ox32.dll ]; then printf ' --native-lib32 native/ox32.dll'; fi
+}
+
+need_make() {
+    if [ "$(_os_id)" = "windows" ]; then return 0; fi
+    command -v make >/dev/null 2>&1 \
+        || { say "make not found -- Linux: sudo apt install build-essential   macOS: xcode-select --install"; return 1; }
+}
+need_cc() {
+    command -v cc >/dev/null 2>&1 && return 0
+    command -v gcc >/dev/null 2>&1 && return 0
+    say "no C compiler -- Linux: sudo apt install build-essential   macOS: xcode-select --install"
+    return 1
+}
+need_python3() {
+    if python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)' >/dev/null 2>&1; then return 0; fi
+    say "python3 (3.10+) not found -- Linux: sudo apt install python3   macOS: brew install python3"
     return 1
 }
 
-run_action() {
-    case "$1" in
-        1) if need_luajit; then sh tools/protect.sh --embed --target windows || true; fi ;;
-        2) doctor || true ;;
-        3) sh server/setup.sh || true ;;
-        4) if need_luajit && need_config; then server_lua status || true; fi ;;
-        5)
-            if need_luajit && need_config; then
-                printf 'Machine id (HWID, 32 hex) to approve: ' >&2
-                _hwid=""; IFS= read -r _hwid || _hwid=""
-                if [ -z "$_hwid" ]; then
-                    say "No machine id given -- nothing approved."
-                else
-                    printf 'Subscription days (Enter = forever): ' >&2
-                    _days=""; IFS= read -r _days || _days=""
-                    if [ -n "$_days" ]; then
-                        server_lua approve --hwid "$_hwid" --days "$_days" || true
-                    else
-                        server_lua approve --hwid "$_hwid" || true
-                    fi
-                fi
-            fi
-            ;;
-        6) if need_luajit && need_config; then server_lua run || true; fi ;;
-        7) sh tools/clean.sh || true ;;
-        8) sh server/uninstall.sh || true ;;
-        9) if need_luajit; then "$LUAJIT_BIN" tests/smoke.lua || true; fi ;;
+cfg_set() { # cfg_set KEY VALUE FILE -- replace-or-append, tighten perms.
+    # The user never edits config.env; the tool writes it here.
+    _k=$1; _v=$2; _f=$3
+    _tmp="$_f.lp-tmp.$$"
+    grep -v "^$_k=" "$_f" > "$_tmp" 2>/dev/null || true
+    printf '%s=%s\n' "$_k" "$_v" >> "$_tmp"
+    chmod 600 "$_tmp" 2>/dev/null || true
+    mv "$_tmp" "$_f"
+}
+
+activate_port() {
+    _p=$(cfg_value ACTIVATION_PORT server-data/config.env)
+    if [ -z "$_p" ]; then _p=8080; fi
+    printf '%s' "$_p"
+}
+
+payloads_dir() { # where the server keeps per-build blobs (from config)
+    _p=$(cfg_value ACTIVATION_PAYLOADS server-data/config.env)
+    if [ -z "$_p" ]; then _p=payloads; fi
+    case "$_p" in
+        /*|*:*) printf '%s' "$_p" ;;
+        *) printf '%s' "server-data/$_p" ;;
     esac
 }
 
+# ensure_server_data -- the flows create the server side themselves when
+# it is missing: keys, the approval default, the payloads/ directory.
+# No question is asked for this -- the defaults are sane; the one
+# question Online Mode asks is the domain (below).
+ensure_server_data() {
+    if [ -f server-data/config.env ]; then
+        if [ -f server-data/secret.key ]; then return 0; fi
+        say "server-data/ exists but secret.key is gone -- restore it or run: sh manage.sh doctor"
+        return 1
+    fi
+    need_luajit || return 1
+    say "No activation server data yet -- creating server-data/ (keys and defaults)..."
+    "$LUAJIT_BIN" tools/server.lua init
+}
+
+# resolve_activate_url MODE -- the ONE url question (online only, and
+# only when no public address is configured). Lease-only never asks:
+# it takes the configured url or the loopback default, and says so.
+resolve_activate_url() {
+    _mode=$1
+    _url=$(cfg_value ACTIVATION_URL server-data/config.env)
+    if [ -n "$_url" ]; then printf '%s' "$_url"; return 0; fi
+    _port=$(activate_port)
+    if [ "$_mode" = online ]; then
+        printf 'Domain of your server (e.g. lic.example.com), or Enter for this computer only: ' >&2
+        _d=""; IFS= read -r _d || _d=""
+        _d=$(printf '%s' "$_d" | tr -d '[:space:]')
+        if [ -z "$_d" ]; then
+            _url="http://127.0.0.1:$_port/activate"
+            printf '%s\n' "This build will run on this computer only." >&2
+        else
+            _d=${_d#https://}; _d=${_d#http://}; _d=${_d%%/*}
+            _url="https://$_d/activate"
+        fi
+        cfg_set ACTIVATION_URL "$_url" server-data/config.env || return 1
+    else
+        _url="http://127.0.0.1:$_port/activate"
+        printf '%s\n' "No domain configured -- this build will run on this computer only." >&2
+    fi
+    printf '%s' "$_url"
+}
+
+# snapshot of payload-*.bin names before a secure build; anything new
+# afterwards is the build's encrypted payload for the server
+package_snapshot() { { ls -1 payload-*.bin 2>/dev/null || true; }; }
+
+# move the freshly built payload into the server's payloads directory
+# under the name the server looks up (<fp>.bin); removes it from the
+# build root either way.
+package_to_server() {
+    _before=$1
+    _moved=0
+    for _f in payload-*.bin; do
+        [ -f "$_f" ] || continue
+        if grep -qxF "$_f" "$_before" 2>/dev/null; then continue; fi
+        _fp=${_f#payload-}; _fp=${_fp%.bin}
+        _dest=$(payloads_dir)
+        mkdir -p "$_dest" || return 1
+        mv "$_f" "$_dest/$_fp.bin" || return 1
+        say "The server copy is in place ($_dest/)."
+        _moved=1
+    done
+    if [ "$_moved" = "0" ]; then
+        say "The build finished but its server copy is missing -- nothing was delivered to server-data/."
+        return 1
+    fi
+}
+
+# rebuild_module -- native module for this OS, with one-line guidance
+# when the toolchain is missing
+rebuild_module() {
+    if [ "$(_os_id)" = "windows" ]; then
+        say "Building the Windows module (native/build-windows.sh)..."
+        if ! sh native/build-windows.sh; then
+            say "Windows module build failed -- Debian/Ubuntu: sudo apt install gcc-mingw-w64-x86-64   MSYS2: pacman -S mingw-w64-x86_64-gcc"
+            return 1
+        fi
+        return 0
+    fi
+    need_make || return 1
+    need_cc || return 1
+    say "Building the native module (make native-force)..."
+    if ! make native-force LUAJIT="$LUAJIT_BIN"; then
+        say "The module build failed -- see the compiler output above."
+        return 1
+    fi
+}
+
+# per-build module key (fresh every build; only the artifact carries it)
+fresh_module_key() {
+    if ! "$LUAJIT_BIN" tools/native.lua gen native/secret.key --force >/dev/null 2>&1; then
+        say "Could not create a fresh module key -- keeping the existing native/secret.key"
+        return 0
+    fi
+    chmod 600 native/secret.key 2>/dev/null || true
+}
+
+# --------------------------------------------------- the one question
+# pick_lua_file -- list the .lua files in the repository root and let
+# the user answer once: a number, or any path. Sets PICKED.
+pick_lua_file() {
+    PICKED=""
+    say "Which Lua file do you want to protect?"
+    _tmp=$(mktemp) || return 1
+    _n=0
+    for _f in ./*.lua; do
+        [ -f "$_f" ] || continue
+        printf '%s\n' "${_f#./}" >> "$_tmp"
+        _n=$((_n+1))
+    done
+    _i=1
+    while IFS= read -r _f; do
+        printf '  %d  %s\n' "$_i" "$_f"
+        _i=$((_i+1))
+    done < "$_tmp"
+    if [ "$_n" = "0" ]; then say "(no .lua files in the repository root -- give the path)"; fi
+    while :; do
+        if [ "$_n" -gt 0 ]; then
+            printf 'Number, or the path to the file: ' >&2
+        else
+            printf 'Path to the file: ' >&2
+        fi
+        _ans=""
+        IFS= read -r _ans || { rm -f "$_tmp"; return 1; }
+        case "$_ans" in
+            '') say "Enter a number or a path." ; continue ;;
+        esac
+        case "$_ans" in
+            *[!0-9]*) _num="" ;;
+            *) _num=$_ans ;;
+        esac
+        if [ -n "$_num" ] && [ "$_num" -ge 1 ] 2>/dev/null && [ "$_num" -le "$_n" ] 2>/dev/null; then
+            PICKED=$(sed -n "${_num}p" "$_tmp")
+            rm -f "$_tmp"; return 0
+        fi
+        if [ -f "$_ans" ]; then
+            PICKED=$_ans
+            rm -f "$_tmp"; return 0
+        fi
+        say "'$_ans' is not a number from the list or an existing file -- try again."
+    done
+}
+
+# ------------------------------------------------------- RUN.txt writer
+write_run_txt() { # write_run_txt DIR NAME MODE
+    _dir=$1; _name=$2; _mode=$3
+    case "$_mode" in
+        online)
+            cat > "$_dir/RUN.txt" <<EOF
+How to run
+==========
+  luajit ${_name}.lua
+
+First run on a new computer: the app does not start yet. That is
+normal for a new machine -- whoever gave you the app can see this
+computer waiting under Server > Status (it shows up as pending) and
+approve it there. Once they approve it, run the app again.
+
+The app needs internet every time it starts.
+
+Keep the module file in this folder next to ${_name}.lua.
+Windows: luajit is luajit.exe in Git Bash / MSYS2.
+EOF
+            ;;
+        lease)
+            cat > "$_dir/RUN.txt" <<EOF
+How to run
+==========
+  luajit ${_name}.lua
+
+First run on a new computer: the app may not start until this
+machine is approved. Whoever gave you the app can see this computer
+waiting under Server > Status (it shows up as pending) and approve
+it there. Once they approve it, run the app again.
+
+After that first check it works without internet until
+the subscription ends.
+
+Windows: luajit is luajit.exe in Git Bash / MSYS2.
+EOF
+            ;;
+        offline)
+            cat > "$_dir/RUN.txt" <<EOF
+How to run
+==========
+  luajit ${_name}.lua
+
+No server, no activation -- just run it.
+EOF
+            if [ -f "$_dir/$(module_name | xargs basename)" ]; then
+                cat >> "$_dir/RUN.txt" <<EOF
+
+Keep the module file in this folder next to ${_name}.lua.
+EOF
+            fi
+            ;;
+    esac
+}
 # menu_pause -- wait for Enter; returns 1 when the user typed q at the
 # pause, so callers quit the menu instead of looping back into it
 # (a q pressed while an action ran must not be silently swallowed).
@@ -489,41 +731,363 @@ menu_pause() {
     return 0
 }
 
+# ========================================================= the builds
+# All three flows build for THIS machine, with the internal preset and
+# flags the user never has to see. Output is dist/<name>/ with the
+# artifact (+ the module when it is not packed in) and a RUN.txt.
+
+build_online() { # build_online INPUT
+    _input=$1
+    [ -f "$_input" ] || { say "No such file: $_input"; return 1; }
+    need_luajit || return 1
+    need_make || return 1
+    need_cc || return 1
+    need_python3 || return 1
+    _name=$(basename "$_input" .lua)
+    _out=dist/$_name
+    mkdir -p "$_out" || { say "cannot create $_out"; return 1; }
+    ensure_server_data || return 1
+    _url=$(resolve_activate_url online) || return 1
+    [ -f server-data/signer.key ] || { say "server-data/signer.key is missing -- fix server-data first (sh manage.sh doctor)"; return 1; }
+    fresh_module_key
+    rebuild_module || return 1
+    _lib=$(module_name)
+    _outname="$_out/$_name.lua"
+    _before=$(mktemp) || return 1
+    package_snapshot > "$_before"
+    say "Building Online Mode: $_input -> $_outname"
+    if ! "$LUAJIT_BIN" tools/luaprotect.lua "$_input" -o "$_outname" \
+        --preset max \
+        --native-lib "$_lib"$(lib32_flag) \
+        --native-secret native/secret.key \
+        --native-cc "$(module_cc)" \
+        --activate-url "$_url" \
+        --activate-sign-key server-data/signer.key \
+        --secure-online \
+        --quiet; then
+        say "The build failed -- see the message above."
+        rm -f "$_before"
+        return 1
+    fi
+    if ! package_to_server "$_before"; then
+        rm -f "$_before"
+        return 1
+    fi
+    rm -f "$_before"
+    if ! cp "$_lib" "$_out/"; then
+        say "cannot copy the module next to the artifact ($_lib)"
+        return 1
+    fi
+    write_run_txt "$_out" "$_name" online
+    say ""
+    say "Done: $_out/ -- ship the whole folder (artifact + module)."
+    say "First run on a new machine stays pending until you approve it:"
+    say "  Server > Approve a machine"
+}
+
+build_lease() { # build_lease INPUT -- license check on first run, then offline
+    _input=$1
+    [ -f "$_input" ] || { say "No such file: $_input"; return 1; }
+    need_luajit || return 1
+    need_make || return 1
+    need_cc || return 1
+    _name=$(basename "$_input" .lua)
+    _out=dist/$_name
+    mkdir -p "$_out" || { say "cannot create $_out"; return 1; }
+    ensure_server_data || return 1
+    _url=$(resolve_activate_url lease) || return 1
+    _outname="$_out/$_name.lua"
+    say "Building Lease only: $_input -> $_outname"
+    # One file where the platform allows it; the module beside the
+    # artifact otherwise. protect.sh does the heavy lifting (secret
+    # alignment, module rebuild, embed) with its prompts answered.
+    if LP_INPUT="$_input" LP_URL="$_url" LP_YES=1 LP_PRESET=max LP_EMBED=1 \
+        LP_OUTPUT="$_outname" sh tools/protect.sh; then
+        :
+    else
+        say "The one-file build did not work out -- leaving the module next to the artifact instead."
+        if ! LP_INPUT="$_input" LP_URL="$_url" LP_YES=1 LP_PRESET=max LP_EMBED=0 \
+            LP_OUTPUT="$_outname" sh tools/protect.sh; then
+            say "The build failed -- see the message above."
+            return 1
+        fi
+    fi
+    write_run_txt "$_out" "$_name" lease
+    say ""
+    say "Done: $_out/"
+    if [ -f "$_outname" ] && ls "$_out"/*.so "$_out"/*.dylib "$_out"/*.dll >/dev/null 2>&1; then
+        say "  ship the folder (artifact + module); it checks the license on first run,"
+        say "  then works offline until the subscription ends"
+    else
+        say "  one file: $_outname (the module is packed in); it checks the license"
+        say "  on first run, then works offline until the subscription ends"
+    fi
+    say "  first run on a new machine stays pending until you approve it: Server > Approve a machine"
+}
+
+build_offline() { # build_offline INPUT -- no server anywhere; just hides the code
+    _input=$1
+    [ -f "$_input" ] || { say "No such file: $_input"; return 1; }
+    need_luajit || return 1
+    need_make || return 1
+    need_cc || return 1
+    _name=$(basename "$_input" .lua)
+    _out=dist/$_name
+    mkdir -p "$_out" || { say "cannot create $_out"; return 1; }
+    fresh_module_key
+    rebuild_module || return 1
+    _lib=$(module_name)
+    _outname="$_out/$_name.lua"
+    say "Building Offline: $_input -> $_outname"
+    if "$LUAJIT_BIN" tools/luaprotect.lua "$_input" -o "$_outname" \
+        --preset max \
+        --native-lib "$_lib"$(lib32_flag) \
+        --native-secret native/secret.key \
+        --native-cc "$(module_cc)" \
+        --native-embed \
+        --quiet; then
+        write_run_txt "$_out" "$_name" offline
+        say ""
+        say "Done: $_out/ -- one file: $_outname (the module is packed in)."
+        say "No server, no activation. Note: this mode only hides the code;"
+        say "it is not a license system."
+        return 0
+    fi
+    say "Could not pack everything into one file -- leaving the module next to the artifact instead."
+    if ! "$LUAJIT_BIN" tools/luaprotect.lua "$_input" -o "$_outname" \
+        --preset max \
+        --native-lib "$_lib"$(lib32_flag) \
+        --native-secret native/secret.key \
+        --native-cc "$(module_cc)"$(lib32_flag) \
+        --quiet; then
+        say "The build failed -- see the message above."
+        return 1
+    fi
+    cp "$_lib" "$_out/" || { say "cannot copy the module next to the artifact ($_lib)"; return 1; }
+    write_run_txt "$_out" "$_name" offline
+    say ""
+    say "Done: $_out/ -- ship the whole folder (artifact + module)."
+    say "No server, no activation. Note: this mode only hides the code;"
+    say "it is not a license system."
+}
+
+# build_flow MODE -- the shared shape of the three protection flows:
+# one question (which file), then build. LP_INPUT (or a file passed by
+# the CLI alias) skips the question.
+build_flow() {
+    _mode=$1
+    if [ -n "${LP_INPUT:-}" ]; then
+        _f=$LP_INPUT
+    elif ! pick_lua_file; then
+        return 1
+    else
+        _f=$PICKED
+    fi
+    case "$_mode" in
+        online) build_online "$_f" ;;
+        lease) build_lease "$_f" ;;
+        offline) build_offline "$_f" ;;
+    esac
+}
+
+# ================================================= server menu actions
+need_server_config() {
+    if [ -f server-data/config.env ]; then return 0; fi
+    say "No activation server yet -- Server > Set up the server creates one."
+    return 1
+}
+
+menu_approve() {
+    need_luajit || return 1
+    need_server_config || return 1
+    printf 'Machine id (HWID) to approve: ' >&2
+    _hwid=""; IFS= read -r _hwid || _hwid=""
+    if [ -z "$_hwid" ]; then
+        say "No machine id given -- nothing approved."
+        return 1
+    fi
+    printf 'Days (Enter = forever): ' >&2
+    _days=""; IFS= read -r _days || _days=""
+    if [ -n "$_days" ]; then
+        server_lua approve --hwid "$_hwid" --days "$_days"
+    else
+        server_lua approve --hwid "$_hwid"
+    fi
+}
+
+menu_revoke() {
+    need_luajit || return 1
+    need_server_config || return 1
+    printf 'Build fingerprint to revoke (16 hex, shown by server status): ' >&2
+    _fp=""; IFS= read -r _fp || _fp=""
+    if [ -z "$_fp" ]; then
+        say "No fingerprint given -- nothing revoked."
+        return 1
+    fi
+    server_lua revoke --fp "$_fp"
+}
+
+server_action() { # server_action N
+    case "$1" in
+        1) if need_luajit && need_server_config; then server_lua status; fi ;;
+        2) menu_approve ;;
+        3) if need_luajit && need_server_config; then server_lua run; fi ;;
+        4) sh server/setup.sh ;;
+        5) menu_revoke ;;
+    esac
+}
+
+# =================================== screens: one list, two renderers
+# The arrow menu and the numbered fallback walk the same screens in the
+# same order. Screen stack: main -> protection|server. Back pops; the
+# main screen's Back is Quit. quit asks the caller to leave the menu
+# (returns 10 from menu_action).
+_MENU_SCREEN=main
+_SCREEN_STACK=""
+
+screen_question() {
+    case "$_MENU_SCREEN" in
+        main) printf '%s' "What do you want to do?" ;;
+        protection) printf '%s' "Protection -- pick a mode" ;;
+        server) printf '%s' "Server -- pick an action" ;;
+    esac
+}
+
+screen_count() {
+    case "$_MENU_SCREEN" in
+        main) printf '5' ;;
+        protection) printf '4' ;;
+        server) printf '6' ;;
+    esac
+}
+
+screen_footer() {
+    if [ "$_MENU_SCREEN" = "main" ]; then
+        printf '%s' "  Up/Down or j/k: move    Enter: select    q/Esc: quit"
+    else
+        printf '%s' "  Up/Down or j/k: move    Enter: select    q/Esc: back"
+    fi
+}
+
+screen_back_label() {
+    if [ "$_MENU_SCREEN" = "main" ]; then printf '%s' "Quit"; else printf '%s' "Back"; fi
+}
+
+screen_item_label() { # screen_item_label N
+    case "$_MENU_SCREEN:$1" in
+        main:1) printf '%s' "Protection      >" ;;
+        main:2) printf '%s' "Server          >" ;;
+        main:3) printf '%s' "Doctor" ;;
+        main:4) printf '%s' "Clean" ;;
+        main:5) printf '%s' "Quit" ;;
+        protection:1) printf '%s' "Online Mode  -- code lives on the server; internet needed every run" ;;
+        protection:2) printf '%s' "Lease only   -- checks the license once, then offline until it expires" ;;
+        protection:3) printf '%s' "Offline      -- no server, no activation; just hides the code (weak)" ;;
+        protection:4) printf '%s' "Back" ;;
+        server:1) printf '%s' "Status (who is waiting, subscriptions)" ;;
+        server:2) printf '%s' "Approve a machine (let a waiting computer in)" ;;
+        server:3) printf '%s' "Run the server here (Ctrl-C stops it)" ;;
+        server:4) printf '%s' "Set up the server (first time / new domain)" ;;
+        server:5) printf '%s' "Revoke a build (pull a build's licenses back)" ;;
+        server:6) printf '%s' "Back" ;;
+        *) printf '%s' "?" ;;
+    esac
+}
+
+menu_push() {
+    _SCREEN_STACK=${_SCREEN_STACK:+$_SCREEN_STACK:}$_MENU_SCREEN
+    _MENU_SCREEN=$1
+}
+
+menu_pop() {
+    case "$_SCREEN_STACK" in
+        "") return 1 ;;
+        *:*) _MENU_SCREEN=${_SCREEN_STACK##*:}; _SCREEN_STACK=${_SCREEN_STACK%:*} ;;
+        *) _MENU_SCREEN=$_SCREEN_STACK; _SCREEN_STACK="" ;;
+    esac
+    return 0
+}
+
+menu_quit_or_back() { # q / ESC -- quit from main, back elsewhere
+    menu_pop
+}
+
+# menu_action N -- handle item N of the current screen.
+# Returns 10 when the caller should leave the menu, 11 when a push/pop
+# moved the screen (no pause wanted), 0 otherwise.
+menu_action() {
+    _n=$1
+    _screen_before=$_MENU_SCREEN
+    case "$_MENU_SCREEN" in
+        main)
+            case "$_n" in
+                1) menu_push protection ;;
+                2) menu_push server ;;
+                3) doctor || true ;;
+                4) sh tools/clean.sh || true ;;
+                5) return 10 ;;
+            esac
+            ;;
+        protection)
+            case "$_n" in
+                1) build_flow online || true ;;
+                2) build_flow lease || true ;;
+                3) build_flow offline || true ;;
+                4) menu_pop || true ;;
+            esac
+            ;;
+        server)
+            case "$_n" in
+                1|2|3|4|5) server_action "$_n" || true ;;
+                6) menu_pop || true ;;
+            esac
+            ;;
+    esac
+    if [ "$_MENU_SCREEN" != "$_screen_before" ]; then return 11; fi
+    return 0
+}
+
 # ------------------------------------------------- numbered menu (fallback)
 # Used whenever there is no terminal to draw on (pipes, tests, LP_MENU=
 # numbers): read a whole line, dispatch, pause, loop.
 numbered_menu() {
     _PAD=""
     _status_cache=""
+    _MENU_SCREEN=main
+    _SCREEN_STACK=""
     while :; do
         menu_header
-        say "What do you want to do?"
+        say "$(screen_question)"
+        _n=$(screen_count)
         _i=1
-        while [ "$_i" -le 9 ]; do
-            printf '  %s  %s\n' "$_i" "$(item_label "$_i")"
+        while [ "$_i" -le "$_n" ]; do
+            printf '  %s  %s\n' "$_i" "$(screen_item_label "$_i")"
             _i=$((_i+1))
         done
-        say "  0  Quit"
+        if [ "$_MENU_SCREEN" = "main" ]; then say "  0  Quit"; else say "  0  Back"; fi
         printf 'Choice: ' >&2
         _choice=""
         IFS= read -r _choice || _choice=""
         case "$_choice" in
             0|q|Q|"")
-                say "Bye."
-                return 0
+                if ! menu_quit_or_back; then say "Bye."; return 0; fi
                 ;;
-            1|2|3|4|5|6|7|8|9)
-                run_action "$_choice"
-                _status_cache=""
-                if ! menu_pause; then say "Bye."; return 0; fi
-                ;;
-            s|S)
-                run_action 9
-                _status_cache=""
-                if ! menu_pause; then say "Bye."; return 0; fi
+            [1-9]|[1-9][0-9])
+                _max=$(screen_count)
+                if [ "$_choice" -ge 1 ] && [ "$_choice" -le "$_max" ] 2>/dev/null; then
+                    _rc=0
+                    menu_action "$_choice" || _rc=$?
+                    _status_cache=""
+                    if [ "$_rc" = "10" ]; then say "Bye."; return 0; fi
+                    if [ "$_rc" != "11" ]; then
+                        if ! menu_pause; then say "Bye."; return 0; fi
+                    fi
+                else
+                    say "Unknown choice '$_choice' -- enter a number from the menu, or 0 to go back/quit."
+                fi
                 ;;
             *)
-                say "Unknown choice '$_choice' -- enter a number from the menu, or 0 to quit."
+                say "Unknown choice '$_choice' -- enter a number from the menu, or 0 to go back/quit."
                 ;;
         esac
     done
@@ -706,22 +1270,23 @@ render_menu() { # render_menu SELECTED [CLEAR]
     print_art
     _erase_eol=1; menu_status_lines; _erase_eol=0
     printf '%s\033[K\n' "$_PAD"
-    printf '%s  What do you want to do?\033[K\n' "$_PAD"
+    printf '%s  %s\033[K\n' "$_PAD" "$(screen_question)"
+    _count=$(screen_count)
     _i=1
-    while [ "$_i" -le 9 ]; do
+    while [ "$_i" -le "$_count" ]; do
         if [ "$_i" = "$_selarg" ]; then
             if [ "$_COLOR" = "1" ]; then
-                printf '%s  \033[7m> %s\033[0m\033[K\n' "$_PAD" "$(item_label "$_i")"
+                printf '%s  \033[7m> %s\033[0m\033[K\n' "$_PAD" "$(screen_item_label "$_i")"
             else
-                printf '%s  > %s\033[K\n' "$_PAD" "$(item_label "$_i")"
+                printf '%s  > %s\033[K\n' "$_PAD" "$(screen_item_label "$_i")"
             fi
         else
-            printf '%s    %s\033[K\n' "$_PAD" "$(item_label "$_i")"
+            printf '%s    %s\033[K\n' "$_PAD" "$(screen_item_label "$_i")"
         fi
         _i=$((_i + 1))
     done
     printf '%s\033[K\n' "$_PAD"
-    printf '%s  Up/Down or j/k: move    Enter: select    q/Esc: quit\033[J' "$_PAD"
+    printf '%s%s\033[J' "$_PAD" "$(screen_footer)"
     _paint_cols=$_cols; _paint_rows=$_rows
 }
 
@@ -735,6 +1300,8 @@ arrow_menu() {
     _sel=1
     _tick=0
     _status_cache=""
+    _MENU_SCREEN=main
+    _SCREEN_STACK=""
     _paint_cols=""; _paint_rows=""
     render_menu "$_sel" 1
     while :; do
@@ -762,25 +1329,49 @@ arrow_menu() {
         fi
         case "$_key" in
             up)
-                if [ "$_sel" -le 1 ]; then _sel=9; else _sel=$((_sel-1)); fi
+                _max=$(screen_count)
+                if [ "$_sel" -le 1 ]; then _sel=$_max; else _sel=$((_sel-1)); fi
                 ;;
             down)
-                if [ "$_sel" -ge 9 ]; then _sel=1; else _sel=$((_sel+1)); fi
+                _max=$(screen_count)
+                if [ "$_sel" -ge "$_max" ]; then _sel=1; else _sel=$((_sel+1)); fi
                 ;;
             enter|digit:*)
                 if [ "${_key#digit:}" != "$_key" ]; then
-                    _sel=${_key#digit:}
-                    if [ "$_sel" = "0" ]; then break; fi
+                    _d=${_key#digit:}
+                    if [ "$_d" = "0" ]; then
+                        if ! menu_quit_or_back; then break; fi
+                        _sel=1
+                        render_menu "$_sel" 1
+                        continue
+                    fi
+                    _max=$(screen_count)
+                    if [ "$_d" -ge 1 ] && [ "$_d" -le "$_max" ] 2>/dev/null; then
+                        _sel=$_d
+                    else
+                        continue
+                    fi
                 fi
                 _arrow_cooked
-                run_action "$_sel" || true
-                if ! menu_pause; then break; fi
+                _rc=0
+                menu_action "$_sel" || _rc=$?
+                if [ "$_rc" = "10" ]; then break; fi
+                if [ "$_rc" != "11" ]; then
+                    if ! menu_pause; then break; fi
+                fi
                 _status_cache=""
+                # a push/pop moved the screen: repaint from the top
+                _sel=1
                 _arrow_raw || break
                 render_menu "$_sel" 1
                 continue
                 ;;
-            quit) break ;;
+            quit)
+                if ! menu_quit_or_back; then break; fi
+                _sel=1
+                render_menu "$_sel" 1
+                continue
+                ;;
             *) ;;
         esac
         if _too_small_now; then
@@ -838,7 +1429,29 @@ _command=${1:-}
 case "$_command" in
     ""|menu) menu ;;
     -h|--help|help) usage ;;
-    protect|build) shift; exec sh tools/protect.sh "$@" ;;
+    protect|build)
+        shift
+        case "${1:-}" in
+            --online|--lease|--offline)
+                _mode=${1#--}; shift
+                _file=${1:-}
+                if [ -z "$_file" ]; then
+                    if ! pick_lua_file; then die "no file given"; fi
+                    _file=$PICKED
+                fi
+                [ -f "$_file" ] || die "no such file: $_file"
+                case "$_mode" in
+                    online) build_online "$_file" ;;
+                    lease) build_lease "$_file" ;;
+                    offline) build_offline "$_file" ;;
+                esac
+                exit $?
+                ;;
+            *)
+                exec sh tools/protect.sh "$@"
+                ;;
+        esac
+        ;;
     clean) shift; exec sh tools/clean.sh "$@" ;;
     server-setup) shift; exec sh server/setup.sh "$@" ;;
     server-uninstall|uninstall) shift; exec sh server/uninstall.sh "$@" ;;

@@ -98,6 +98,66 @@ set_env() { # set_env FILE KEY VALUE
     fi
 }
 
+# A global http_port option has to be the first block of a Caddyfile and there
+# can be only one, so it cannot be appended like the site block. Our own copy
+# is marked and rewritten on every run; a global block the operator wrote is
+# respected -- the option goes inside it, and an http_port already set there to
+# something else stops the run instead of fighting over the port silently.
+strip_managed_http_port() { # our marked http_port bits out of a Caddyfile on stdin
+    awk '
+        skip_next { skip_next = 0; next }
+        /^# lua-protect http_port \(managed by/ { skip_next = 1; next }
+        /^# lua-protect http_port \(added by/ { in_block = 1; next }
+        in_block { if ($0 ~ /^}[[:space:]]*$/) in_block = 0; next }
+        { print }
+    '
+}
+
+caddy_set_http_port() { # caddy_set_http_port FILE PORT
+    _cf=$1
+    _cp=$2
+    [ -f "$_cf" ] || : > "$_cf"
+    _body="$_cf.lp-body.$$"
+    _new="$_cf.lp-new.$$"
+    strip_managed_http_port < "$_cf" > "$_body" || { rm -f "$_body"; die "could not read $CADDYFILE"; }
+    if [ "$(awk '/^[[:space:]]*#/ { next } /^[[:space:]]*$/ { next } { print; exit }' "$_body")" = "{" ]; then
+        _have=$(awk '/^[[:space:]]*http_port([[:space:]]|$)/ { print $2; exit }' "$_body")
+        if [ -n "$_have" ] && [ "$_have" != "$_cp" ]; then
+            rm -f "$_body"
+            say "WARNING: $CADDYFILE sets http_port $_have in its own global options:"
+            grep -n '^[[:space:]]*http_port' "$_cf" | sed 's/^/    /'
+            say "This run needs http_port $_cp -- change that line and re-run the script."
+            die "Caddyfile http_port $_have conflicts with the chosen HTTP port $_cp"
+        fi
+        if [ -n "$_have" ]; then
+            cat "$_body" > "$_cf"
+            rm -f "$_body"
+            say "Caddyfile already sets http_port $_have in its global options."
+            return 0
+        fi
+        awk -v port="$_cp" '
+            !inserted && /^[[:space:]]*\{[[:space:]]*$/ {
+                print
+                print "# lua-protect http_port (managed by server/setup.sh)"
+                print "\thttp_port " port
+                inserted = 1
+                next
+            }
+            { print }
+        ' "$_body" > "$_new" && cat "$_new" > "$_cf" || { rm -f "$_body" "$_new"; die "could not add http_port to $CADDYFILE"; }
+        rm -f "$_body" "$_new"
+        say "Set http_port $_cp inside the Caddyfile's existing global options."
+        return 0
+    fi
+    {
+        printf '# lua-protect http_port (added by server/setup.sh; must stay the first block)\n'
+        printf '{\n\thttp_port %s\n}\n' "$_cp"
+        cat "$_body"
+    } > "$_new" && cat "$_new" > "$_cf" || { rm -f "$_body" "$_new"; die "could not write http_port into $CADDYFILE"; }
+    rm -f "$_body" "$_new"
+    say "Caddyfile: global option http_port $_cp."
+}
+
 wait_url() { # wait_url URL SECONDS -- bounded wait for a body of exactly "ok" (our /health), never forever
     _t=0
     while [ "$_t" -lt "$2" ]; do
@@ -216,28 +276,6 @@ case "$HOST" in
         ;;
 esac
 
-# Caddy's automatic HTTPS also listens on :80 (HTTP->HTTPS redirects and the
-# ACME HTTP-01 challenge that proves the name for the first certificate).
-# Check it before anything is installed or written: stepping on whoever
-# owns :80 would break Caddy's start and the certificate issuance.
-if port_busy 80; then
-    if port_owned_by 80 caddy; then
-        if command -v systemctl >/dev/null 2>&1 && ! systemctl cat caddy >/dev/null 2>&1; then
-            die "a Caddy process owns :80 but there is no systemd caddy unit (Docker or a manual run?). This script manages Caddy as a systemd service -- stop that instance, or add the site block by hand (docs/server.md)."
-        fi
-        say "Port 80 is already listening, owned by Caddy -- reused for redirects/ACME."
-    else
-        owner=$(port_owner 80)
-        say "Port 80 is already in use${owner:+ (owned by $owner)}."
-        say "Caddy needs :80 for HTTP->HTTPS redirects and ACME HTTP-01 validation."
-        say "Free it first (stop or move that service), then re-run this script."
-        say "Inspect it with: ss -tlnp | grep ':80 '"
-        die "port 80 is busy; nothing has been installed or changed yet"
-    fi
-else
-    say "Port 80 is free -- Caddy will use it for redirects and ACME validation."
-fi
-
 # Installed but switched off (by the operator, or a previous crashed run)?
 # Say so now; both services are (re)started at the end regardless.
 if command -v systemctl >/dev/null 2>&1; then
@@ -301,12 +339,66 @@ while port_busy "$BACKEND_PORT"; do
     [ "$tries" -lt 5 ] || die "all suggested ports are busy -- free one and run the script again"
 done
 
+# Caddy's automatic HTTPS also listens on a plain-HTTP port -- 80 by default,
+# for HTTP->HTTPS redirects and for the ACME HTTP-01 challenge that proves the
+# name for the first certificate. On a shared box :80 often already belongs to
+# something else (xray, a panel, an older web server), and this script never
+# stops or kills that process: Caddy just gets another HTTP port instead.
+# The honest cost of that: without :80 the HTTP-01 challenge cannot work at
+# all, so the first certificate depends on TLS-ALPN-01 (Caddy attempts it on
+# $HTTPS_PORT during issuance), on DNS-01, or on a certificate of your own.
+HTTP_PORT=80
+HTTP_PORT_OK=0
+if ! port_busy 80; then
+    say "Port 80 is free -- Caddy will use it for redirects and ACME validation."
+    HTTP_PORT_OK=1
+elif port_owned_by 80 caddy; then
+    if command -v systemctl >/dev/null 2>&1 && ! systemctl cat caddy >/dev/null 2>&1; then
+        die "a Caddy process owns :80 but there is no systemd caddy unit (Docker or a manual run?). This script manages Caddy as a systemd service -- stop that instance, or add the site block by hand (docs/server.md)."
+    fi
+    say "Port 80 is already listening, owned by Caddy -- reused for redirects/ACME."
+    HTTP_PORT_OK=1
+else
+    owner=$(port_owner 80)
+    say "Port 80 is already in use${owner:+ (owned by $owner)} -- this script will not stop it."
+    say "Caddy normally uses :80 for HTTP->HTTPS redirects and the ACME HTTP-01"
+    say "challenge. On another HTTP port HTTP-01 cannot work: the first certificate"
+    say "then relies on TLS-ALPN-01 (Caddy tries it on $HTTPS_PORT), on DNS-01, or"
+    say "on a certificate of your own -- see docs/server.md."
+    say "Inspect the owner with: ss -tlnp | grep ':80 '"
+fi
+tries=0
+while [ "$HTTP_PORT_OK" = 0 ]; do
+    suggested=$(next_free_port 8880 || true)
+    [ -n "$suggested" ] || die "no free HTTP port found at or above 8880 -- free one and re-run"
+    ask HTTP_PORT "Caddy HTTP port (outside)" "$suggested"
+    valid_port "$HTTP_PORT" || die "port must be a number between 1 and 65535: $HTTP_PORT"
+    [ "$HTTP_PORT" != "$HTTPS_PORT" ] || die "Caddy HTTP port and outside HTTPS port are both $HTTP_PORT -- they must differ"
+    [ "$HTTP_PORT" != "$BACKEND_PORT" ] || die "Caddy HTTP port and backend port are both $HTTP_PORT -- they must differ"
+    if port_busy "$HTTP_PORT"; then
+        owner=$(port_owner "$HTTP_PORT")
+        say "Port $HTTP_PORT is already in use${owner:+ (owned by $owner)} -- pick another."
+    else
+        HTTP_PORT_OK=1
+    fi
+    tries=$((tries + 1))
+    [ "$tries" -lt 5 ] || die "all suggested ports are busy -- free one and run the script again"
+done
+if [ "$HTTP_PORT" != 80 ]; then
+    say "Caddy HTTP port: $HTTP_PORT (port 80 stays with whoever holds it)."
+    say "ACME HTTP-01 cannot succeed on $HTTP_PORT: the certificate must come from"
+    say "TLS-ALPN-01 on $HTTPS_PORT (automatic, but that port has to be reachable"
+    say "from the internet), from DNS-01, or from your own certificate. To get"
+    say "HTTP-01 back, free :80 and re-run -- see docs/server.md."
+fi
+
 # The prompts see one port at a time, and a port that is free right now can
-# still be the wrong choice twice over: 80 is Caddy's HTTP/ACME listener,
-# and the outside HTTPS port must differ from the backend port (Caddy
-# cannot proxy to itself -- every lease request would loop).
-[ "$HTTPS_PORT" != 80 ] || die "outside HTTPS port 80 conflicts with Caddy's HTTP/ACME listener -- free the default port or pick another outside port"
-[ "$BACKEND_PORT" != 80 ] || die "backend port 80 conflicts with Caddy's HTTP/ACME listener -- pick another backend port"
+# still be the wrong choice: Caddy's HTTP port must differ from the outside
+# HTTPS port (one process cannot listen twice on one port) and from the
+# backend port, and the outside HTTPS port must differ from the backend port
+# (Caddy cannot proxy to itself -- every lease request would loop).
+[ "$HTTPS_PORT" != "$HTTP_PORT" ] || die "outside HTTPS port and Caddy HTTP port are both $HTTPS_PORT -- they must differ"
+[ "$BACKEND_PORT" != "$HTTP_PORT" ] || die "backend port and Caddy HTTP port are both $BACKEND_PORT -- pick another backend port"
 [ "$HTTPS_PORT" != "$BACKEND_PORT" ] || die "outside HTTPS port and backend port are both $HTTPS_PORT -- they must differ (Caddy proxies outside -> backend)"
 
 ask DAYS "Lease lifetime, days" "30"
@@ -365,6 +457,7 @@ fi
 
 CADDYFILE="$ETC/caddy/Caddyfile"
 mkdir -p "$ETC/caddy"
+caddy_set_http_port "$CADDYFILE" "$HTTP_PORT"
 if grep -q "lua-protect activation" "$CADDYFILE" 2>/dev/null; then
     if grep -q "https://$HOST:$HTTPS_PORT" "$CADDYFILE" &&
         grep -q "reverse_proxy 127.0.0.1:$BACKEND_PORT" "$CADDYFILE"; then
@@ -397,8 +490,8 @@ fi
 
 if command -v ufw >/dev/null 2>&1; then
     ufw allow "$HTTPS_PORT/tcp" >/dev/null 2>&1 || true
-    ufw allow 80/tcp >/dev/null 2>&1 || true
-    say "Firewall: ports $HTTPS_PORT and 80 opened (if ufw is active)."
+    ufw allow "$HTTP_PORT/tcp" >/dev/null 2>&1 || true
+    say "Firewall: ports $HTTPS_PORT and $HTTP_PORT opened (if ufw is active)."
 fi
 
 # ------------------------------------------------------------- activation
@@ -450,12 +543,19 @@ say "Waiting for the server and the certificate to come up..."
 wait_url "http://127.0.0.1:$BACKEND_PORT/health" 20 \
     || die "server does not answer on 127.0.0.1:$BACKEND_PORT/health. Check: journalctl -u lua-protect-activate -n 30 --no-pager"
 wait_url "https://$HOST:$HTTPS_PORT/health" 180 \
-    || die "HTTPS on https://$HOST:$HTTPS_PORT/health does not answer (first certificate issuance for an IP can take minutes; ACME validates over inbound port 80). Check: journalctl -u caddy -n 50 --no-pager; and open ports $HTTPS_PORT and 80 in your provider firewall too"
+    || die "HTTPS on https://$HOST:$HTTPS_PORT/health does not answer (first certificate issuance can take minutes; Caddy validates over port $HTTP_PORT -- HTTP-01 needs :80, TLS-ALPN-01 needs $HTTPS_PORT reachable from the internet). Check: journalctl -u caddy -n 50 --no-pager; and open ports $HTTPS_PORT and $HTTP_PORT in your provider firewall too"
 
 # ----------------------------------------------------------------- summary
 say ""
 say "================================================"
 say "DONE. Activation URL: https://$HOST:$HTTPS_PORT/activate"
+if [ "$HTTP_PORT" != 80 ]; then
+    say ""
+    say "Note: Caddy's plain-HTTP listener is on port $HTTP_PORT, not 80 (something"
+    say "else holds :80 and was left alone). HTTP-01 validation is therefore off the"
+    say "table: the certificate came from TLS-ALPN-01 on $HTTPS_PORT, or must come"
+    say "from DNS-01 / your own certificate. Free :80 and re-run for HTTP-01."
+fi
 if [ "$FIRST_SECRET" = "1" ]; then
     say ""
     say "WARNING: a NEW server-data/secret.key was just created."

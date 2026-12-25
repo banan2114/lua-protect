@@ -17,10 +17,13 @@ sudo sh server/setup.sh
 
 It prints the finished `--activate-url` and the matching build command.
 Before installing or writing anything it inventories the ports it needs
-(80 for Caddy's redirects/ACME, the outside HTTPS port, the backend
-port), names whoever already listens there, refuses to step on a
-non-Caddy process on :80, and suggests the next free port elsewhere.
-The manual way below does the same steps by hand and is unchanged:
+(the HTTP port -- 80 by default --, the outside HTTPS port, the backend
+port) and names whoever already listens there. It never stops a process
+it did not start: a non-Caddy owner of :80 (xray, a panel, an older web
+server) is reported, the next free port from 8880 is offered, and the
+answer goes into the Caddyfile as the global `http_port` option and into
+ufw instead of 80. The manual way below does the same steps by hand and
+is unchanged:
 
 ```sh
 make server-init     # creates keys and server-data/config.env
@@ -63,9 +66,48 @@ journal), which clients refuse -- the first lease request fails TLS
 verification even though Caddy looks healthy. Point a real domain at the
 server, or use a wildcard-DNS name such as `1.2.3.4.nip.io` (the setup
 script offers it automatically when the host answer is an IP literal).
-The first Let's Encrypt issuance for a new name validates over inbound
-port 80, so that port must reach Caddy from the internet -- the setup
-script opens it in ufw; provider firewalls are yours to open.
+
+### When port 80 belongs to something else
+
+Caddy's automatic HTTPS listens on :80 for two things: `http://` ->
+`https://` redirects, and the ACME **HTTP-01** challenge that proves the
+name for the first certificate. On a box that already runs xray, a panel
+or another web server, :80 is taken and the setup script will not touch
+that process (no `fuser -k`, no `kill`).
+
+```
+Port 80 is already in use (owned by xray) -- this script will not stop it.
+Caddy HTTP port (outside) [8880]:
+```
+
+Accept the suggestion (anything free at or above 8880) and the script:
+
+- writes `http_port <port>` into the Caddyfile's global options block --
+  that block has to be the first block in the file and there can be only
+  one, so the script keeps its own marked copy on top, or adds the line
+  inside a global block you wrote yourself; an `http_port` already set
+  there to a different value stops the run instead of being overridden;
+- opens that port in ufw instead of 80;
+- validates the answer: a number 1-65535 that differs from the outside
+  HTTPS port and the backend port, otherwise it stops.
+
+Be clear about what that costs: **HTTP-01 cannot work without :80**. The
+first certificate then has to come from one of these instead:
+
+- **TLS-ALPN-01** -- Caddy tries it automatically on the outside HTTPS
+  port (`9443` by default), so that port must be reachable from the
+  internet (ufw and your provider's firewall). This is the usual answer,
+  and the only one the script relies on.
+- **DNS-01** -- a DNS provider plugin in a custom Caddy build; works even
+  with every port closed, and is the way to get a wildcard certificate.
+- **Your own certificate** -- `tls /path/cert.pem /path/key.pem` in the
+  site block, or Caddy's internal CA for clients you control.
+
+If issuance fails in that setup, the health check at the end says so; the
+fix is to free :80 (stop or move that service) and re-run `setup.sh` --
+it rewrites its own `http_port` line, so Caddy goes back to 80 and
+HTTP-01 works again. Provider firewalls are yours to open either way: the
+script only opens the local ufw.
 
 On Linux/macOS/Windows (Git Bash), `sh tools/protect.sh app.lua` (or
 `make protect`) runs exactly the steps below for you -- secret alignment,
@@ -122,7 +164,10 @@ On Windows, `server\start-windows.bat` runs the same server and
 `lua-protect-activate` service, deletes only our marked block from the
 Caddyfile (backed up first, Caddy restarted after), removes that host's
 certificates from Caddy's storage and closes its firewall port. It is
-idempotent -- re-running reports what is already gone.
+idempotent -- re-running reports what is already gone. One gap: it closes
+port 80, not a custom `http_port` from `setup.sh` -- close that one by
+hand (`ufw delete allow 8880/tcp`), and drop the marked `http_port` block
+if you no longer want it in the Caddyfile.
 
 `server-data/` is **kept** by default, deliberately: it holds the keys every
 already-built artifact activates against, and a domain move does not need it

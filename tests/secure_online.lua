@@ -39,14 +39,6 @@ local function write_file(path, data)
     file:close()
 end
 
-local function read_file(path)
-    local file = io.open(path, "rb")
-    if not file then return nil end
-    local data = file:read("*a")
-    file:close()
-    return data
-end
-
 local function hex(s)
     return (s:gsub(".", function(c) return string.format("%02x", c:byte()) end))
 end

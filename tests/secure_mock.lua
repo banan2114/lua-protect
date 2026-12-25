@@ -83,10 +83,6 @@ local function write_file(path, data)
     file:close()
 end
 
-local function hex(s)
-    return (s:gsub(".", function(c) return string.format("%02x", c:byte()) end))
-end
-
 local function unhex(h)
     return (h:gsub("%x%x", function(c) return string.char(tonumber(c, 16)) end))
 end
@@ -508,7 +504,7 @@ local function parse_buf_lines(path)
         if kind == "call" then
             calls[#calls + 1] = rest
         elseif kind == "buf" then
-            local name, len, hexs = rest:match("^(%S+)%s+len=(%d+)%s+(%x*)$")
+            local name, _, hexs = rest:match("^(%S+)%s+len=(%d+)%s+(%x*)$")
             assert(name, "malformed buf line: " .. line:sub(1, 120))
             buffers[#buffers + 1] = { name = name, raw = unhex(hexs or "") }
         end

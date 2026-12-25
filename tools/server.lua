@@ -502,7 +502,8 @@ local function cmd_doctor(argv)
     if secure_flag == "1" or secure_flag == "true" or secure_flag == "yes" or secure_flag == "on" then
         local hex_key = cfg.LP_MASTER_KEY_HEX
         local file_key = resolve_path(cfg_dir, cfg.LP_MASTER_KEY_FILE)
-        local ok_secure, detail = false, nil
+        local ok_secure = false
+        local detail
         if hex_key and #hex_key >= 64 then
             ok_secure, detail = true, "master key from LP_MASTER_KEY_HEX present"
         elseif file_key and file_exists(file_key) then

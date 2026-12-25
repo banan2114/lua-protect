@@ -871,20 +871,22 @@ local function resolve_options(options, source)
         -- run time. Refusing at build time is the only moment it is cheap.
         local scheme, host = resolved.activate_url:match("^(%a[%w+.-]*)://([^/:?#]+)")
         if scheme ~= "https" then
-            local loopback = host == "127.0.0.1" or host == "localhost"
-                or host == "::1" or host == "[::1]"
-            if scheme ~= "http" or not loopback then
-                if resolved.allow_insecure_http == true then
-                    -- Opt-in, explicitly asked for: let the URL through and
-                    -- mark it so protect_impl can say out loud that the
-                    -- lease travels in the clear.
-                    resolved.insecure_http = true
-                else
-                    error("activate_url must be https:// (plain http only for "
-                        .. "127.0.0.1/localhost), or --allow-insecure-http if you "
-                        .. "need plain HTTP on your own network: the lease travels "
-                        .. "as a bearer token, and the request carries the machine id", 2)
-                end
+            local loopback = host ~= nil and (host == "127.0.0.1" or host == "localhost"
+                or host == "::1" or host == "[::1]")
+            if scheme == "http" and loopback then
+                -- Plain HTTP on loopback: nobody to intercept, no opt-in needed.
+            elseif scheme == "http" and resolved.allow_insecure_http == true then
+                -- Opt-in, explicitly asked for, and only for plain http off
+                -- loopback: let the URL through and mark it so protect_impl
+                -- can say out loud that the lease travels in the clear. Any
+                -- other scheme -- or a URL the pattern cannot shape at all --
+                -- is the same refusal as without the flag.
+                resolved.insecure_http = true
+            else
+                error("activate_url must be https:// (plain http only for "
+                    .. "127.0.0.1/localhost), or --allow-insecure-http if you "
+                    .. "need plain HTTP on your own network: the lease travels "
+                    .. "as a bearer token, and the request carries the machine id", 2)
             end
         end
         if resolved.native_lib == nil then

@@ -940,6 +940,15 @@ test("activate_url off loopback: plain http needs the opt-in", function()
     })
     assert(not loopback and tostring(err3):find("native_lib", 1, true),
         "loopback http broke: " .. tostring(err3))
+
+    -- The opt-in is exactly plain http off loopback and nothing else:
+    -- another scheme is the same refusal, flag or no flag.
+    local ftp, err4 = pcall(protect.protect, "return 1", {
+        preset = "fast", activate_url = "ftp://203.0.113.7:8080/activate",
+        allow_insecure_http = true,
+    })
+    assert(not ftp and tostring(err4):find("activate_url must be https://", 1, true),
+        "ftp+flag was not refused with the https message: " .. tostring(err4))
 end)
 
 test("native strings need the module and a boolean flag", function()

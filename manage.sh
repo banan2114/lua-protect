@@ -554,6 +554,9 @@ insecure_http_url() {
         http://*)
             _hp=${1#http://}
             _hp=${_hp%%/*}
+            case "$_hp" in
+                \[::1\]|\[::1\]:*) return 1 ;;  # bracketed IPv6 loopback, bare or with port
+            esac
             _hp=${_hp%%:*}
             case "$_hp" in
                 127.0.0.1|localhost|::1|\[::1\]) return 1 ;;

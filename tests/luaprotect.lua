@@ -981,13 +981,27 @@ test("activate_url off loopback: plain http needs the opt-in", function()
     -- that completes. Plain pure-Lua luau builds are used because they
     -- need no native module.
     local native = require("tools.native")
-    -- The temp dir from the environment, not os.tmpname(): on Windows that
-    -- may hand back a drive-relative name whose directory does not exist,
-    -- which used to fail this assert for a reason that had nothing to do
-    -- with the gate.
-    local tmpdir = (os.getenv("TMPDIR") or os.getenv("TMP") or os.getenv("TEMP")
-        or "."):gsub("[/\\]+$", "")
-    local SEED = tmpdir .. "/luaprotect-test-signer.key"
+    -- The seed lives in a directory we can actually write. Windows hands out
+    -- several temp hints and none of them is trustworthy on its own: TMPDIR
+    -- under git-bash is "/tmp" (a drive-relative path that usually does not
+    -- exist), and os.tmpname() returns a bare drive-relative name whose
+    -- directory cannot be derived portably. Probe each candidate for real.
+    local function writable_tmpdir()
+        for _, dir in ipairs({ os.getenv("TMP"), os.getenv("TEMP"), os.getenv("TMPDIR"), "." }) do
+            if dir and dir ~= "" then
+                local d = (dir:gsub("[/\\]+$", ""))
+                local probe = d .. "/.luaprotect-write-probe"
+                local f = io.open(probe, "wb")
+                if f then
+                    f:close()
+                    os.remove(probe)
+                    return d
+                end
+            end
+        end
+        return "."
+    end
+    local SEED = writable_tmpdir() .. "/luaprotect-test-signer.key"
     if not native.read_signer(SEED) then assert(native.write_signer(SEED)) end
     local function insecure_warning(url)
         local _, info = protect.protect("return 1", {

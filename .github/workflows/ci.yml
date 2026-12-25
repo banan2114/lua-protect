@@ -372,7 +372,10 @@ jobs:
           for suite in luaprotect signatures; do
             out="$(mktemp)"
             if ! "$luajit_bin" -e 'io.stdout:setvbuf("no")' "tests/$suite.lua" >"$out" 2>&1; then
-              { echo "suite $suite failed"; tail -n 6 "$out"; } |
+              # The FAIL line is printed when the failing test fires, so the
+              # tail below never sees it: print it here, or a red suite names
+              # nothing. Mirrors the smoke/libs step above.
+              { echo "suite $suite failed"; tr -d '\r' <"$out" | grep -E '^FAIL' | head -n 4; tail -n 6 "$out"; } |
                 tr -d '\r' | while IFS= read -r line; do echo "::error::$line"; done
               exit 1
             fi

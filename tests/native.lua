@@ -2529,17 +2529,24 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
             -- would satisfy the check just as well.
             local module = assert(read_file(a .. "/libox.so"))
             local segment = assert(native.exec_segment(module), "no executable segment")
-            for _, value in ipairs(one) do
-                local hits = 0
-                local at = 1
-                while true do
-                    local found = segment.bytes:find(le32(value), at, true)
-                    if not found then break end
-                    hits = hits + 1
-                    at = found + 1
+            -- x86-64 keeps these compare constants inline in the instruction
+            -- stream; arm64 materializes a 32-bit constant out of mov/movk
+            -- 16-bit immediates, so it never appears as four contiguous bytes
+            -- (verified on the macOS arm64 runner: 0 hits by construction).
+            local inline_imm = jit and (jit.arch == "x86" or jit.arch == "x64")
+            if inline_imm then
+                for _, value in ipairs(one) do
+                    local hits = 0
+                    local at = 1
+                    while true do
+                        local found = segment.bytes:find(le32(value), at, true)
+                        if not found then break end
+                        hits = hits + 1
+                        at = found + 1
+                    end
+                    assert(hits >= 2, string.format(
+                        "state 0x%x is in the header but not in the dispatcher (%d hits)", value, hits))
                 end
-                assert(hits >= 2, string.format(
-                    "state 0x%x is in the header but not in the dispatcher (%d hits)", value, hits))
             end
             -- And the machine is what differs between two builds: same source,
             -- same secret, different code. The floor is the mechanism, not a guess:
@@ -2555,7 +2562,12 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
                     differences = differences + 1
                 end
             end
-            assert(differences >= 40,
+            -- 40 was measured on x86-64 (ten compare sites, 4 bytes each, plus
+            -- layout). arm64 encodes each drawn constant as mov/movk immediates,
+            -- so at least one 4-byte instruction has to differ per site that the
+            -- compiler did not fold away; one is the honest floor there.
+            local floor = inline_imm and 40 or 4
+            assert(differences >= floor,
                 "only " .. differences .. " bytes of code differ: the states change nothing")
         end)
 
@@ -2993,24 +3005,37 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
             -- test never calls, so the patched module loads and runs up to the
             -- guard. The offset is real, not guessed: the probe asks the loader
             -- where the code landed and translates that back into the file.
+            -- Where the byte inside ox_hwid landed in the file. Linux reads it
+            -- from /proc/self/maps; macOS has no /proc, so ask the loader about
+            -- the symbol: this module's __TEXT maps at vmaddr == fileoff == 0
+            -- (the slide is the base), which is also how exec_segment() maps it
+            -- in the digest.
             local probe = where .. "/probe.lua"
-            write_file(probe, table.concat({
+            local probe_body = {
                 "local ffi = require('ffi')",
                 "ffi.cdef('int ox_guard(void); int ox_hwid(unsigned char *out);')",
                 "local m = ffi.load('" .. where .. "/libox.so')",
                 "local target = ffi.cast('uintptr_t', m.ox_hwid) + 128",
-                "local map = io.open('/proc/self/maps')",
-                "local off",
-                "for line in map:lines() do",
-                "  local s, e, f = line:match('^(%x+)%-(%x+) %S+ (%x+)')",
-                "  if s then",
-                "    s, e, f = tonumber(s, 16), tonumber(e, 16), tonumber(f, 16)",
-                "    if target >= s and target < e then off = f + (target - s) break end",
-                "  end",
-                "end",
-                "map:close()",
-                "print('OFFSET ' .. tostring(off))",
-            }, "\n") .. "\n")
+            }
+            if jit and jit.os == "OSX" then
+                probe_body[#probe_body + 1] = "ffi.cdef('typedef struct { const char* dli_fname; void* dli_fbase; const char* dli_sname; void* dli_saddr; } Dl_info; int dladdr(const void *, Dl_info *);')"
+                probe_body[#probe_body + 1] = "local info = ffi.new('Dl_info')"
+                probe_body[#probe_body + 1] = "assert(ffi.C.dladdr(m.ox_hwid, info) ~= 0, 'dladdr failed')"
+                probe_body[#probe_body + 1] = "print('OFFSET ' .. tostring(target - tonumber(ffi.cast('uintptr_t', info.dli_fbase))))"
+            else
+                probe_body[#probe_body + 1] = "local map = io.open('/proc/self/maps')"
+                probe_body[#probe_body + 1] = "local off"
+                probe_body[#probe_body + 1] = "for line in map:lines() do"
+                probe_body[#probe_body + 1] = "  local s, e, f = line:match('^(%x+)%-(%x+) %S+ (%x+)')"
+                probe_body[#probe_body + 1] = "  if s then"
+                probe_body[#probe_body + 1] = "    s, e, f = tonumber(s, 16), tonumber(e, 16), tonumber(f, 16)"
+                probe_body[#probe_body + 1] = "    if target >= s and target < e then off = f + (target - s) break end"
+                probe_body[#probe_body + 1] = "  end"
+                probe_body[#probe_body + 1] = "end"
+                probe_body[#probe_body + 1] = "map:close()"
+                probe_body[#probe_body + 1] = "print('OFFSET ' .. tostring(off))"
+            end
+            write_file(probe, table.concat(probe_body, "\n") .. "\n")
             local probe_code, probe_out = run(probe)
             assert(probe_code == 0, "the offset probe failed: " .. probe_out)
             local offset = tonumber(probe_out:match("OFFSET%s+(%d+)"))

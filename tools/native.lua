@@ -340,6 +340,14 @@ function M.junk_header(opts)
         string.format("#define OX_JUNK_LEN %du", len),
         string.format("#define OX_JUNK_SEED 0x%08Xu", seed),
         "",
+        -- __attribute__((used)): clang at -O2 can fold the strided stir loop into
+        -- one volatile store, which leaves this array with no references and
+        -- deletes it -- the build then ships a module without the junk, and the
+        -- --native-junk test cannot find the bytes it was promised. The attribute
+        -- is the builder-side guarantee that the table reaches the file.
+        "#if defined(__GNUC__)",
+        "__attribute__((used))",
+        "#endif",
         "static const unsigned char ox_junk_bytes[OX_JUNK_LEN] = {",
     }
     local line = {}

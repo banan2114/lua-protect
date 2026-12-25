@@ -2262,13 +2262,18 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
             sh("mkdir -p '" .. where .. "'")
             write_file(where .. "/ox.c", assert(read_file("native/ox.c")))
             write_file(where .. "/ox_secret.h", native.header(assert(read_file(SECRET))))
+            -- The install name of a Mach-O built with -dynamiclib defaults to
+            -- the -o argument, and the suite's build path contains the repo
+            -- name ("lua-protect-native"), which is the one needle this test
+            -- asserts about. Name the module as its own dylib instead.
+            local install = jit and jit.os == "OSX" and " -Wl,-install_name,libox.so" or ""
             local options = {
                 preset = "max", seed = 79, anti_debug = false,
                 native_lib = where .. "/libox.so",
                 native_secret = SECRET,
                 native_marks = true,
                 native_marks_header = where .. "/ox_marks.h",
-                native_cc = COMPILER .. " -O2 -fPIC " .. SHARED .. " -o '" .. where ..
+                native_cc = COMPILER .. " -O2 -fPIC " .. SHARED .. install .. " -o '" .. where ..
                     "/libox.so' '" .. where .. "/ox.c'",
             }
             if adjust then adjust(options, where) end

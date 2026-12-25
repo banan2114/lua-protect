@@ -1421,8 +1421,15 @@ chunk("whatever")
         if ffi.os ~= "Windows" then
             local address = tonumber(ffi.cast("uintptr_t", code))
             local page = math.floor(address / 4096) * 4096
-            assert(ffi.C.mprotect(ffi.cast("void *", page), 4096, 7) == 0,
-                "mprotect failed")
+            local writable = ffi.C.mprotect(ffi.cast("void *", page), 4096, 7) == 0
+            if not writable then
+                -- Code pages of a loaded image cannot be made writable on
+                -- Apple silicon (code signing), whatever the file is a copy of.
+                skip("guard spots a patched prologue and poisons the key",
+                    ffi.os == "OSX" and "the code page is immutable (code signing)"
+                        or "mprotect refused the code page")
+                return
+            end
         end
         local saved = code[0]
         code[0] = 0xCC

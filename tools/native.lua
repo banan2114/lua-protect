@@ -918,6 +918,14 @@ function M.text_header(bytes, secret, mac, mac2)
         "",
         "#define OX_TEXT_SEAL 1",
         "",
+        -- On Apple, a plain `static const` with no relocations lands in
+        -- __TEXT,__const. The text seal covers __TEXT verbatim (only the
+        -- LC_UUID is blanked), so slots there change with every link and the
+        -- seal can never match. __DATA_CONST is hashed by the data seal with
+        -- the slots zeroed -- where ELF keeps .rodata and PE keeps .rdata.
+        "#if defined(__APPLE__)",
+        "__attribute__((section(\"__DATA_CONST,__const\")))",
+        "#endif",
         "static const unsigned char OX_TEXT_SEAL_MAC[32] = {",
     }
     for _, line in ipairs(masked_lines(digest, 0x4f585458)) do parts[#parts + 1] = line end
@@ -926,6 +934,9 @@ function M.text_header(bytes, secret, mac, mac2)
         parts[#parts + 1] = ""
         parts[#parts + 1] = "#define OX_SEAL_DATA 1"
         parts[#parts + 1] = ""
+        parts[#parts + 1] = "#if defined(__APPLE__)"
+        parts[#parts + 1] = "__attribute__((section(\"__DATA_CONST,__const\")))"
+        parts[#parts + 1] = "#endif"
         parts[#parts + 1] = "static const unsigned char OX_SEAL_MAC2[32] = {"
         for _, line in ipairs(masked_lines(mac2, M.DATA_SEAL_DOMAIN)) do parts[#parts + 1] = line end
         parts[#parts + 1] = "};"

@@ -914,6 +914,34 @@ test("activation-only flags are refused without activate_url", function()
     end
 end)
 
+test("activate_url off loopback: plain http needs the opt-in", function()
+    -- Before --allow-insecure-http existed the builder refused any plain
+    -- http outside loopback; the guided build could not produce an artifact
+    -- for a bare-IP server at all. The gate itself stays: without the flag
+    -- the same refusal, now naming the escape hatch.
+    local refused, err = pcall(protect.protect, "return 1", {
+        preset = "fast", activate_url = "http://203.0.113.7:8080/activate",
+    })
+    assert(not refused, "plain http off loopback was accepted without the flag")
+    assert(tostring(err):find("allow%-insecure%-http"),
+        "refusal does not name --allow-insecure-http: " .. tostring(err))
+
+    -- With the opt-in the url check passes and the build moves on to the
+    -- next validation (activate_url needs native_lib). Loopback is
+    -- unaffected either way.
+    local opted, err2 = pcall(protect.protect, "return 1", {
+        preset = "fast", activate_url = "http://203.0.113.7:8080/activate",
+        allow_insecure_http = true,
+    })
+    assert(not opted and tostring(err2):find("native_lib", 1, true),
+        "http+flag did not get past the url check: " .. tostring(err2))
+    local loopback, err3 = pcall(protect.protect, "return 1", {
+        preset = "fast", activate_url = "http://127.0.0.1:8080/activate",
+    })
+    assert(not loopback and tostring(err3):find("native_lib", 1, true),
+        "loopback http broke: " .. tostring(err3))
+end)
+
 test("native strings need the module and a boolean flag", function()
     local ok, err = pcall(protect.protect, "return 1", { preset = "max", native_strings = true })
     assert(not ok and tostring(err):find("native_lib", 1, true),

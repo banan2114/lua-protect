@@ -53,6 +53,9 @@ If `server-data/config.env` has no `ACTIVATION_URL`, the guided Online
 and Lease builds use the global IPv4 of this computer when there is
 one (saved to the config); otherwise Online on a terminal asks for the
 domain (Enter = auto-detect), everything else falls back to loopback.
+Plain-http detected addresses are built only via the explicit
+`--allow-insecure-http` opt-in (with a warning); for the internet, use
+Server setup with a domain.
 The steps
 spell the underlying commands out because that
 is where the details live; `manage.sh` only delegates to them.

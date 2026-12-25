@@ -546,6 +546,23 @@ cfg_set() { # cfg_set KEY VALUE FILE -- replace-or-append, tighten perms.
     mv "$_tmp" "$_f"
 }
 
+# insecure_http_url URL -- true when the url is plain http to a non-loopback
+# host: the shape the builder refuses without --allow-insecure-http. https
+# and loopback URLs are fine as they are.
+insecure_http_url() {
+    case "$1" in
+        http://*)
+            _hp=${1#http://}
+            _hp=${_hp%%/*}
+            _hp=${_hp%%:*}
+            case "$_hp" in
+                127.0.0.1|localhost|::1|\[::1\]) return 1 ;;
+            esac
+            return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 activate_port() {
     _p=$(cfg_value ACTIVATION_PORT server-data/config.env)
     if [ -z "$_p" ]; then _p=8080; fi
@@ -971,6 +988,11 @@ build_online() { # build_online INPUT TARGET
     _outname="$_out/$_name.lua"
     _before=$(mktemp) || return 1
     package_snapshot > "$_before"
+    _allow_flag=""
+    if insecure_http_url "$_url"; then
+        _allow_flag=" --allow-insecure-http"
+        printf 'Server address: plain (unencrypted) connection - fine on your own network; for the internet use Server setup with a domain.\n' >&2
+    fi
     say "Building Online Mode for $(target_label "$_target"): $_input -> $_outname"
     if [ "$_target" = "windows" ]; then
         _lib32=" --native-lib32 native/ox32.dll"
@@ -979,7 +1001,7 @@ build_online() { # build_online INPUT TARGET
     fi
     if ! "$LUAJIT_BIN" tools/luaprotect.lua "$_input" -o "$_outname" \
         --preset max \
-        --native-lib "$_lib"$_lib32 \
+        --native-lib "$_lib"$_lib32$_allow_flag \
         --native-secret native/secret.key \
         --native-cc "$(module_cc "$_target")" \
         --activate-url "$_url" \
@@ -1024,19 +1046,24 @@ build_lease() { # build_lease INPUT TARGET -- license check on first run, then o
     mkdir -p "$_out" || { say "cannot create $_out"; return 1; }
     ensure_server_data || return 1
     _url=$(resolve_activate_url lease) || return 1
+    _allow_http=""
+    if insecure_http_url "$_url"; then
+        _allow_http=1
+        printf 'Server address: plain (unencrypted) connection - fine on your own network; for the internet use Server setup with a domain.\n' >&2
+    fi
     _outname="$_out/$_name.lua"
     say "Building Lease only for $(target_label "$_target"): $_input -> $_outname"
     # One file where the platform allows it; the module beside the
     # artifact otherwise. protect.sh does the heavy lifting (secret
     # alignment, module rebuild, embed) with its prompts answered.
     if LP_INPUT="$_input" LP_URL="$_url" LP_YES=1 LP_PRESET=max LP_EMBED=1 \
-        LP_TARGET="$_target" \
+        LP_TARGET="$_target" LP_ALLOW_INSECURE_HTTP="$_allow_http" \
         LP_OUTPUT="$_outname" sh tools/protect.sh; then
         :
     else
         say "The one-file build did not work out -- leaving the module next to the artifact instead."
         if ! LP_INPUT="$_input" LP_URL="$_url" LP_YES=1 LP_PRESET=max LP_EMBED=0 \
-            LP_TARGET="$_target" \
+            LP_TARGET="$_target" LP_ALLOW_INSECURE_HTTP="$_allow_http" \
             LP_OUTPUT="$_outname" sh tools/protect.sh; then
             say "The build failed -- see the message above."
             return 1

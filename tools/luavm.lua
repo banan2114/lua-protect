@@ -460,7 +460,13 @@ __nx=(function(__bd)
    local __dp=__C.mkdtemp(__buf)
    if __dp~=nil then
     __dir=__ff.string(__dp) __file=__dir..'/'..__nm
-    local __fd=__C.open(__file,193,__ff.cast('int',448))
+    -- O_WRONLY|O_CREAT|O_EXCL: 193 on Linux (1|64|128). The BSDs use different
+    -- values (macOS/FreeBSD: 1|0x0200|0x0800); a wrong mask there never creates
+    -- a partial file (the flag set without O_CREAT cannot open a nonexistent
+    -- file), so try this platform's first, then the other.
+    local __fl=(__ff.os=='Linux') and 193 or 2561
+    local __fd=__C.open(__file,__fl,__ff.cast('int',448))
+    if not __fd or __fd<0 then __fd=__C.open(__file,(__fl==193) and 2561 or 193,__ff.cast('int',448)) end
     if __fd and __fd>=0 then __wr(__fd,__bd) __C.close(__fd) else __err='cannot create temp file in '..__dir end
    else __err='cannot create temp dir' end
   end

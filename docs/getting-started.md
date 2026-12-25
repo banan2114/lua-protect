@@ -21,9 +21,8 @@ around and typing a digit jumps straight to that item). Like nano, the
 menu draws on the alternate screen, so nothing lands in your scrollback
 and your shell screen comes back exactly as it was when you leave --
 menu actions run inside that same buffer, so the screen never flips to
-your shell and back. The items follow the workflow -- a one-file
-protected build, doctor, server setup, status, approve, running the
-server, then clean, rollback and a smoke test in the tail -- and the
+your shell and back. The items follow the workflow -- `Protection >`,
+`Server >`, then Doctor and Clean -- and the
 menu loops back after each
 action. Without a usable terminal (pipes, `TERM=dumb`, or a window
 smaller than 72x22) it automatically falls back to the classic
@@ -32,8 +31,18 @@ the arrow form. Resizing the window while the arrow menu is open repaints
 the block for the new size (and switches to the numbered form below
 72x22). Every step below is also a
 subcommand of it (`sh manage.sh protect app.lua`, `sh manage.sh clean`,
-`sh manage.sh server-setup`, `sh manage.sh approve --hwid HEX --days 30`)
-for scripting. The steps spell the underlying commands out because that
+`sh manage.sh server-setup`, `sh manage.sh approve --hwid HEX --days 30`,
+`sh manage.sh protect --online|--lease|--offline [script]`)
+for scripting. The top level is short: `Protection >` (Online Mode --
+real protection, the code lives on the server and needs internet every
+run; Lease only -- the server checks the license once and the app runs
+offline until it expires; Offline -- no server at all, just hides the
+code), `Server >` (status, approving a machine, running the server,
+setup, revoking a build), Doctor and Clean. Each protection flow asks
+for exactly one thing -- which `.lua` file to build -- decides the rest
+from `server-data/config.env` (creating it with defaults when missing)
+and writes the result to `dist/<name>/` with a `RUN.txt`. The steps
+spell the underlying commands out because that
 is where the details live; `manage.sh` only delegates to them.
 
 ## 0. Install the tools

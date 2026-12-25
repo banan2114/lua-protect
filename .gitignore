@@ -54,3 +54,13 @@ server/*.key
 server/store.json
 server/*.lease
 *.lease
+
+# manage.sh builds and the default server data directory: the flows create
+# dist/<name>/ with the artifact, and server-data/ with the master key,
+# signer.key, secret.key, the admin token and config.env -- auto-created on
+# first use, so it never belongs in a commit either. payload-*.bin is the
+# builder's transient payload package, moved into server-data/payloads/ by
+# the Online Mode flow.
+server-data/
+dist/
+payload-*.bin

@@ -1657,6 +1657,94 @@ local function mask_entry_args(loader, rand)
         .. "return " .. entry_name .. "(" .. table.concat(arguments, ",") .. ")(...)\n"
 end
 
+-- Meta-instructions (secure tier): pseudo-op records carrying seed-derived
+-- transform parameters. The covered instruction is stored pre-transformed, so a
+-- sequential decoder without meta state misdecodes it. Placement is drawn from
+-- the build RNG (the same stream the rest of the build uses) at a per-build
+-- density of 8-13% of eligible instructions; density, placement and the
+-- transforms all reproduce from the seed.
+-- Eligibility: the victim must not redirect control flow (no JUMP_POS opcode,
+-- no RETURN/TAILCALL), must not be a jump target or a NUM exit (computed the
+-- same way the block shuffler computes its target set), must not be a fused
+-- superinstruction, must carry a number in its first operand (valid varint
+-- range), and the instruction before it must have fall-through (it is the
+-- producer whose fall-through the meta relies on). A victim can never be the
+-- first instruction of the stream, and meta is never a jump target: targets
+-- are remapped shift-aware, and the meta sits strictly before its victim.
+-- NUM is allowed: the meta is consumed at decode time, before the handler
+-- decides whether to fall through or take the region exit.
+local function place_meta(code, lines, rand, nops, fused_op, density)
+    local n = #code
+    if n < 2 then return nil, nil, 0 end
+    -- Target set, mirroring shuffled_proto's add_target rule.
+    local target = {}
+    for pc, ins in ipairs(code) do
+        local pos = superops.JUMP_POS[ins[1]]
+        if pos then
+            local t = ins[pos]
+            if type(t) == "number" and t >= 1 and t <= n and not target[t] then
+                target[t] = true
+            end
+        elseif ins[1] == "NUM" then
+            local t = ins[3]
+            if type(t) == "number" and t >= 1 and t <= n then target[t] = true end
+        end
+    end
+    local unconditional = { JMP = true, RETURN = true, TAILCALL = true }
+    local eligible = {}
+    for v = 2, n do
+        local ins = code[v]
+        local op = ins[1]
+        if not target[v] and not fused_op[op] and not superops.JUMP_POS[op]
+            and op ~= "RETURN" and op ~= "TAILCALL" and type(ins[2]) == "number"
+            and ins[2] < 2 ^ 50 and not unconditional[code[v - 1][1]] then
+            eligible[#eligible + 1] = v
+        end
+    end
+    if #eligible == 0 then return nil, nil, 0 end
+    local flagged = {}
+    local count = 0
+    for _, v in ipairs(eligible) do
+        if rand(100) <= density then
+            flagged[v] = { ops = 1 + rand(nops - 1), opa = 1 + rand(255) }
+            count = count + 1
+        end
+    end
+    if count == 0 then return nil, nil, 0 end
+    -- Prefix count of inserted metas, for the pc-valued operand remap.
+    local prefix = {}
+    local acc = 0
+    for i = 1, n do
+        if flagged[i] then acc = acc + 1 end
+        prefix[i] = acc
+    end
+    local function remap(t)
+        if t == n + 1 then return n + 1 + acc end
+        return t + prefix[t]
+    end
+    local newc, newl = {}, {}
+    for i = 1, n do
+        if flagged[i] then
+            newc[#newc + 1] = { "META", flagged[i].ops, flagged[i].opa }
+            if lines then newl[#newl + 1] = lines[i] end
+        end
+        local ins = {}
+        for j, value in ipairs(code[i]) do ins[j] = value end
+        if flagged[i] then ins.meta = flagged[i] end
+        newc[#newc + 1] = ins
+        if lines then newl[#newl + 1] = lines[i] end
+    end
+    for i = 1, #newc do
+        local ins = newc[i]
+        if ins[1] ~= "META" then
+            local pos = superops.JUMP_POS[ins[1]]
+            if pos then ins[pos] = remap(ins[pos]) end
+            if ins[1] == "NUM" then ins[3] = remap(ins[3]) end
+        end
+    end
+    return newc, newl, count
+end
+
 local function emit(program, source_name, options)
     options=options or {}
     -- String literals: with the module present the pool rebuild runs in
@@ -1841,6 +1929,21 @@ local function emit(program, source_name, options)
         end
     end
     for name, body in pairs(fuse.handlers) do handlers[name] = body end
+    -- Meta-instructions are a secure-tier feature: only a build with the
+    -- max preset (or secure_online/pure_online) gets the META slot. Every
+    -- other build numbers its opcodes exactly as before, so the artifact is
+    -- byte-identical to a build without this change. Everything the gate
+    -- needs is stashed on `fuse` (this function sits at LuaJIT's 200-local
+    -- ceiling, so no new locals are allowed): fuse.secure says which tier,
+    -- fuse.meta carries the fused-op name set, the per-build density and the
+    -- build's meta statistics.
+    if options.preset == "max" or options.secure_online ~= nil or options.pure_online ~= nil then
+        fuse.secure = true
+        handlers.META = "__meta={ops=a,opa=b}"
+        fuse.meta = { fused_op = {}, stats = { inserted = 0, density = 0, victims = {} } }
+        for name in pairs(fuse.handlers) do fuse.meta.fused_op[name] = true end
+        fuse.meta.stats.density = 8 + rand(6)
+    end
 
     -- --native-num: a NUM instruction stands in front of every numeric region
     -- and runs it in the module. The region's own instructions stay in the
@@ -2645,6 +2748,14 @@ local function emit(program, source_name, options)
 
     for pi,original_proto in ipairs(program.protos) do
         local proto = shuffled_proto(original_proto, fused_protos[pi], pi)
+        if fuse.secure then
+            local recode, relines, inserted = place_meta(proto.code, proto.lines, rand, nops, fuse.meta.fused_op, fuse.meta.stats.density)
+            if recode then
+                proto.code, proto.lines = recode, relines
+                fuse.meta.stats.inserted = fuse.meta.stats.inserted + inserted
+                fuse.meta.stats.victims[#fuse.meta.stats.victims + 1] = { proto = pi, count = inserted }
+            end
+        end
         local count = #proto.code
     -- CFF: instruction slots permuted per proto (31-bit seed reproduces it via the
     -- same LCG in builder and runtime; entry token stays 1). No stored next-table.
@@ -2724,6 +2835,12 @@ local function emit(program, source_name, options)
             -- decoder only knows the token), not by the execution index.
             local token=perm[pc]
             local stored=opid[op]-delta-((token*pk)%nops); stored=(stored-1)%nops+1
+            -- A covered instruction is stored pre-transformed; the meta record
+            -- that immediately precedes it carries the inverse. The rotation is
+            -- applied first, then the meta displacement, matching the decode
+            -- order (meta subtract, then rotation removal).
+            local m = ins.meta
+            if m then stored = (stored - 1 + m.ops) % nops + 1 end
             local record=(layout.hdr == 1)
                 and {string.char((#args+arg_bias)%256, stored)}
                 or {string.char(stored,(#args+arg_bias)%256)}
@@ -2735,6 +2852,10 @@ local function emit(program, source_name, options)
                 if kind~="number" and kind~="table" then
                     error("luavm: "..ins[1].." operand "..ai.." is a "..kind, 0)
                 end
+                -- The meta operand displacement: the first operand of a covered
+                -- instruction is stored `opa` above its value; the covered
+                -- record's predicate guarantees it is a number in range.
+                if m and ai == 1 and kind == "number" then v = v + m.opa end
                 encode_operand(record,v)
             end
             records[token]=table.concat(record)
@@ -3480,7 +3601,7 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         (layout.vord == 1)
             and ("local function __readu(s,p) local v,n=0,0; " .. __u_open .. " local b=string.byte(s,p); if not b then error('truncated bytecode') end; p=p+1; n=n+1; if n>8 then error('bad bytecode integer') end; v=v*128+(b%128); if b<128 then return v,p end" .. __u_close .. " end\n")
             or ("local function __readu(s,p) local v,m=0,1; " .. __u_open .. " local b=string.byte(s,p); if not b then error('truncated bytecode') end; p=p+1; v=v+(b%128)*m; if b<128 then return v,p end; m=m*128; if m>562949953421312 then error('bad bytecode integer') end" .. __u_close .. " end\n"),
-        "local function __decode(proto,pc,code) local s=code[pc]; if not s then return nil end local op=string.byte(s,__LAY_OP); local abit=string.byte(s,__LAY_ABIT); local p=3; local n=(abit-__ARGB)%256; local a={}; for i=1,n do local tag=string.byte(s,p); p=p+1; if tag==__TAG_NUM then a[i],p=__readu(s,p) elseif tag==__TAG_TAB then local len; len,p=__readu(s,p); local xs={}; for j=1,len do xs[j],p=__readu(s,p) end; a[i]=xs else error('bad bytecode operand') end end; return op,a end\n",
+        (fuse.secure and ("local function __decode(proto,pc,code,m) local s=code[pc]; if not s then return nil end local op=string.byte(s,__LAY_OP); if m then op=(op-1-m.ops)%" .. tostring(nops) .. "+1 end; local abit=string.byte(s,__LAY_ABIT); local p=3; local n=(abit-__ARGB)%256; local a={}; for i=1,n do local tag=string.byte(s,p); p=p+1; if tag==__TAG_NUM then a[i],p=__readu(s,p); if m and i==1 then a[i]=a[i]-m.opa end elseif tag==__TAG_TAB then local len; len,p=__readu(s,p); local xs={}; for j=1,len do xs[j],p=__readu(s,p) end; a[i]=xs else error('bad bytecode operand') end end; return op,a end\n") or "local function __decode(proto,pc,code) local s=code[pc]; if not s then return nil end local op=string.byte(s,__LAY_OP); local abit=string.byte(s,__LAY_ABIT); local p=3; local n=(abit-__ARGB)%256; local a={}; for i=1,n do local tag=string.byte(s,p); p=p+1; if tag==__TAG_NUM then a[i],p=__readu(s,p) elseif tag==__TAG_TAB then local len; len,p=__readu(s,p); local xs={}; for j=1,len do xs[j],p=__readu(s,p) end; a[i]=xs else error('bad bytecode operand') end end; return op,a end\n"),
         "local __code_cache=setmetatable({}, {__mode='k'}); local __code_order={}; local __code_used={}; "
         .. "local __CODE_LIMIT=" .. tostring(code_cache_limit) .. "; "
         .. chain_state
@@ -3581,7 +3702,8 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         "__run=function(__proto_id,__env,__up,__args,__budget,__fn,__state)\n",
         " if __anti then __guard_sampled() end\n",
         " if __anti and not __core_checked then __core_checked=true; __guard_core() end\n",
-        " local __frames=__getframes(); local __proto=__protos[__proto_id]; local __stack,__top,__pc__CRDECL={},0,1; local __cache=__ins_cache[__proto] or {}; __ins_cache[__proto]=__cache; if __LAPSE then if __LAPSE() then error('damaged payload') end end; local __code=__code_of(__proto); local __next=__proto.__F_next; local __delta=__proto.__F_delta or 0; local __locals={}; local __multi_tag={}; local __frame={env=__env,fn=__fn,state=__state,budget=__budget,proto=__proto_id,locals=__locals,pc=0,line=__proto.__F_lines[1] or __proto.__F_linedefined or 0}; __frames[#__frames+1]=__frame\n  if #__frames>__max_frames then error('VM call depth exhausted: '..__max_frames..' nested calls (tail calls are not affected)',0) end\n  local __steps=__budget.steps or 0\n",
+        (fuse.secure and " local __frames=__getframes(); local __proto=__protos[__proto_id]; local __stack,__top,__pc__CRDECL={},0,1; local __meta=nil; local __cache=__ins_cache[__proto] or {}; __ins_cache[__proto]=__cache; if __LAPSE then if __LAPSE() then error('damaged payload') end end; local __code=__code_of(__proto); local __next=__proto.__F_next; local __delta=__proto.__F_delta or 0; local __locals={}; local __multi_tag={}; local __frame={env=__env,fn=__fn,state=__state,budget=__budget,proto=__proto_id,locals=__locals,pc=0,line=__proto.__F_lines[1] or __proto.__F_linedefined or 0}; __frames[#__frames+1]=__frame\n  if #__frames>__max_frames then error('VM call depth exhausted: '..__max_frames..' nested calls (tail calls are not affected)',0) end\n  local __steps=__budget.steps or 0\n"
+        or " local __frames=__getframes(); local __proto=__protos[__proto_id]; local __stack,__top,__pc__CRDECL={},0,1; local __cache=__ins_cache[__proto] or {}; __ins_cache[__proto]=__cache; if __LAPSE then if __LAPSE() then error('damaged payload') end end; local __code=__code_of(__proto); local __next=__proto.__F_next; local __delta=__proto.__F_delta or 0; local __locals={}; local __multi_tag={}; local __frame={env=__env,fn=__fn,state=__state,budget=__budget,proto=__proto_id,locals=__locals,pc=0,line=__proto.__F_lines[1] or __proto.__F_linedefined or 0}; __frames[#__frames+1]=__frame\n  if #__frames>__max_frames then error('VM call depth exhausted: '..__max_frames..' nested calls (tail calls are not affected)',0) end\n  local __steps=__budget.steps or 0\n"),
         (program.uses_close and " local __pending={}\n" or ""),
         " for i=1,__proto.__F_slots do __locals[i]={v=nil} end\n",
         " for i=1,#__proto.__F_params do __locals[__proto.__F_params[i]].v=__args[i] end\n",
@@ -3674,7 +3796,8 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         -- statement), and the self-hash would dump a nil.
         (dispatch_mode=="ret" and (" local __loop\n __loop=function()\n" .. ret_handlers_source .. "__step=function()\n")
             or (" local __loop\n __loop=function() " .. __loop_open .. "\n")),
-        "  local pc=__pc; local ins=__cache[pc]; if not ins then local __o,__a=__decode(__proto,pc,__code); if not __o then return nil end; __o=(__o-1+__delta+(pc*((__delta*7+(__proto.__F_id or 1)*13)%__nops))%__nops)%__nops+1; local __sp=__map[__o]; if not __sp then __bad(__o) end; ins={__sp,__a}; local __cn=__cache[true] or 0; if __cn>=__INS_LIMIT then __cache={}; __ins_cache[__proto]=__cache; __cn=0 end; __cache[pc]=ins; __cache[true]=__cn+1 end; local __sp=ins[1]; local args=ins[2]; local a,b,c,d,e,f=args[1],args[2],args[3],args[4],args[5],args[6]; __frame.pc=pc; __pc=__next[pc]\n",
+        (fuse.secure and "  local pc=__pc; local __m=__meta; __meta=nil; local ins=__cache[pc]; if not ins then local __o,__a=__decode(__proto,pc,__code,__m); if not __o then return nil end; __o=(__o-1+__delta+(pc*((__delta*7+(__proto.__F_id or 1)*13)%__nops))%__nops)%__nops+1; local __sp=__map[__o]; if not __sp then __bad(__o) end; ins={__sp,__a}; local __cn=__cache[true] or 0; if __cn>=__INS_LIMIT then __cache={}; __ins_cache[__proto]=__cache; __cn=0 end; __cache[pc]=ins; __cache[true]=__cn+1 end; local __sp=ins[1]; local args=ins[2]; local a,b,c,d,e,f=args[1],args[2],args[3],args[4],args[5],args[6]; __frame.pc=pc; __pc=__next[pc]\n"
+        or "  local pc=__pc; local ins=__cache[pc]; if not ins then local __o,__a=__decode(__proto,pc,__code); if not __o then return nil end; __o=(__o-1+__delta+(pc*((__delta*7+(__proto.__F_id or 1)*13)%__nops))%__nops)%__nops+1; local __sp=__map[__o]; if not __sp then __bad(__o) end; ins={__sp,__a}; local __cn=__cache[true] or 0; if __cn>=__INS_LIMIT then __cache={}; __ins_cache[__proto]=__cache; __cn=0 end; __cache[pc]=ins; __cache[true]=__cn+1 end; local __sp=ins[1]; local args=ins[2]; local a,b,c,d,e,f=args[1],args[2],args[3],args[4],args[5],args[6]; __frame.pc=pc; __pc=__next[pc]\n"),
         (emitted_line_tracking or "  __frame.pc=pc"),
         "  __steps=__steps+1; if __max_steps>0 and __steps>__max_steps then error('instruction limit exceeded') end; if __anti and __steps%8192==0 then __guard() if __steps%65536==0 then __guard_core() end end",
         (live_decoys and "; if __budget.cap and __budget.steps>__budget.cap then return nil end" or ""),
@@ -4985,8 +5108,12 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
             num_digest = num_digest,
             num_masked = num_masked,
             num_inc = num_inc,
+            meta = fuse.meta and fuse.meta.stats or nil,
         }
     end
+    -- Secure builds report what the meta pass did (count, density, victims);
+    -- other builds return exactly what they returned before.
+    if fuse.secure then return loader, { meta = fuse.meta.stats } end
     return loader
 end
 

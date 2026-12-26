@@ -330,7 +330,11 @@ $ echo $?
 
 The broken file is copied to `<store>.corrupt-<unix time>` before the
 refusal (the original is left exactly where it is), so there is something to
-inspect or hand to a bug report. Two ways out:
+inspect or hand to a bug report. Repeated starts do not pile up identical
+copies: a start that finds an existing copy with byte-identical content
+reuses it and writes nothing, so a restart loop on one broken file leaves one
+copy -- a file whose bytes changed in between (a different truncation) still
+gets its own. Two ways out:
 
 - **Restore the backup.** Every save keeps one generation in
   `<store>.bak` -- the exact bytes the previous save wrote -- so

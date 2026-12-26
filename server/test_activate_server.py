@@ -531,6 +531,65 @@ class StoreDurability(unittest.TestCase):
         self.assertEqual(self.read(self.path), broken)
         self.assertEqual(self.quarantined(), [os.path.basename(copy_path)])
 
+    def test_repeated_starts_on_the_same_broken_file_keep_one_copy(self):
+        # A systemd restart loop finds the same broken file every few seconds.
+        # One copy of those bytes is the point; a new one per start would grow
+        # without bound and would all be identical anyway.
+        broken = b'{"nonces": {"0011223344556677": 1000}, "approvals": ["ab'
+        self.write(broken)
+        with self.assertRaises(server.StoreCorrupt) as first:
+            server.Store(self.path, window=600)
+        first_copy = first.exception.copy_path
+        self.assertTrue(first_copy and os.path.exists(first_copy))
+        for attempt in range(3):
+            with self.subTest(attempt=attempt):
+                with self.assertRaises(server.StoreCorrupt) as again:
+                    server.Store(self.path, window=600)
+                # The refusal names the copy that is already there ...
+                self.assertEqual(again.exception.copy_path, first_copy)
+                self.assertIn("not valid JSON", again.exception.reason)
+                # ... and nothing new was written.
+                self.assertEqual(self.quarantined(),
+                                 [os.path.basename(first_copy)])
+        self.assertEqual(self.read(first_copy), broken)   # the copy is intact
+        self.assertEqual(self.read(self.path), broken)    # the store is untouched
+
+    def test_a_copy_of_different_bytes_gets_its_own_quarantine(self):
+        first_broken = b'{"nonces": '
+        self.write(first_broken)
+        with self.assertRaises(server.StoreCorrupt) as first:
+            server.Store(self.path, window=600)
+        # The file changed in between (a different truncation): not the same
+        # bytes, so not the same corruption -- it earns its own copy, and the
+        # older copy keeps its own bytes.
+        second_broken = b'{"approvals": '
+        self.write(second_broken)
+        with self.assertRaises(server.StoreCorrupt) as second:
+            server.Store(self.path, window=600)
+        self.assertNotEqual(second.exception.copy_path,
+                            first.exception.copy_path)
+        self.assertEqual(sorted(self.quarantined()),
+                         sorted([os.path.basename(first.exception.copy_path),
+                                 os.path.basename(second.exception.copy_path)]))
+        self.assertEqual(self.read(first.exception.copy_path), first_broken)
+        self.assertEqual(self.read(second.exception.copy_path), second_broken)
+        self.assertEqual(self.read(self.path), second_broken)
+
+    def test_an_unreadable_old_copy_is_not_a_match(self):
+        # Comparing against an old copy can fail (it was removed, replaced by a
+        # directory, made unreadable). That is "no match", not an error: the
+        # start still keeps a copy of the bytes it could not place.
+        broken = b"{not json"
+        self.write(broken)
+        os.mkdir(os.path.join(self.folder, "store.json.corrupt-1"))
+        with self.assertRaises(server.StoreCorrupt) as caught:
+            server.Store(self.path, window=600)
+        copy_path = caught.exception.copy_path
+        self.assertTrue(copy_path and os.path.exists(copy_path))
+        self.assertNotEqual(os.path.basename(copy_path),
+                            "store.json.corrupt-1")
+        self.assertEqual(self.read(copy_path), broken)
+
     def test_json_that_is_not_an_object_refuses_to_start(self):
         for payload in (b'["abababababababababababababababab"]', b'"approvals"',
                         b"42", b"null", b"true"):

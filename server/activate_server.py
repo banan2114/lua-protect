@@ -299,6 +299,114 @@ def _fsync_dir(folder: str) -> None:
         os.close(handle)
 
 
+# ------------------------------------------------------- what a store holds --
+# `_save` writes seven fields, and `_load` accepts exactly their shapes. A
+# field that is present and wrong stops the server (`_corrupt`) instead of
+# being coerced into something plausible, because the plausible version is
+# often a *weaker* store with no word said: `denied` read as a string becomes a
+# set of single characters, no real fingerprint matches, and a revoked build
+# leases again. A field that is simply absent still defaults to empty -- an
+# older store may predate one -- but absent is not the same as wrong.
+
+
+def _shape_int(value) -> bool:
+    """A JSON integer. `true`/`false` are ints in Python and are not one.
+
+    Neither is a float (`1e9` parses as one) or a numeric string: `_save`
+    writes plain ints, so anything else came from something that is not us.
+    """
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _shape_counts(data, field) -> dict:
+    """`field` is {str: int}: nonces (nonce -> when), machines (id -> count)."""
+    raw = data.get(field, {})
+    if not isinstance(raw, dict):
+        raise ValueError("%s is %s, not an object"
+                         % (field, type(raw).__name__))
+    for key, value in raw.items():
+        if not _shape_int(value):
+            raise ValueError("%s[%s] is %s, not an integer"
+                             % (field, key, type(value).__name__))
+    return dict(raw)
+
+
+def _shape_names(data, field) -> set:
+    """`field` is [str] -- denied machine ids, revoked build fingerprints."""
+    raw = data.get(field, [])
+    if not isinstance(raw, list):
+        raise ValueError("%s is %s, not a list" % (field, type(raw).__name__))
+    for value in raw:
+        if not isinstance(value, str):
+            raise ValueError("%s holds a %s, not a string"
+                             % (field, type(value).__name__))
+    return set(raw)
+
+
+def _shape_approvals(data) -> dict:
+    """id -> when that grant runs out (0 = never), the shape `_save` writes.
+
+    The bare list older stores kept reads as one forever grant per id, so an
+    upgrade does not forget the customers already let in. The map branch is
+    strict: `int(value)` used to turn a string or a float into a plausible
+    expiry, and a `continue` used to drop an entry it could not read -- both
+    changed who is let in without a word.
+    """
+    raw = data.get("approvals", [])
+    if isinstance(raw, list):
+        return {str(key).lower(): 0 for key in _shape_names(data, "approvals")}
+    if not isinstance(raw, dict):
+        raise ValueError("approvals is %s, not an object or a list"
+                         % type(raw).__name__)
+    approvals = {}
+    for key, value in raw.items():
+        if not _shape_int(value):
+            raise ValueError("approvals[%s] is %s, not an integer"
+                             % (key, type(value).__name__))
+        approvals[str(key).lower()] = value
+    return approvals
+
+
+# The two logs, field by field as `note_request` and `note_honeypot` write
+# them; `int` means a JSON integer (`_shape_int`), not `true`.
+_REQUEST_FIELDS = (("first", int), ("last", int), ("count", int),
+                   ("fp", str), ("tag", str))
+_HONEYPOT_FIELDS = (("first", int), ("last", int), ("count", int),
+                    ("hwid", str), ("fp", str))
+
+
+def _shape_log(data, field, fields) -> dict:
+    """`field` is {str: {every one of `fields`, with those types, no others}}.
+
+    The request queue and the honeypot log are what an operator reads to decide
+    who gets in, so a hand-edited row is treated like any other broken field:
+    said out loud, not skipped.
+    """
+    raw = data.get(field, {})
+    if not isinstance(raw, dict):
+        raise ValueError("%s is %s, not an object"
+                         % (field, type(raw).__name__))
+    wanted = sorted(name for name, _ in fields)
+    entries = {}
+    for key, entry in raw.items():
+        if not isinstance(entry, dict):
+            raise ValueError("%s[%s] is %s, not an object"
+                             % (field, key, type(entry).__name__))
+        if sorted(entry) != wanted:
+            raise ValueError("%s[%s] has the fields %s, not %s"
+                             % (field, key, sorted(entry), wanted))
+        for name, kind in fields:
+            value = entry[name]
+            if kind is int and not _shape_int(value):
+                raise ValueError("%s[%s][%s] is %s, not an integer"
+                                 % (field, key, name, type(value).__name__))
+            if kind is str and not isinstance(value, str):
+                raise ValueError("%s[%s][%s] is %s, not a string"
+                                 % (field, key, name, type(value).__name__))
+        entries[key] = dict(entry)
+    return entries
+
+
 class Store:
     """Machine quota + replay window.
 
@@ -385,28 +493,17 @@ class Store:
             raise self._corrupt("the root is %s, not a JSON object"
                                 % type(data).__name__)
         try:
-            self.nonces = {k: int(v) for k, v in data.get("nonces", {}).items()}
-            self.machines = {k: int(v) for k, v in data.get("machines", {}).items()}
-            # Approvals used to be a bare list of machine ids; since timed
-            # subscriptions they are a map id -> expiry (0 = forever). Read
-            # both shapes so an existing store.json upgrades in place instead
-            # of forgetting every customer it had approved.
-            raw_approvals = data.get("approvals", [])
-            approvals: dict[str, int] = {}
-            if isinstance(raw_approvals, dict):
-                for key, value in raw_approvals.items():
-                    try:
-                        approvals[str(key).lower()] = int(value)
-                    except (TypeError, ValueError):
-                        continue
-            elif isinstance(raw_approvals, list):
-                approvals = {str(key).lower(): 0 for key in raw_approvals}
-            self.approvals = approvals
-            self.denied = set(data.get("denied", []))
-            self.revoked = set(data.get("revoked", []))
-            self.requests = dict(data.get("requests", {}))
-            self.honeypot_hits = {k: dict(v) for k, v in
-                                  data.get("honeypots", {}).items()}
+            # Every field is read through the shape helpers above, so a value
+            # of the wrong kind lands in the `except` below with the field
+            # named -- never as a coerced stand-in. Approvals still accept the
+            # bare list older stores wrote; see `_shape_approvals`.
+            self.nonces = _shape_counts(data, "nonces")
+            self.machines = _shape_counts(data, "machines")
+            self.approvals = _shape_approvals(data)
+            self.denied = _shape_names(data, "denied")
+            self.revoked = _shape_names(data, "revoked")
+            self.requests = _shape_log(data, "requests", _REQUEST_FIELDS)
+            self.honeypot_hits = _shape_log(data, "honeypots", _HONEYPOT_FIELDS)
         except (AttributeError, TypeError, ValueError) as bad:
             # Right shape at the root, unusable values below it (a list where a
             # map belongs, and so on). Same rule as above: say it, do not guess.

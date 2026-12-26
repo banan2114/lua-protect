@@ -641,6 +641,211 @@ class StoreDurability(unittest.TestCase):
         self.assertIn("refusing to start empty", text)
 
 
+class StoreStrictShapes(unittest.TestCase):
+    """Only the shapes `Store._save` writes may load.
+
+    The independent audit found the loader guessing: approvals of the wrong
+    type became `{}`, an unreadable approval value was skipped, `denied` as a
+    string became a set of single characters -- so no real fingerprint matched
+    and revoked builds leased again -- and `denied` as a dict or `[123]` loaded
+    as keys/elements that match nothing either. Every present field now has to
+    be right or the server refuses to start on the file (StoreCorrupt with the
+    byte-for-byte copy), the same rule nonces and machines already had.
+    """
+
+    # A second machine, so a deny row and an approval row can differ.
+    OTHER = bytes.fromhex("cd" * 16)
+
+    def setUp(self):
+        self.folder = tempfile.mkdtemp()
+        self.path = os.path.join(self.folder, "store.json")
+        self.addCleanup(shutil.rmtree, self.folder, True)
+
+    def good(self):
+        """A store with one row in every field, in the shape `_save` writes."""
+        return {
+            "nonces": {NONCE.hex(): 1000},
+            "machines": {HWID.hex(): 1},
+            "approvals": {HWID.hex(): 0},
+            "denied": [self.OTHER.hex()],
+            "revoked": [FP.hex()],
+            "requests": {HWID.hex(): {"first": 900, "last": 1000, "count": 2,
+                                      "fp": FP.hex(), "tag": TAG.hex()}},
+            "honeypots": {TAG.hex(): {"first": 900, "last": 1000, "count": 1,
+                                      "hwid": HWID.hex(), "fp": FP.hex()}},
+        }
+
+    def load(self, data):
+        """Write `data` as the store file and return the bytes written."""
+        payload = json.dumps(data).encode()
+        with open(self.path, "wb") as handle:
+            handle.write(payload)
+        return payload
+
+    def refuses(self, data, needle):
+        """`data` must stop the store, naming `needle`, copy kept byte for byte."""
+        payload = self.load(data)
+        with self.assertRaises(server.StoreCorrupt) as caught:
+            server.Store(self.path, window=600)
+        self.assertIn(needle, caught.exception.reason)
+        copy_path = caught.exception.copy_path
+        self.assertTrue(copy_path and os.path.exists(copy_path))
+        with open(copy_path, "rb") as handle:
+            self.assertEqual(handle.read(), payload)      # byte for byte
+        with open(self.path, "rb") as handle:
+            self.assertEqual(handle.read(), payload)      # original untouched
+        return caught.exception
+
+    def test_the_shape_the_loader_accepts_is_the_shape_save_writes(self):
+        # If `_save` ever grows or renames a field, this fails here instead of
+        # at the first restart on a real store.
+        store = server.Store(self.path, window=600)
+        store.note_request(HWID, FP, TAG, 900)
+        store.note_honeypot(TAG, HWID, FP, 950)
+        store.approve(HWID.hex(), days=30, now=1000)
+        store.accept(NONCE, HWID, 0, 1000)
+        store.revoke(FP.hex())
+        with open(self.path, "rb") as handle:
+            data = json.loads(handle.read())
+        self.assertEqual(sorted(data), ["approvals", "denied", "honeypots",
+                                        "machines", "nonces", "requests",
+                                        "revoked"])
+        self.assertEqual(sorted(data["requests"][HWID.hex()]),
+                         ["count", "first", "fp", "last", "tag"])
+        self.assertEqual(sorted(data["honeypots"][TAG.hex()]),
+                         ["count", "first", "fp", "hwid", "last"])
+
+    def test_a_full_store_round_trips_through_save_and_load(self):
+        store = server.Store(self.path, window=600)
+        store.note_request(self.OTHER, FP, TAG, 800)
+        store.deny(self.OTHER.hex())
+        store.note_request(HWID, FP, TAG, 900)
+        store.note_honeypot(TAG, HWID, FP, 950)
+        store.approve(HWID.hex(), days=30, now=1000)
+        store.revoke(FP.hex())
+        self.assertIsNone(store.accept(NONCE, HWID, 0, 1000))
+        again = server.Store(self.path, window=600)
+        for field in ("nonces", "machines", "approvals", "denied", "revoked",
+                      "requests", "honeypot_hits"):
+            with self.subTest(field=field):
+                self.assertEqual(getattr(again, field), getattr(store, field))
+
+    def test_the_baseline_shape_loads(self):
+        self.load(self.good())
+        store = server.Store(self.path, window=600)
+        self.assertEqual(store.nonces, {NONCE.hex(): 1000})
+        self.assertEqual(store.machines, {HWID.hex(): 1})
+        self.assertEqual(store.approvals, {HWID.hex(): 0})
+        self.assertEqual(store.denied, {self.OTHER.hex()})
+        self.assertEqual(store.revoked, {FP.hex()})
+        self.assertEqual(store.requests[HWID.hex()]["count"], 2)
+        self.assertEqual(store.honeypot_hits[TAG.hex()]["count"], 1)
+        # And it still means what it says: approved, denied, revoked.
+        self.assertIsNone(store.decision(HWID, TAG, 10 ** 10))
+        self.assertEqual(store.decision(self.OTHER, TAG, 10 ** 10),
+                         server.E_DENIED)
+        self.assertEqual(store.decision(HWID, FP, 10 ** 10), server.E_REVOKED)
+
+    def test_the_bare_list_of_approvals_still_loads(self):
+        # The pre-subscription shape, ids in any case: forever grants, and the
+        # fields that were not written yet default to empty.
+        self.load({"approvals": [HWID.hex().upper()]})
+        store = server.Store(self.path, window=600)
+        self.assertEqual(store.approvals, {HWID.hex(): 0})
+        self.assertEqual((store.denied, store.revoked), (set(), set()))
+        self.assertIsNone(store.decision(HWID, FP, 10 ** 10))
+
+    def test_approvals_of_the_wrong_type_are_refused(self):
+        for bad in ("abababababababababababababababab",   # a string
+                    42,                                    # a number
+                    None,                                  # null
+                    True,                                  # a bool
+                    [1, 2],                                # list of numbers
+                    ["ok", 5],                             # mixed list
+                    [None]):
+            with self.subTest(approvals=bad):
+                data = self.good()
+                data["approvals"] = bad
+                self.refuses(data, "approvals")
+
+    def test_an_approval_value_that_is_not_an_integer_is_refused(self):
+        # These used to be `int(value)`-coerced ("30" -> 30 days from epoch)
+        # or skipped by the `continue`; both silently changed who is let in.
+        for bad in ("30", 30.5, True, False, None, [0], {"until": 30}):
+            with self.subTest(value=bad):
+                data = self.good()
+                data["approvals"] = {HWID.hex(): bad}
+                self.refuses(data, "approvals[%s]" % HWID.hex())
+
+    def test_denied_or_revoked_of_the_wrong_shape_is_refused(self):
+        cases = (
+            ("denied", "ab" * 16),     # a string -> used to be a set of chars
+            ("denied", {"ab" * 16: 1}),  # a dict -> used to be its keys
+            ("denied", [123]),         # a number in the list
+            ("denied", [None]),
+            ("denied", {"a": "b"}),    # an object, not a list
+            ("revoked", "11" * 8),     # the same holes, same field shape
+            ("revoked", {}),
+            ("revoked", [11223344]),
+            ("revoked", [True]),
+        )
+        for field, bad in cases:
+            with self.subTest(field=field, value=bad):
+                data = self.good()
+                data[field] = bad
+                self.refuses(data, field)
+
+    def test_nonces_or_machines_values_that_are_not_integers_are_refused(self):
+        for field in ("nonces", "machines"):
+            for bad in ("1000", 1000.5, True, None, [1000], {"when": 1000}):
+                with self.subTest(field=field, value=bad):
+                    data = self.good()
+                    key = NONCE.hex() if field == "nonces" else HWID.hex()
+                    data[field] = {key: bad}
+                    self.refuses(data, "%s[%s]" % (field, key))
+            with self.subTest(field=field, value="not an object"):
+                data = self.good()
+                data[field] = [NONCE.hex()]
+                self.refuses(data, "%s is list" % field)
+
+    def test_a_request_row_of_the_wrong_shape_is_refused(self):
+        cases = {
+            "not an object": "x",
+            "a missing field": {"last": 1000, "count": 2,
+                                "fp": FP.hex(), "tag": TAG.hex()},
+            "a string count": {"first": 900, "last": 1000, "count": "2",
+                               "fp": FP.hex(), "tag": TAG.hex()},
+            "a bool first": {"first": True, "last": 1000, "count": 2,
+                             "fp": FP.hex(), "tag": TAG.hex()},
+            "a numeric fp": {"first": 900, "last": 1000, "count": 2,
+                             "fp": 11223344, "tag": TAG.hex()},
+            "an extra field": {"first": 900, "last": 1000, "count": 2,
+                               "fp": FP.hex(), "tag": TAG.hex(),
+                               "note": "hand-edited"},
+        }
+        for name, row in cases.items():
+            with self.subTest(case=name):
+                data = self.good()
+                data["requests"] = {HWID.hex(): row}
+                self.refuses(data, "requests[%s]" % HWID.hex())
+
+    def test_a_honeypot_row_of_the_wrong_shape_is_refused(self):
+        cases = {
+            "not an object": 7,
+            "a missing field": {"last": 1000, "count": 1,
+                                "hwid": HWID.hex(), "fp": FP.hex()},
+            "a float count": {"first": 900, "last": 1000, "count": 1.0,
+                              "hwid": HWID.hex(), "fp": FP.hex()},
+            "a numeric hwid": {"first": 900, "last": 1000, "count": 1,
+                               "hwid": 1234, "fp": FP.hex()},
+        }
+        for name, row in cases.items():
+            with self.subTest(case=name):
+                data = self.good()
+                data["honeypots"] = {TAG.hex(): row}
+                self.refuses(data, "honeypots[%s]" % TAG.hex())
+
+
 class NonceWindow(unittest.TestCase):
     """A window shorter than the lease is a hole: each request is re-stamped
     with a fresh expiry, so a captured request line replayed after the window

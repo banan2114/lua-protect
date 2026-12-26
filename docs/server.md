@@ -258,6 +258,14 @@ empty (first run, or no `ACTIVATION_STORE` at all). A file that exists but
 cannot be read is fatal on purpose: starting empty would forget every
 `deny`/`revoke` (a revoked build would lease again) and the replay window.
 
+"Read" is strict: every field has to be the shape the server writes, and a
+field of the wrong one is refused like bad JSON. It used to be coerced
+instead -- `denied` written as a single string loaded as a set of one-character
+entries, so no fingerprint matched and revoked builds leased again, and an
+approval value that could not be read was quietly dropped. The one older
+shape still accepted is the pre-subscription bare list of approved ids (it
+reads as forever grants).
+
 ```sh
 $ python3 server/activate_server.py
 activate: FATAL: the store /var/lib/licence/store.json is unreadable: not valid JSON: Expecting value: line 1 column 9 (char 8)

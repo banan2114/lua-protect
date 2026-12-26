@@ -213,6 +213,35 @@ caddy_port80_site() { # "stock", "other", or nothing: what the ":80" site is
     ' "$1"
 }
 
+# The md5 dpkg recorded for the Caddyfile when it installed the package (empty
+# when there is no dpkg, no caddy package, or no record). This is the primary
+# "is it still the file the package shipped" test: it does not care what the
+# file says, only that nothing has written to it since dpkg did. The path is
+# the real one on purpose -- dpkg only ever knows /etc/caddy/Caddyfile.
+caddy_dpkg_md5() {
+    command -v dpkg-query >/dev/null 2>&1 || return 0
+    dpkg-query -W -f='${Conffiles}\n' caddy 2>/dev/null |
+        awk '$1 == "/etc/caddy/Caddyfile" { print $2; exit }'
+}
+
+# Is FILE the untouched stock Caddyfile? Debian's md5 record answers that
+# directly and survives a distro variant our parser does not know; the
+# normalized content match below is the fallback for everything else -- a file
+# this script already edited (the record no longer matches), a Caddy installed
+# by hand (no record at all), or a box without md5sum. Neither test matching
+# means it is not stock, and the caller stops and explains.
+caddy_is_stock() {
+    [ -f "$1" ] || return 1
+    _record=$(caddy_dpkg_md5)
+    if [ -n "$_record" ] && command -v md5sum >/dev/null 2>&1; then
+        _now=$(md5sum "$1" 2>/dev/null | awk '{ print $1 }')
+        if [ -n "$_now" ] && [ "$_now" = "$_record" ]; then
+            return 0
+        fi
+    fi
+    [ "$(caddy_port80_site "$1")" = "stock" ]
+}
+
 caddy_drop_port80_site() { # remove the untouched stock ":80" block from FILE
     _drop=$1.lp-drop.$$
     awk "$CADDY_TRIM"'
@@ -251,7 +280,7 @@ caddy_conflict_check() {
     _cf=$CADDYFILE
     [ -f "$_cf" ] || return 0
     _site=$(caddy_port80_site "$_cf")
-    if [ "$_site" = "other" ] && [ "$HTTP_PORT" != 80 ]; then
+    if [ "$_site" = "other" ] && [ "$HTTP_PORT" != 80 ] && ! caddy_is_stock "$_cf"; then
         say "ERROR: $_cf already has an explicit ':80' site, and this run needs"
         say "Caddy's HTTP port to be $HTTP_PORT (:80 belongs to another process)."
         say "The block:"
@@ -760,9 +789,10 @@ fi
 # ":80" placeholder site would fight it for :80 (and cannot bind it anyway
 # when something else holds it). Only the untouched placeholder is removed;
 # an edited :80 site was refused by the conflict check above.
-if [ "$(caddy_port80_site "$CADDYFILE")" = "stock" ] && [ "$HTTP_PORT" != 80 ]; then
+if [ "$HTTP_PORT" != 80 ] && caddy_is_stock "$CADDYFILE" &&
+    [ -n "$(caddy_port80_site "$CADDYFILE")" ]; then
     caddy_drop_port80_site "$CADDYFILE"
-    say "Removed the untouched stock Caddy site (':80 { root * /usr/share/caddy; file_server }') -- Caddy's HTTP port here is $HTTP_PORT, and :80 belongs to another process."
+    say "Removed the untouched stock Caddy site from the Caddyfile -- it is exactly what the package shipped (dpkg's checksum, or the known ':80' block with just root and file_server). Caddy's HTTP port here is $HTTP_PORT, and :80 belongs to another process."
 fi
 
 caddy_set_http_port "$CADDYFILE" "$HTTP_PORT"

@@ -83,10 +83,12 @@ STUB
 
     cat > "$BIN/systemctl" <<'STUB'
 #!/bin/sh
-# Fake systemctl with just enough state to be honest about what setup.sh asks:
-# `is-active` reads the flag the start/restart calls set (so a re-run sees the
-# service it started itself), `cat` reports a unit only when its file is there,
-# and stop/disable clears the flag again.
+# Fake systemctl with just enough state to be honest about what the scripts
+# ask: `is-active`/`is-enabled` read the flags a case can plant, `cat` prints a
+# unit only when it exists (or $LP_STATE/caddy.exec when one is planted, which
+# is how "Caddy runs another --config" is driven), start/restart set the flag,
+# stop/disable clear it. Anything unrecognised answers 1: a new query in the
+# scripts must not be able to pass by accident.
 printf '%s\n' "$*" >> "$LP_STATE/tool.calls"
 case "$*" in
     "is-active --quiet lua-protect-activate")
@@ -95,18 +97,32 @@ case "$*" in
     "is-active --quiet caddy")
         [ -f "$LP_STATE/caddy.active" ] && exit 0
         exit 3 ;;
+    "is-enabled --quiet caddy-api"|"is-active --quiet caddy-api")
+        [ -f "$LP_STATE/caddy-api.active" ] && exit 0
+        exit 1 ;;
     "cat lua-protect-activate")
         [ -f "$LP_STATE/etc/systemd/system/lua-protect-activate.service" ] && exit 0
         exit 1 ;;
-    "cat caddy")
-        [ -f "$LP_STATE/etc/systemd/system/caddy.service" ] && exit 0
+    "cat caddy-api.service")
+        [ -f "$LP_STATE/caddy-api.active" ] && exit 0
         exit 1 ;;
+    "cat caddy")
+        [ -f "$LP_STATE/etc/systemd/system/caddy.service" ] || exit 1
+        if [ -f "$LP_STATE/caddy.exec" ]; then
+            cat "$LP_STATE/caddy.exec"
+        else
+            printf 'ExecStart=/usr/bin/caddy run --environ --config %s\n' \
+                "$LP_STATE/etc/caddy/Caddyfile"
+        fi
+        exit 0 ;;
     "enable --now lua-protect-activate"|"start lua-protect-activate"|"restart lua-protect-activate")
         : > "$LP_STATE/service.active" ;;
     "disable --now lua-protect-activate"|"stop lua-protect-activate")
         rm -f "$LP_STATE/service.active" ;;
     "enable --now caddy"|"start caddy"|"restart caddy")
         : > "$LP_STATE/caddy.active" ;;
+    "daemon-reload"|"enable --now"*|"start "*|"stop "*|"restart "*) ;;
+    *) exit 1 ;;
 esac
 exit 0
 STUB
@@ -144,6 +160,18 @@ STUB
     cat > "$BIN/apt-get" <<'STUB'
 #!/bin/sh
 printf 'apt-get %s\n' "$*" >> "$LP_STATE/tool.calls"
+exit 0
+STUB
+
+    cat > "$BIN/dpkg-query" <<'STUB'
+#!/bin/sh
+# Fake dpkg-query: the conffile list a case plants in $LP_STATE/dpkg.conffiles,
+# otherwise "the package is not installed" (exit 1) -- which is also what a box
+# without dpkg says. md5sum itself is NOT stubbed: the stock-file test is a real
+# hash comparison, so a stubbed checksum would prove nothing.
+printf 'dpkg-query %s\n' "$*" >> "$LP_STATE/tool.calls"
+[ -f "$LP_STATE/dpkg.conffiles" ] || exit 1
+cat "$LP_STATE/dpkg.conffiles"
 exit 0
 STUB
 
@@ -691,6 +719,267 @@ if grep -q 'pkill -TERM -f activate_server' "$DIR/tool.calls"; then
     ok "the hand-started backend is still stopped too"
 else
     bad "the backend pkill is gone"
+fi
+
+# ----------------------------------------------------------------- case 18 --
+# dpkg records the md5 of its conffile. That is the primary "untouched stock"
+# test: a file whose hash still matches is exactly what the package installed,
+# even when its text is a variant this script's parser does not know (another
+# distro's placeholder, or a later package revision).
+header "dpkg's md5 matches: a package variant of the stock site is replaced"
+new_case dpkg-stock-variant
+printf '80 xray\n' > "$DIR/ss.conf"
+printf ':80 {\n\troot * /srv/www\n\tfile_server\n}\n' > "$(caddy_path)"
+printf ' /etc/caddy/Caddyfile %s\n' "$(md5sum "$(caddy_path)" | awk '{ print $1 }')" \
+    > "$DIR/dpkg.conffiles"
+printf 'example.com\n\n\n\n' > "$DIR/answers"
+run_setup "$DIR/answers"
+[ "$RC" = 0 ] && ok "setup exits 0" || bad "setup exits $RC"
+grep -q 'Removed the untouched stock Caddy site' "$DIR/setup.out" &&
+    ok "the removal is reported" || bad "the removal is not reported"
+if [ "$(count_line "$(caddy_path)" ':80 {')" = 0 ]; then
+    ok "the packaged :80 block is gone"
+else
+    bad "the packaged :80 block is still in the Caddyfile"
+fi
+if grep -q '/srv/www' "$(caddy_path)" 2>/dev/null; then
+    bad "the variant's root line is still there"
+else
+    ok "the variant's root line went with the block"
+fi
+# A real tab in the pattern, like the checks above: \t is not a tab in a
+# grep BRE, it is the letter t.
+if [ "$(grep -cE '^[[:space:]]+http_port 8880' "$(caddy_path)")" = 1 ]; then
+    ok "http_port 8880 written"
+else
+    bad "http_port 8880 is not in the Caddyfile"
+fi
+grep -q 'lua-protect activation' "$(caddy_path)" &&
+    ok "our site block is there" || bad "our site block is missing"
+
+# ----------------------------------------------------------------- case 19 --
+# A stale record (the package was upgraded, or the md5 belongs to another
+# revision) must not hide a file that is textually the stock site: the
+# normalized match is the fallback that keeps that working.
+header "dpkg's md5 does not match, but the file is textually stock (fallback)"
+new_case dpkg-md5-stale
+printf '80 xray\n' > "$DIR/ss.conf"
+printf ':80 {\n\troot * /usr/share/caddy\n\tfile_server\n}\n' > "$(caddy_path)"
+printf ' /etc/caddy/Caddyfile %s\n' \
+    '00000000000000000000000000000000' > "$DIR/dpkg.conffiles"
+printf 'example.com\n\n\n\n' > "$DIR/answers"
+run_setup "$DIR/answers"
+[ "$RC" = 0 ] && ok "setup exits 0" || bad "setup exits $RC"
+grep -q 'Removed the untouched stock Caddy site' "$DIR/setup.out" &&
+    ok "the removal is reported" || bad "the removal is not reported"
+if [ "$(count_line "$(caddy_path)" ':80 {')" = 0 ]; then
+    ok "the stock :80 block is gone"
+else
+    bad "the stock :80 block is still in the Caddyfile"
+fi
+
+# ----------------------------------------------------------------- case 20 --
+# No dpkg record at all (no caddy package, or a box without dpkg) is not a
+# reason to stop: the content test still decides.
+header "no dpkg record at all: the content test still recognises stock"
+new_case dpkg-no-record
+printf '80 xray\n' > "$DIR/ss.conf"
+printf ':80 {\n\troot * /usr/share/caddy\n\tfile_server\n}\n' > "$(caddy_path)"
+printf 'example.com\n\n\n\n' > "$DIR/answers"
+run_setup "$DIR/answers"
+[ "$RC" = 0 ] && ok "setup exits 0" || bad "setup exits $RC"
+grep -q 'Removed the untouched stock Caddy site' "$DIR/setup.out" &&
+    ok "the removal is reported" || bad "the removal is not reported"
+
+# ----------------------------------------------------------------- case 21 --
+# The record matches the *pristine* text, the file on disk was edited: neither
+# test matches, so it is somebody's file and the run stops before touching it.
+header "stock site edited by the operator (md5 differs, text is not stock): stop"
+new_case dpkg-stock-edited
+printf '80 xray\n' > "$DIR/ss.conf"
+printf ':80 {\n\troot * /usr/share/caddy\n\tfile_server\n}\n' > "$DIR/pristine"
+printf ' /etc/caddy/Caddyfile %s\n' "$(md5sum "$DIR/pristine" | awk '{ print $1 }')" \
+    > "$DIR/dpkg.conffiles"
+printf ':80 {\n\troot * /usr/share/caddy\n\tencode gzip\n\tfile_server\n}\n' \
+    > "$(caddy_path)"
+cp "$(caddy_path)" "$DIR/caddy-before"
+printf 'example.com\n\n\n\n' > "$DIR/answers"
+run_setup "$DIR/answers"
+[ "$RC" != 0 ] && ok "setup refuses (exit $RC)" || bad "setup went ahead"
+grep -q 'blocks choosing HTTP port' "$DIR/setup.out" &&
+    ok "it says why" || bad "no explanation"
+if diff "$DIR/caddy-before" "$(caddy_path)" >/dev/null 2>&1; then
+    ok "the Caddyfile is byte-for-byte untouched"
+else
+    bad "the Caddyfile was edited"
+fi
+[ -f "$DIR/repo/server-data/config.env" ] &&
+    bad "config.env was written anyway" || ok "nothing was written to server-data"
+
+# ----------------------------------------------------------------- case 22 --
+# The scripts must not die just because dpkg is not on the box (containers,
+# Alpine, a hand-built Caddy). The stub is taken out of PATH for this case.
+header "no dpkg-query on the box: setup still works"
+new_case no-dpkg
+printf 'example.com\n\n\n' > "$DIR/answers"
+mv "$BIN/dpkg-query" "$BIN/dpkg-query.off"
+RC2=0
+LP_STATE="$DIR" PATH="$BIN:$(printf '%s' "$PATH" | sed 's|^[^:]*:||')" \
+    SETUP_ETC="$DIR/etc" SETUP_ASSUME_ROOT=1 LUAJIT="$BIN/luajit" \
+    sh "$DIR/repo/server/setup.sh" < "$DIR/answers" > "$DIR/setup.out" 2>&1 || RC2=$?
+mv "$BIN/dpkg-query.off" "$BIN/dpkg-query"
+[ "$RC2" = 0 ] && ok "setup exits 0 without dpkg-query" || bad "setup exits $RC2"
+grep -q 'lua-protect activation' "$(caddy_path)" &&
+    ok "our site block is there" || bad "our site block is missing"
+if grep -q 'command not found\|not found' "$DIR/setup.out"; then
+    bad "something was not found in PATH"
+else
+    ok "nothing went missing from PATH"
+fi
+
+# ----------------------------------------------------------------- case 23 --
+# The operator's own global options block can hold an email, a storage backend
+# or an import. --purge-caddy deletes /etc/caddy, so it refuses now -- the
+# block is not ours to judge, only to keep.
+header "purge refuses the operator's own global block (it holds an email)"
+new_case purge-operator-global
+printf 'example.com\n\n\n' > "$DIR/answers"
+run_setup "$DIR/answers"
+[ "$RC" = 0 ] || bad "the install before the purge failed (exit $RC)"
+printf '{\n\temail admin@example.com\n}\n\n' > "$DIR/cf.new"
+cat "$(caddy_path)" >> "$DIR/cf.new" && cat "$DIR/cf.new" > "$(caddy_path)"
+cp "$(caddy_path)" "$DIR/caddy-before"
+: > "$DIR/tool.calls"
+run_uninstall --purge-caddy --yes
+[ "$RC" != 0 ] && ok "uninstall refuses (exit $RC)" ||
+    bad "purge ran over the operator's global block"
+grep -q 'still serves something that is not ours' "$DIR/uninstall.out" &&
+    ok "it says why" || bad "no explanation for the refusal"
+grep -q 'email admin@example.com' "$DIR/uninstall.out" &&
+    ok "the block is shown" || bad "the remaining lines are not shown"
+if diff "$DIR/caddy-before" "$(caddy_path)" >/dev/null 2>&1; then
+    ok "the Caddyfile is byte-for-byte untouched"
+else
+    bad "the Caddyfile was edited"
+fi
+if grep -q 'remove -y caddy' "$DIR/tool.calls" 2>/dev/null; then
+    bad "the package was removed anyway"
+else
+    ok "the package was not removed"
+fi
+
+# ----------------------------------------------------------------- case 24 --
+# The discount for our own block only applies to the exact shape setup.sh
+# writes. A marked block that grew a directive (or a second handle) is not
+# provably ours, so the purge refuses -- while a plain uninstall still removes
+# whatever carries our marker.
+header "purge refuses a marked block that is no longer exactly our shape"
+new_case purge-grown-block
+printf 'example.com\n\n\n' > "$DIR/answers"
+run_setup "$DIR/answers"
+[ "$RC" = 0 ] || bad "the install before the purge failed (exit $RC)"
+awk '{ print; if ($0 ~ /^[ \t]*reverse_proxy 127\.0\.0\.1:/) print "    handle /other/* {\n        respond \"hi\"\n    }" }' \
+    "$(caddy_path)" > "$DIR/cf.in" && cat "$DIR/cf.in" > "$(caddy_path)"
+cp "$(caddy_path)" "$DIR/caddy-before"
+run_uninstall --purge-caddy --yes
+[ "$RC" != 0 ] && ok "uninstall refuses (exit $RC)" ||
+    bad "purge ran over a hand-edited marked block"
+grep -q 'still serves something that is not ours' "$DIR/uninstall.out" &&
+    ok "it says why" || bad "no explanation for the refusal"
+if diff "$DIR/caddy-before" "$(caddy_path)" >/dev/null 2>&1; then
+    ok "the Caddyfile is byte-for-byte untouched"
+else
+    bad "the Caddyfile was edited"
+fi
+if grep -q 'remove -y caddy' "$DIR/tool.calls" 2>/dev/null; then
+    bad "the package was removed anyway"
+else
+    ok "the package was not removed"
+fi
+# The edit is not a reason to make a plain uninstall refuse: our markings go
+# either way, and another site in the file is left alone.
+printf '\nhttps://someone-else.example {\n\trespond "hi"\n}\n' >> "$(caddy_path)"
+run_uninstall --yes
+[ "$RC" = 0 ] && ok "plain uninstall still exits 0" || bad "plain uninstall exits $RC"
+if grep -q 'lua-protect activation' "$(caddy_path)" 2>/dev/null; then
+    bad "our marker survived the plain uninstall"
+else
+    ok "the plain uninstall removed our marker block"
+fi
+grep -q 'someone-else.example' "$(caddy_path)" &&
+    ok "the other site is still there" || bad "the other site was removed too"
+
+# ----------------------------------------------------------------- case 25 --
+# /etc/caddy is deleted wholesale, so only the Caddyfile and the backups this
+# script made may live there.
+header "purge refuses a hand-kept file next to the Caddyfile"
+new_case purge-etc-extras
+printf 'example.com\n\n\n' > "$DIR/answers"
+run_setup "$DIR/answers"
+[ "$RC" = 0 ] || bad "the install before the purge failed (exit $RC)"
+mkdir -p "$DIR/etc/caddy/snippets"
+printf 'header X-Kept yes\n' > "$DIR/etc/caddy/snippets/kept.caddy"
+run_uninstall --purge-caddy --yes
+[ "$RC" != 0 ] && ok "uninstall refuses (exit $RC)" ||
+    bad "purge ran with a foreign file in /etc/caddy"
+grep -q 'holds files this uninstall did not create' "$DIR/uninstall.out" &&
+    ok "it says why" || bad "no explanation for the refusal"
+grep -q 'snippets' "$DIR/uninstall.out" &&
+    ok "the file is named" || bad "the foreign file is not named"
+if [ -f "$DIR/etc/caddy/snippets/kept.caddy" ]; then
+    ok "the hand-kept file is still there"
+else
+    bad "the hand-kept file is gone"
+fi
+if grep -q 'remove -y caddy' "$DIR/tool.calls" 2>/dev/null; then
+    bad "the package was removed anyway"
+else
+    ok "the package was not removed"
+fi
+
+# ----------------------------------------------------------------- case 26 --
+# Caddy started with --config somewhere else is not the installation this
+# script set up: /etc/caddy is not where its state lives.
+header "purge refuses a caddy unit that runs another --config"
+new_case purge-external-config
+printf 'example.com\n\n\n' > "$DIR/answers"
+run_setup "$DIR/answers"
+[ "$RC" = 0 ] || bad "the install before the purge failed (exit $RC)"
+printf 'ExecStart=/usr/bin/caddy run --config /srv/other/Caddyfile\n' \
+    > "$DIR/caddy.exec"
+: > "$DIR/tool.calls"
+run_uninstall --purge-caddy --yes
+[ "$RC" != 0 ] && ok "uninstall refuses (exit $RC)" ||
+    bad "purge ran while Caddy uses another config"
+grep -q 'not running from' "$DIR/uninstall.out" &&
+    ok "it says why" || bad "no explanation for the refusal"
+grep -q '/srv/other/Caddyfile' "$DIR/uninstall.out" &&
+    ok "the other config is named" || bad "the other config is not named"
+if grep -q 'remove -y caddy' "$DIR/tool.calls" 2>/dev/null; then
+    bad "the package was removed anyway"
+else
+    ok "the package was not removed"
+fi
+
+# ----------------------------------------------------------------- case 27 --
+# caddy-api.service is the package's API-driven unit: enabled or running means
+# Caddy is not managed from the Caddyfile at all.
+header "purge refuses while caddy-api.service is active"
+new_case purge-caddy-api
+printf 'example.com\n\n\n' > "$DIR/answers"
+run_setup "$DIR/answers"
+[ "$RC" = 0 ] || bad "the install before the purge failed (exit $RC)"
+: > "$DIR/caddy-api.active"
+: > "$DIR/tool.calls"
+run_uninstall --purge-caddy --yes
+[ "$RC" != 0 ] && ok "uninstall refuses (exit $RC)" ||
+    bad "purge ran while caddy-api.service is active"
+grep -q 'caddy-api.service is enabled or running' "$DIR/uninstall.out" &&
+    ok "it says why" || bad "no explanation for the refusal"
+if grep -q 'remove -y caddy' "$DIR/tool.calls" 2>/dev/null; then
+    bad "the package was removed anyway"
+else
+    ok "the package was not removed"
 fi
 
 # --------------------------------------------------------------------- end --

@@ -186,10 +186,16 @@ Accept the suggestion (anything free at or above 8880) and the script:
   restores exactly that copy if Caddy then rejects the result;
 - removes the Debian package's stock placeholder site -- the untouched
   `:80 { root * /usr/share/caddy; file_server }` -- because Caddy cannot
-  hold :80 for it while its HTTP port is something else. A `:80` site with
-  any other content is **your** site: the script names it, says what to do
-  and stops without touching the file (nothing at all is written in that
-  case, `config.env` included);
+  hold :80 for it while its HTTP port is something else. "Untouched" is
+  decided by dpkg first: the file's md5 against the checksum dpkg recorded
+  for `/etc/caddy/Caddyfile` (`dpkg-query -W -f='${Conffiles}' caddy`), so
+  a package revision whose placeholder reads differently is still
+  recognised. Only when there is no record (a box without dpkg, a Caddy
+  installed by hand, a file this script already edited) does the known
+  text decide. Neither matching means the `:80` site is **yours**: the
+  script names it, says what to do and stops without touching the file
+  (nothing at all is written in that case, `config.env` included). A
+  missing `dpkg-query` is not an error -- it just leaves the text test;
 - writes `http_port <port>` into the Caddyfile's global options block --
   that block has to be the first block in the file and there can be only
   one, so the script keeps its own marked copy on top, or adds the line
@@ -209,7 +215,11 @@ Accept the suggestion (anything free at or above 8880) and the script:
   in the meantime is not reused; the question comes back.
 
 Once the file is complete the script runs `caddy validate` on it -- Caddy's
-own parser, no service touched -- and only then restarts Caddy; a file Caddy
+own parser, no service touched. That happens **after** `config.env` has been
+written (the conflict pre-checks above run before either), so a rejected
+Caddyfile is restored from the backup while `config.env` keeps the answers
+you just gave: fix what Caddy objected to and re-run, and the same answers
+are offered as the defaults. Only then is Caddy restarted; a file Caddy
 rejects is put back from the backup and the run stops with the parser's
 message. The backend is handled the same way: a re-run that finds the
 service already running **restarts** it (a plain `enable --now` on a running
@@ -352,13 +362,32 @@ before any edit, so purge in the same run: a plain uninstall removes our
 `http_port` line, and a later `--purge-caddy` can then only assume 80.
 
 The purge is guarded by a whitelist over what is **left** once our markings
-are taken out: blank lines, comments, one leading global block (Caddy's own
-options -- it goes with `/etc/caddy`) and the Debian package's untouched
+are taken out: blank lines, comments and the Debian package's untouched
 stock `:80` placeholder. Anything else -- another site block, a braceless
-address, an `import`, a snippet, a second global block -- stops the run
-before `/etc/caddy` is touched, and the file is listed so you can see what
-holds it. The stock placeholder does not count on purpose: `setup.sh`
-leaves it in place when :80 is free, and it serves nothing of yours.
+address, an `import`, a snippet, **a global options block of your own**, a
+second global block -- stops the run before `/etc/caddy` is touched, and
+the file is listed so you can see what holds it. A global block used to be
+allowed through; it is not any more, because it can hold an `email`, a
+`storage` backend or an `import` that `rm -rf /etc/caddy` would destroy.
+The stock placeholder still does not count on purpose: `setup.sh` leaves it
+in place when :80 is free, and it serves nothing of yours.
+
+Our own markings are discounted only in the exact shape `setup.sh` writes
+them -- the marker line, the site line for *this* host and HTTPS port, one
+`reverse_proxy 127.0.0.1:<port>` and the closing brace, plus the marked
+`http_port` block as `{ http_port <port> }`. Anything added to them (a
+second address, another directive, an extra brace) means the purge cannot
+prove the block is ours, so it refuses; a plain uninstall still removes
+whatever carries our marker, which is a small edit to a file it backs up
+first.
+
+Two more things refuse the purge, because `/etc/caddy` is deleted
+wholesale: a file or directory in `/etc/caddy` other than the `Caddyfile`
+and the backups this uninstall made (`Caddyfile.bak*`, including the
+`Caddyfile.bak-uninstall-*` copies), and a Caddy that is not running from
+that file -- a `caddy.service` whose `ExecStart` points `--config`
+somewhere else, or an enabled/running `caddy-api.service`, where Caddy is
+driven through its admin API instead.
 
 An installation made without systemd (the `nohup` path) has no unit, so the
 uninstall stops the processes by their command lines instead: the backend
@@ -376,8 +405,10 @@ Two flags widen the cleanup, each behind its own confirmation:
 - `--purge-caddy` also removes the Caddy package, `/etc/caddy`, Caddy's
   whole certificate storage, the apt repository `setup.sh` added and the
   firewall rule for Caddy's HTTP port (80, or the custom one). It refuses
-  while the Caddyfile still serves anything but us -- see the whitelist
-  above (the untouched stock site does not count).
+  while the Caddyfile still serves anything but us, while `/etc/caddy`
+  holds a file this uninstall did not create, and while Caddy runs from
+  another config -- see the whitelist above (the untouched stock site does
+  not count).
 
 `--yes` skips the confirmations; the flags still scope what is removed.
 

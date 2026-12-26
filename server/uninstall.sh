@@ -16,11 +16,14 @@
 #   --purge-caddy   also remove the Caddy package, /etc/caddy, Caddy's
 #                   certificate storage and the apt repository setup.sh
 #                   added. Refused while the Caddyfile still serves anything
-#                   but us (another site, an import, a snippet) -- move those
-#                   first; the Debian package's untouched stock site is not
-#                   such a thing. Caddy's plain-HTTP port is closed too: 80,
-#                   or the custom http_port setup.sh chose when something
-#                   else already owned :80.
+#                   but us (another site, an import, a snippet, a global
+#                   block of your own), while /etc/caddy holds a file this
+#                   uninstall did not create, and while Caddy runs from
+#                   another config (a --config elsewhere, caddy-api.service).
+#                   Move those first; the Debian package's untouched stock
+#                   site is not such a thing. Caddy's plain-HTTP port is
+#                   closed too: 80, or the custom http_port setup.sh chose
+#                   when something else already owned :80.
 #
 # Our own markings go either way: the marked site block and the http_port
 # option that exists for it. The firewall rule for the HTTP port is closed
@@ -148,7 +151,7 @@ fi
 HAS_UNIT=0; [ -f "$UNIT" ] && HAS_UNIT=1
 HAS_DATA=0; [ -d "$DATA" ] && HAS_DATA=1
 HAS_CADDY=0; command -v caddy >/dev/null 2>&1 && HAS_CADDY=1
-HAS_BLOCK=0; HOST=""; HTTPS_PORT=""
+HAS_BLOCK=0; HOST=""; HTTPS_PORT=""; LEFTOVER=""
 if [ -f "$CADDYFILE" ] && grep -q "lua-protect activation" "$CADDYFILE" 2>/dev/null; then
     HAS_BLOCK=1
     _site=$(awk '/lua-protect activation/{getline; print; exit}' "$CADDYFILE")
@@ -230,25 +233,92 @@ if [ "$HAS_BLOCK" = "1" ]; then
     [ -n "$_close" ] || die "the lua-protect block in $CADDYFILE has no closing '}' of its own before the next site -- fix or remove it by hand, then re-run"
 fi
 
-# --purge-caddy removes the package under everything this Caddyfile serves, so
-# it only makes sense when what is left is ours and nobody else's. That is a
-# whitelist and not a hunt for other site blocks: with our markings taken out,
-# the only lines that may remain are blank ones, comments, ONE leading global
-# block (Caddy's options -- it goes with /etc/caddy) and the Debian package's
-# untouched stock ":80" placeholder. Anything else -- another site block, a
-# braceless address, an "import", a snippet, a second global block -- means this
-# Caddy serves something we did not put there.
-serves_more_than_us() { # 0 = something else is still served by $CADDYFILE
+# --purge-caddy deletes /etc/caddy and the package under it, so it only makes
+# sense when the file holds nothing but our own markings and the Debian
+# package's own placeholder. That is a whitelist, and a strict one: with our
+# markings taken out (and only in the exact shape setup.sh writes them -- see
+# below), nothing may remain except blank lines, comments and the untouched
+# stock ":80" site. A global options block of the operator's own is enough to
+# refuse: it can hold an email, a storage backend or an import that `rm -rf
+# /etc/caddy` would destroy.
+#
+# "Exactly the shape setup.sh writes" matters because the discount is what
+# makes the purge safe: a marked block with an extra address, an extra
+# directive or a nested brace is not the block we wrote, and guessing where it
+# ends is how somebody else's site gets deleted. Non-purge runs still remove
+# whatever carries our marker -- that edit is small and the file is backed up.
+
+managed_site_block_is_ours() { # 0 = the marked site block is exactly our shape
+    [ -f "$CADDYFILE" ] || return 1
+    awk -v want_site="https://$HOST${HTTPS_PORT:+:$HTTPS_PORT} {" '
+        function trim(s) { sub(/[ \t\r]+$/, "", s); sub(/^[ \t]+/, "", s); return s }
+        /^# lua-protect activation \(added by server\/setup\.sh\)[ \t\r]*$/ {
+            if (found) bad = 1                 # two marked blocks: not our shape
+            found = 1; stage = 1; next
+        }
+        found && stage == 1 {
+            if (trim($0) != want_site) bad = 1  # our host:port, nothing glued on
+            stage = 2; next
+        }
+        found && stage == 2 {
+            if (trim($0) !~ /^reverse_proxy 127\.0\.0\.1:[0-9]+$/) bad = 1
+            stage = 3; next
+        }
+        found && stage == 3 {
+            if (trim($0) != "}") bad = 1
+            stage = 4; next
+        }
+        END { exit(found && !bad && stage == 4 ? 0 : 1) }
+    ' "$CADDYFILE"
+}
+
+managed_http_port_block_is_ours() { # 0 = the "added by" block holds only http_port
+    [ -f "$CADDYFILE" ] || return 1
+    awk '
+        function trim(s) { sub(/[ \t\r]+$/, "", s); sub(/^[ \t]+/, "", s); return s }
+        /^# lua-protect http_port \(added by/ {
+            if (found) bad = 1
+            found = 1; stage = 1; next
+        }
+        found && stage == 1 {
+            if (trim($0) != "{") bad = 1
+            stage = 2; next
+        }
+        found && stage == 2 {
+            if (trim($0) !~ /^http_port[ \t]+[0-9]+$/) bad = 1
+            stage = 3; next
+        }
+        found && stage == 3 {
+            if (trim($0) != "}") bad = 1
+            stage = 4; next
+        }
+        END { exit(found && !bad && stage == 4 ? 0 : 1) }
+    ' "$CADDYFILE"
+}
+
+# 0 = something else is still served by $CADDYFILE; what is left over is kept
+# in $LEFTOVER for the caller to list (and delete) -- the same file the verdict
+# was made on, so the operator sees the lines that actually held it up.
+serves_more_than_us() {
     [ -f "$CADDYFILE" ] || return 1
     _left="$CADDYFILE.lp-left.$$"
-    # Look at the file as the uninstall will leave it: our block and our
-    # http_port line taken out, everything else kept.
-    strip_managed_site_block < "$CADDYFILE" | strip_managed_http_port > "$_left" ||
-        { rm -f "$_left"; return 0; }
+    _ours="$CADDYFILE.lp-ours.$$"
+    # Strip our markings only when they are provably the ones we wrote; a
+    # hand-edited block stays in the file and is judged below (which refuses).
+    if managed_site_block_is_ours; then
+        strip_managed_site_block < "$CADDYFILE" > "$_ours"
+    else
+        cat "$CADDYFILE" > "$_ours"
+    fi
+    if managed_http_port_block_is_ours; then
+        strip_managed_http_port < "$_ours" > "$_left"
+    else
+        cat "$_ours" > "$_left"
+    fi
+    rm -f "$_ours"
     if awk '
         function trim(s) { sub(/[ \t\r]+$/, "", s); sub(/^[ \t]+/, "", s); return s }
 
-        state == "global" { if (trim($0) == "}") state = ""; next }
         state == "stock" {
             line = trim($0)
             if (line == "}") { if (body != 2) other = 1; state = ""; next }
@@ -262,31 +332,94 @@ serves_more_than_us() { # 0 = something else is still served by $CADDYFILE
         {
             line = trim($0)
             if (line == "" || line ~ /^#/) next
-            if (line == "{" && !content) { state = "global"; content = 1; next }
             if (line == ":80 {" && !stock_seen) {
-                state = "stock"; stock_seen = 1; body = 0; content = 1; next
+                state = "stock"; stock_seen = 1; body = 0; next
             }
             other = 1
         }
         END { exit(other ? 0 : 1) }
     ' "$_left"; then
-        rm -f "$_left"
+        LEFTOVER="$_left"
         return 0
     fi
     rm -f "$_left"
+    LEFTOVER=""
+    return 1
+}
+
+# Nothing but the Caddyfile and the backups this script made may sit in its
+# directory: a hand-kept snippet, a second config or a copied certificate is
+# somebody's file, and `rm -rf $ETC/caddy` would take it.
+caddy_etc_has_extras() { # 0 = $ETC/caddy holds more than the Caddyfile + backups
+    [ -d "$ETC/caddy" ] || return 1
+    for _entry in "$ETC/caddy"/* "$ETC/caddy"/.[!.]*; do
+        [ -e "$_entry" ] || continue
+        case "$(basename "$_entry")" in
+            Caddyfile|Caddyfile.bak*) continue ;;
+            *) printf '%s\n' "$_entry"; return 0 ;;
+        esac
+    done
+    return 1
+}
+
+# Is Caddy being told to run some other config file, or driven through its
+# admin API? Then /etc/caddy is not necessarily where its state lives and the
+# purge would be removing something else's installation.
+caddy_runs_another_config() {
+    command -v systemctl >/dev/null 2>&1 || return 1
+    _exec=$(systemctl cat caddy 2>/dev/null | awk '/^[[:space:]]*ExecStart=/ { print; exit }')
+    case "$_exec" in
+        *--config*)
+            _cfg=$(printf '%s' "$_exec" |
+                sed -n 's/.*--config[= ][[:space:]]*\([^ ]*\).*/\1/p')
+            if [ -n "$_cfg" ] && [ "$_cfg" != "$CADDYFILE" ]; then
+                say "Caddy is started with --config $_cfg, not $CADDYFILE:"
+                printf '%s\n' "$_exec" | sed 's/^/    /'
+                return 0
+            fi
+            ;;
+    esac
+    # The Debian package ships caddy-api.service next to caddy.service, so the
+    # unit merely existing means nothing; enabled or running does.
+    if systemctl is-enabled --quiet caddy-api 2>/dev/null ||
+        systemctl is-active --quiet caddy-api 2>/dev/null; then
+        say "caddy-api.service is enabled or running: Caddy is managed through"
+        say "its admin API there, not from $CADDYFILE."
+        return 0
+    fi
     return 1
 }
 
 if [ "$PURGE_CADDY" = "1" ] && serves_more_than_us; then
     say "ERROR: $CADDYFILE serves more than the lua-protect block:"
-    strip_managed_site_block < "$CADDYFILE" | strip_managed_http_port |
-        awk '{ line = $0; sub(/[ \t\r]+$/, "", line)
-               sub(/^[ \t]+/, "", line)
-               if (line == "" || line ~ /^#/) next
-               print NR ": " $0 }' | sed 's/^/    /'
+    awk '{ line = $0; sub(/[ \t\r]+$/, "", line)
+           sub(/^[ \t]+/, "", line)
+           if (line == "" || line ~ /^#/) next
+           print NR ": " $0 }' "$LEFTOVER" | sed 's/^/    /'
+    rm -f "$LEFTOVER"
+    if ! managed_site_block_is_ours; then
+        say "The block marked lua-protect is not the shape setup.sh writes any"
+        say "more (something was added to it), so it was not taken out of the"
+        say "list above."
+    fi
     say "Move or delete those first, or re-run without --purge-caddy to remove"
     say "only what lua-protect added."
     die "$CADDYFILE still serves something that is not ours"
+fi
+
+_extras=""
+if [ "$PURGE_CADDY" = "1" ]; then
+    _extras=$(caddy_etc_has_extras) || _extras=""   # 1 = nothing extra (set -e)
+fi
+if [ -n "$_extras" ]; then
+    say "ERROR: $ETC/caddy holds files this uninstall did not create:"
+    printf '%s\n' "$_extras" | sed 's/^/    /'
+    say "Move them out of the way first, or re-run without --purge-caddy."
+    die "$ETC/caddy holds more than the Caddyfile and its backups"
+fi
+
+if [ "$PURGE_CADDY" = "1" ] && caddy_runs_another_config; then
+    die "Caddy is not running from $CADDYFILE -- nothing was purged"
 fi
 
 # ----------------------------------------------------------- confirmations

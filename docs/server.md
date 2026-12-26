@@ -99,10 +99,16 @@ by simply re-running it. Root keeps read access, so the admin commands and
 
 Keep the repository **outside `/home`** -- `/opt/lua-protect` is what this
 documentation assumes. A checkout under a home directory stays readable
-(that is why `ProtectHome` is `read-only` and not `true`), but systemd does
-not honour `ReadWritePaths=` entries below `/home` while `ProtectHome` is
-set, so `server-data/` would not be writable inside the sandbox and the
-store would stop being saved. `setup.sh` warns when it sees that layout.
+(that is why `ProtectHome` is `read-only` and not `true`), and nesting a
+`ReadWritePaths=` entry inside that read-only `/home` is the documented
+mechanism for keeping its `server-data/` writable -- it is expected to work.
+It is **not live-verified on a real systemd by this project's tests**, so
+treat it as unproven rather than guaranteed. If the service cannot write its
+store, the journal says so (`journalctl -u lua-protect-activate -n 30`); move
+the checkout to `/opt/lua-protect` and re-run `setup.sh`. `setup.sh` warns
+when it sees that layout, for exactly that reason -- the warning is not a
+refusal, and a checkout the service user cannot read at all is the only
+layout whose run stops.
 
 **The checkout has to be readable by that user.** Before writing or
 starting the unit, `setup.sh` asks the service user itself:
@@ -340,6 +346,20 @@ backup is written the same way, so a torn file means the disk, a full
 filesystem, or an editor -- not a normal shutdown. `--purge-data` in
 `server/uninstall.sh` removes the whole data directory, store included.
 
+**One backend process per store.** The server is supported as a single
+process, and that is what `setup.sh` installs: one unit, one port, one
+`store.json`. The lock that keeps the quota and the replay window consistent
+is in memory, in one process -- it is not a file lock, so two instances
+pointed at the same `store.json` will race: each one loads, decides and saves
+the whole file, so one instance's `deny`/`approve`/seen-nonce can be
+overwritten by the other's next save (lost updates), and their replay windows
+drift apart, which is the one thing that list exists to prevent. Run a second
+instance only with its own `--dir` and its own store. Scaling past one
+process is a shared store with the same two operations, not a second writer:
+see the `Store` docstring in `server/activate_server.py` for the contract
+(`seen(nonce)` answers "this nonce was accepted before", `machines(hwid)`
+answers "how many live leases has this machine").
+
 On Windows, `server\start-windows.bat` runs the same server and
 `server\smoke.ps1` verifies it signs leases with the expected key.
 
@@ -356,10 +376,16 @@ is left alone. It is idempotent -- re-running reports what is already gone.
 
 With `--purge-caddy` the firewall rule for Caddy's plain-HTTP port is closed
 too, and that is the port `setup.sh` actually chose: 80, or the custom
-`http_port` written into the Caddyfile when `:80` already belonged to
-something else. That value is read out of the Caddyfile in the inventory,
-before any edit, so purge in the same run: a plain uninstall removes our
-`http_port` line, and a later `--purge-caddy` can then only assume 80.
+`http_port` it writes when `:80` already belonged to something else. The
+port is resolved in the inventory, before any edit, in this order: our
+`http_port` line in the Caddyfile, then `server-data/http_port` -- one line
+`setup.sh` writes next to `config.env` on every run -- then 80. The state
+file is what makes a **later** purge close the right port: a plain uninstall
+removes our `http_port` line, and without that file the second run could only
+assume 80 and would close somebody else's port while leaving Caddy's open.
+An installation made before the file existed has no such record and still
+falls back to 80; purge in the same run as the install, or re-run
+`setup.sh` once to write it.
 
 The purge is guarded by a whitelist over what is **left** once our markings
 are taken out: blank lines, comments and the Debian package's untouched

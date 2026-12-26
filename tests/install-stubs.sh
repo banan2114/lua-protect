@@ -982,6 +982,51 @@ else
     ok "the package was not removed"
 fi
 
+# ----------------------------------------------------------------- case 28 --
+# The Caddyfile's http_port line is the primary source for the firewall port,
+# but a plain uninstall removes it. setup.sh leaves the same number in
+# server-data/http_port, so a --purge-caddy run *later* still closes 8880 and
+# still leaves :80 to whoever owns it.
+header "a later --purge-caddy closes the recorded 8880, not 80"
+new_case late-purge-port
+printf '80 xray\n' > "$DIR/ss.conf"
+printf 'example.com\n\n\n\n' > "$DIR/answers"
+run_setup "$DIR/answers"
+[ "$RC" = 0 ] || bad "the install before the uninstall failed (exit $RC)"
+if [ "$(cat "$DIR/repo/server-data/http_port" 2>/dev/null)" = "8880" ]; then
+    ok "setup recorded the port in server-data/http_port"
+else
+    bad "server-data/http_port says: $(cat "$DIR/repo/server-data/http_port" 2>/dev/null)"
+fi
+run_uninstall --yes
+[ "$RC" = 0 ] && ok "plain uninstall exits 0" || bad "plain uninstall exits $RC"
+if grep -q 'lua-protect http_port' "$(caddy_path)" 2>/dev/null; then
+    bad "the http_port marker survived the plain uninstall"
+else
+    ok "the http_port marker is gone from the Caddyfile"
+fi
+if grep -q '8880' "$(caddy_path)" 2>/dev/null; then
+    bad "the Caddyfile still mentions 8880"
+else
+    ok "the Caddyfile no longer mentions 8880"
+fi
+: > "$DIR/ufw.calls"
+run_uninstall --purge-caddy --yes
+[ "$RC" = 0 ] && ok "the later --purge-caddy exits 0" || bad "the later purge exits $RC"
+if ufw_calls | grep -qx 'delete allow 8880/tcp'; then
+    ok "it closed 8880"
+else
+    bad "it did not close 8880 (ufw calls: $(ufw_calls | tr '\n' ' '))"
+fi
+if ufw_calls | grep -qx 'delete allow 80/tcp'; then
+    bad "it closed 80 -- that port belongs to somebody else"
+else
+    ok "it left 80 alone"
+fi
+grep -q 'Caddy http_port     8880 (from' "$DIR/uninstall.out" &&
+    ok "the inventory names the recorded port" ||
+    bad "the inventory does not name the recorded port"
+
 # --------------------------------------------------------------------- end --
 printf '\n== summary: %d passed, %d failed ==\n' "$PASS" "$FAIL"
 [ "$FAIL" = 0 ] || exit 1

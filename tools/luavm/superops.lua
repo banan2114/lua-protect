@@ -51,12 +51,10 @@ M.TRANSPARENT = {
 -- descriptor format cannot drift between them.
 function M.literal_stmt(idx, target, cache, tag)
     tag = tag or ""
-    local d, sel, q, ln, off, s, t, j =
-        "d" .. tag, "sel" .. tag, "q" .. tag, "ln" .. tag,
-        "off" .. tag, "s" .. tag, "t" .. tag, "j" .. tag
-    local sel_stmts = "local " .. sel .. "=" .. d .. "%256 " ..
-        "local " .. q .. "=(" .. d .. "-" .. sel .. ")/256 local " .. ln .. "=" .. q .. "%8192 " ..
-        "local " .. off .. "=(" .. q .. "-" .. ln .. ")/8192 " ..
+    local d, sel, ln, off, s, t, j =
+        "d" .. tag, "sel" .. tag, "ln" .. tag, "off" .. tag,
+        "s" .. tag, "t" .. tag, "j" .. tag
+    local sel_stmts = "local " .. sel .. "=math.floor(" .. d .. "/__DSS)%256 local " .. ln .. "=math.floor(" .. d .. "/__DLN)%8192 local " .. off .. "=math.floor(" .. d .. "/__DOFF)%4294967296 " ..
         "local " .. s .. "=__vpool:sub(" .. off .. "+1," .. off .. "+" .. ln .. ") local " .. t .. "={} " ..
         "for " .. j .. "=1," .. ln .. " do " .. t .. "[" .. j .. "]=string.char((" .. s .. ":byte(" .. j ..
         ")-" .. sel .. "-((" .. off .. "+" .. j .. ")*11)%256)%256) end " ..

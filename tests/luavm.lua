@@ -1839,5 +1839,84 @@ test("sliced runtime: cold slices compile only when reached", function()
         "loadstring in the payload compiled no extra slices (" .. dyn_count .. " <= " .. dyn_plain .. ")")
 end)
 
+
+test("instruction layout is derived from the build seed", function()
+    -- The record layout (header byte order, operand varint byte order and the
+    -- string-pool descriptor bit positions) moves per build, drawn from the
+    -- same RNG stream as everything else: the same seed reproduces the same
+    -- artifact byte-for-byte, and two seeds agree on the program but not on
+    -- the instruction words. Field widths do not move, and the record count
+    -- does not change either.
+    local source = "local s=0\nfor i=1,12 do s=s+i*3 end\nreturn s"
+    local original = assert(loadstring(source))()
+    -- The visible build keeps every mechanism readable. `raw[k]=one` is where
+    -- a record stops being build-masked bytes, so instrumenting it captures
+    -- the plaintext instruction words in decode order.
+    local function capture(seed)
+        local visible = vm.emit(vm.compile(source), "layout.lua",
+            { seed = seed, hide_runtime = false, rename_runtime = false, shuffle_blocks = false })
+        local instrumented, hits = visible:gsub("raw%[k%]=one end",
+            "raw[k]=one __layout_spy=(__layout_spy or {}); __layout_spy[#__layout_spy+1]=one end")
+        assert(hits == 1, "the record decoder no longer ends with `raw[k]=one end`; update this test")
+        __layout_spy = nil
+        assert(loadstring(instrumented))()
+        local words = __layout_spy or {}
+        __layout_spy = nil
+        return visible, words
+    end
+    local visibleA, wordsA = capture(11)
+    local visibleB, wordsB = capture(12)
+    assert(#wordsA > 8, "not enough instruction words were captured to compare")
+    assert(#wordsA == #wordsB, "two seeds decoded a different number of instruction words")
+    -- Own layout: each build decodes its own records and agrees with the
+    -- original on the result.
+    assert(assert(loadstring(visibleA))() == original, "the seed 11 build changed the result")
+    assert(assert(loadstring(visibleB))() == original, "the seed 12 build changed the result")
+    -- Same seed, bit-for-bit; different seeds, different bytes.
+    local rebuilt = vm.emit(vm.compile(source), "layout.lua",
+        { seed = 11, hide_runtime = false, rename_runtime = false, shuffle_blocks = false })
+    assert(rebuilt == visibleA, "the same seed did not reproduce the same artifact")
+    assert(vm.emit(vm.compile(source), "layout.lua",
+        { seed = 12, hide_runtime = false, rename_runtime = false, shuffle_blocks = false }) ~= visibleA,
+        "different seeds produced the same artifact")
+    -- Foreign layout: more than half of the instruction words differ between
+    -- the two layouts for the same source.
+    local mismatch = 0
+    for i = 1, #wordsA do
+        if wordsA[i] ~= wordsB[i] then mismatch = mismatch + 1 end
+    end
+    assert(mismatch * 2 > #wordsA,
+        string.format("only %d of %d instruction words differ between the two layouts", mismatch, #wordsA))
+    -- Foreign layout, end to end: swap the header byte order in the visible
+    -- build and the program must stop producing the original result.
+    local foreign = visibleA:gsub("local op=string.byte%(s,(%d)%); local abit=string.byte%(s,(%d)%)",
+        function(a, b)
+            return "local op=string.byte(s," .. b .. "); local abit=string.byte(s," .. a .. ")"
+        end)
+    assert(foreign ~= visibleA, "could not flip the header byte order")
+    local ok, result = pcall(function() return assert(loadstring(foreign))() end)
+    assert(not ok or result ~= original,
+        "a foreign header byte order decoded the original program")
+    -- Foreign layout, operand varints: fold the groups in the other order.
+    local legacy = visibleA:gsub("v=v%+%(b%%128%)%*m", "v=v*128+(b%128)")
+    local reversed = visibleA:gsub("v=v%*128%+%(b%%128%)", "v=v+(b%128)*m")
+    local flipped = (legacy ~= visibleA and legacy) or (reversed ~= visibleA and reversed)
+    assert(flipped, "could not find the operand varint fold")
+    ok, result = pcall(function() return assert(loadstring(flipped))() end)
+    assert(not ok or result ~= original,
+        "a foreign varint byte order decoded the original program")
+    -- Foreign layout, pool descriptor: an out-of-set divisor for the length
+    -- field reads the wrong slice of the pool for any pooled literal.
+    local pooled = 'return "aaaaaaaaaaaaaaaaaaaaaaaa" .. "bbbbbbbbbbbbbbbbbbbbbbbb" .. "cccccccccccccccccccccccc"'
+    local pooled_original = assert(loadstring(pooled))()
+    local visible2 = vm.emit(vm.compile(pooled), "layout2.lua",
+        { seed = 11, hide_runtime = false, rename_runtime = false })
+    local flipped2, hits2 = visible2:gsub("d/%d+%)%%8192", "d/65536)%%8192")
+    assert(hits2 >= 1, "could not find the pool descriptor length decode")
+    ok, result = pcall(function() return assert(loadstring(flipped2))() end)
+    assert(not ok or result ~= pooled_original,
+        "a foreign descriptor layout decoded the pooled literals")
+end)
+
 print(string.format("\n%d/%d VM tests passed", total - failed, total))
 if failed > 0 then os.exit(1) end

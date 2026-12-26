@@ -207,11 +207,11 @@ says, with exit code `2` and no traceback guessing.
   |---|---|---|
   | proto id | stage-local `pi`, 1-based order of `program.protos`; the runtime's `__F_id` is `base+pi`, i.e. it also counts what was mounted before | `tools/luavm/compiler.lua` `new_proto` (762-766); `tools/luavm.lua` `__append_program` `base=#__protos` (680) and `__F_id=base+pi` (725) |
   | definition line | `p.linedefined` / `p.lastlinedefined` | compiler `compile_function` (858); serialised at 206-207 in `pack_payload`; runtime `__F_linedefined` |
-  | line per pc | `p.lines[pc]`, written by the emitter | compiler `emit` (`p.lines[#p.lines+1]=ctx.line or 1`, 768-771), `ctx.line=node.line` (872); read back at 2790-2797 |
+  | line per pc | `p.lines[pc]`, written by the emitter | compiler `emit` (`p.lines[#p.lines+1]=ctx.line or 1`, 768-771), `ctx.line=node.line` (872); read back at 2817-2823 |
   | **column** | **no.** The lexer keeps a column on every token (`add(kind, value, l, c)`, 69; `<eof>` at 326), but no AST node keeps it — nodes are built `line=t.line` only (470, 484, 497, 506, 512-532) and `emit` stores just `ctx.line` | — |
-  | slot → name | yes while compiling (`define`, 775-778 → `p.local_names`, params via `p.params`), then replaced by `(stripped)` for release | compiler 776; stripped at `tools/luavm.lua` 2887-2893 |
-  | upvalue names | yes (`proto.upvalues[i].name`), stripped the same way | stripped at `tools/luavm.lua` 2887; serialised 190-196 |
-  | per-proto **stage** | **no field anywhere**: the art format has no place for it, and the mount numbers prototypes per payload | `pack_payload` 136-315, proto record 165-210 (no stage); `__append_program` 680 |
+  | slot → name | yes while compiling (`define`, 775-778 → `p.local_names`, params via `p.params`), then replaced by `(stripped)` for release | compiler 776; stripped at `tools/luavm.lua` 2913-2918 |
+  | upvalue names | yes (`proto.upvalues[i].name`), stripped the same way | stripped at `tools/luavm.lua` 2913; serialised 190-196 |
+  | per-proto **stage** | **no field anywhere**: the art format has no place for it, and the mount numbers prototypes per payload | `pack_payload` 136-313, proto record 165-210 (no stage); `__append_program` 680 |
 
   Steps, in the order they have to happen:
 
@@ -226,7 +226,7 @@ says, with exit code `2` and no traceback guessing.
      the number in §5 is what gets corrected, in the same audited change, not
      the compiler bent to hit an offset.)
   2. **Copy the names before the strip.** In the emit loop, after the
-     per-proto rewrites and before 2887 replaces `local_names`/upvalue names
+     per-proto rewrites and before 2913 replaces `local_names`/upvalue names
      with `(stripped)`, copy them into the map. Do not switch
      `__debug_symbols` on for this: that is a different option with a
      different promise (names *in the artifact*), and it changes bytes.
@@ -234,11 +234,11 @@ says, with exit code `2` and no traceback guessing.
      pc the runtime sees is not the compiler's pc: instructions are fused
      (`tools/luavm/superops.lua:431`, pc-preserving by construction), then
      meta instructions are inserted (`place_meta`, `tools/luavm.lua:1676`,
-     called at 2752 — this *shifts* every later pc), then blocks are shuffled
-     (`shuffled_proto`, 2134: the `new_pc` table is built at 2190-2195, read
-     by `remap` 2208-2213, the new order appended at 2215-2218, with synthetic
-     fallthrough `JMP`s at 2232). Compose the inverse of all three in the
-     emit loop (`for pi,original_proto in ipairs(program.protos)`, 2747) and
+     called at 2778 — this *shifts* every later pc), then blocks are shuffled
+     (`shuffled_proto`, 2149: the `new_pc` table is built at 2213-2218, read
+     by `remap` 2231-2236, the new order appended at 2238-2241, with synthetic
+     fallthrough `JMP`s at 2255). Compose the inverse of all three in the
+     emit loop (`for pi,original_proto in ipairs(program.protos)`, 2775) and
      record `pc → {line, col}` from the post-rewrite `proto.lines` plus the
      carried `p.cols`, together with `slots`/`params` counts so the JSON can be
      checked against `__F_slots`/`__F_params`.
@@ -247,12 +247,12 @@ says, with exit code `2` and no traceback guessing.
      stable across stages and the raw `__F_id` is not. The map writes
      `stage = 1` unless stages are on, where the mount index is known.
   5. **Plumbing.** `M.protect` already returns `(output, info)`
-     (`tools/luaprotect.lua`, option parsing at 4387-4480, `info` built at
-     1389-1400); the map goes in as `info.pdb` and `M.cli` writes it next to
+     (`tools/luaprotect.lua`, option parsing at 4520-4613, `info` built at
+     1392-1412); the map goes in as `info.pdb` and `M.cli` writes it next to
      the artifact (`<out>.pdb.json`), which is the same sidecar channel as the
-     `--native-names` header (2778-2786) — the builder stays without output
+     `--native-names` header (2897-2906) — the builder stays without output
      I/O of its own and tests can inspect `info.pdb` without touching disk.
-     `M.build_marks(seed, source, mode)` (1745-1773) already yields the 12-hex
+     `M.build_marks(seed, source, mode)` (1835-1863) already yields the 12-hex
      `fp` the server keys on, and it is exported, so `tools/protect.sh` names
      the file `<fp>.json` and POSTs it to `/admin/pdb/<fp>` with the admin
      token it already holds. The alternative — `protect()` writing the file

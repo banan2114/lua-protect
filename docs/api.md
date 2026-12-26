@@ -94,7 +94,7 @@ The attribute must be on the line immediately above the **statement**; nothing m
 - `--@vm(none)` **nested** inside a function that stays in the VM — a nested subtree cannot leave the proto tree. Move the attribute to the outermost function, make the enclosing subtree `--@vm(none)` too, or split the inner one out.
 - `--@vm(secure|fast)` nested **inside** a top-level `--@vm(none)` — the plain half is one source build and cannot host VM tiers.
 - `--@vm` anywhere in `--dialect luau|lua52|lua53|cfxlua` sources (attributes are Lua 5.1 syntax and dialect sources never reach the VM), with `--vm off`, with `--preset fast`, or combined with `--vm selective|except` (two split mechanisms cannot describe one chunk). The literal string `--@vm` outside strings and long comments is reserved syntax everywhere, including in prose comments — a build containing it is refused, not built.
-- `--@vm` inside a string or long comment is data and does not act as an attribute.
+- `--@vm` inside a string or long comment is data, not an attribute — in a build that reaches the VM. There the source is tokenized: the occurrence is skipped, and when it is the only one `resolve` finds no attributes and the build takes the attribute-free path. A build that never reaches the VM (`--vm off`, `--preset fast`, `--dialect luau|lua52|lua53|cfxlua`, `--vm selective|except`) refuses it on the bare text before any tokenizing — that gate is a plain search for `--@vm` — so there an occurrence inside a string or in prose is a hard build error, not data.
 
 ### Tier semantics
 

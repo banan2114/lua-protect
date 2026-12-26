@@ -8,10 +8,20 @@ Python 3.10+, no dependencies, one file.
 
 ```
 POST /activate   body: LPACT1 hwid=… fp=… nonce=… tag=… now=…
-                 reply: LPACT1 lease=<152 hex>      (200)
+                 reply: LPACT1 lease=<152 hex, 280 with a signer key>  (200)
                  or:    LPACT1 error=<reason>       (403)
+POST /payload    the same request and the same checks (it is how a launcher
+                 build gets its blob); reply: the lease line, a newline, then
+                 the blob -- or error=unavailable (403) when this server holds
+                 no blob for that build
 GET  /health     "ok"
 ```
+
+Anything else answers `404`; both POST routes are rate-limited (`429`) before
+they parse anything. With `ACTIVATION_SECURE=1` both POST routes take
+the LPACT2 form instead (`LPACT2 …` on `/activate`, `LPACT2-PAY …` on
+`/payload`, answered `LPACT2PKG nonce=… tag=…` plus the package); the
+secure-mode section of `docs/activation.md` has the exchange.
 
 The wire format is the one in [`docs/activation.md`](../docs/activation.md) and
 the lease is byte-for-byte what `ox_activate()` verifies in the native module.
@@ -257,6 +267,21 @@ curl -X POST -H "Authorization: Bearer $ACTIVATION_ADMIN_TOKEN" \
 | POST | `/admin/deny` | `{"hwid": …}` — refuse it from now on |
 | POST | `/admin/revoke` | `{"fp": …}` — pull the build for everyone |
 | POST | `/admin/unrevoke` | `{"fp": …}` — undo a pull |
+| POST | `/admin/pdb/<fp>` | store one build's symbol map — `fp` is the 12-hex build mark, the body is the PDB JSON, 16 MiB cap (`413` above it, `409` when the server has no data directory) |
+| GET | `/admin/pdb/<fp>` | that build's symbol map, as stored (`application/json`); `404` if there is none |
+
+Anything else answers `404` with `{"error": "not found"}` — every route above
+goes through the same locks first, so an unknown path is only reachable once
+the loopback bind, the peer address, the `Host` header and the token have all
+passed.
+
+The PDB routes are the server half of [`docs/pdb.md`](../docs/pdb.md): files
+live in `server-data/pdb/<fp>.json`, mode `0600`, written atomically, and
+`--purge-data` takes them with the rest of the data directory. There is
+deliberately no listing route — a directory of every build's symbols is not
+something this API hands out. The uploader is the build flow
+(`tools/protect.sh` and the `sh manage.sh` Protection screen, coming); the
+reader is the future `explain` command.
 
 ### Why the admin API cannot be reached from the internet
 

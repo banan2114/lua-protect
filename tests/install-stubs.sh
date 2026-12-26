@@ -1027,6 +1027,90 @@ grep -q 'Caddy http_port     8880 (from' "$DIR/uninstall.out" &&
     ok "the inventory names the recorded port" ||
     bad "the inventory does not name the recorded port"
 
+# ----------------------------------------------------------------- case 29 --
+# The PDB store (docs/pdb.md) lives in server-data/pdb/, so "--purge-data
+# removes the whole data dir, pdb included" is a claim about a `rm -rf` the
+# uninstall already does. This asserts it instead of trusting the comment,
+# with a data dir shaped like a real one: keys, store and two builds' maps.
+header "--purge-data takes the pdb store with the keys"
+new_case purge-pdb
+mkdir -p "$DIR/repo/server-data/pdb"
+printf 'ACTIVATION_PORT=18080\n' > "$DIR/repo/server-data/config.env"
+printf 'secret' > "$DIR/repo/server-data/secret.key"
+printf '{}\n' > "$DIR/repo/server-data/store.json"
+printf '{"version":1,"fp":"0123456789ab"}\n' \
+    > "$DIR/repo/server-data/pdb/0123456789ab.json"
+printf '{"version":1,"fp":"ba9876543210"}\n' \
+    > "$DIR/repo/server-data/pdb/ba9876543210.json"
+if [ -f "$DIR/repo/server-data/pdb/0123456789ab.json" ] &&
+        [ -f "$DIR/repo/server-data/pdb/ba9876543210.json" ]; then
+    ok "the fixture has two pdb files before the purge"
+else
+    bad "the fixture is missing its pdb files"
+fi
+run_uninstall --purge-data --yes
+[ "$RC" = 0 ] && ok "uninstall --purge-data exits 0" || bad "uninstall exits $RC"
+if [ -d "$DIR/repo/server-data" ]; then
+    bad "server-data survived --purge-data"
+else
+    ok "the whole data dir is gone"
+fi
+if [ -e "$DIR/repo/server-data/pdb/0123456789ab.json" ]; then
+    bad "the pdb store survived --purge-data"
+else
+    ok "the first pdb file went with the data dir"
+fi
+if [ -e "$DIR/repo/server-data/pdb" ]; then
+    bad "server-data/pdb survived --purge-data"
+else
+    ok "server-data/pdb went with the data dir"
+fi
+
+# ----------------------------------------------------------------- case 30 --
+# The control: without the flag the data dir is kept, so the pdb store has to
+# be kept byte for byte too -- a purge that leaked into the default path
+# would take the customer's symbol maps with it on a plain uninstall.
+header "a plain uninstall runs its removal path and keeps the pdb store"
+new_case keep-pdb
+mkdir -p "$DIR/repo/server-data/pdb"
+printf 'ACTIVATION_PORT=18080\n' > "$DIR/repo/server-data/config.env"
+printf 'secret' > "$DIR/repo/server-data/secret.key"
+printf '{"version":1,"fp":"0123456789ab"}\n' \
+    > "$DIR/repo/server-data/pdb/0123456789ab.json"
+printf '{"version":1,"fp":"ba9876543210"}\n' \
+    > "$DIR/repo/server-data/pdb/ba9876543210.json"
+# A unit, so the uninstall is actionable and really walks the removal path
+# instead of stopping at "nothing to roll back" -- the data section is where a
+# stray purge would live, and this case has to reach it.
+printf 'Unit stub\n' > "$(unit_path)"
+run_uninstall --yes
+[ "$RC" = 0 ] && ok "plain uninstall exits 0" || bad "uninstall exits $RC"
+if [ -f "$(unit_path)" ]; then
+    bad "the unit is still there -- the removal path did not run"
+else
+    ok "the removal path ran (the unit is gone)"
+fi
+if [ -f "$DIR/repo/server-data/pdb/0123456789ab.json" ] &&
+        [ -f "$DIR/repo/server-data/pdb/ba9876543210.json" ]; then
+    ok "both pdb files survived the plain uninstall"
+else
+    bad "the plain uninstall took a pdb file with it"
+fi
+if cmp -s "$DIR/repo/server-data/pdb/ba9876543210.json" <<'EOF'
+{"version":1,"fp":"ba9876543210"}
+EOF
+then
+    ok "the kept pdb file is unchanged, byte for byte"
+else
+    bad "the kept pdb file was rewritten"
+fi
+grep -q 'Kept .*server-data' "$DIR/uninstall.out" &&
+    ok "the output says the data dir was kept" ||
+    bad "the output does not say the data dir was kept"
+grep -q -- '--purge-data' "$DIR/uninstall.out" &&
+    ok "the output still points at --purge-data" ||
+    bad "the output does not mention --purge-data"
+
 # --------------------------------------------------------------------- end --
 printf '\n== summary: %d passed, %d failed ==\n' "$PASS" "$FAIL"
 [ "$FAIL" = 0 ] || exit 1

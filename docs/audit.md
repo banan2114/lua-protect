@@ -4,7 +4,7 @@ This document summarizes the key architectural decisions, honest limits, and ver
 
 ## Core Properties
 
-- **VM hardening**: per-build opcode shuffle, position-rotated IDs, fused superinstructions, live decoys, and scattered-key dispatch — a balanced comparison tree in the `balanced` preset, threaded-code handler functions tail-calling the next fetch in `max` (`--dispatch ret`), so maximum builds carry no central switch to pattern-match.
+- **VM hardening**: per-build opcode shuffle, position-rotated IDs, fused superinstructions, live decoys, and a per-build dispatcher family (phase 1d): the seed picks (in `max`) between a scattered-key comparison tree, a threaded handler table (`--dispatch table`) and a flat chain (`--dispatch chain`), so no max build's shape is its preset's shape; `balanced` pins the tree, so balanced builds stay byte-identical to the pre-1d ones.
 - **Windowed payload**: chained frame encoding keeps at most 2 plaintext frames in memory at once.
 - **Native module**: keeps the master secret out of the Lua file, verifies Ed25519 leases, and folds tamper verdicts into key material (`g_tamper == 0` on clean hosts).
 - **Dialect coverage**: `lua51` (LuaJIT, full stack), `lua52`, `lua53`, `luau`, and `cfxlua` (Lua 5.4, full `<const>`/`<close>` semantics).

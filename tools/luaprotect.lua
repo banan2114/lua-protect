@@ -42,16 +42,22 @@ local PRESETS = {
         mangle_numbers = true,
         hide_runtime = true,
         obfuscate_loader = true,
+        -- Balanced pins the scattered-key tree (phase 1d, audit ruling): a
+        -- forced family draws nothing from the build RNG, so balanced
+        -- artifacts stay byte-identical to the pre-1d builder. max takes
+        -- the seed's pick ("auto"); an explicit --dispatch always wins.
         dispatch = "tree",
     },
     max = {
         vm = "auto",
         junk_count = 24,
-        -- max is the protection-first preset, speed second: threaded-code
-        -- dispatch (per-slot handlers tail-calling the fetch step) leaves no
-        -- central switch to pattern-match. Slower when small functions are
-        -- called constantly, because handlers are built per invocation.
-        dispatch = "ret",
+        -- Production builds take the per-build dispatcher family (phase 1d):
+        -- the seed picks between the scattered-key tree, the threaded
+        -- handler table and the flat chain; an explicit --dispatch always
+        -- wins over the preset. max keeps "auto" (protection first); its
+        -- per-family medians are the recorded baseline and the flat 15%
+        -- criterion does not apply. balanced pins "tree" above.
+        dispatch = "auto",
         string_mode = "inline",
         string_cache = 0,
         mangle_numbers = true,
@@ -318,9 +324,13 @@ local function resolve_options(options, source)
             error("line_numbers must be 'exact', 'proto' or 'none'", 2)
         end
     end
-    if resolved.dispatch ~= nil and resolved.dispatch ~= "tree" and resolved.dispatch ~= "chain"
-        and resolved.dispatch ~= "ret" then
-        error("dispatch must be 'tree', 'chain' or 'ret'", 2)
+    if resolved.dispatch ~= nil then
+        if resolved.dispatch == "ret" then resolved.dispatch = "table" end -- documented alias
+        local mode = resolved.dispatch
+        if mode ~= "auto" and mode ~= "tree" and mode ~= "table" and mode ~= "chain" then
+            error("dispatch must be 'auto', 'tree', 'table' or 'chain'" ..
+                " ('ret' is accepted as an alias for 'table')", 2)
+        end
     end
     if resolved.dirt ~= nil and resolved.dirt ~= "off" and resolved.dirt ~= "light"
         and resolved.dirt ~= "heavy" then
@@ -3728,11 +3738,15 @@ local USAGE_GROUPS = {
   --no-shuffle-blocks         keep VM basic blocks in order
   --no-superops               keep one VM instruction per primitive (fused
                              opcodes are on by default)
-  --dispatch tree|chain|ret    opcode dispatch: balanced comparison tree over
-                             scattered keys (default), the flat 1..N chain, or
-                             threaded code: per-slot handler functions that
-                             tail-call the fetch step, so there is no central
-                             switch to pattern-match
+  --dispatch auto|tree|table|chain
+                             opcode dispatch: tree = balanced comparison
+                             tree over scattered keys (what balanced pins);
+                             auto = the seed picks the family per build
+                             (what max pins); table = threaded handler
+                             table (alias: ret): per-slot handler functions
+                             that tail-call the fetch step, so there is no
+                             central switch to pattern-match; chain = flat
+                             1..N chain, for measurements
   --proto-chain                encrypt each prototype under a key derived from
                              the previous one's plaintext: ids decode in order
                              only (default on in max, off elsewhere)
@@ -4361,7 +4375,8 @@ local function cli_main()
         elseif a == "--dirt" then
             opts.dirt = need_choice(i, a, { "off", "light", "heavy" }); i = i + 1
         elseif a == "--dispatch" then
-            opts.dispatch = need_choice(i, a, { "tree", "chain", "ret" }); i = i + 1
+            opts.dispatch = need_choice(i, a, { "auto", "tree", "table", "chain", "ret" }); i = i + 1
+            if opts.dispatch == "ret" then opts.dispatch = "table" end -- documented alias
         elseif a == "--no-superops" then opts.superops = false
         elseif a == "--superops" then opts.superops = true
         elseif a == "--no-dynamic-compiler" then opts.dynamic_compiler = false

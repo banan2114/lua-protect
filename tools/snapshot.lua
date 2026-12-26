@@ -153,6 +153,8 @@ local BUILDS = {
     { "except",          { preset = "balanced", seed = 32, vm = "except" } },
     { "line-none",       { preset = "balanced", seed = 33, line_numbers = "none" } },
     { "dispatch-chain",  { preset = "balanced", seed = 34, dispatch = "chain" } },
+    { "dispatch-table",  { preset = "balanced", seed = 42, dispatch = "table" } },
+    { "dispatch-auto",   { preset = "balanced", seed = 43, dispatch = "auto" } },
     { "cff",             { preset = "balanced", seed = 35, cff = true } },
     { "proxify",         { preset = "balanced", seed = 36, proxify = true } },
     { "split-strings",   { preset = "balanced", seed = 37, split_strings = true } },

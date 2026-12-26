@@ -806,26 +806,35 @@ test("dispatch mode is validated", function()
     assert(not ok and tostring(err):find("dispatch must be", 1, true),
         "unknown dispatch mode accepted: " .. tostring(err))
 
-    for _, mode in ipairs({ "tree", "chain", "ret" }) do
+    for _, mode in ipairs({ "auto", "tree", "table", "chain", "ret" }) do
         local good, out = pcall(protect.protect, "return 1", { preset = "max", dispatch = mode })
         assert(good and out, mode .. " dispatch rejected: " .. tostring(out))
     end
 end)
 
-test("presets pin the dispatch mode: balanced is tree, max is ret", function()
-    -- max is the protection-first preset: threaded-code dispatch leaves no
-    -- central switch to pattern-match, at some speed on call-heavy code.
-    -- Pinning it here keeps a preset edit from silently changing what
-    -- shipped artifacts look like.
+test("presets pin their dispatcher: balanced tree, max auto", function()
+    -- Phase 1d, audit ruling: balanced pins the forced tree (zero RNG draw,
+    -- byte-identical to pre-1d builds); max keeps the seed-chosen family.
+    -- An explicit dispatch always wins over the preset.
     assert(protect.preset("balanced").dispatch == "tree",
         "balanced preset lost its tree dispatch")
-    assert(protect.preset("max").dispatch == "ret",
-        "max preset lost its ret dispatch")
+    assert(protect.preset("max").dispatch == "auto",
+        "max preset lost its auto dispatch")
     -- An explicit choice still wins over the preset.
     local good, out = pcall(protect.protect, "return 6 * 7",
         { preset = "max", dispatch = "tree", seed = 5 })
     assert(good and out, "explicit tree dispatch on max rejected: " .. tostring(out))
     assert(assert(loadstring(out))() == 42, "explicit tree dispatch on max changed execution")
+end)
+
+test("the balanced preset emits exactly what dispatch=tree builds", function()
+    -- Phase 1d, audit ruling: the balanced pin is byte-for-byte the old
+    -- forced tree, so pinned and forced builds must agree exactly.
+    local source = "local s = 0\nfor i = 1, 50 do s = s + i end\nreturn s"
+    local pinned = protect.protect(source, { preset = "balanced", seed = 7 })
+    local forced = protect.protect(source, { preset = "balanced", seed = 7, dispatch = "tree" })
+    assert(pinned == forced, "balanced preset diverged from the forced tree build")
+    assert(loadstring(pinned)() == 1275, "the pinned balanced build changed execution")
 end)
 
 test("native key holder options are validated", function()
@@ -1244,11 +1253,15 @@ test("CLI: stdin input and the artifact on stdout", function()
     assert(evaluate(out) == 42, "the stdin artifact did not run")
 end)
 
-test("CLI: --dispatch ret builds and runs; a bad choice exits 2", function()
+test("CLI: --dispatch ret (alias) and --dispatch table both build; a bad choice exits 2", function()
     local code, out, err = cli_inproc({ "-", "--quiet", "--dispatch", "ret", "--seed", "77" },
         "local a=1 local b=2 return a+b")
     assert(code == 0, "--dispatch ret exited " .. tostring(code) .. ": " .. err)
     assert(evaluate(out) == 3, "the ret artifact did not run")
+    local code2, out2, err2 = cli_inproc({ "-", "--quiet", "--dispatch", "table", "--seed", "77" },
+        "local a=1 local b=2 return a+b")
+    assert(code2 == 0, "--dispatch table exited " .. tostring(code2) .. ": " .. err2)
+    assert(evaluate(out2) == 3, "the table artifact did not run")
     local bad_code, _, bad_err = cli_inproc({ "-", "--dispatch", "nope" }, "return 1")
     assert(bad_code == 2 and bad_err:find("--dispatch expects", 1, true),
         "a bad dispatch choice was not refused: " .. tostring(bad_code) .. " " .. bad_err)

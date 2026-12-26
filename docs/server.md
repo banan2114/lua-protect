@@ -336,16 +336,35 @@ On Windows, `server\start-windows.bat` runs the same server and
 ## Rolling back
 
 `sudo sh server/uninstall.sh` undoes `setup.sh`: it stops and removes the
-`lua-protect-activate` service, deletes only our marked block from the
-Caddyfile (backed up first, Caddy restarted after), removes that host's
-certificates from Caddy's storage and closes its firewall port. It is
-idempotent -- re-running reports what is already gone. With `--purge-caddy`
-it also closes Caddy's plain-HTTP port, and that is the port `setup.sh`
-actually chose: 80, or the custom `http_port` written into the Caddyfile
-when `:80` already belonged to something else -- an `http_port` you set
-yourself is left alone. That value is read out of the Caddyfile before the
-block is removed, so purge in the same run: after the block is gone a later
-`--purge-caddy` can only assume the default 80.
+`lua-protect-activate` service, deletes our marked block **and our
+`http_port` option** from the Caddyfile (backed up first, Caddy restarted
+after), removes that host's certificates from Caddy's storage and closes its
+firewall port. Both markings go on a plain run, because the `http_port`
+option exists only for the site block: left behind it would move Caddy's
+HTTP listener for whatever is served next. An `http_port` you set yourself
+is left alone. It is idempotent -- re-running reports what is already gone.
+
+With `--purge-caddy` the firewall rule for Caddy's plain-HTTP port is closed
+too, and that is the port `setup.sh` actually chose: 80, or the custom
+`http_port` written into the Caddyfile when `:80` already belonged to
+something else. That value is read out of the Caddyfile in the inventory,
+before any edit, so purge in the same run: a plain uninstall removes our
+`http_port` line, and a later `--purge-caddy` can then only assume 80.
+
+The purge is guarded by a whitelist over what is **left** once our markings
+are taken out: blank lines, comments, one leading global block (Caddy's own
+options -- it goes with `/etc/caddy`) and the Debian package's untouched
+stock `:80` placeholder. Anything else -- another site block, a braceless
+address, an `import`, a snippet, a second global block -- stops the run
+before `/etc/caddy` is touched, and the file is listed so you can see what
+holds it. The stock placeholder does not count on purpose: `setup.sh`
+leaves it in place when :80 is free, and it serves nothing of yours.
+
+An installation made without systemd (the `nohup` path) has no unit, so the
+uninstall stops the processes by their command lines instead: the backend
+(`activate_server.py`) and the Caddy started with `caddy run --config
+<the Caddyfile>`. A Caddy that belongs to a systemd unit or runs another
+config file is left alone.
 
 `server-data/` is **kept** by default, deliberately: it holds the keys every
 already-built artifact activates against, and a domain move does not need it
@@ -357,7 +376,8 @@ Two flags widen the cleanup, each behind its own confirmation:
 - `--purge-caddy` also removes the Caddy package, `/etc/caddy`, Caddy's
   whole certificate storage, the apt repository `setup.sh` added and the
   firewall rule for Caddy's HTTP port (80, or the custom one). It refuses
-  while the Caddyfile still serves other sites.
+  while the Caddyfile still serves anything but us -- see the whitelist
+  above (the untouched stock site does not count).
 
 `--yes` skips the confirmations; the flags still scope what is removed.
 

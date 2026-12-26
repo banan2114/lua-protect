@@ -99,7 +99,7 @@ case "$*" in
         [ -f "$LP_STATE/etc/systemd/system/lua-protect-activate.service" ] && exit 0
         exit 1 ;;
     "cat caddy")
-        [ -f "$LP_STATE/etc/caddy/Caddyfile" ] && exit 0
+        [ -f "$LP_STATE/etc/systemd/system/caddy.service" ] && exit 0
         exit 1 ;;
     "enable --now lua-protect-activate"|"start lua-protect-activate"|"restart lua-protect-activate")
         : > "$LP_STATE/service.active" ;;
@@ -149,8 +149,10 @@ STUB
 
     cat > "$BIN/pkill" <<'STUB'
 #!/bin/sh
-# Nothing to kill: the cases that get here all have a systemd unit.
+# Fake pkill: no match unless the case planted $LP_STATE/pkill.ok (that is how
+# "a hand-started process was there and got stopped" is driven).
 printf 'pkill %s\n' "$*" >> "$LP_STATE/tool.calls"
+[ -f "$LP_STATE/pkill.ok" ] && exit 0
 exit 1
 STUB
 
@@ -201,11 +203,13 @@ STUB
 new_case() { # new_case NAME -> $DIR
     DIR="$WORK/$1"
     rm -rf "$DIR"
-    mkdir -p "$DIR/repo/server" "$DIR/repo/tools" "$DIR/etc/caddy" "$DIR/log"
+    mkdir -p "$DIR/repo/server" "$DIR/repo/tools" "$DIR/etc/caddy" \
+        "$DIR/etc/systemd/system" "$DIR/log"
     cp "$TOP/server/setup.sh" "$DIR/repo/server/setup.sh"
     cp "$TOP/server/uninstall.sh" "$DIR/repo/server/uninstall.sh"
     cp "$TOP/tools/server.lua" "$DIR/repo/tools/server.lua"
     : > "$DIR/ss.conf"
+    : > "$DIR/etc/systemd/system/caddy.service"   # Caddy is installed here
 }
 
 run_setup() { # run_setup STEM (answers on stdin)
@@ -570,6 +574,123 @@ if grep -q 'restart caddy' "$DIR/tool.calls" 2>/dev/null; then
     bad "Caddy was restarted anyway"
 else
     ok "Caddy was not restarted"
+fi
+
+# ----------------------------------------------------------------- case 13 --
+header "plain uninstall: our http_port line goes with the block"
+new_case http-port-gone
+printf '80 xray\n' > "$DIR/ss.conf"
+printf 'example.com\n\n\n\n' > "$DIR/answers"
+run_setup "$DIR/answers"
+[ "$RC" = 0 ] || bad "the install before the uninstall failed (exit $RC)"
+if [ "$(count_line "$(caddy_path)" '# lua-protect http_port (added by server/setup.sh; must stay the first block)')" = 1 ]; then
+    ok "the install left our http_port block"
+else
+    bad "no http_port marker before the uninstall"
+fi
+run_uninstall --yes
+[ "$RC" = 0 ] && ok "uninstall exits 0" || bad "uninstall exits $RC"
+if grep -q 'lua-protect http_port' "$(caddy_path)" 2>/dev/null; then
+    bad "our http_port marker is still in the Caddyfile"
+else
+    ok "the http_port marker is gone"
+fi
+if grep -qE '^[[:space:]]+http_port[[:space:]]' "$(caddy_path)" 2>/dev/null; then
+    bad "an http_port line is still in the Caddyfile"
+else
+    ok "no http_port line is left"
+fi
+grep -q 'Removed our http_port option from' "$DIR/uninstall.out" &&
+    ok "the removal is reported" || bad "the removal is not reported"
+
+# ----------------------------------------------------------------- case 14 --
+header "purge refuses an import (and /etc/caddy is untouched)"
+new_case purge-import
+printf 'example.com\n\n\n' > "$DIR/answers"
+run_setup "$DIR/answers"
+[ "$RC" = 0 ] || bad "the install before the purge failed (exit $RC)"
+printf '\nimport snippets/extra.caddy\n' >> "$(caddy_path)"
+cp "$(caddy_path)" "$DIR/caddy-before"
+: > "$DIR/tool.calls"
+run_uninstall --purge-caddy --yes
+[ "$RC" != 0 ] && ok "uninstall refuses (exit $RC)" || bad "purge ran over an import"
+grep -q 'still serves something that is not ours' "$DIR/uninstall.out" &&
+    ok "it says why" || bad "no explanation for the refusal"
+if diff "$DIR/caddy-before" "$(caddy_path)" >/dev/null 2>&1; then
+    ok "the Caddyfile is byte-for-byte untouched"
+else
+    bad "the Caddyfile was edited"
+fi
+if grep -q 'remove -y caddy' "$DIR/tool.calls" 2>/dev/null; then
+    bad "the package was removed anyway"
+else
+    ok "the package was not removed"
+fi
+if [ -d "$DIR/etc/caddy" ]; then
+    ok "/etc/caddy is still there"
+else
+    bad "/etc/caddy was deleted"
+fi
+
+# ----------------------------------------------------------------- case 15 --
+header "purge refuses a braceless site address"
+new_case purge-braceless
+printf 'example.com\n\n\n' > "$DIR/answers"
+run_setup "$DIR/answers"
+[ "$RC" = 0 ] || bad "the install before the purge failed (exit $RC)"
+printf '\nexample.org\n' >> "$(caddy_path)"
+run_uninstall --purge-caddy --yes
+[ "$RC" != 0 ] && ok "uninstall refuses (exit $RC)" ||
+    bad "purge ran over a braceless address"
+grep -q 'still serves something that is not ours' "$DIR/uninstall.out" &&
+    ok "it says why" || bad "no explanation for the refusal"
+
+# ----------------------------------------------------------------- case 16 --
+header "purge with the untouched stock :80 site left behind (allowed)"
+new_case purge-stock
+printf ':80 {\n\troot * /usr/share/caddy\n\tfile_server\n}\n' > "$(caddy_path)"
+printf 'example.com\n\n\n' > "$DIR/answers"
+run_setup "$DIR/answers"
+[ "$RC" = 0 ] || bad "the install before the purge failed (exit $RC)"
+if [ "$(count_line "$(caddy_path)" ':80 {')" = 1 ]; then
+    ok "the stock site is there before the purge"
+else
+    bad "the stock site is not there to test"
+fi
+run_uninstall --purge-caddy --yes
+[ "$RC" = 0 ] && ok "uninstall --purge-caddy exits 0" ||
+    bad "the stock site blocked the purge (exit $RC)"
+grep -q 'Removed the Caddy package' "$DIR/uninstall.out" &&
+    ok "the package was removed" || bad "the package was not removed"
+if [ -d "$DIR/etc/caddy" ]; then
+    bad "/etc/caddy is still there"
+else
+    ok "/etc/caddy is gone"
+fi
+
+# ----------------------------------------------------------------- case 17 --
+header "no unit (nohup path): the hand-started Caddy is stopped too"
+new_case nohup-stop
+printf 'example.com\n\n\n' > "$DIR/answers"
+run_setup "$DIR/answers"
+[ "$RC" = 0 ] || bad "the install before the uninstall failed (exit $RC)"
+rm -f "$(unit_path)"                              # as if setup.sh ran without systemd
+rm -f "$DIR/etc/systemd/system/caddy.service"     # and Caddy had no unit either
+: > "$DIR/pkill.ok"                               # a hand-started process is there
+: > "$DIR/tool.calls"
+run_uninstall --yes
+[ "$RC" = 0 ] && ok "uninstall exits 0" || bad "uninstall exits $RC"
+if grep -qF "pkill -TERM -f caddy run --config $(caddy_path)" "$DIR/tool.calls"; then
+    ok "the hand-started Caddy was stopped"
+else
+    bad "the hand-started Caddy was not stopped"
+fi
+grep -q 'Stopped the hand-started Caddy' "$DIR/uninstall.out" &&
+    ok "it is reported" || bad "it is not reported"
+if grep -q 'pkill -TERM -f activate_server' "$DIR/tool.calls"; then
+    ok "the hand-started backend is still stopped too"
+else
+    bad "the backend pkill is gone"
 fi
 
 # --------------------------------------------------------------------- end --

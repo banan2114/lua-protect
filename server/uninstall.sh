@@ -15,10 +15,16 @@
 #                   existing builds stop activating, for good)
 #   --purge-caddy   also remove the Caddy package, /etc/caddy, Caddy's
 #                   certificate storage and the apt repository setup.sh
-#                   added. Refused while the Caddyfile still serves other
-#                   sites -- move those first. Caddy's plain-HTTP port is
-#                   closed too: 80, or the custom http_port setup.sh chose
-#                   when something else already owned :80.
+#                   added. Refused while the Caddyfile still serves anything
+#                   but us (another site, an import, a snippet) -- move those
+#                   first; the Debian package's untouched stock site is not
+#                   such a thing. Caddy's plain-HTTP port is closed too: 80,
+#                   or the custom http_port setup.sh chose when something
+#                   else already owned :80.
+#
+# Our own markings go either way: the marked site block and the http_port
+# option that exists for it. The firewall rule for the HTTP port is closed
+# only with --purge-caddy.
 #
 # --yes skips the confirmations (the flags above still scope the damage).
 # Re-running is safe: whatever is already gone is reported and skipped.
@@ -79,18 +85,44 @@ managed_http_port() { # managed_http_port FILE -- prints the value, or nothing
     ' "$1" 2>/dev/null
 }
 
+# Our http_port bits out of a Caddyfile on stdin: the marked line inside a
+# global block the operator wrote ("managed by") and its marker, or the whole
+# standalone block setup.sh added ("added by"). Trailing spaces and CRs are
+# trimmed first: a Caddyfile edited on Windows is still the same file.
+strip_managed_http_port() {
+    awk '
+        function trim(s) { sub(/[ \t\r]+$/, "", s); sub(/^[ \t]+/, "", s); return s }
+        skip_next { skip_next = 0; next }
+        /^# lua-protect http_port \(managed by/ { skip_next = 1; next }
+        /^# lua-protect http_port \(added by/ { in_block = 1; next }
+        in_block { if (trim($0) == "}") in_block = 0; next }
+        { print }
+    '
+}
+
+# Our marked site block out of a Caddyfile on stdin (the marker line, the
+# indented directives and the closing brace).
+strip_managed_site_block() {
+    awk '
+        /lua-protect activation/ { inb = 1; next }
+        inb { if ($0 ~ /^\}/) inb = 0; next }
+        { print }
+    '
+}
+
 usage() {
     cat <<'EOF'
 usage: sudo sh server/uninstall.sh [--purge-data] [--purge-caddy] [--yes]
 
 Rolls back server/setup.sh: stops and removes the lua-protect-activate
-service, deletes our marked site block from the Caddyfile, removes that
-host's certificates from Caddy's storage and closes its firewall port.
-server-data/ (keys, subscriptions) is kept unless --purge-data is given;
-the Caddy package itself is kept unless --purge-caddy is given (and no
-other site is served by this Caddyfile). With --purge-caddy, Caddy's
-plain-HTTP port is closed as well -- 80, or the custom http_port setup.sh
-wrote when :80 already belonged to something else.
+service, deletes our marked site block and our http_port option from the
+Caddyfile, removes that host's certificates from Caddy's storage and
+closes its firewall port. server-data/ (keys, subscriptions) is kept
+unless --purge-data is given; the Caddy package itself is kept unless
+--purge-caddy is given (and nothing but us is served by this Caddyfile).
+With --purge-caddy, Caddy's plain-HTTP port is closed as well -- 80, or the
+custom http_port setup.sh wrote when :80 already belonged to something
+else.
 EOF
 }
 
@@ -124,8 +156,13 @@ if [ -f "$CADDYFILE" ] && grep -q "lua-protect activation" "$CADDYFILE" 2>/dev/n
     HTTPS_PORT=$(printf '%s' "$_site" | sed -n 's|.*://[^:/ ]*:\([0-9][0-9]*\).*|\1|p')
 fi
 
-# Read before anything is deleted: the block that carries the value is
-# removed further down, and the firewall section needs the answer.
+# Read before anything is deleted: the block that carries the value is removed
+# further down (a plain uninstall takes our http_port line with it), and the
+# firewall section needs the answer.
+HAS_HTTP_PORT=0
+if [ -f "$CADDYFILE" ] && grep -q '^# lua-protect http_port' "$CADDYFILE" 2>/dev/null; then
+    HAS_HTTP_PORT=1
+fi
 HTTP_PORT=80
 _managed=$(managed_http_port "$CADDYFILE")
 if [ -n "$_managed" ]; then
@@ -141,7 +178,13 @@ say "Found:"
 [ "$HAS_BLOCK" = "1" ] && say "  Caddy site block    $CADDYFILE (https://$HOST${HTTPS_PORT:+:$HTTPS_PORT})"
 [ "$HAS_CADDY" = "1" ] && say "  Caddy               installed$( [ "$HAS_BLOCK" = "0" ] && printf ' (no block of ours in the Caddyfile)')"
 [ "$HAS_DATA" = "1" ] && say "  server data         $DATA$( [ "$PURGE_DATA" = "0" ] && printf ' (kept unless --purge-data)')"
-[ "$HTTP_PORT" != "80" ] && say "  Caddy HTTP port     $HTTP_PORT (custom -- :80 belonged to something else)"
+if [ "$HAS_HTTP_PORT" = "1" ]; then
+    if [ "$HTTP_PORT" = "80" ]; then
+        say "  Caddy http_port     ours ($HTTP_PORT)"
+    else
+        say "  Caddy http_port     $HTTP_PORT (ours, custom -- :80 belonged to something else)"
+    fi
+fi
 if [ "$HAS_UNIT" = "0" ] && [ "$HAS_BLOCK" = "0" ] && [ "$HAS_DATA" = "0" ] && [ "$HAS_CADDY" = "0" ]; then
     say "  nothing lua-protect-owned"
 fi
@@ -150,6 +193,7 @@ fi
 ACTIONABLE=0
 [ "$HAS_UNIT" = "1" ] && ACTIONABLE=1
 [ "$HAS_BLOCK" = "1" ] && ACTIONABLE=1
+[ "$HAS_HTTP_PORT" = "1" ] && ACTIONABLE=1
 [ "$PURGE_DATA" = "1" ] && [ "$HAS_DATA" = "1" ] && ACTIONABLE=1
 [ "$PURGE_CADDY" = "1" ] && [ "$HAS_CADDY" = "1" ] && ACTIONABLE=1
 if [ "$ACTIONABLE" = "0" ]; then
@@ -186,15 +230,63 @@ if [ "$HAS_BLOCK" = "1" ]; then
     [ -n "$_close" ] || die "the lua-protect block in $CADDYFILE has no closing '}' of its own before the next site -- fix or remove it by hand, then re-run"
 fi
 
-# --purge-caddy removes the package under every site in this Caddyfile, so
-# it only makes sense once ours is the only site left in it.
-if [ "$PURGE_CADDY" = "1" ] && [ -f "$CADDYFILE" ] && awk '
-    /lua-protect activation/ { inb=1; next }
-    inb { if ($0 ~ /^\}/) inb=0; next }
-    $0 ~ /^[^ \t#]/ && $0 ~ /\{[ \t]*$/ && $0 !~ /^\{/ { found=1 }
-    END { exit(found ? 0 : 1) }
-' "$CADDYFILE"; then
-    die "$CADDYFILE still serves other sites -- move or delete them first, or re-run without --purge-caddy to remove only the lua-protect block"
+# --purge-caddy removes the package under everything this Caddyfile serves, so
+# it only makes sense when what is left is ours and nobody else's. That is a
+# whitelist and not a hunt for other site blocks: with our markings taken out,
+# the only lines that may remain are blank ones, comments, ONE leading global
+# block (Caddy's options -- it goes with /etc/caddy) and the Debian package's
+# untouched stock ":80" placeholder. Anything else -- another site block, a
+# braceless address, an "import", a snippet, a second global block -- means this
+# Caddy serves something we did not put there.
+serves_more_than_us() { # 0 = something else is still served by $CADDYFILE
+    [ -f "$CADDYFILE" ] || return 1
+    _left="$CADDYFILE.lp-left.$$"
+    # Look at the file as the uninstall will leave it: our block and our
+    # http_port line taken out, everything else kept.
+    strip_managed_site_block < "$CADDYFILE" | strip_managed_http_port > "$_left" ||
+        { rm -f "$_left"; return 0; }
+    if awk '
+        function trim(s) { sub(/[ \t\r]+$/, "", s); sub(/^[ \t]+/, "", s); return s }
+
+        state == "global" { if (trim($0) == "}") state = ""; next }
+        state == "stock" {
+            line = trim($0)
+            if (line == "}") { if (body != 2) other = 1; state = ""; next }
+            if (line == "root * /usr/share/caddy") { body++; next }
+            if (line == "file_server") { body++; next }
+            if (line == "" || line ~ /^#/) next
+            other = 1
+            next
+        }
+
+        {
+            line = trim($0)
+            if (line == "" || line ~ /^#/) next
+            if (line == "{" && !content) { state = "global"; content = 1; next }
+            if (line == ":80 {" && !stock_seen) {
+                state = "stock"; stock_seen = 1; body = 0; content = 1; next
+            }
+            other = 1
+        }
+        END { exit(other ? 0 : 1) }
+    ' "$_left"; then
+        rm -f "$_left"
+        return 0
+    fi
+    rm -f "$_left"
+    return 1
+}
+
+if [ "$PURGE_CADDY" = "1" ] && serves_more_than_us; then
+    say "ERROR: $CADDYFILE serves more than the lua-protect block:"
+    strip_managed_site_block < "$CADDYFILE" | strip_managed_http_port |
+        awk '{ line = $0; sub(/[ \t\r]+$/, "", line)
+               sub(/^[ \t]+/, "", line)
+               if (line == "" || line ~ /^#/) next
+               print NR ": " $0 }' | sed 's/^/    /'
+    say "Move or delete those first, or re-run without --purge-caddy to remove"
+    say "only what lua-protect added."
+    die "$CADDYFILE still serves something that is not ours"
 fi
 
 # ----------------------------------------------------------- confirmations
@@ -232,30 +324,48 @@ if [ "$HAS_UNIT" = "1" ]; then
         systemctl daemon-reload >/dev/null 2>&1 || true
     fi
 elif [ -f "$DATA/config.env" ] && command -v pkill >/dev/null 2>&1; then
-    # setup.sh without systemd runs the backend by hand (nohup); no unit
-    # means nothing told us its pid, so stop it by its command line.
+    # setup.sh without systemd runs both processes by hand (nohup); no unit
+    # means nothing told us their pids, so stop them by their command lines.
     if pkill -TERM -f 'activate_server[.]py' 2>/dev/null; then
         say "Stopped a hand-started backend process (no systemd unit was found)."
+    fi
+    # The nohup path starts Caddy by hand too, with this very config file and
+    # no unit. Guarded: a systemd caddy unit is systemd's to stop (a pkill
+    # would just make it restart), and a Caddy serving another config file is
+    # not ours.
+    if [ -f "$CADDYFILE" ] &&
+        ! { command -v systemctl >/dev/null 2>&1 && systemctl cat caddy >/dev/null 2>&1; } &&
+        pkill -TERM -f "caddy run --config $CADDYFILE" 2>/dev/null; then
+        say "Stopped the hand-started Caddy (caddy run --config $CADDYFILE)."
     fi
 fi
 
 # -------------------------------------------------------------- Caddy site
-if [ "$HAS_BLOCK" = "1" ]; then
+# Both of our markings go: the site block, and the http_port option that only
+# exists for it (left behind it would move Caddy's HTTP listener for whatever
+# is served next). One backup covers both edits.
+if [ "$HAS_BLOCK" = "1" ] || [ "$HAS_HTTP_PORT" = "1" ]; then
     _bak="$CADDYFILE.bak-uninstall-$(date +%s)"
     cp "$CADDYFILE" "$_bak"
     _tmp="$CADDYFILE.uninstall-tmp"
-    awk '
-        /lua-protect activation/ { inb=1; next }
-        inb { if ($0 ~ /^\}/) inb=0; next }
-        { print }
-    ' "$CADDYFILE" > "$_tmp"
-    cat "$_tmp" > "$CADDYFILE"
+    _edited=0
+    if [ "$HAS_BLOCK" = "1" ]; then
+        strip_managed_site_block < "$CADDYFILE" > "$_tmp"
+        cat "$_tmp" > "$CADDYFILE"
+        say "Removed the lua-protect site block from $CADDYFILE (backup: $_bak)."
+        _edited=1
+    fi
+    if [ "$HAS_HTTP_PORT" = "1" ]; then
+        strip_managed_http_port < "$CADDYFILE" > "$_tmp"
+        cat "$_tmp" > "$CADDYFILE"
+        say "Removed our http_port option from $CADDYFILE (backup: $_bak)."
+        _edited=1
+    fi
     rm -f "$_tmp"
-    say "Removed the lua-protect site block from $CADDYFILE (backup: $_bak)."
-    if [ "$PURGE_CADDY" = "0" ] && command -v systemctl >/dev/null 2>&1 \
-        && systemctl cat caddy >/dev/null 2>&1; then
+    if [ "$_edited" = "1" ] && [ "$PURGE_CADDY" = "0" ] &&
+        command -v systemctl >/dev/null 2>&1 && systemctl cat caddy >/dev/null 2>&1; then
         systemctl restart caddy >/dev/null 2>&1 \
-            || say "WARNING: Caddy did not restart after the block removal -- check: journalctl -u caddy -n 30 --no-pager"
+            || say "WARNING: Caddy did not restart after the Caddyfile edit -- check: journalctl -u caddy -n 30 --no-pager"
     fi
 fi
 
@@ -281,8 +391,9 @@ if command -v ufw >/dev/null 2>&1; then
         # 80 by default, but setup.sh may have moved Caddy's HTTP listener to
         # a port of its own when :80 belonged to something else -- closing 80
         # there would be closing someone else's port and leaving ours open.
-        # The value came from the block we just deleted, so a --purge-caddy run
-        # after an earlier uninstall can only fall back to 80.
+        # The value was read out of the Caddyfile in the inventory, before any
+        # edit: a plain uninstall removes our http_port line too, so a later
+        # --purge-caddy can only fall back to 80 -- purge in the same run.
         ufw delete allow "$HTTP_PORT/tcp" >/dev/null 2>&1 || true
         say "Firewall: port $HTTP_PORT closed (if ufw is active)."
     fi

@@ -22,8 +22,10 @@
 #                   another config (a --config elsewhere, caddy-api.service).
 #                   Move those first; the Debian package's untouched stock
 #                   site is not such a thing. Caddy's plain-HTTP port is
-#                   closed too: 80, or the custom http_port setup.sh chose
-#                   when something else already owned :80.
+#                   closed too: the http_port this script wrote into the
+#                   Caddyfile, else the one setup.sh recorded in
+#                   server-data/http_port (which survives a plain uninstall),
+#                   else 80.
 #
 # Our own markings go either way: the marked site block and the http_port
 # option that exists for it. The firewall rule for the HTTP port is closed
@@ -86,6 +88,24 @@ managed_http_port() { # managed_http_port FILE -- prints the value, or nothing
             }
         }
     ' "$1" 2>/dev/null
+}
+
+# A port out of a one-line file: digits, leading zeros dropped, 1..65535, or
+# nothing at all. Same normalisation as the Caddyfile's http_port line ("0800"
+# is 800), and anything that is not a port -- a truncated file, a stray word --
+# is ignored rather than turned into a firewall rule for some other port.
+port_from_file() { # port_from_file FILE -> the port, or nothing
+    [ -f "$1" ] || return 0
+    _p=$(head -n 1 "$1" 2>/dev/null | tr -d ' \t\r')
+    _p=$(printf '%s\n' "$_p" | sed 's/^0*//')
+    case "$_p" in
+        ''|*[!0-9]*) return 0 ;;
+    esac
+    [ "${#_p}" -le 5 ] || return 0
+    if [ "$_p" -ge 1 ] && [ "$_p" -le 65535 ]; then
+        printf '%s\n' "$_p"
+    fi
+    return 0
 }
 
 # Our http_port bits out of a Caddyfile on stdin: the marked line inside a
@@ -166,13 +186,27 @@ HAS_HTTP_PORT=0
 if [ -f "$CADDYFILE" ] && grep -q '^# lua-protect http_port' "$CADDYFILE" 2>/dev/null; then
     HAS_HTTP_PORT=1
 fi
+# The port --purge-caddy closes a firewall rule for, in this order: our own
+# http_port in the Caddyfile (the authoritative one while the file still has
+# it), then the value setup.sh recorded in server-data/http_port (a plain
+# uninstall removes the Caddyfile line, and the purge may be a later run),
+# then the default 80 a pre-existing install without either falls back to.
 HTTP_PORT=80
+HTTP_PORT_SRC="default"
 _managed=$(managed_http_port "$CADDYFILE")
 if [ -n "$_managed" ]; then
     _managed=$(printf '%s\n' "$_managed" | sed 's/^0*//')
     if [ -n "$_managed" ] && [ "${#_managed}" -le 5 ] &&
         [ "$_managed" -ge 1 ] && [ "$_managed" -le 65535 ]; then
         HTTP_PORT=$_managed
+        HTTP_PORT_SRC="caddyfile"
+    fi
+fi
+if [ "$HTTP_PORT_SRC" = "default" ]; then
+    _recorded=$(port_from_file "$DATA/http_port")
+    if [ -n "$_recorded" ]; then
+        HTTP_PORT=$_recorded
+        HTTP_PORT_SRC="state file"
     fi
 fi
 
@@ -187,6 +221,8 @@ if [ "$HAS_HTTP_PORT" = "1" ]; then
     else
         say "  Caddy http_port     $HTTP_PORT (ours, custom -- :80 belonged to something else)"
     fi
+elif [ "$HTTP_PORT_SRC" = "state file" ] && [ "$HTTP_PORT" != "80" ]; then
+    say "  Caddy http_port     $HTTP_PORT (from $DATA/http_port -- the Caddyfile line is gone)"
 fi
 if [ "$HAS_UNIT" = "0" ] && [ "$HAS_BLOCK" = "0" ] && [ "$HAS_DATA" = "0" ] && [ "$HAS_CADDY" = "0" ]; then
     say "  nothing lua-protect-owned"
@@ -524,9 +560,11 @@ if command -v ufw >/dev/null 2>&1; then
         # 80 by default, but setup.sh may have moved Caddy's HTTP listener to
         # a port of its own when :80 belonged to something else -- closing 80
         # there would be closing someone else's port and leaving ours open.
-        # The value was read out of the Caddyfile in the inventory, before any
-        # edit: a plain uninstall removes our http_port line too, so a later
-        # --purge-caddy can only fall back to 80 -- purge in the same run.
+        # The value was resolved in the inventory, before any edit: our
+        # http_port line out of the Caddyfile, else the copy setup.sh left in
+        # server-data/http_port (which is what makes a later --purge-caddy
+        # still close the right port after a plain uninstall took the line
+        # away), else 80 for an install older than that file.
         ufw delete allow "$HTTP_PORT/tcp" >/dev/null 2>&1 || true
         say "Firewall: port $HTTP_PORT closed (if ufw is active)."
     fi

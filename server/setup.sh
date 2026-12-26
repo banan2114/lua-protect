@@ -769,6 +769,15 @@ set_env "$CONFIG" ACTIVATION_APPROVE "$APPROVE"
 # after setup needs no typing (and no guessing at loopback).
 set_env "$CONFIG" ACTIVATION_URL "https://$HOST:$HTTPS_PORT/activate"
 
+# Caddy's plain-HTTP port, on one line next to the config. The Caddyfile's
+# http_port option is where uninstall.sh reads it from first, but a plain
+# uninstall removes that option -- and the firewall rule for the port is only
+# closed by --purge-caddy, which may well be a separate, later run. This file
+# is what survives that gap. Written here, with the other config writes: a run
+# that refused a conflict above wrote nothing, and the value is final by now.
+printf '%s\n' "$HTTP_PORT" > "$DATA/http_port" \
+    || die "could not write $DATA/http_port"
+
 say "Checking configuration (doctor)..."
 "$LUAJIT" tools/server.lua doctor --dir server-data \
     || say "doctor reported problems above -- continuing; the final health checks will show the truth."
@@ -844,7 +853,10 @@ SERVICE_USER=lua-protect
 # ReadWritePaths is the data directory (the store and the keys); everything
 # else on the filesystem is read-only to the service. ProtectHome is
 # read-only rather than true on purpose: a checkout under a home directory
-# still has to be readable for WorkingDirectory/ExecStart to work.
+# still has to be readable for WorkingDirectory/ExecStart to work, and a
+# ReadWritePaths= entry nested inside the read-only /home is the documented
+# way to keep its server-data/ writable (expected to work; not verified on a
+# real systemd by this project's tests -- see the warning below).
 unit_hardening() {
     cat <<HARDENING
 User=$SERVICE_USER
@@ -903,16 +915,24 @@ if command -v systemctl >/dev/null 2>&1; then
         die "checkout is not reachable by $SERVICE_USER -- move it to /opt/lua-protect and re-run"
     fi
     say "$SERVICE_USER can reach $ROOT and its tools/server.lua."
-    # Readable is not the same as writable: with ProtectHome=read-only the
-    # checkout stays readable, but systemd does not honour ReadWritePaths=
-    # entries below /home, so the store could not be written from a home
-    # directory. Say it now instead of at the first lease.
+    # Readable is not the same as writable: the unit sandboxes the service with
+    # ProtectSystem=strict, ProtectHome=read-only and ReadWritePaths=$DATA.
+    # Nesting a ReadWritePaths entry inside the read-only /home is the
+    # documented mechanism for keeping a home checkout writable, and it is
+    # expected to work -- but this project's tests do not exercise it on a real
+    # systemd, so it is unverified here. Worth saying before the first lease
+    # rather than after it: if the store cannot be written, the journal is
+    # where that shows up. No refusal -- only a checkout the service user
+    # cannot read at all stops the run (the probe above).
     case "$DATA" in
         /home/*)
-            say "WARNING: $DATA is under /home. The unit can read the checkout there,"
-            say "but ProtectHome=read-only also covers ReadWritePaths= below /home, so"
-            say "the service may not be able to write its store. /opt/lua-protect is"
-            say "the location this script expects -- move the repository there."
+            say "WARNING: $DATA is under /home. The unit keeps /home read-only and"
+            say "opens $DATA again with ReadWritePaths=, which is the documented way"
+            say "to keep a home checkout writable and should work -- but it is not"
+            say "verified against a real systemd in this project's tests. If the"
+            say "service cannot write its store (see: journalctl -u"
+            say "lua-protect-activate), move the checkout to /opt/lua-protect, the"
+            say "layout this script assumes, and re-run."
             ;;
     esac
 

@@ -1902,7 +1902,7 @@ test("instruction layout is derived from the build seed", function()
     local reversed = visibleA:gsub("v=v%*128%+%(b%%128%)", "v=v+(b%128)*m")
     local flipped = (legacy ~= visibleA and legacy) or (reversed ~= visibleA and reversed)
     assert(flipped, "could not find the operand varint fold")
-    local ok, result = pcall(function() return assert(loadstring(flipped))() end)
+    ok, result = pcall(function() return assert(loadstring(flipped))() end)
     assert(not ok or result ~= original,
         "a foreign varint byte order decoded the original program")
     -- Foreign layout, pool descriptor: an out-of-set divisor for the length
@@ -1913,7 +1913,7 @@ test("instruction layout is derived from the build seed", function()
         { seed = 11, hide_runtime = false, rename_runtime = false })
     local flipped2, hits2 = visible2:gsub("d/%d+%)%%8192", "d/65536)%%8192")
     assert(hits2 >= 1, "could not find the pool descriptor length decode")
-    local ok, result = pcall(function() return assert(loadstring(flipped2))() end)
+    ok, result = pcall(function() return assert(loadstring(flipped2))() end)
     assert(not ok or result ~= pooled_original,
         "a foreign descriptor layout decoded the pooled literals")
 end)

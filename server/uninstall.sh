@@ -16,7 +16,9 @@
 #   --purge-caddy   also remove the Caddy package, /etc/caddy, Caddy's
 #                   certificate storage and the apt repository setup.sh
 #                   added. Refused while the Caddyfile still serves other
-#                   sites -- move those first. Port 80 is closed too.
+#                   sites -- move those first. Caddy's plain-HTTP port is
+#                   closed too: 80, or the custom http_port setup.sh chose
+#                   when something else already owned :80.
 #
 # --yes skips the confirmations (the flags above still scope the damage).
 # Re-running is safe: whatever is already gone is reported and skipped.
@@ -47,6 +49,36 @@ ask() {
     eval "$1=\${$1:-\$3}"
 }
 
+# The HTTP port setup.sh gave Caddy lives in the Caddyfile's global options,
+# and only the line this project wrote counts: the value inside our marked
+# block ("added by"), or the one carrying our marker inside a global block
+# the operator wrote ("managed by"). An unmanaged http_port is somebody
+# else's and is not ours to close. Mirrors managed_http_port in setup.sh.
+managed_http_port() { # managed_http_port FILE -- prints the value, or nothing
+    [ -f "$1" ] || return 0
+    awk '
+        /^# lua-protect http_port \(added by/ {
+            getline
+            getline value
+            if (value ~ /^[[:space:]]*http_port[[:space:]]+[0-9]+[[:space:]]*$/) {
+                sub(/^[[:space:]]*http_port[[:space:]]+/, "", value)
+                sub(/[[:space:]]+$/, "", value)
+                print value
+                exit
+            }
+        }
+        /^# lua-protect http_port \(managed by/ {
+            getline value
+            if (value ~ /^[[:space:]]*http_port[[:space:]]+[0-9]+[[:space:]]*$/) {
+                sub(/^[[:space:]]*http_port[[:space:]]+/, "", value)
+                sub(/[[:space:]]+$/, "", value)
+                print value
+                exit
+            }
+        }
+    ' "$1" 2>/dev/null
+}
+
 usage() {
     cat <<'EOF'
 usage: sudo sh server/uninstall.sh [--purge-data] [--purge-caddy] [--yes]
@@ -56,7 +88,9 @@ service, deletes our marked site block from the Caddyfile, removes that
 host's certificates from Caddy's storage and closes its firewall port.
 server-data/ (keys, subscriptions) is kept unless --purge-data is given;
 the Caddy package itself is kept unless --purge-caddy is given (and no
-other site is served by this Caddyfile).
+other site is served by this Caddyfile). With --purge-caddy, Caddy's
+plain-HTTP port is closed as well -- 80, or the custom http_port setup.sh
+wrote when :80 already belonged to something else.
 EOF
 }
 
@@ -90,11 +124,24 @@ if [ -f "$CADDYFILE" ] && grep -q "lua-protect activation" "$CADDYFILE" 2>/dev/n
     HTTPS_PORT=$(printf '%s' "$_site" | sed -n 's|.*://[^:/ ]*:\([0-9][0-9]*\).*|\1|p')
 fi
 
+# Read before anything is deleted: the block that carries the value is
+# removed further down, and the firewall section needs the answer.
+HTTP_PORT=80
+_managed=$(managed_http_port "$CADDYFILE")
+if [ -n "$_managed" ]; then
+    _managed=$(printf '%s\n' "$_managed" | sed 's/^0*//')
+    if [ -n "$_managed" ] && [ "${#_managed}" -le 5 ] &&
+        [ "$_managed" -ge 1 ] && [ "$_managed" -le 65535 ]; then
+        HTTP_PORT=$_managed
+    fi
+fi
+
 say "Found:"
 [ "$HAS_UNIT" = "1" ] && say "  systemd unit        $UNIT"
 [ "$HAS_BLOCK" = "1" ] && say "  Caddy site block    $CADDYFILE (https://$HOST${HTTPS_PORT:+:$HTTPS_PORT})"
 [ "$HAS_CADDY" = "1" ] && say "  Caddy               installed$( [ "$HAS_BLOCK" = "0" ] && printf ' (no block of ours in the Caddyfile)')"
 [ "$HAS_DATA" = "1" ] && say "  server data         $DATA$( [ "$PURGE_DATA" = "0" ] && printf ' (kept unless --purge-data)')"
+[ "$HTTP_PORT" != "80" ] && say "  Caddy HTTP port     $HTTP_PORT (custom -- :80 belonged to something else)"
 if [ "$HAS_UNIT" = "0" ] && [ "$HAS_BLOCK" = "0" ] && [ "$HAS_DATA" = "0" ] && [ "$HAS_CADDY" = "0" ]; then
     say "  nothing lua-protect-owned"
 fi
@@ -231,8 +278,13 @@ if command -v ufw >/dev/null 2>&1; then
         say "Firewall: port $HTTPS_PORT closed (if ufw is active)."
     fi
     if [ "$PURGE_CADDY" = "1" ]; then
-        ufw delete allow 80/tcp >/dev/null 2>&1 || true
-        say "Firewall: port 80 closed (if ufw is active)."
+        # 80 by default, but setup.sh may have moved Caddy's HTTP listener to
+        # a port of its own when :80 belonged to something else -- closing 80
+        # there would be closing someone else's port and leaving ours open.
+        # The value came from the block we just deleted, so a --purge-caddy run
+        # after an earlier uninstall can only fall back to 80.
+        ufw delete allow "$HTTP_PORT/tcp" >/dev/null 2>&1 || true
+        say "Firewall: port $HTTP_PORT closed (if ufw is active)."
     fi
 fi
 

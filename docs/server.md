@@ -132,7 +132,9 @@ To roll back to a root service: stop it, restore the unit from the
 lines by hand), `systemctl daemon-reload`, then `chown -R root:root
 server-data` so root owns what it writes again, and start it. The
 no-systemd fallback (`nohup`, for boxes without systemd) does not switch
-users at all -- there is no unit there to do it.
+users at all -- there is no unit there to do it; it is for test/local use
+only, because those processes die on reboot or crash and nothing restarts
+them.
 
 ## Building against this server
 
@@ -293,10 +295,13 @@ On Windows, `server\start-windows.bat` runs the same server and
 `lua-protect-activate` service, deletes only our marked block from the
 Caddyfile (backed up first, Caddy restarted after), removes that host's
 certificates from Caddy's storage and closes its firewall port. It is
-idempotent -- re-running reports what is already gone. One gap: it closes
-port 80, not a custom `http_port` from `setup.sh` -- close that one by
-hand (`ufw delete allow 8880/tcp`), and drop the marked `http_port` block
-if you no longer want it in the Caddyfile.
+idempotent -- re-running reports what is already gone. With `--purge-caddy`
+it also closes Caddy's plain-HTTP port, and that is the port `setup.sh`
+actually chose: 80, or the custom `http_port` written into the Caddyfile
+when `:80` already belonged to something else -- an `http_port` you set
+yourself is left alone. That value is read out of the Caddyfile before the
+block is removed, so purge in the same run: after the block is gone a later
+`--purge-caddy` can only assume the default 80.
 
 `server-data/` is **kept** by default, deliberately: it holds the keys every
 already-built artifact activates against, and a domain move does not need it
@@ -307,7 +312,8 @@ Two flags widen the cleanup, each behind its own confirmation:
   subscriptions stop working; there is no undo.
 - `--purge-caddy` also removes the Caddy package, `/etc/caddy`, Caddy's
   whole certificate storage, the apt repository `setup.sh` added and the
-  port-80 rule. It refuses while the Caddyfile still serves other sites.
+  firewall rule for Caddy's HTTP port (80, or the custom one). It refuses
+  while the Caddyfile still serves other sites.
 
 `--yes` skips the confirmations; the flags still scope what is removed.
 

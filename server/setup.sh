@@ -737,7 +737,9 @@ EOF
     systemctl restart caddy >/dev/null 2>&1 \
         || die "Caddy did not restart: journalctl -u caddy -n 30 --no-pager"
 else
-    say "No systemd -- running without it (nohup). For production, a unit is better."
+    say "No systemd -- running without it (nohup). For production, a unit is better:"
+    say "this path is for test/local use only, the processes die on reboot or crash"
+    say "and nothing restarts them."
     nohup "$LUAJIT" tools/server.lua run --dir server-data > "$DATA/server.log" 2>&1 &
     nohup caddy run --config "$CADDYFILE" --adapter caddyfile > "$DATA/caddy.log" 2>&1 &
 fi

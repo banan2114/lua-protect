@@ -31,6 +31,23 @@ NONCE = bytes.fromhex("0011223344556677")
 SIGN_SEED = bytes(range(100, 132))
 
 
+def save_env(*names):
+    """Take these variables out of the environment and return what they were.
+
+    A test that sets ACTIVATION_* knobs has to put back what it found: an
+    unset variable must end up unset again, and a variable that was already
+    set must get its own value back, not the one the test installed.
+    """
+    return {name: os.environ.pop(name, None) for name in names}
+
+
+def restore_env(saved):
+    for name, value in saved.items():
+        os.environ.pop(name, None)
+        if value is not None:
+            os.environ[name] = value
+
+
 def request_line(hwid=HWID, fp=FP, nonce=NONCE, tag=TAG, now=None):
     now = int(time.time()) if now is None else now
     return ("LPACT1 hwid=%s fp=%s nonce=%s tag=%s now=%d"
@@ -693,11 +710,9 @@ class Revocation(unittest.TestCase):
     def test_a_denied_fingerprint_is_refused_before_the_store(self):
         import contextlib
         import io as textio
-        saved = {k: os.environ.pop(k, None) for k in
-                 ("ACTIVATION_DENY_FP", "ACTIVATION_MAX_MACHINES", "ACTIVATION_SECRET")}
-        self.addCleanup(lambda: [os.environ.pop(k, None) or
-                                 (v is not None and os.environ.__setitem__(k, v))
-                                 for k, v in saved.items()])
+        saved = save_env("ACTIVATION_DENY_FP", "ACTIVATION_MAX_MACHINES",
+                         "ACTIVATION_SECRET")
+        self.addCleanup(restore_env, saved)
         import tempfile
         with tempfile.NamedTemporaryFile(delete=False) as handle:
             handle.write(b"k" * 32)
@@ -712,11 +727,10 @@ class Revocation(unittest.TestCase):
         self.assertIsNone(cfg.store.accept(NONCE, HWID, 0, int(time.time())))
 
     def test_a_malformed_deny_list_is_refused_at_start(self):
-        saved = os.environ.pop("ACTIVATION_DENY_FP", None)
-        self.addCleanup(lambda: saved is not None and os.environ.__setitem__("ACTIVATION_DENY_FP", saved))
-        saved_secret = os.environ.get("ACTIVATION_SECRET")
+        saved = save_env("ACTIVATION_DENY_FP", "ACTIVATION_SECRET")
+        self.addCleanup(restore_env, saved)
         import tempfile
-        if not saved_secret:
+        if not saved["ACTIVATION_SECRET"]:   # unset or empty: make one
             with tempfile.NamedTemporaryFile(delete=False) as handle:
                 handle.write(b"k" * 32)
             os.environ["ACTIVATION_SECRET"] = handle.name

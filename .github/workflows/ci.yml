@@ -201,6 +201,14 @@ jobs:
       - name: activation server tests
         run: python3 server/test_activate_server.py
 
+      # server/setup.sh and server/uninstall.sh only ever run on Linux (systemd
+      # units, ufw rules, /etc), so their stub harness lives outside `make
+      # test` -- which has to stay portable -- and runs here, on the one runner
+      # where sh is dash. No root, no network: every tool it calls is a fake in
+      # a temp PATH.
+      - name: install script stubs
+        run: sh tests/install-stubs.sh
+
       - name: lint
         run: |
           luarocks install luacheck

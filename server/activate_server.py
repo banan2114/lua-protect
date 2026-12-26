@@ -407,6 +407,15 @@ def _shape_log(data, field, fields) -> dict:
     return entries
 
 
+def _file_digest(path: str) -> bytes:
+    """sha256 of a file's bytes, streamed: a broken store can be large."""
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(262144), b""):
+            digest.update(chunk)
+    return digest.digest()
+
+
 class Store:
     """Machine quota + replay window.
 
@@ -421,7 +430,9 @@ class Store:
     * A missing file starts empty (first run); a file that exists but cannot be
       read is fatal (`StoreCorrupt`) -- never a silent empty start, which would
       forget denied/revoked builds. The broken file is copied to
-      `<path>.corrupt-<unix time>` first, byte for byte, and left in place.
+      `<path>.corrupt-<unix time>` first, byte for byte, and left in place --
+      once per distinct content: a later start that finds a copy of exactly
+      those bytes reuses it instead of writing another (`_corrupt`).
     * Every save keeps exactly one previous generation in `<path>.bak` (see
       `_save`), so "restore it from the backup" is a real answer.
     """
@@ -454,6 +465,32 @@ class Store:
         self.honeypot_hits: dict[str, dict] = {}
         self._load()
 
+    def _quarantined_copy(self) -> str | None:
+        """An existing `<path>.corrupt-*` holding exactly the broken bytes.
+
+        `None` when there is no such copy -- including when a stored copy
+        cannot be read (gone, a directory, permissions), which is not a match:
+        the caller copies the file as it always did, and the copy-failure path
+        below still reports a real failure.
+        """
+        folder = os.path.dirname(self.path) or "."
+        prefix = os.path.basename(self.path) + ".corrupt-"
+        try:
+            names = sorted(os.listdir(folder))
+            broken = _file_digest(self.path)
+        except OSError:
+            return None
+        for name in names:
+            if not name.startswith(prefix):
+                continue
+            candidate = os.path.join(folder, name)
+            try:
+                if _file_digest(candidate) == broken:
+                    return candidate
+            except OSError:
+                continue
+        return None
+
     def _corrupt(self, reason: str) -> StoreCorrupt:
         """Keep a byte-for-byte copy of the broken file and describe it.
 
@@ -461,7 +498,17 @@ class Store:
         without the next start touching it again; the original stays exactly
         where it is so the documented fix -- restore from `.bak`, or delete it
         on purpose -- works on the real file.
+
+        One copy per distinct content, not one per start: a systemd restart
+        loop on the same broken file would otherwise leave an identical
+        `<path>.corrupt-<time>` behind every few seconds, without bound. If a
+        copy of exactly these bytes is already there, it is reused and nothing
+        is written; different bytes are a different corruption and still get
+        their own copy.
         """
+        same = self._quarantined_copy()
+        if same is not None:
+            return StoreCorrupt(self.path, same, reason)
         stamp = int(time.time())
         copy_path = "%s.corrupt-%d" % (self.path, stamp)
         serial = 1

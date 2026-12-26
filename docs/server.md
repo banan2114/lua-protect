@@ -238,23 +238,37 @@ nothing is killed. Only an unknown process on that port prompts, and the
 prompt's default keeps it running -- the run then says the service will not
 be able to bind until it stops.
 
-Be clear about what that costs: **HTTP-01 cannot work without :80**. The
-first certificate then has to come from one of these instead:
+Be clear about what that costs, because the fallback is narrower than it
+looks: **HTTP-01 cannot work without :80**, and **TLS-ALPN-01 does not use
+your HTTPS port**. Let's Encrypt validates `tls-alpn-01` on **:443**, always
+-- the port is fixed by the ACME spec, not read from the site block -- so a
+Caddy serving `https://host:9443` cannot answer the challenge there. With :80
+taken *and* :443 taken (often the same reason), issuance fails with
+`remote error: tls: internal error` and **no certificate is issued at all**.
+That is a live finding from 2026-12-26, not a hypothetical: the site came up
+on 9443 and never got a certificate.
 
-- **TLS-ALPN-01** -- Caddy tries it automatically on the outside HTTPS
-  port (`9443` by default), so that port must be reachable from the
-  internet (ufw and your provider's firewall). This is the usual answer,
-  and the only one the script relies on.
+What actually works, best first:
+
+- **Free :80** -- HTTP-01 and the redirects work again; this is the normal
+  answer, and the one the script is built around.
+- **Free :443, with the site reachable there** -- TLS-ALPN-01 works only if
+  the outside HTTPS port *is* 443 (answer `443` at the prompt) and that port
+  is open in ufw and in your provider's firewall.
 - **DNS-01** -- a DNS provider plugin in a custom Caddy build; works even
   with every port closed, and is the way to get a wildcard certificate.
 - **Your own certificate** -- `tls /path/cert.pem /path/key.pem` in the
-  site block, or Caddy's internal CA for clients you control.
+  site block, or a certificate from a CA you control.
+- **`tls internal`** -- only as a caveat: Caddy's local CA signs it, so
+  every client has to trust that CA. Fine for a private fleet, useless for
+  builds you hand to anyone else.
 
 If issuance fails in that setup, the health check at the end says so; the
 fix is to free :80 (stop or move that service) and re-run `setup.sh` --
 it rewrites its own `http_port` line, so Caddy goes back to 80 and
-HTTP-01 works again. Provider firewalls are yours to open either way: the
-script only opens the local ufw.
+HTTP-01 works again -- or to serve the site on :443 for TLS-ALPN-01.
+Provider firewalls are yours to open either way: the script only opens the
+local ufw.
 
 On Linux/macOS/Windows (Git Bash), `sh tools/protect.sh app.lua` (or
 `make protect`) runs exactly the steps below for you -- secret alignment,

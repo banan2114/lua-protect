@@ -611,9 +611,16 @@ done
 # name for the first certificate. On a shared box :80 often already belongs to
 # something else (xray, a panel, an older web server), and this script never
 # stops or kills that process: Caddy just gets another HTTP port instead.
-# The honest cost of that: without :80 the HTTP-01 challenge cannot work at
-# all, so the first certificate depends on TLS-ALPN-01 (Caddy attempts it on
-# $HTTPS_PORT during issuance), on DNS-01, or on a certificate of your own.
+#
+# The cost of that is bigger than "HTTP-01 is off": TLS-ALPN-01 does NOT use
+# the site's HTTPS port. Let's Encrypt validates tls-alpn-01 on :443, always --
+# the port is fixed by the ACME spec, not chosen by the site block. So a Caddy
+# serving https://host:9443 cannot answer it there, and with :443 taken too the
+# challenge dies ("remote error: tls: internal error") and no certificate is
+# issued (live finding, 2026-12-26). Without :80 the first certificate has to
+# come from one of: a free :80 (HTTP-01), a free :443 with the site reachable
+# there (TLS-ALPN-01), DNS-01, or a certificate of your own. `tls internal`
+# works only for clients that trust Caddy's local CA.
 HTTP_PORT=80
 HTTP_PORT_OK=0
 if ! port_busy 80; then
@@ -652,9 +659,10 @@ else
     fi
     if [ "$HTTP_PORT_OK" = 0 ]; then
         say "Caddy normally uses :80 for HTTP->HTTPS redirects and the ACME HTTP-01"
-        say "challenge. On another HTTP port HTTP-01 cannot work: the first certificate"
-        say "then relies on TLS-ALPN-01 (Caddy tries it on $HTTPS_PORT), on DNS-01, or"
-        say "on a certificate of your own -- see docs/server.md."
+        say "challenge. On another HTTP port HTTP-01 cannot work, and TLS-ALPN-01 is"
+        say "validated on :443, not on $HTTPS_PORT: the first certificate then needs a"
+        say "free :80 (HTTP-01), a free :443 with the site reachable there"
+        say "(TLS-ALPN-01), DNS-01, or a certificate of your own -- see docs/server.md."
         say "Inspect the owner with: ss -tlnp | grep ':80 '"
     fi
 fi
@@ -688,10 +696,11 @@ while [ "$HTTP_PORT_OK" = 0 ]; do
 done
 if [ "$HTTP_PORT" != 80 ]; then
     say "Caddy HTTP port: $HTTP_PORT (port 80 stays with whoever holds it)."
-    say "ACME HTTP-01 cannot succeed on $HTTP_PORT: the certificate must come from"
-    say "TLS-ALPN-01 on $HTTPS_PORT (automatic, but that port has to be reachable"
-    say "from the internet), from DNS-01, or from your own certificate. To get"
-    say "HTTP-01 back, free :80 and re-run -- see docs/server.md."
+    say "ACME HTTP-01 cannot succeed on $HTTP_PORT, and TLS-ALPN-01 is validated"
+    say "on :443 (not on $HTTPS_PORT), so the certificate has to come from a free"
+    say ":80 (HTTP-01), a free :443 with the site reachable there (TLS-ALPN-01),"
+    say "DNS-01, or a certificate of your own. To get HTTP-01 back, free :80 and"
+    say "re-run -- see docs/server.md."
 fi
 
 # The prompts see one port at a time, and a port that is free right now can
@@ -1039,7 +1048,7 @@ say "Waiting for the server and the certificate to come up..."
 wait_url "http://127.0.0.1:$BACKEND_PORT/health" 20 \
     || die "server does not answer on 127.0.0.1:$BACKEND_PORT/health. Check: journalctl -u lua-protect-activate -n 30 --no-pager"
 wait_url "https://$HOST:$HTTPS_PORT/health" 180 \
-    || die "HTTPS on https://$HOST:$HTTPS_PORT/health does not answer (first certificate issuance can take minutes; Caddy validates over port $HTTP_PORT -- HTTP-01 needs :80, TLS-ALPN-01 needs $HTTPS_PORT reachable from the internet). Check: journalctl -u caddy -n 50 --no-pager; and open ports $HTTPS_PORT and $HTTP_PORT in your provider firewall too"
+    || die "HTTPS on https://$HOST:$HTTPS_PORT/health does not answer (first certificate issuance can take minutes; HTTP-01 is validated on :80 and TLS-ALPN-01 on :443 -- not on $HTTPS_PORT -- so a missing certificate here usually means both are taken or closed). Check: journalctl -u caddy -n 50 --no-pager; and open ports $HTTPS_PORT and $HTTP_PORT in your provider firewall too"
 
 # ----------------------------------------------------------------- summary
 say ""
@@ -1049,8 +1058,10 @@ if [ "$HTTP_PORT" != 80 ]; then
     say ""
     say "Note: Caddy's plain-HTTP listener is on port $HTTP_PORT, not 80 (something"
     say "else holds :80 and was left alone). HTTP-01 validation is therefore off the"
-    say "table: the certificate came from TLS-ALPN-01 on $HTTPS_PORT, or must come"
-    say "from DNS-01 / your own certificate. Free :80 and re-run for HTTP-01."
+    say "table, and TLS-ALPN-01 is validated on :443 rather than $HTTPS_PORT -- so"
+    say "this certificate came from DNS-01, from a certificate of your own, or from"
+    say "an HTTP-01 run made while :80 was still free. Free :80 and re-run for"
+    say "HTTP-01, or serve the site on :443 for TLS-ALPN-01."
 fi
 if [ "$FIRST_SECRET" = "1" ]; then
     say ""

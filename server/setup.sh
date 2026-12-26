@@ -103,12 +103,17 @@ set_env() { # set_env FILE KEY VALUE
 # is marked and rewritten on every run; a global block the operator wrote is
 # respected -- the option goes inside it, and an http_port already set there to
 # something else stops the run instead of fighting over the port silently.
+# A Caddyfile is hand-edited, copied from a panel or saved on Windows, so a
+# line can carry trailing spaces or a CR and still be the same line: every
+# comparison below trims before it looks at the content.
+CADDY_TRIM='function trim(s) { sub(/[ \t\r]+$/, "", s); sub(/^[ \t]+/, "", s); return s }'
+
 strip_managed_http_port() { # our marked http_port bits out of a Caddyfile on stdin
-    awk '
+    awk "$CADDY_TRIM"'
         skip_next { skip_next = 0; next }
         /^# lua-protect http_port \(managed by/ { skip_next = 1; next }
         /^# lua-protect http_port \(added by/ { in_block = 1; next }
-        in_block { if ($0 ~ /^}[[:space:]]*$/) in_block = 0; next }
+        in_block { if (trim($0) == "}") in_block = 0; next }
         { print }
     '
 }
@@ -149,6 +154,173 @@ norm_port() { # norm_port VALUE -> the value without leading zeros
     printf '%s\n' "$1" | sed 's/^0*//'
 }
 
+# One KEY= line out of a config file, without sourcing it (a config file is
+# data, not a script). The last line wins, the way the server reads it.
+env_get() { # env_get FILE KEY -> the value, empty when the key is not there
+    [ -f "$1" ] || return 0
+    sed -n "s/^$2=//p" "$1" | tail -n 1
+}
+
+caddy_global_open() { # is the first meaningful line of FILE a global "{" block?
+    [ -f "$1" ] || return 1
+    awk "$CADDY_TRIM"'
+        { line = trim($0) }
+        seen { next }
+        line == "" || line ~ /^#/ { next }
+        { seen = 1; open = (line == "{" ? 1 : 0) }
+        END { if (seen && open) exit 0; exit 1 }
+    ' "$1"
+}
+
+caddy_global_http_port() { # http_port set in the Caddyfile's global block (empty if none)
+    [ -f "$1" ] || return 0
+    awk "$CADDY_TRIM"'
+        { line = trim($0) }
+        inblock {
+            if (line == "}") exit
+            if (line ~ /^http_port([ \t]|$)/) { print $2; exit }
+            next
+        }
+        line == "{" { inblock = 1; next }
+        line == "" || line ~ /^#/ { next }
+        { exit }
+    ' "$1"
+}
+
+caddy_port80_site() { # "stock", "other", or nothing: what the ":80" site is
+    # The Debian package ships a placeholder site -- ":80 {", then exactly
+    # "root * /usr/share/caddy" and "file_server", then "}" -- that serves
+    # nothing anyone built. Anything else on :80 is somebody's site.
+    [ -f "$1" ] || return 0
+    awk "$CADDY_TRIM"'
+        {
+            line = trim($0)
+            if (inblock) {
+                if (line == "}") { inblock = 0; closed = 1; next }
+                if (line == "root * /usr/share/caddy") { root = 1; body++; next }
+                if (line == "file_server") { server = 1; body++; next }
+                if (line == "" || line ~ /^#/) next
+                bad = 1
+                next
+            }
+            if (line == ":80 {") { inblock = 1; found = 1; next }
+        }
+        END {
+            if (!found) exit 0
+            if (bad || !closed || body != 2 || !root || !server) print "other"
+            else print "stock"
+        }
+    ' "$1"
+}
+
+# The md5 dpkg recorded for the Caddyfile when it installed the package (empty
+# when there is no dpkg, no caddy package, or no record). This is the primary
+# "is it still the file the package shipped" test: it does not care what the
+# file says, only that nothing has written to it since dpkg did. The path is
+# the real one on purpose -- dpkg only ever knows /etc/caddy/Caddyfile.
+caddy_dpkg_md5() {
+    command -v dpkg-query >/dev/null 2>&1 || return 0
+    dpkg-query -W -f='${Conffiles}\n' caddy 2>/dev/null |
+        awk '$1 == "/etc/caddy/Caddyfile" { print $2; exit }'
+}
+
+# Is FILE the untouched stock Caddyfile? Debian's md5 record answers that
+# directly and survives a distro variant our parser does not know; the
+# normalized content match below is the fallback for everything else -- a file
+# this script already edited (the record no longer matches), a Caddy installed
+# by hand (no record at all), or a box without md5sum. Neither test matching
+# means it is not stock, and the caller stops and explains.
+caddy_is_stock() {
+    [ -f "$1" ] || return 1
+    _record=$(caddy_dpkg_md5)
+    if [ -n "$_record" ] && command -v md5sum >/dev/null 2>&1; then
+        _now=$(md5sum "$1" 2>/dev/null | awk '{ print $1 }')
+        if [ -n "$_now" ] && [ "$_now" = "$_record" ]; then
+            return 0
+        fi
+    fi
+    [ "$(caddy_port80_site "$1")" = "stock" ]
+}
+
+caddy_drop_port80_site() { # remove the untouched stock ":80" block from FILE
+    _drop=$1.lp-drop.$$
+    awk "$CADDY_TRIM"'
+        {
+            line = trim($0)
+            if (inblock) {
+                if (line == "}") { inblock = 0 }
+                next
+            }
+            if (!dropped && line == ":80 {") { inblock = 1; dropped = 1; next }
+            { print }
+        }
+    ' "$1" > "$_drop" && cat "$_drop" > "$1" || { rm -f "$_drop"; die "could not remove the stock :80 site from $1"; }
+    rm -f "$_drop"
+}
+
+# Directives an operator added INSIDE our "added by" global block (an email, an
+# acme_ca, ...): the block is ours to rewrite on every run, its contents beyond
+# http_port are not, so they are carried over into the block this run writes.
+managed_block_extras() { # lines of our "added by" block that are not http_port
+    [ -f "$1" ] || return 0
+    awk "$CADDY_TRIM"'
+        { line = trim($0) }
+        /^# lua-protect http_port \(added by/ { inblock = 1; next }
+        inblock {
+            if (line == "}") { inblock = 0; next }
+            if (line == "{" || line == "" || line ~ /^http_port([ \t]|$)/) next
+            print line
+        }
+    ' "$1"
+}
+
+# Read-only conflict pass over the Caddyfile, run BEFORE config.env is written:
+# a run that is going to refuse must not have rewired the working config first.
+caddy_conflict_check() {
+    _cf=$CADDYFILE
+    [ -f "$_cf" ] || return 0
+    _site=$(caddy_port80_site "$_cf")
+    if [ "$_site" = "other" ] && [ "$HTTP_PORT" != 80 ] && ! caddy_is_stock "$_cf"; then
+        say "ERROR: $_cf already has an explicit ':80' site, and this run needs"
+        say "Caddy's HTTP port to be $HTTP_PORT (:80 belongs to another process)."
+        say "The block:"
+        awk "$CADDY_TRIM"'
+            { line = trim($0) }
+            /^:80[ \t]*\{/ { inblock = 1 }
+            inblock { print; if (line == "}") exit }
+        ' "$_cf" | sed 's/^/    /'
+        say "Move that site to a port of its own (or free :80 and re-run) --"
+        say "nothing has been changed."
+        die "an explicit :80 site in $_cf blocks choosing HTTP port $HTTP_PORT"
+    fi
+    if caddy_global_open "$_cf"; then
+        _have=$(caddy_global_http_port "$_cf")
+        if [ -n "$_have" ] && [ "$_have" != "$HTTP_PORT" ]; then
+            say "WARNING: $_cf sets http_port $_have in its own global options:"
+            grep -n '^[[:space:]]*http_port' "$_cf" | sed 's/^/    /'
+            say "This run needs http_port $HTTP_PORT -- change that line and re-run the script."
+            die "Caddyfile http_port $_have conflicts with the chosen HTTP port $HTTP_PORT"
+        fi
+    fi
+    if grep -q "lua-protect activation" "$_cf" 2>/dev/null; then
+        if ! grep -q "https://$HOST:$HTTPS_PORT" "$_cf" ||
+            ! grep -q "reverse_proxy 127.0.0.1:$BACKEND_PORT" "$_cf"; then
+            say "WARNING: $_cf already has an activation site, but not for https://$HOST:$HTTPS_PORT -> 127.0.0.1:$BACKEND_PORT:"
+            grep -A3 "lua-protect activation" "$_cf" | sed 's/^/    /'
+            say "Patch that block to the address above (host, outside port, proxy target),"
+            say "or remove it, then re-run -- nothing has been changed."
+            die "existing Caddy site points elsewhere; fix the block above and re-run"
+        fi
+    elif grep -q "https://$HOST:$HTTPS_PORT" "$_cf" 2>/dev/null; then
+        say "WARNING: $_cf already has a site for https://$HOST:$HTTPS_PORT that"
+        say "this script did not write (no marker comment); Caddy cannot serve one"
+        say "address from two blocks. The existing block:"
+        grep -n -B1 -A3 "https://$HOST:$HTTPS_PORT" "$_cf" | sed 's/^/    /'
+        say "Point that block at 127.0.0.1:$BACKEND_PORT yourself, or remove it and re-run."
+        die "unmanaged Caddy site for the same address already exists"
+    fi
+}
+
 caddy_set_http_port() { # caddy_set_http_port FILE PORT
     _cf=$1
     _cp=$2
@@ -156,8 +328,11 @@ caddy_set_http_port() { # caddy_set_http_port FILE PORT
     _body="$_cf.lp-body.$$"
     _new="$_cf.lp-new.$$"
     strip_managed_http_port < "$_cf" > "$_body" || { rm -f "$_body"; die "could not read $CADDYFILE"; }
-    if [ "$(awk '/^[[:space:]]*#/ { next } /^[[:space:]]*$/ { next } { print; exit }' "$_body")" = "{" ]; then
-        _have=$(awk '/^[[:space:]]*http_port([[:space:]]|$)/ { print $2; exit }' "$_body")
+    # Read before the rewrite: an operator's own directives inside our block
+    # (email, acme_ca, ...) are not ours to drop.
+    _extras=$(managed_block_extras "$_cf")
+    if caddy_global_open "$_body"; then
+        _have=$(caddy_global_http_port "$_body")
         if [ -n "$_have" ] && [ "$_have" != "$_cp" ]; then
             rm -f "$_body"
             say "WARNING: $CADDYFILE sets http_port $_have in its own global options:"
@@ -171,11 +346,14 @@ caddy_set_http_port() { # caddy_set_http_port FILE PORT
             say "Caddyfile already sets http_port $_have in its global options."
             return 0
         fi
-        awk -v port="$_cp" '
-            !inserted && /^[[:space:]]*\{[[:space:]]*$/ {
+        LP_EXTRAS=$_extras awk -v port="$_cp" "$CADDY_TRIM"'
+            { line = trim($0) }
+            !inserted && line == "{" {
                 print
                 print "# lua-protect http_port (managed by server/setup.sh)"
-                print "\thttp_port " port
+                printf "\thttp_port %s\n", port
+                n = split(ENVIRON["LP_EXTRAS"], extra, "\n")
+                for (i = 1; i <= n; i++) if (extra[i] != "") print extra[i]
                 inserted = 1
                 next
             }
@@ -187,7 +365,9 @@ caddy_set_http_port() { # caddy_set_http_port FILE PORT
     fi
     {
         printf '# lua-protect http_port (added by server/setup.sh; must stay the first block)\n'
-        printf '{\n\thttp_port %s\n}\n' "$_cp"
+        printf '{\n\thttp_port %s\n' "$_cp"
+        if [ -n "$_extras" ]; then printf '%s\n' "$_extras"; fi
+        printf '}\n'
         cat "$_body"
     } > "$_new" && cat "$_new" > "$_cf" || { rm -f "$_body" "$_new"; die "could not write http_port into $CADDYFILE"; }
     rm -f "$_body" "$_new"
@@ -214,6 +394,11 @@ command -v python3 >/dev/null 2>&1 \
     || die "python3 not found. Install it: apt install python3 (3.10+ required)"
 python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' \
     || die "python3 is older than 3.10 -- the server needs at least 3.10"
+# curl does the address detection, the Caddy repository download and every
+# health check below, so a box without it would die much later and with a
+# message about something else.
+command -v curl >/dev/null 2>&1 \
+    || die "curl not found. Install it: apt install curl"
 
 LUAJIT=${LUAJIT:-$(command -v luajit || true)}
 if [ -z "$LUAJIT" ] && command -v apt-get >/dev/null 2>&1; then
@@ -238,6 +423,26 @@ if [ -n "$missing" ] && [ -n "$present" ]; then
     say "NEW keys, and already-built modules/artifacts stop matching this server."
     die "incomplete server-data; restore the missing files or move it aside"
 fi
+
+# A config.env that is a symlink is written through, not into: set_env's sed
+# and init's create both follow it, so the file that actually changes may sit
+# anywhere. Refuse instead of guessing which one the operator meant.
+if [ -L "$DATA/config.env" ]; then
+    die "$DATA/config.env is a symlink. This script writes that file directly, so it would follow the link -- replace it with a real file (cp the target here, remove the link) and re-run."
+fi
+
+# What the previous run answered. Read-only here (config.env is not touched
+# until the Caddyfile conflict checks below have passed), and used as the
+# prompt defaults below: Enter must keep a paid-for lease length, an approve
+# mode and the ports a certificate is already issued for -- not reset them.
+CONFIG="$DATA/config.env"
+PREV_DAYS=$(env_get "$CONFIG" ACTIVATION_DAYS)
+PREV_APPROVE=$(env_get "$CONFIG" ACTIVATION_APPROVE)
+PREV_BACKEND=$(env_get "$CONFIG" ACTIVATION_PORT)
+PREV_URL=$(env_get "$CONFIG" ACTIVATION_URL)
+PREV_HTTPS=$(printf '%s' "$PREV_URL" | sed -n 's|.*://[^:/]*:\([0-9][0-9]*\)/.*|\1|p')
+valid_port "$PREV_HTTPS" || PREV_HTTPS=""
+valid_port "$PREV_BACKEND" || PREV_BACKEND=""
 
 # ---------------------------------------------------------------- prompts
 say ""
@@ -323,7 +528,19 @@ if command -v systemctl >/dev/null 2>&1; then
     fi
 fi
 
-HTTPS_PORT=9443
+# Is this script's own service already running? It changes two things below:
+# a backend that answers on the previous port is then this service (no offer to
+# kill it), and it is restarted rather than started-via-enable.
+OURS_ACTIVE=0
+if command -v systemctl >/dev/null 2>&1 &&
+    systemctl is-active --quiet lua-protect-activate 2>/dev/null; then
+    OURS_ACTIVE=1
+fi
+
+# A previous run's ports are the defaults: an outside port that already has a
+# certificate, and a backend port other tools (and the artifact's cached URL)
+# know about. 9443/18080 are only the first-run answers.
+HTTPS_PORT=${PREV_HTTPS:-9443}
 tries=0
 while port_busy "$HTTPS_PORT"; do
     if port_owned_by "$HTTPS_PORT" caddy && [ "$(curl -fsS --max-time 2 "https://$HOST:$HTTPS_PORT/health" 2>/dev/null)" = "ok" ]; then
@@ -347,24 +564,33 @@ while port_busy "$HTTPS_PORT"; do
     HTTPS_PORT=$(norm_port "$HTTPS_PORT")
 done
 
-BACKEND_PORT=18080
+BACKEND_PORT=${PREV_BACKEND:-18080}
 tries=0
 while port_busy "$BACKEND_PORT"; do
     if [ "$(curl -fsS --max-time 2 "http://127.0.0.1:$BACKEND_PORT/health" 2>/dev/null)" = "ok" ]; then
+        # Our own service, still running from the previous run: it is about to
+        # be restarted with the answers from this one, so there is nothing to
+        # stop and nothing to ask.
+        if [ "$OURS_ACTIVE" = 1 ]; then
+            say "Port $BACKEND_PORT answers /health with body ok -- that is the previous run's service (this script's unit); it will be restarted with the new settings."
+            break
+        fi
         say "An activation server already answers on port $BACKEND_PORT (body ok)."
         owner=$(port_owner "$BACKEND_PORT")
         say "Owner: ${owner:-unknown}. If that is a hand-started server, the systemd"
         say "service cannot bind the port until it stops."
-        ask STOP_MANUAL "Stop it now so systemd can take over? Y/n" "n"
+        # The default matches the wording: yes means it keeps running, and the
+        # run then says what will happen because of it.
+        ask STOP_MANUAL "Leave it running and stop it yourself later? Y/n" "y"
         case "$STOP_MANUAL" in
-            y|Y|yes|YES)
+            n|N|no|NO)
                 if command -v fuser >/dev/null 2>&1; then
                     fuser -k "$BACKEND_PORT/tcp" >/dev/null 2>&1 && say "Stopped the process holding port $BACKEND_PORT."
                 else
                     say "No fuser available -- stop it by PID from: ss -tlnp | grep ':$BACKEND_PORT '"
                 fi
                 ;;
-            *) say "Leaving it running for now; stop it later with: fuser -k $BACKEND_PORT/tcp" ;;
+            *) say "Leaving it running: the service cannot bind port $BACKEND_PORT until it stops (fuser -k $BACKEND_PORT/tcp)." ;;
         esac
         break
     fi
@@ -477,20 +703,54 @@ fi
 [ "$BACKEND_PORT" != "$HTTP_PORT" ] || die "backend port and Caddy HTTP port are both $BACKEND_PORT -- pick another backend port"
 [ "$HTTPS_PORT" != "$BACKEND_PORT" ] || die "outside HTTPS port and backend port are both $HTTPS_PORT -- they must differ (Caddy proxies outside -> backend)"
 
-ask DAYS "Lease lifetime, days" "30"
+num_ok "$PREV_DAYS" || PREV_DAYS=""
+ask DAYS "Lease lifetime, days" "${PREV_DAYS:-30}"
 { num_ok "$DAYS" && [ "${#DAYS}" -le 6 ] && [ "$DAYS" -ge 1 ]; } ||
     die "lease lifetime must be a whole number of days between 1 and 999999: $DAYS"
-ask APPROVE_ANS "Approve new machines manually (approve)? Y/n" "y"
+# The default is the previous answer: switching to open mode (or back) has to
+# be typed, not happen because Enter was pressed twice.
+case "$PREV_APPROVE" in open) PREV_APPROVE_ANS=n ;; *) PREV_APPROVE_ANS=y ;; esac
+ask APPROVE_ANS "Approve new machines manually (approve)? Y/n" "$PREV_APPROVE_ANS"
 case "$APPROVE_ANS" in n|N|no|NO) APPROVE=open ;; *) APPROVE=approve ;; esac
 
 say ""
 say "Resulting setup: https://$HOST:$HTTPS_PORT/activate -> Caddy -> 127.0.0.1:$BACKEND_PORT, $DAYS-day leases, approve=$APPROVE"
 
+# ------------------------------------------------------------------- Caddy
+# Installed before anything is written, because the Debian package ships a
+# stock /etc/caddy/Caddyfile (a placeholder ":80" site) and the conflict check
+# below has to see the file this box will actually have -- including that one.
+if ! command -v caddy >/dev/null 2>&1; then
+    command -v apt-get >/dev/null 2>&1 \
+        || die "no Caddy and no apt-get. Install Caddy manually: https://caddyserver.com/docs/install -- then run this script again"
+    say "Installing Caddy from the apt repository..."
+    install -d -m 0755 /usr/share/keyrings
+    # Download-then-dearmor, not a pipe: POSIX sh has no pipefail, so a failed
+    # curl in a pipe would feed gpg garbage and die with a misleading error.
+    # The key goes to a temp file: server-data/ is not touched before the
+    # Caddyfile checks pass.
+    _gpgkey=$(mktemp) || die "no mktemp to stage Caddy's signing key"
+    curl -1sLf https://dl.cloudsmith.io/public/caddy/stable/gpg.key -o "$_gpgkey" \
+        || { rm -f "$_gpgkey"; die "failed to download Caddy's signing key (network?)"; }
+    gpg --dearmor --yes -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg "$_gpgkey" \
+        || { rm -f "$_gpgkey"; die "failed to dearmor Caddy's signing key"; }
+    rm -f "$_gpgkey"
+    curl -1sLf https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt -o /etc/apt/sources.list.d/caddy-stable.list \
+        || die "failed to download Caddy's apt sources (network?)"
+    apt-get update -qq && apt-get install -y caddy >/dev/null
+fi
+
+CADDYFILE="$ETC/caddy/Caddyfile"
+
+# Read-only: a run that is going to refuse must not have rewritten
+# server-data/config.env (ports, lease days, approve mode) on the way out.
+caddy_conflict_check
+
 # ------------------------------------------------------- keys and config
 mkdir -p "$DATA"
 FIRST_SECRET=0
 [ -f "$DATA/secret.key" ] || FIRST_SECRET=1
-if [ ! -f "$DATA/config.env" ]; then
+if [ ! -f "$CONFIG" ]; then
     say "Creating server-data/ (keys and config.env)..."
     if [ "$APPROVE" = "approve" ]; then
         "$LUAJIT" tools/server.lua init --dir server-data --port "$BACKEND_PORT" --days "$DAYS" --approve >/dev/null
@@ -500,69 +760,70 @@ if [ ! -f "$DATA/config.env" ]; then
 else
     say "config.env already exists -- updating only ports, lease days and approve mode."
 fi
-set_env "$DATA/config.env" ACTIVATION_HOST 127.0.0.1
-set_env "$DATA/config.env" ACTIVATION_PORT "$BACKEND_PORT"
-set_env "$DATA/config.env" ACTIVATION_DAYS "$DAYS"
-set_env "$DATA/config.env" ACTIVATION_APPROVE "$APPROVE"
+set_env "$CONFIG" ACTIVATION_HOST 127.0.0.1
+set_env "$CONFIG" ACTIVATION_PORT "$BACKEND_PORT"
+set_env "$CONFIG" ACTIVATION_DAYS "$DAYS"
+set_env "$CONFIG" ACTIVATION_APPROVE "$APPROVE"
 # Remember the public URL where builders look for it: tools/protect.sh
 # defaults its activation URL prompt to ACTIVATION_URL, so a build right
 # after setup needs no typing (and no guessing at loopback).
-set_env "$DATA/config.env" ACTIVATION_URL "https://$HOST:$HTTPS_PORT/activate"
+set_env "$CONFIG" ACTIVATION_URL "https://$HOST:$HTTPS_PORT/activate"
 
 say "Checking configuration (doctor)..."
 "$LUAJIT" tools/server.lua doctor --dir server-data \
     || say "doctor reported problems above -- continuing; the final health checks will show the truth."
 
-# ------------------------------------------------------------------- Caddy
-if ! command -v caddy >/dev/null 2>&1; then
-    command -v apt-get >/dev/null 2>&1 \
-        || die "no Caddy and no apt-get. Install Caddy manually: https://caddyserver.com/docs/install -- then run this script again"
-    say "Installing Caddy from the apt repository..."
-    install -d -m 0755 /usr/share/keyrings
-    # Download-then-dearmor, not a pipe: POSIX sh has no pipefail, so a failed
-    # curl in a pipe would feed gpg garbage and die with a misleading error.
-    curl -1sLf https://dl.cloudsmith.io/public/caddy/stable/gpg.key -o "$DATA/.caddy-gpg.key" \
-        || die "failed to download Caddy's signing key (network?)"
-    gpg --dearmor --yes -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg "$DATA/.caddy-gpg.key" \
-        || die "failed to dearmor Caddy's signing key"
-    rm -f "$DATA/.caddy-gpg.key"
-    curl -1sLf https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt -o /etc/apt/sources.list.d/caddy-stable.list \
-        || die "failed to download Caddy's apt sources (network?)"
-    apt-get update -qq && apt-get install -y caddy >/dev/null
+# --------------------------------------------------------------- Caddyfile
+mkdir -p "$ETC/caddy"
+# One backup, taken before the first change to the file (http_port, the stock
+# site, our site block): it is what caddy validate failure restores, and what
+# the operator is pointed at afterwards.
+CADDY_BAK=""
+if [ -f "$CADDYFILE" ]; then
+    CADDY_BAK="$CADDYFILE.bak.$(date +%s)"
+    cp "$CADDYFILE" "$CADDY_BAK" || die "could not back up $CADDYFILE"
+    say "Backed up the existing Caddyfile to $CADDY_BAK."
 fi
 
-CADDYFILE="$ETC/caddy/Caddyfile"
-mkdir -p "$ETC/caddy"
+# Caddy's HTTP port has to be $HTTP_PORT, and the Debian package's stock
+# ":80" placeholder site would fight it for :80 (and cannot bind it anyway
+# when something else holds it). Only the untouched placeholder is removed;
+# an edited :80 site was refused by the conflict check above.
+if [ "$HTTP_PORT" != 80 ] && caddy_is_stock "$CADDYFILE" &&
+    [ -n "$(caddy_port80_site "$CADDYFILE")" ]; then
+    caddy_drop_port80_site "$CADDYFILE"
+    say "Removed the untouched stock Caddy site from the Caddyfile -- it is exactly what the package shipped (dpkg's checksum, or the known ':80' block with just root and file_server). Caddy's HTTP port here is $HTTP_PORT, and :80 belongs to another process."
+fi
+
 caddy_set_http_port "$CADDYFILE" "$HTTP_PORT"
 if grep -q "lua-protect activation" "$CADDYFILE" 2>/dev/null; then
-    if grep -q "https://$HOST:$HTTPS_PORT" "$CADDYFILE" &&
-        grep -q "reverse_proxy 127.0.0.1:$BACKEND_PORT" "$CADDYFILE"; then
-        say "Activation site already present in Caddy -- leaving it as is."
-    else
-        say "WARNING: Caddyfile already has an activation site, but not for https://$HOST:$HTTPS_PORT -> 127.0.0.1:$BACKEND_PORT:"
-        grep -A3 "lua-protect activation" "$CADDYFILE" | sed 's/^/    /'
-        say "Patch that block to the address above (host, outside port, proxy target), restart Caddy,"
-        say "and re-run this script -- it will not rewrite an existing site by itself."
-        die "existing Caddy site points elsewhere; fix the block above and re-run"
-    fi
+    say "Activation site already present in Caddy -- leaving it as is."
 else
-    if grep -q "https://$HOST:$HTTPS_PORT" "$CADDYFILE" 2>/dev/null; then
-        say "WARNING: Caddyfile already has a site for https://$HOST:$HTTPS_PORT that this"
-        say "script did not write (no marker comment); Caddy cannot serve one address"
-        say "from two blocks. The existing block:"
-        grep -n -B1 -A3 "https://$HOST:$HTTPS_PORT" "$CADDYFILE" | sed 's/^/    /'
-        say "Point that block at 127.0.0.1:$BACKEND_PORT yourself, or remove it and re-run."
-        die "unmanaged Caddy site for the same address already exists"
-    fi
-    [ -f "$CADDYFILE" ] && cp "$CADDYFILE" "$CADDYFILE.bak.$(date +%s)"
     {
         printf '\n# lua-protect activation (added by server/setup.sh)\n'
         printf 'https://%s:%s {\n' "$HOST" "$HTTPS_PORT"
         printf '    reverse_proxy 127.0.0.1:%s\n' "$BACKEND_PORT"
         printf '}\n'
     } >> "$CADDYFILE"
-    say "Added the site to $CADDYFILE (the old file was kept next to it as .bak.*)."
+    say "Added the site to $CADDYFILE (backup: ${CADDY_BAK:-there was no Caddyfile before})."
 fi
+
+# Caddy's own parser is the only judge of the file just written, and it can be
+# asked without touching the running service. A file Caddy rejects is put back
+# the way it was before anything is restarted.
+if ! _validate_out=$(caddy validate --config "$CADDYFILE" --adapter caddyfile 2>&1); then
+    say "ERROR: Caddy rejected the new $CADDYFILE:"
+    printf '%s\n' "$_validate_out" | sed 's/^/    /'
+    if [ -n "$CADDY_BAK" ]; then
+        cat "$CADDY_BAK" > "$CADDYFILE"
+        say "Restored the previous Caddyfile from $CADDY_BAK -- nothing was restarted."
+    else
+        rm -f "$CADDYFILE"
+        say "Removed the Caddyfile this run created -- nothing was restarted."
+    fi
+    die "caddy validate rejected the new Caddyfile (see the output above)"
+fi
+say "caddy validate: the Caddyfile parses."
 
 if command -v ufw >/dev/null 2>&1; then
     ufw allow "$HTTPS_PORT/tcp" >/dev/null 2>&1 || true
@@ -721,8 +982,18 @@ EOF
     fi
 
     systemctl daemon-reload >/dev/null 2>&1 || true
-    systemctl enable --now lua-protect-activate >/dev/null 2>&1 \
-        || die "systemctl could not start lua-protect-activate: systemctl status lua-protect-activate"
+    # A change to config.env (ports, lease days, approve mode) only takes
+    # effect on a restart, and `enable --now` on an already running unit does
+    # nothing -- so a re-run that switched, say, approve mode kept serving the
+    # old one.
+    if systemctl is-active --quiet lua-protect-activate 2>/dev/null; then
+        systemctl restart lua-protect-activate >/dev/null 2>&1 \
+            || die "systemctl could not restart lua-protect-activate: systemctl status lua-protect-activate"
+        say "Restarted the running lua-protect-activate service (new settings picked up)."
+    else
+        systemctl enable --now lua-protect-activate >/dev/null 2>&1 \
+            || die "systemctl could not start lua-protect-activate: systemctl status lua-protect-activate"
+    fi
     _tries=0
     while [ "$_tries" -lt 3 ] && ! systemctl is-active --quiet lua-protect-activate; do
         _tries=$((_tries + 1))
@@ -737,7 +1008,9 @@ EOF
     systemctl restart caddy >/dev/null 2>&1 \
         || die "Caddy did not restart: journalctl -u caddy -n 30 --no-pager"
 else
-    say "No systemd -- running without it (nohup). For production, a unit is better."
+    say "No systemd -- running without it (nohup). For production, a unit is better:"
+    say "this path is for test/local use only, the processes die on reboot or crash"
+    say "and nothing restarts them."
     nohup "$LUAJIT" tools/server.lua run --dir server-data > "$DATA/server.log" 2>&1 &
     nohup caddy run --config "$CADDYFILE" --adapter caddyfile > "$DATA/caddy.log" 2>&1 &
 fi

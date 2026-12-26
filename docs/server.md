@@ -22,8 +22,16 @@ port) and names whoever already listens there. It never stops a process
 it did not start: a non-Caddy owner of :80 (xray, a panel, an older web
 server) is reported, the next free port from 8880 is offered, and the
 answer goes into the Caddyfile as the global `http_port` option and into
-ufw instead of 80. The manual way below does the same steps by hand and
-is unchanged:
+ufw instead of 80.
+
+Two rules keep a re-run safe. First, the Caddyfile is read -- and refused
+-- before `server-data/config.env` is rewritten: a run that is going to
+complain about a port or a site block has changed nothing on disk. Second,
+what the previous run answered is the default at every prompt (lease
+length, approve mode, and the outside/backend ports), so Enter on a re-run
+keeps a paid-for lease length and a certificate that already exists
+instead of quietly resetting them. The manual way below does the same
+steps by hand and is unchanged:
 
 ```sh
 make server-init     # creates keys and server-data/config.env
@@ -35,7 +43,9 @@ make server-status   # queries health and admin summary
 `init` creates `server-data/` with `secret.key`, `signer.key`, `config.env`,
 `revoked.txt` and an admin token. Every knob lives in `config.env`
 (`ACTIVATION_HOST`, `ACTIVATION_PORT`, `ACTIVATION_DAYS`, `ACTIVATION_APPROVE`,
-`ACTIVATION_ADMIN_PORT`, ...) -- edit it and restart the server.
+`ACTIVATION_ADMIN_PORT`, ...) -- edit it and restart the server. It has to be
+a real file: `setup.sh` refuses to write `config.env` through a symlink
+instead of following it somewhere else.
 
 Defaults worth knowing before you go to production:
 
@@ -132,7 +142,9 @@ To roll back to a root service: stop it, restore the unit from the
 lines by hand), `systemctl daemon-reload`, then `chown -R root:root
 server-data` so root owns what it writes again, and start it. The
 no-systemd fallback (`nohup`, for boxes without systemd) does not switch
-users at all -- there is no unit there to do it.
+users at all -- there is no unit there to do it; it is for test/local use
+only, because those processes die on reboot or crash and nothing restarts
+them.
 
 ## Building against this server
 
@@ -170,11 +182,29 @@ Caddy HTTP port (outside) [8880]:
 
 Accept the suggestion (anything free at or above 8880) and the script:
 
+- backs the Caddyfile up once, before it changes anything in it, and
+  restores exactly that copy if Caddy then rejects the result;
+- removes the Debian package's stock placeholder site -- the untouched
+  `:80 { root * /usr/share/caddy; file_server }` -- because Caddy cannot
+  hold :80 for it while its HTTP port is something else. "Untouched" is
+  decided by dpkg first: the file's md5 against the checksum dpkg recorded
+  for `/etc/caddy/Caddyfile` (`dpkg-query -W -f='${Conffiles}' caddy`), so
+  a package revision whose placeholder reads differently is still
+  recognised. Only when there is no record (a box without dpkg, a Caddy
+  installed by hand, a file this script already edited) does the known
+  text decide. Neither matching means the `:80` site is **yours**: the
+  script names it, says what to do and stops without touching the file
+  (nothing at all is written in that case, `config.env` included). A
+  missing `dpkg-query` is not an error -- it just leaves the text test;
 - writes `http_port <port>` into the Caddyfile's global options block --
   that block has to be the first block in the file and there can be only
   one, so the script keeps its own marked copy on top, or adds the line
   inside a global block you wrote yourself; an `http_port` already set
-  there to a different value stops the run instead of being overridden;
+  there to a different value stops the run instead of being overridden.
+  The block is matched with trailing spaces and CRs ignored (a Caddyfile
+  edited on Windows or in a panel still counts), and a directive you added
+  inside the script's own block -- `email`, `acme_ca` -- is carried over
+  to the next run instead of being dropped with it;
 - opens that port in ufw instead of 80;
 - validates the answer: a number 1-65535 that differs from the outside
   HTTPS port and the backend port, otherwise it stops (leading zeros are
@@ -183,6 +213,24 @@ Accept the suggestion (anything free at or above 8880) and the script:
   instead of asking again (`previous run's port 8880 reused`) -- as long
   as that port is still free or Caddy's own. A port someone else grabbed
   in the meantime is not reused; the question comes back.
+
+Once the file is complete the script runs `caddy validate` on it -- Caddy's
+own parser, no service touched. That happens **after** `config.env` has been
+written (the conflict pre-checks above run before either), so a rejected
+Caddyfile is restored from the backup while `config.env` keeps the answers
+you just gave: fix what Caddy objected to and re-run, and the same answers
+are offered as the defaults. Only then is Caddy restarted; a file Caddy
+rejects is put back from the backup and the run stops with the parser's
+message. The backend is handled the same way: a re-run that finds the
+service already running **restarts** it (a plain `enable --now` on a running
+unit does nothing, so a changed lease length or approve mode would never be
+picked up), and starts it only when it was not running. A backend that
+answers `/health` on the port you are about to reuse is checked first: if it
+is the script's own unit, that is said (`that is the previous run's service;
+it will be restarted with the new settings.`) and nothing is asked and
+nothing is killed. Only an unknown process on that port prompts, and the
+prompt's default keeps it running -- the run then says the service will not
+be able to bind until it stops.
 
 Be clear about what that costs: **HTTP-01 cannot work without :80**. The
 first certificate then has to come from one of these instead:
@@ -256,6 +304,14 @@ empty (first run, or no `ACTIVATION_STORE` at all). A file that exists but
 cannot be read is fatal on purpose: starting empty would forget every
 `deny`/`revoke` (a revoked build would lease again) and the replay window.
 
+"Read" is strict: every field has to be the shape the server writes, and a
+field of the wrong one is refused like bad JSON. It used to be coerced
+instead -- `denied` written as a single string loaded as a set of one-character
+entries, so no fingerprint matched and revoked builds leased again, and an
+approval value that could not be read was quietly dropped. The one older
+shape still accepted is the pre-subscription bare list of approved ids (it
+reads as forever grants).
+
 ```sh
 $ python3 server/activate_server.py
 activate: FATAL: the store /var/lib/licence/store.json is unreadable: not valid JSON: Expecting value: line 1 column 9 (char 8)
@@ -290,13 +346,54 @@ On Windows, `server\start-windows.bat` runs the same server and
 ## Rolling back
 
 `sudo sh server/uninstall.sh` undoes `setup.sh`: it stops and removes the
-`lua-protect-activate` service, deletes only our marked block from the
-Caddyfile (backed up first, Caddy restarted after), removes that host's
-certificates from Caddy's storage and closes its firewall port. It is
-idempotent -- re-running reports what is already gone. One gap: it closes
-port 80, not a custom `http_port` from `setup.sh` -- close that one by
-hand (`ufw delete allow 8880/tcp`), and drop the marked `http_port` block
-if you no longer want it in the Caddyfile.
+`lua-protect-activate` service, deletes our marked block **and our
+`http_port` option** from the Caddyfile (backed up first, Caddy restarted
+after), removes that host's certificates from Caddy's storage and closes its
+firewall port. Both markings go on a plain run, because the `http_port`
+option exists only for the site block: left behind it would move Caddy's
+HTTP listener for whatever is served next. An `http_port` you set yourself
+is left alone. It is idempotent -- re-running reports what is already gone.
+
+With `--purge-caddy` the firewall rule for Caddy's plain-HTTP port is closed
+too, and that is the port `setup.sh` actually chose: 80, or the custom
+`http_port` written into the Caddyfile when `:80` already belonged to
+something else. That value is read out of the Caddyfile in the inventory,
+before any edit, so purge in the same run: a plain uninstall removes our
+`http_port` line, and a later `--purge-caddy` can then only assume 80.
+
+The purge is guarded by a whitelist over what is **left** once our markings
+are taken out: blank lines, comments and the Debian package's untouched
+stock `:80` placeholder. Anything else -- another site block, a braceless
+address, an `import`, a snippet, **a global options block of your own**, a
+second global block -- stops the run before `/etc/caddy` is touched, and
+the file is listed so you can see what holds it. A global block used to be
+allowed through; it is not any more, because it can hold an `email`, a
+`storage` backend or an `import` that `rm -rf /etc/caddy` would destroy.
+The stock placeholder still does not count on purpose: `setup.sh` leaves it
+in place when :80 is free, and it serves nothing of yours.
+
+Our own markings are discounted only in the exact shape `setup.sh` writes
+them -- the marker line, the site line for *this* host and HTTPS port, one
+`reverse_proxy 127.0.0.1:<port>` and the closing brace, plus the marked
+`http_port` block as `{ http_port <port> }`. Anything added to them (a
+second address, another directive, an extra brace) means the purge cannot
+prove the block is ours, so it refuses; a plain uninstall still removes
+whatever carries our marker, which is a small edit to a file it backs up
+first.
+
+Two more things refuse the purge, because `/etc/caddy` is deleted
+wholesale: a file or directory in `/etc/caddy` other than the `Caddyfile`
+and the backups this uninstall made (`Caddyfile.bak*`, including the
+`Caddyfile.bak-uninstall-*` copies), and a Caddy that is not running from
+that file -- a `caddy.service` whose `ExecStart` points `--config`
+somewhere else, or an enabled/running `caddy-api.service`, where Caddy is
+driven through its admin API instead.
+
+An installation made without systemd (the `nohup` path) has no unit, so the
+uninstall stops the processes by their command lines instead: the backend
+(`activate_server.py`) and the Caddy started with `caddy run --config
+<the Caddyfile>`. A Caddy that belongs to a systemd unit or runs another
+config file is left alone.
 
 `server-data/` is **kept** by default, deliberately: it holds the keys every
 already-built artifact activates against, and a domain move does not need it
@@ -307,7 +404,11 @@ Two flags widen the cleanup, each behind its own confirmation:
   subscriptions stop working; there is no undo.
 - `--purge-caddy` also removes the Caddy package, `/etc/caddy`, Caddy's
   whole certificate storage, the apt repository `setup.sh` added and the
-  port-80 rule. It refuses while the Caddyfile still serves other sites.
+  firewall rule for Caddy's HTTP port (80, or the custom one). It refuses
+  while the Caddyfile still serves anything but us, while `/etc/caddy`
+  holds a file this uninstall did not create, and while Caddy runs from
+  another config -- see the whitelist above (the untouched stock site does
+  not count).
 
 `--yes` skips the confirmations; the flags still scope what is removed.
 

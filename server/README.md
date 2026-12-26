@@ -482,8 +482,9 @@ deterministic function of the secret, so writing it cannot move a seal.
 python3 server/test_activate_server.py
 ```
 
-Eighteen tests: the lease layout byte by byte, the MAC against an independent
-HMAC, request parsing, the replay window, the quota, a restart, a corrupt store,
-and -- when the module is built -- the server's lease checked by
-`tools/activate.lua verify`, which applies the module's own rules. So a lease
-that would fail on a customer's machine fails here first.
+The suite covers the lease layout byte by byte, the MAC against an independent
+HMAC, request parsing, the replay window, the quota, a restart, the store's
+fail-closed load and its one-generation backup, the approval queue and timed
+subscriptions, honeypot hits, and -- when the module is built -- the server's
+lease checked by `tools/activate.lua verify`, which applies the module's own
+rules. So a lease that would fail on a customer's machine fails here first.

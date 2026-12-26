@@ -1918,5 +1918,90 @@ test("instruction layout is derived from the build seed", function()
         "a foreign descriptor layout decoded the pooled literals")
 end)
 
+test("hidden builds bind every used builtin as a permuted entry argument", function()
+    local src = 'local t = {} for i = 1, 5 do t[i] = i * 3 end return string.format("%d:%d", #t, math.floor(t[3] / 3))'
+    local function decode(seed)
+        local output = vm.emit(vm.compile(src), "entry.lua", { seed = seed })
+        local entry, argstr = output:match("return%s+([%w_]+)%(([%w_,]*)%)%(%.%.%.%)%s*$")
+        assert(entry, "entry invocation site not found")
+        local args = {}
+        for item in argstr:gmatch("([%w_]+)") do args[#args + 1] = item end
+        local at = output:find("local " .. entry .. "=function(", 1, true)
+        assert(at, "entry function definition not found")
+        local pstart = at + #("local " .. entry .. "=function(")
+        local penc = output:find(")", pstart, 1, true)
+        local params = {}
+        for item in output:sub(pstart, penc - 1):gmatch("([%w_]+)") do
+            params[#params + 1] = item
+        end
+        assert(#params == #args, "signature and invocation disagree on the arity")
+        local reals, decoys = {}, {}
+        for i, param in ipairs(params) do
+            if args[i] == "nil" then
+                decoys[#decoys + 1] = param
+            else
+                reals[#reals + 1] = args[i]
+            end
+        end
+        -- Params are load-bearing: decoys are never referenced outside the
+        -- signature, real arguments are named exactly once there.
+        for _, param in ipairs(decoys) do
+            local n = 0
+            for word in output:gmatch("[%a_][%w_]*") do
+                if word == param then n = n + 1 end
+            end
+            assert(n == 1, "decoy parameter is referenced in the body: " .. param)
+        end
+        return args, reals, decoys, output
+    end
+    local function real_sequence(seed)
+        local _, reals = decode(seed)
+        return table.concat(reals, ",")
+    end
+    local args1, reals1, decoys1 = decode(4242)
+    assert(#decoys1 >= 1, "seed 4242 carries no decoy arguments")
+    assert(#args1 > #reals1, "entry arity must exceed real needs")
+    -- Same seed: byte-identical rebuild.
+    local again = vm.emit(vm.compile(src), "entry.lua", { seed = 4242 })
+    local first = vm.emit(vm.compile(src), "entry.lua", { seed = 4242 })
+    assert(again == first, "same-seed rebuild is not byte-identical")
+    -- Different seeds: different real-argument order (no new RNG stream).
+    assert(real_sequence(4242) ~= real_sequence(4243),
+        "seeds 4242 and 4243 drew the same real-argument order")
+    -- Decoy count is drawn from the seed and varies across a seed range.
+    local seen, distinct = {}, 0
+    for seed = 1, 16 do
+        local args = decode(seed)
+        local n = 0
+        for _, item in ipairs(args) do if item == "nil" then n = n + 1 end end
+        assert(n >= 1, "seed " .. seed .. " carries no decoy argument")
+        if not seen[n] then seen[n] = true; distinct = distinct + 1 end
+        if distinct >= 2 then break end
+    end
+    assert(distinct >= 2, "decoy count never varied across seeds 1..16")
+end)
+
+test("entry arguments are load-bearing: swapping two real bindings breaks the build", function()
+    local src = 'local a = math.floor(2.75) + #("abcd") local s = string.format("%d", a) return s'
+    local output = vm.emit(vm.compile(src), "swap.lua", { seed = 1777 })
+    local prefix, entry, argstr = output:match("^(.*)return%s+([%w_]+)%(([%w_,]*)%)%(%.%.%.%)%s*$")
+    assert(prefix, "entry invocation site not found")
+    local args = {}
+    for item in argstr:gmatch("([%w_]+)") do args[#args + 1] = item end
+    local i_math, i_string
+    for i, item in ipairs(args) do
+        if item == "math" then i_math = i end
+        if item == "string" then i_string = i end
+    end
+    assert(i_math and i_string, "math and string are not bound as entry arguments")
+    args[i_math], args[i_string] = args[i_string], args[i_math]
+    local swapped = prefix .. "return " .. entry .. "(" .. table.concat(args, ",") .. ")(...)\n"
+    local ok0, original = pcall(function() return assert(loadstring(output))() end)
+    assert(ok0 and original == "6", "hidden build did not run to the expected value: " .. tostring(original))
+    local ok1, result = pcall(function() return assert(loadstring(swapped))() end)
+    assert(not ok1 or result ~= original,
+        "swapping two real entry arguments changed nothing (result " .. tostring(result) .. ")")
+end)
+
 print(string.format("\n%d/%d VM tests passed", total - failed, total))
 if failed > 0 then os.exit(1) end

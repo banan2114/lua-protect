@@ -14,12 +14,13 @@ with the default `--line-numbers proto` the line is the function's
 `0`). So a crash in the field looks like
 
 ```
-load_config:34: attempt to index a nil value (field 'config')
+load_config:34: attempt to index a nil value
 ```
 
-The message names the *field* being read, points at where the function was
-defined, and says nothing about which statement ran or which variable was
-nil. The customer, the operator and the developer are left guessing. The
+Line 34 is where the function was *defined*, not the statement that ran, and
+a release build has no names to add: neither the line inside the function nor
+the local that was nil. The customer, the operator and the developer are left
+guessing. The
 artifact must not carry the answer — a PDB does: a map kept **on the
 server**, bound to one build, never packed into what ships.
 
@@ -31,16 +32,17 @@ server**, bound to one build, never packed into what ships.
 | PDB on the server | no file at all | `server-data/pdb/<fp>.json` |
 | PDB in the artifact | **never** | **never** |
 | Local/upvalue names in the artifact | `(stripped)` | `(stripped)` |
-| Who uploads it | — | the manager (`tools/protect.sh`), during the build |
+| Who uploads it | — | the build flow, during the build: `manage.sh`'s Protection screens or `tools/protect.sh` directly |
 
 - **Release is the default** and stays exactly as today: no file is written,
   nothing is uploaded, the artifact is byte-for-byte what it is now. A
   release build can be explained only as far as §5 allows (function name and
   line that the runtime already reports) — no variable names.
-- **Debug** adds one side output: the manager writes the PDB and uploads it
-  to the server that the build is activated against, at the moment the
+- **Debug** adds one side output: the build flow writes the PDB and uploads
+  it to the server that the build is activated against, at the moment the
   artifact is built — the same screen that already asks for the URL and the
-  preset. The file is `0600`, owned by whoever owns `server-data/` (the
+  preset, whichever entry you came in by (`sh manage.sh` → Protection, or
+  `sh tools/protect.sh app.lua` directly; the screens are the same). The file is `0600`, owned by whoever owns `server-data/` (the
   `lua-protect` service user once `setup.sh` has run), and it is the only
   artifact of the process that names the program.
 - **The artifact never contains the PDB in either mode.** Debug does not
@@ -161,29 +163,28 @@ The case that motivated the spec — a nil index in a release build:
 34  local function load_config(path)
 35      local config = read_json(path)
 36      local defaults = {retries = 3}
-37      for key, value in pairs(config) do          -- config is nil here
-38          defaults[key] = value
-39      end
-40      return defaults
-41  end
+37      local retries = config.retries             -- config is nil here
+38      defaults.retries = retries
+39      return defaults
+40  end
 ```
 
 Build and run:
 
 ```sh
 sh manage.sh protect src/app.lua --pdb          # --pdb does not exist yet (§6)
-lua dist/app.max.lua                            # crashes: index of nil 'config'
+lua dist/app.max.lua                            # crashes on line 37
 ```
 
-Today the operator sees `load_config:34: attempt to index a nil value (field
-'config')` — the definition line of the function, the name of the field being
-read, and nothing about statement 37 or the variable that was nil.
+Today the operator sees `load_config:34: attempt to index a nil value` — the
+definition line of the function and nothing about statement 37 or the local
+`config` that was nil (a release build stores its names as `(stripped)`).
 
 With the MVP the same paste into `sh manage.sh explain` renders:
 
 ```
 dist/app.max.lua    fp 1f3a9c2b0c41    stage 1    proto 12
-  pc 87                       ->  src/app.lua:37:26
+  pc 87                       ->  src/app.lua:37:23
   function       load_config   (defined at src/app.lua:34)
   locals         slot 3 = config     <- the value being indexed here
 ```
@@ -208,8 +209,9 @@ says, with exit code `2` and no traceback guessing.
   from a release one — and it still carries no names.
 - **Upload**: `POST /pdb/<fp>` on the activation server, admin token,
   `0600`, one file per fp, `--purge-data` removes the directory; the build
-  screen in `tools/protect.sh` calls it when `--pdb` is given and a server
-  is configured, and keeps a local copy when there is none.
+  screen in `tools/protect.sh` (also reached through `sh manage.sh` →
+  Protection) calls it when `--pdb` is given and a server is configured, and
+  keeps a local copy when there is none.
 - **Fetch**: `GET /pdb/<fp>` for a manager that does not hold the build.
 - **Natural next targets** after the Lua VM: the native module (MSVC `.pdb`
   for Windows and DWARF for ELF are already produced by the build, and

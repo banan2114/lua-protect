@@ -42,7 +42,11 @@ local PRESETS = {
         mangle_numbers = true,
         hide_runtime = true,
         obfuscate_loader = true,
-        dispatch = "auto",
+        -- Balanced pins the scattered-key tree (phase 1d, audit ruling): a
+        -- forced family draws nothing from the build RNG, so balanced
+        -- artifacts stay byte-identical to the pre-1d builder. max takes
+        -- the seed's pick ("auto"); an explicit --dispatch always wins.
+        dispatch = "tree",
     },
     max = {
         vm = "auto",
@@ -50,7 +54,9 @@ local PRESETS = {
         -- Production builds take the per-build dispatcher family (phase 1d):
         -- the seed picks between the scattered-key tree, the threaded
         -- handler table and the flat chain; an explicit --dispatch always
-        -- wins over the preset.
+        -- wins over the preset. max keeps "auto" (protection first); its
+        -- per-family medians are the recorded baseline and the flat 15%
+        -- criterion does not apply. balanced pins "tree" above.
         dispatch = "auto",
         string_mode = "inline",
         string_cache = 0,
@@ -3733,12 +3739,14 @@ local USAGE_GROUPS = {
   --no-superops               keep one VM instruction per primitive (fused
                              opcodes are on by default)
   --dispatch auto|tree|table|chain
-                             opcode dispatch: auto (default) = the seed picks
-                             the family per build; tree = balanced comparison
-                             tree over scattered keys; table = threaded handler
+                             opcode dispatch: tree = balanced comparison
+                             tree over scattered keys (what balanced pins);
+                             auto = the seed picks the family per build
+                             (what max pins); table = threaded handler
                              table (alias: ret): per-slot handler functions
-                             that tail-call the fetch step, so there is no central
-                             switch to pattern-match
+                             that tail-call the fetch step, so there is no
+                             central switch to pattern-match; chain = flat
+                             1..N chain, for measurements
   --proto-chain                encrypt each prototype under a key derived from
                              the previous one's plaintext: ids decode in order
                              only (default on in max, off elsewhere)

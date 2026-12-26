@@ -358,17 +358,17 @@ dialect_cases("cfxlua", LUA54_BIN,
     LUAJIT_BIN and write_host_external or nil)
 dialect_cases("luau", LUAU_BIN, write_host_inline, { no_cache = true, inline = true })
 
--- The max preset pins ret dispatch; the pure path must not care which
--- dispatcher the payload runtime runs.
+-- The max preset pins auto (per-build) dispatch; the pure path must not
+-- care which dispatcher the payload runtime runs.
 if LUA53_BIN and LUAJIT_BIN then
-    test("lua53 pure online with max (ret dispatch): serve cold", function()
+    test("lua53 pure online with max (auto dispatch): serve cold", function()
         local base = build_case("lua53", "max")
         local host = write_host_external(base)
         local out = run_host(LUA53_BIN, host, "serve", base, true)
-        assert(out == WANT, "ret-dispatch serve output differs:\n" .. out)
+        assert(out == WANT, "auto-dispatch serve output differs:\n" .. out)
     end)
 else
-    skip("lua53 pure online with max (ret dispatch): serve cold",
+    skip("lua53 pure online with max (auto dispatch): serve cold",
         "no lua5.3/luajit binary")
 end
 

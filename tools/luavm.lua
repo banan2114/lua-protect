@@ -3155,11 +3155,11 @@ local function emit(program, source_name, options)
     -- Dispatch switches on a per-build slot key from a shuffled table, via a balanced
     -- comparison tree over scattered keys (not 1,2,3... which pattern-matchers key on).
     -- Phase 1d, per-build dispatcher family: the build option selects the
-    -- dispatcher form the artifact carries. "auto" (the production default,
-    -- and what every preset pins) draws one value from the same build RNG
-    -- the rest of the emission uses, right here, so the pick reproduces
-    -- from the seed; the forced families draw nothing from the stream, so
-    -- a forced build emits exactly what the pre-1d builder emitted.
+    -- dispatcher form the artifact carries. "auto" (what the max preset pins)
+    -- draws one value from the same build RNG the rest of the emission uses,
+    -- right here, so the pick reproduces from the seed; the forced families
+    -- ("tree" is what the balanced preset pins) draw nothing from the stream,
+    -- so a forced build emits exactly what the pre-1d builder emitted.
     --   tree  - balanced comparison tree over scattered slot keys
     --   table - handler table indexed by the permuted opcode slot keys;
     --           handlers tail-call the fetch step (the old "ret" family)

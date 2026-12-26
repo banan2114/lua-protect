@@ -826,9 +826,11 @@
         document.querySelectorAll("#preset-seg button").forEach((b) => b.classList.remove("active"));
         btn.classList.add("active");
         state.preset = btn.dataset.val;
-        // Presets pin the dispatch mode, like the real builder: max ships
-        // threaded-code handlers, the others the comparison tree. Picking a
-        // dispatch by hand afterwards still wins.
+        // Presets pin the dispatch mode, like the real builder: balanced
+        // ships the comparison tree; max rolls the family from the seed
+        // (auto). The demo shows the threaded handler table for max, the
+        // family its speed budget accepts. Picking a dispatch by hand
+        // afterwards still wins.
         setDispatch(state.preset === "max" ? "ret" : "tree");
         updateBuilder();
       });
@@ -878,8 +880,9 @@ local _c = { "K9x2mP...", "7QvL0n...", "aB3zW8..." }
 local _k = 0x5f3a11c9
 local _s = (function(_t)
   -- chained frame decoder (window holds <= 2 plaintext frames)
-  -- scattered-key dispatch: balanced comparison tree by default,
-  -- position-rotated opcodes; threaded-code handlers with --dispatch ret
+  -- scattered-key dispatch: balanced comparison tree; max rolls the
+  -- family from the seed; position-rotated opcodes; threaded-code
+  -- handlers with --dispatch table
   -- masked string constants, cleared when cache=0
 end)(_c)
 return _s(...)`

@@ -812,12 +812,12 @@ test("dispatch mode is validated", function()
     end
 end)
 
-test("presets default to the per-build dispatcher (auto)", function()
-    -- Production builds take the seed-chosen family (phase 1d): the build
-    -- seed picks between tree, table and chain. An explicit dispatch always
-    -- wins over the preset.
-    assert(protect.preset("balanced").dispatch == "auto",
-        "balanced preset lost its auto dispatch")
+test("presets pin their dispatcher: balanced tree, max auto", function()
+    -- Phase 1d, audit ruling: balanced pins the forced tree (zero RNG draw,
+    -- byte-identical to pre-1d builds); max keeps the seed-chosen family.
+    -- An explicit dispatch always wins over the preset.
+    assert(protect.preset("balanced").dispatch == "tree",
+        "balanced preset lost its tree dispatch")
     assert(protect.preset("max").dispatch == "auto",
         "max preset lost its auto dispatch")
     -- An explicit choice still wins over the preset.
@@ -825,6 +825,16 @@ test("presets default to the per-build dispatcher (auto)", function()
         { preset = "max", dispatch = "tree", seed = 5 })
     assert(good and out, "explicit tree dispatch on max rejected: " .. tostring(out))
     assert(assert(loadstring(out))() == 42, "explicit tree dispatch on max changed execution")
+end)
+
+test("the balanced preset emits exactly what dispatch=tree builds", function()
+    -- Phase 1d, audit ruling: the balanced pin is byte-for-byte the old
+    -- forced tree, so pinned and forced builds must agree exactly.
+    local source = "local s = 0\nfor i = 1, 50 do s = s + i end\nreturn s"
+    local pinned = protect.protect(source, { preset = "balanced", seed = 7 })
+    local forced = protect.protect(source, { preset = "balanced", seed = 7, dispatch = "tree" })
+    assert(pinned == forced, "balanced preset diverged from the forced tree build")
+    assert(loadstring(pinned)() == 1275, "the pinned balanced build changed execution")
 end)
 
 test("native key holder options are validated", function()

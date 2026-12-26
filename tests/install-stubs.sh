@@ -81,13 +81,53 @@ esac
 exit 0
 STUB
 
-    for name in systemctl caddy; do
-        cat > "$BIN/$name" <<'STUB'
+    cat > "$BIN/systemctl" <<'STUB'
 #!/bin/sh
+# Fake systemctl with just enough state to be honest about what setup.sh asks:
+# `is-active` reads the flag the start/restart calls set (so a re-run sees the
+# service it started itself), `cat` reports a unit only when its file is there,
+# and stop/disable clears the flag again.
 printf '%s\n' "$*" >> "$LP_STATE/tool.calls"
+case "$*" in
+    "is-active --quiet lua-protect-activate")
+        [ -f "$LP_STATE/service.active" ] && exit 0
+        exit 3 ;;
+    "is-active --quiet caddy")
+        [ -f "$LP_STATE/caddy.active" ] && exit 0
+        exit 3 ;;
+    "cat lua-protect-activate")
+        [ -f "$LP_STATE/etc/systemd/system/lua-protect-activate.service" ] && exit 0
+        exit 1 ;;
+    "cat caddy")
+        [ -f "$LP_STATE/etc/caddy/Caddyfile" ] && exit 0
+        exit 1 ;;
+    "enable --now lua-protect-activate"|"start lua-protect-activate"|"restart lua-protect-activate")
+        : > "$LP_STATE/service.active" ;;
+    "disable --now lua-protect-activate"|"stop lua-protect-activate")
+        rm -f "$LP_STATE/service.active" ;;
+    "enable --now caddy"|"start caddy"|"restart caddy")
+        : > "$LP_STATE/caddy.active" ;;
+esac
 exit 0
 STUB
-    done
+
+    cat > "$BIN/caddy" <<'STUB'
+#!/bin/sh
+# Fake caddy: accepts every Caddyfile unless the case planted
+# $LP_STATE/caddy.validate.fail (which is how the restore path is driven).
+# Every call is logged, so the harness can see that validation came before any
+# restart.
+printf '%s\n' "$*" >> "$LP_STATE/tool.calls"
+printf '%s\n' "$*" >> "$LP_STATE/caddy.calls"
+case "$*" in
+    validate*)
+        if [ -f "$LP_STATE/caddy.validate.fail" ]; then
+            printf 'Error: adapting config using caddyfile: unrecognized directive: nonsense\n' >&2
+            exit 1
+        fi ;;
+esac
+exit 0
+STUB
 
     cat > "$BIN/ufw" <<'STUB'
 #!/bin/sh
@@ -171,6 +211,7 @@ new_case() { # new_case NAME -> $DIR
 run_setup() { # run_setup STEM (answers on stdin)
     RC=0
     LP_STATE="$DIR" PATH="$BIN:$PATH" SETUP_ETC="$DIR/etc" SETUP_ASSUME_ROOT=1 \
+        LUAJIT="$BIN/luajit" \
         sh "$DIR/repo/server/setup.sh" < "$1" > "$DIR/setup.out" 2>&1 || RC=$?
 }
 
@@ -179,7 +220,7 @@ run_uninstall() { # run_uninstall [args...]
     LP_STATE="$DIR" PATH="$BIN:$PATH" SETUP_ETC="$DIR/etc" SETUP_ASSUME_ROOT=1 \
         UNINSTALL_DATA="$DIR/repo/server-data" \
         UNINSTALL_CADDY_DATA="$DIR/caddy" \
-        UNINSTALL_KEYRING="$DIR/keyring.gpg" \
+        UNINSTALL_KEYRING="$DIR/keyring.gpg" LUAJIT="$BIN/luajit" \
         sh "$DIR/repo/server/uninstall.sh" "$@" < /dev/null \
         > "$DIR/uninstall.out" 2>&1 || RC=$?
 }
@@ -188,6 +229,12 @@ run_uninstall() { # run_uninstall [args...]
 # variables, because every case starts a new directory.
 unit_path() { printf '%s\n' "$DIR/etc/systemd/system/lua-protect-activate.service"; }
 caddy_path() { printf '%s\n' "$DIR/etc/caddy/Caddyfile"; }
+
+# Lines whose trailing spaces/CR are stripped equal to $1, as a count.
+count_line() { # count_line FILE LITERAL
+    awk -v want="$2" '{ line = $0; sub(/[ \t\r]+$/, "", line); if (line == want) n++ }
+        END { print n + 0 }' "$1"
+}
 
 # Ports opened/closed through ufw, one call per line ("allow 9443/tcp").
 ufw_calls() { cat "$DIR/ufw.calls" 2>/dev/null || true; }
@@ -252,10 +299,26 @@ else
 fi
 
 # ------------------------------------------------------------------ case 3 --
-header "re-run with :80 still taken (the port must not drift)"
-printf 'example.com\n' > "$DIR/answers-rerun"        # HOST, then EOF
+header "re-run with :80 still taken (port must not drift, approve switch restarts)"
+printf 'example.com\n\nn\n' > "$DIR/answers-rerun"  # HOST, days Enter, open
+: > "$DIR/tool.calls"                                # only this run's calls
 run_setup "$DIR/answers-rerun"
 [ "$RC" = 0 ] && ok "re-run exits 0" || bad "re-run exits $RC"
+if grep -qx 'restart lua-protect-activate' "$DIR/tool.calls" 2>/dev/null; then
+    ok "the running service was restarted (approve switch takes effect)"
+else
+    bad "no restart of lua-protect-activate in systemctl calls"
+fi
+if grep -qx 'enable --now lua-protect-activate' "$DIR/tool.calls" 2>/dev/null; then
+    bad "enable --now was used on an already running service"
+else
+    ok "no enable --now on a running service"
+fi
+if grep -qx 'ACTIVATION_APPROVE=open' "$DIR/repo/server-data/config.env"; then
+    ok "the approve switch reached config.env"
+else
+    bad "ACTIVATION_APPROVE was not switched to open"
+fi
 grep -q "previous run's port 8880 reused" "$DIR/setup.out" &&
     ok "the previous port is reused" || bad "no reuse message"
 if grep -q 'Caddy HTTP port (outside)' "$DIR/setup.out"; then
@@ -353,6 +416,160 @@ if grep -q 'Firewall: port 8880 closed' "$DIR/uninstall.out"; then
     ok "the actual port is printed"
 else
     bad "the closed port is not printed"
+fi
+
+# ------------------------------------------------------------------ case 7 --
+header "stock Debian Caddyfile + busy :80 (the placeholder site goes)"
+new_case stock-80
+printf '80 xray\n' > "$DIR/ss.conf"
+printf ':80 {\n\troot * /usr/share/caddy\n\tfile_server\n}\n' > "$(caddy_path)"
+printf 'example.com\n\n\n\n' > "$DIR/answers"
+run_setup "$DIR/answers"
+[ "$RC" = 0 ] && ok "setup exits 0" || bad "setup exits $RC"
+if [ "$(count_line "$(caddy_path)" ':80 {')" = 0 ]; then
+    ok "the stock :80 site is gone"
+else
+    bad "the stock :80 site is still in the Caddyfile"
+fi
+grep -q 'Removed the untouched stock Caddy site' "$DIR/setup.out" &&
+    ok "removing it is reported" || bad "the removal is not reported"
+grep -qx '	http_port 8880' "$(caddy_path)" 2>/dev/null &&
+    ok "http_port 8880 written" || bad "no http_port 8880 line"
+grep -q 'lua-protect activation' "$(caddy_path)" &&
+    ok "our site block is there" || bad "our site block is missing"
+grep -q 'validate' "$DIR/caddy.calls" 2>/dev/null &&
+    ok "caddy validate ran on the finished file" || bad "caddy validate was not called"
+
+# ------------------------------------------------------------------ case 8 --
+header "explicit :80 site + busy :80 (refused before config.env is written)"
+new_case explicit-80
+printf '80 xray\n' > "$DIR/ss.conf"
+printf ':80 {\n\trespond "mine"\n}\n' > "$(caddy_path)"
+cp "$(caddy_path)" "$DIR/caddy-before"
+printf 'example.com\n\n\n\n' > "$DIR/answers"
+run_setup "$DIR/answers"
+[ "$RC" != 0 ] && ok "setup refuses (exit $RC)" ||
+    bad "setup ran past an explicit :80 site"
+grep -q "explicit ':80' site" "$DIR/setup.out" &&
+    ok "the :80 site is named" || bad "no explanation of the :80 conflict"
+if diff "$DIR/caddy-before" "$(caddy_path)" >/dev/null 2>&1; then
+    ok "the Caddyfile is untouched"
+else
+    bad "the Caddyfile was modified"
+fi
+if [ -f "$DIR/repo/server-data/config.env" ]; then
+    bad "config.env was written before the refusal"
+else
+    ok "config.env was not written"
+fi
+
+# ------------------------------------------------------------------ case 9 --
+header "re-run with the previous config and its ports (Enter keeps everything)"
+new_case rerun-keep
+printf '80 xray\n8880 caddy\n9555 caddy\n18090 luajit\n' > "$DIR/ss.conf"
+printf '# lua-protect http_port (added by server/setup.sh; must stay the first block)\n{\n\thttp_port 8880\n}\n\n# lua-protect activation (added by server/setup.sh)\nhttps://example.com:9555 {\n    reverse_proxy 127.0.0.1:18090\n}\n' > "$(caddy_path)"
+mkdir -p "$DIR/repo/server-data"
+printf 'ACTIVATION_HOST=127.0.0.1\nACTIVATION_PORT=18090\nACTIVATION_DAYS=7\nACTIVATION_APPROVE=open\nACTIVATION_URL=https://example.com:9555/activate\n' > "$DIR/repo/server-data/config.env"
+: > "$DIR/repo/server-data/secret.key"
+: > "$DIR/repo/server-data/signer.key"
+: > "$DIR/service.active"
+printf 'example.com\n\n\n' > "$DIR/answers"
+run_setup "$DIR/answers"
+[ "$RC" = 0 ] && ok "re-run exits 0" || bad "re-run exits $RC"
+cfg="$DIR/repo/server-data/config.env"
+grep -qx 'ACTIVATION_DAYS=7' "$cfg" &&
+    ok "Enter kept the 7-day lease" || bad "ACTIVATION_DAYS changed to $(sed -n 's/^ACTIVATION_DAYS=//p' "$cfg")"
+grep -qx 'ACTIVATION_APPROVE=open' "$cfg" &&
+    ok "Enter kept approve=open" || bad "ACTIVATION_APPROVE changed to $(sed -n 's/^ACTIVATION_APPROVE=//p' "$cfg")"
+grep -qx 'ACTIVATION_PORT=18090' "$cfg" &&
+    ok "Enter kept the backend port 18090" || bad "ACTIVATION_PORT changed to $(sed -n 's/^ACTIVATION_PORT=//p' "$cfg")"
+grep -qx 'ACTIVATION_URL=https://example.com:9555/activate' "$cfg" &&
+    ok "Enter kept the HTTPS port 9555" || bad "ACTIVATION_URL changed to $(sed -n 's/^ACTIVATION_URL=//p' "$cfg")"
+grep -q "previous run's service" "$DIR/setup.out" &&
+    ok "the previous run's own service is recognised" || bad "no 'previous run's service' line"
+if grep -q 'Leave it running and stop it yourself later' "$DIR/setup.out"; then
+    bad "STOP_MANUAL was asked about our own service"
+else
+    ok "no STOP_MANUAL prompt for our own service"
+fi
+if grep -q 'Caddy HTTP port (outside)' "$DIR/setup.out"; then
+    bad "the HTTP port was asked again on the re-run"
+else
+    ok "no HTTP port question on the re-run"
+fi
+
+# ----------------------------------------------------------------- case 10 --
+header "operator's global block saved with trailing space/CR (http_port goes inside)"
+new_case global-trailing
+printf '{   \r\n\temail admin@example.com\r\n}\r\n' > "$(caddy_path)"
+printf 'example.com\n\n\n' > "$DIR/answers"
+run_setup "$DIR/answers"
+[ "$RC" = 0 ] && ok "setup exits 0" || bad "setup exits $RC"
+n=$(count_line "$(caddy_path)" '{')
+if [ "$n" = 1 ]; then
+    ok "still exactly one global block"
+else
+    bad "global blocks in the Caddyfile: $n"
+fi
+grep -qx '	http_port 80' "$(caddy_path)" 2>/dev/null &&
+    ok "http_port written inside the existing block" || bad "no http_port line"
+grep -q 'Set http_port 80 inside the Caddyfile' "$DIR/setup.out" &&
+    ok "it is reported as the operator's block" || bad "the block was not recognised"
+if [ "$(grep -c 'email admin@example.com' "$(caddy_path)")" = 1 ]; then
+    ok "the operator's email directive is still there"
+else
+    bad "the email directive was lost or duplicated"
+fi
+
+# ----------------------------------------------------------------- case 11 --
+header "directive added inside our block survives a re-run"
+new_case email-kept
+printf 'example.com\n\n\n' > "$DIR/answers"
+run_setup "$DIR/answers"
+[ "$RC" = 0 ] || bad "the first install failed (exit $RC)"
+awk '{ print; if ($0 ~ /^[ \t]*http_port /) print "\temail admin@example.com" }' \
+    "$(caddy_path)" > "$DIR/cf.in" && cat "$DIR/cf.in" > "$(caddy_path)"
+printf 'example.com\n\n\n' > "$DIR/answers-rerun"
+run_setup "$DIR/answers-rerun"
+[ "$RC" = 0 ] && ok "re-run exits 0" || bad "re-run exits $RC"
+if [ "$(grep -c 'email admin@example.com' "$(caddy_path)")" = 1 ]; then
+    ok "the email directive survived exactly once"
+else
+    bad "email directive count after the re-run: $(grep -c 'email admin@example.com' "$(caddy_path)")"
+fi
+if [ "$(grep -c '^	http_port ' "$(caddy_path)")" = 1 ]; then
+    ok "still exactly one http_port line"
+else
+    bad "http_port lines: $(grep -c '^	http_port ' "$(caddy_path)")"
+fi
+if awk '/email admin@example.com/ { e = NR } /lua-protect activation/ { a = NR }
+    END { exit(e && a && e < a ? 0 : 1) }' "$(caddy_path)"; then
+    ok "the directive is still inside the global block"
+else
+    bad "the directive moved out of the global block"
+fi
+
+# ----------------------------------------------------------------- case 12 --
+header "caddy validate rejects the file (the backup is restored, nothing restarts)"
+new_case validate-fail
+printf 'example.org {\n\trespond "hi"\n}\n' > "$(caddy_path)"
+cp "$(caddy_path)" "$DIR/caddy-before"
+: > "$DIR/caddy.validate.fail"
+printf 'example.com\n\n\n' > "$DIR/answers"
+run_setup "$DIR/answers"
+[ "$RC" != 0 ] && ok "setup refuses (exit $RC)" ||
+    bad "setup continued after caddy validate failed"
+grep -q 'Restored the previous Caddyfile from' "$DIR/setup.out" &&
+    ok "the restore is reported" || bad "no restore message"
+if diff "$DIR/caddy-before" "$(caddy_path)" >/dev/null 2>&1; then
+    ok "the Caddyfile is byte-for-byte what it was"
+else
+    bad "the Caddyfile was not restored"
+fi
+if grep -q 'restart caddy' "$DIR/tool.calls" 2>/dev/null; then
+    bad "Caddy was restarted anyway"
+else
+    ok "Caddy was not restarted"
 fi
 
 # --------------------------------------------------------------------- end --

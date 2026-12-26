@@ -22,8 +22,16 @@ port) and names whoever already listens there. It never stops a process
 it did not start: a non-Caddy owner of :80 (xray, a panel, an older web
 server) is reported, the next free port from 8880 is offered, and the
 answer goes into the Caddyfile as the global `http_port` option and into
-ufw instead of 80. The manual way below does the same steps by hand and
-is unchanged:
+ufw instead of 80.
+
+Two rules keep a re-run safe. First, the Caddyfile is read -- and refused
+-- before `server-data/config.env` is rewritten: a run that is going to
+complain about a port or a site block has changed nothing on disk. Second,
+what the previous run answered is the default at every prompt (lease
+length, approve mode, and the outside/backend ports), so Enter on a re-run
+keeps a paid-for lease length and a certificate that already exists
+instead of quietly resetting them. The manual way below does the same
+steps by hand and is unchanged:
 
 ```sh
 make server-init     # creates keys and server-data/config.env
@@ -35,7 +43,9 @@ make server-status   # queries health and admin summary
 `init` creates `server-data/` with `secret.key`, `signer.key`, `config.env`,
 `revoked.txt` and an admin token. Every knob lives in `config.env`
 (`ACTIVATION_HOST`, `ACTIVATION_PORT`, `ACTIVATION_DAYS`, `ACTIVATION_APPROVE`,
-`ACTIVATION_ADMIN_PORT`, ...) -- edit it and restart the server.
+`ACTIVATION_ADMIN_PORT`, ...) -- edit it and restart the server. It has to be
+a real file: `setup.sh` refuses to write `config.env` through a symlink
+instead of following it somewhere else.
 
 Defaults worth knowing before you go to production:
 
@@ -172,11 +182,23 @@ Caddy HTTP port (outside) [8880]:
 
 Accept the suggestion (anything free at or above 8880) and the script:
 
+- backs the Caddyfile up once, before it changes anything in it, and
+  restores exactly that copy if Caddy then rejects the result;
+- removes the Debian package's stock placeholder site -- the untouched
+  `:80 { root * /usr/share/caddy; file_server }` -- because Caddy cannot
+  hold :80 for it while its HTTP port is something else. A `:80` site with
+  any other content is **your** site: the script names it, says what to do
+  and stops without touching the file (nothing at all is written in that
+  case, `config.env` included);
 - writes `http_port <port>` into the Caddyfile's global options block --
   that block has to be the first block in the file and there can be only
   one, so the script keeps its own marked copy on top, or adds the line
   inside a global block you wrote yourself; an `http_port` already set
-  there to a different value stops the run instead of being overridden;
+  there to a different value stops the run instead of being overridden.
+  The block is matched with trailing spaces and CRs ignored (a Caddyfile
+  edited on Windows or in a panel still counts), and a directive you added
+  inside the script's own block -- `email`, `acme_ca` -- is carried over
+  to the next run instead of being dropped with it;
 - opens that port in ufw instead of 80;
 - validates the answer: a number 1-65535 that differs from the outside
   HTTPS port and the backend port, otherwise it stops (leading zeros are
@@ -185,6 +207,20 @@ Accept the suggestion (anything free at or above 8880) and the script:
   instead of asking again (`previous run's port 8880 reused`) -- as long
   as that port is still free or Caddy's own. A port someone else grabbed
   in the meantime is not reused; the question comes back.
+
+Once the file is complete the script runs `caddy validate` on it -- Caddy's
+own parser, no service touched -- and only then restarts Caddy; a file Caddy
+rejects is put back from the backup and the run stops with the parser's
+message. The backend is handled the same way: a re-run that finds the
+service already running **restarts** it (a plain `enable --now` on a running
+unit does nothing, so a changed lease length or approve mode would never be
+picked up), and starts it only when it was not running. A backend that
+answers `/health` on the port you are about to reuse is checked first: if it
+is the script's own unit, that is said (`that is the previous run's service;
+it will be restarted with the new settings.`) and nothing is asked and
+nothing is killed. Only an unknown process on that port prompts, and the
+prompt's default keeps it running -- the run then says the service will not
+be able to bind until it stops.
 
 Be clear about what that costs: **HTTP-01 cannot work without :80**. The
 first certificate then has to come from one of these instead:

@@ -2003,5 +2003,85 @@ test("entry arguments are load-bearing: swapping two real bindings breaks the bu
         "swapping two real entry arguments changed nothing (result " .. tostring(result) .. ")")
 end)
 
+-- Meta-instructions (VM phase 1c, secure tier): the audit's external proofs,
+-- codified so CI guards them.
+test("secure builds carry meta-instructions; base builds do not", function()
+    local source = [[
+local total = 0
+for i = 1, 120 do
+    local j = i * i + i
+    total = total + j % 11
+    if total > 1000000 then total = total - 1000000 end
+end
+return total
+]]
+    local expected = (function()
+        local total = 0
+        for i = 1, 120 do
+            local j = i * i + i
+            total = total + j % 11
+            if total > 1000000 then total = total - 1000000 end
+        end
+        return total
+    end)()
+
+    local secure, info = vm.emit(vm.compile(source), "meta.lua", { seed = 7, preset = "max" })
+    assert(info and info.meta, "the secure build returned no meta statistics")
+    assert(info.meta.inserted > 0, "the secure build inserted no meta-instructions")
+    -- The secure tier documents 8-13%; rand() in emit() is 1-based, so the code
+    -- as merged draws 9-14% (seed 7 observes 14). The upper bound here admits
+    -- the one-line fix (7 + rand(6)) without loosening this test.
+    assert(info.meta.density >= 8 and info.meta.density <= 14,
+        "density outside 8-14: " .. tostring(info.meta.density))
+    assert(info.meta.victims and #info.meta.victims > 0,
+        "the secure build recorded no victims")
+    assert(loadstring(secure)() == expected, "the secure build returned the wrong value")
+
+    local base, base_info = vm.emit(vm.compile(source), "meta-base.lua", { seed = 7 })
+    assert(base_info == nil, "the base build returned build info, expected none")
+    assert(loadstring(base)() == expected, "the base build returned the wrong value")
+end)
+
+test("a visible max build's META handler is load-bearing", function()
+    local source = "local t = 0\nfor i = 1, 60 do t = t + i * i end\nreturn t"
+    local expected = 0
+    for i = 1, 60 do expected = expected + i * i end
+
+    -- Precondition: with this seed and sample the meta pass covers at least one
+    -- instruction -- otherwise the sabotage below would pass vacuously. (A
+    -- visible build returns no build info, so the stats come from a hidden
+    -- sibling built with the same seed.)
+    local _, info = vm.emit(vm.compile(source), "meta-assert.lua", { seed = 7, preset = "max" })
+    assert(info and info.meta and info.meta.inserted > 0,
+        "no meta-instructions inserted with seed 7; the load-bearing check would be vacuous")
+
+    local visible = vm.emit(vm.compile(source), "meta-visible.lua",
+        { seed = 7, preset = "max", hide_runtime = false, rename_runtime = false })
+    -- The META handler can appear more than once: besides the live slot, the
+    -- dead-instruction decoys copy random handler bodies, so this text may also
+    -- sit at one (or more) never-decoded slot keys. Neutralise every occurrence
+    -- so the live handler is guaranteed included.
+    local anchor = "__frame.__meta={ops=a,opa=b}"
+    local occurrences, p = 0, 1
+    while true do
+        local a, b = visible:find(anchor, p, true)
+        if not a then break end
+        occurrences = occurrences + 1
+        p = b + 1
+    end
+    assert(occurrences >= 1, "META handler not found in the visible build")
+    local sabotaged, hits = visible:gsub("__frame%.__meta={ops=a,opa=b}", "__frame.__meta=nil")
+    assert(hits == occurrences, "gsub replaced " .. hits .. " of " .. occurrences .. " occurrences")
+
+    -- The intact build runs and returns the expected value.
+    assert(loadstring(visible)() == expected,
+        "the intact visible max build returned the wrong value")
+    -- With the handler neutralised, covered instructions misdecode: the
+    -- sabotaged build either errors or computes a wrong value.
+    local ok, result = pcall(function() return assert(loadstring(sabotaged))() end)
+    assert(not ok or result ~= expected,
+        "sabotaging the META handler changed nothing (result " .. tostring(result) .. ")")
+end)
+
 print(string.format("\n%d/%d VM tests passed", total - failed, total))
 if failed > 0 then os.exit(1) end

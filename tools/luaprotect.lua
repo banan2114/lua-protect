@@ -1269,6 +1269,9 @@ local function obfuscate_options(resolved, flow, dynamic_compiler, string_mode)
         native_key = resolved.native_key,
         name = resolved.name,
         entropy_keys = resolved.entropy_keys,
+        -- Resolved-flag plumbing for the VM's secure-tier gate (VM 1c):
+        -- preset max (or secure_online/pure_online) enables meta-instructions.
+        preset = resolved.preset,
     }
     return options
 end

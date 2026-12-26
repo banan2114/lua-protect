@@ -724,6 +724,10 @@ function M.obfuscate(source, options)
             proto_chain = options.proto_chain,
             carry_pct = options.carry_pct,
             carry_hoist = options.carry_hoist,
+            -- Plumbing only (VM 1c): the resolved preset reaches the emitter
+            -- so the secure tier (max/secure_online/pure_online) can gate
+            -- meta-instructions. Never reinterpreted elsewhere.
+            preset = options.preset,
         })
     end
 

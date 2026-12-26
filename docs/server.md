@@ -55,6 +55,9 @@ Defaults worth knowing before you go to production:
   a bearer token, and the builder refuses non-loopback `http://` URLs.
 - The admin API (default port 8081) is loopback-only by design and wants
   the bearer token from `config.env`; it is never reachable from outside.
+  Besides the operator verbs it serves the build-symbol store at
+  `/admin/pdb/<fp>` (upload `POST`, fetch `GET`, 12-hex build mark, 0600
+  files under `server-data/pdb/`) -- see [`pdb.md`](pdb.md).
 
 ### The service runs as `lua-protect`, not root
 

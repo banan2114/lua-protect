@@ -12,8 +12,10 @@
 - Static GitHub Pages site (`site/`) documenting every topic in `docs/`, with an interactive CLI builder.
 - Per-ref concurrency group in `ci.yml`: a fresh push supersedes the queued PR run instead of duplicating it.
 - Performance gate (`tools/perf.lua`, run in CI): VM speed ratio and artifact size budgeted for both `balanced` and `max`+table (threaded handler-table dispatch).
+- Per-function VM tiers (`--@vm(secure|fast|none)`, phase 2a): attach a tier to one function definition at a time — `secure` (max-equivalent per-proto knobs: block shuffle forced on, build-global fusion catalogue as drawn), `fast` (fusion ON, block shuffle OFF for the proto), `none` (the function is lifted out of the VM with the `--vm except` splice; the rest of the chunk is still virtualized). Nested definitions inherit the parent tier and may switch back and forth. META, the dispatch family and decoy synthesis remain build-global, and attribute-free builds are byte-identical to the previous builder (sha256-verified). `none` is pre-TRANSFORM; phase 2b (TRANSFORM) is next.
 
 ## Open / Future Ideas
 
+- TRANSFORM (phase 2b): the designed middle ground between the VM and plain source, replacing the pre-TRANSFORM `--@vm(none)` hand-splice with a real transform pass; the 2a boundary (nested `none`, `secure`/`fast` inside `none`) is where it picks up.
 - Fix the macOS CI native build: the `libox` compile step fails on the macOS runner, leaving the native suite at 24/94 there while Linux and Windows are green.
 - Ongoing fuzzing and red-team passes against `max` builds.

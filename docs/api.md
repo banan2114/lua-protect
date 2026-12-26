@@ -35,8 +35,87 @@ local artifact, info = luaprotect.protect(source, {
 - `provenance`: one printable ownership line (<=160 bytes) prepended to the artifact with its build record; `--provenance` on the CLI.
 - `live_decoys`: run decoy prototypes once after the chunk (default: on in `max` VM builds, off elsewhere; `--no-live-decoys` opts out).
 
+## Per-function VM tiers (`--@vm(secure|fast|none)`, phase 2a)
+
+A line comment `--@vm(secure|fast|none)` on the line immediately preceding a supported function-definition statement attaches the tier to **that function only**:
+
+```lua
+--@vm(secure)
+local function activate(key)
+    -- ...runs with the max-equivalent per-proto knobs
+end
+
+--@vm(fast)
+local function hot(n)
+    -- ...balanced VM for this subtree, shuffle off
+end
+
+--@vm(secure)
+local function outer(x)
+    local function inner(y)      -- inherits secure
+        return y * 2
+    end
+    --@vm(fast)
+    local function nested(z)     -- switches to fast
+        --@vm(secure)
+        local function deep(w)   -- switches back to secure
+            return w + 1
+        end
+        return deep(z)
+    end
+    return inner(x) + nested(x)
+end
+
+--@vm(none)
+local function build_menu()      -- host speed, outside the VM entirely
+    return { "New", "Open", "Quit" }
+end
+```
+
+### Attachment forms (fixed)
+
+- `local function f(...)` — top level or nested, any depth.
+- `function a.b(...)` / `function obj:m(...)` — dotted and method forms.
+- `name = function(...)` — including `local name = function(...)`, dotted paths (`t.x = function(...)`), and heads where the `function` keyword starts on a later line than the statement:
+
+```lua
+--@vm(secure)
+t.x =
+    function(...) end
+```
+
+The attribute must be on the line immediately above the **statement**; nothing may come between. Nested definitions **inherit** the parent tier unless they carry their own attribute, and may switch back and forth (secure → fast → secure, any number of levels). Each attribute names exactly one definition; two supported definitions on the line an attribute points at are ambiguous and refused.
+
+### What is not supported (loud build error, never silently ignored)
+
+- Anonymous callbacks passed as arguments (`f(function() ... end)`) and function values in table constructor fields (`{ cb = function() ... end }`) — out of scope.
+- Any other attachment shape: `return function() ... end`, bracket targets (`t["k"] = function(...) end`), multi-target assignment (`local a, b = function(...) end`).
+- An attribute on any other line than the one directly above the statement, a trailing comment carrying the directive (`local function f() --@vm(fast)`), a second attribute above the same definition, or an unknown/malformed tier. All are hard build errors.
+- `--@vm(none)` **nested** inside a function that stays in the VM — a nested subtree cannot leave the proto tree. Move the attribute to the outermost function, make the enclosing subtree `--@vm(none)` too, or split the inner one out.
+- `--@vm(secure|fast)` nested **inside** a top-level `--@vm(none)` — the plain half is one source build and cannot host VM tiers.
+- `--@vm` anywhere in `--dialect luau|lua52|lua53|cfxlua` sources (attributes are Lua 5.1 syntax and dialect sources never reach the VM), with `--vm off`, with `--preset fast`, or combined with `--vm selective|except` (two split mechanisms cannot describe one chunk). The literal string `--@vm` outside strings and long comments is reserved syntax everywhere, including in prose comments — a build containing it is refused, not built.
+- `--@vm` inside a string or long comment is data and does not act as an attribute.
+
+### Tier semantics
+
+- **`secure`** — the function compiles with the max-equivalent per-proto knobs that exist today: the block shuffle is forced on for that proto (it overrides `--no-shuffle-blocks`), and the fusion catalogue (build-global) is used as drawn. **META and the dispatch family remain build-global in 2a: a secure-tier function in a non-secure build does NOT get META.** In a `max` (or `secure_online`/`pure_online`) build the secure function is covered like every other proto. Decoy synthesis (`junk_protos`/`live_decoys`), string virtualization, numeric regions and every other build-global pass are likewise *not* re-scoped per proto. `--no-superops` empties the fusion catalogue for the whole build, secure tier included.
+- **`fast`** — the balanced VM for that subtree with fusion ON and the block shuffle OFF for that proto (overriding the build default). Decoys stay build-global — they are copies of whole prototypes and there is no per-proto decoy pass.
+- **`none`** — the existing source-obfuscation pipeline for that subtree. **In 2a, `none` is pre-TRANSFORM**: the function is lifted out of the VM entirely with the `--vm except` machinery. The host half is a plain prologue holding the marked functions; the VM half is the rest of the chunk, with mentions re-pointed at the host table. Consequences, identical to `--vm except`:
+  - Top level only (`local function`, `function a.b`, `name = function` at chunk scope). Nested `none` inside a top-level `none` definition stays plain with the rest of it.
+  - A lifted function **may not read chunk locals** — they now live in the VM half. Pass them as arguments or use globals; the build is refused with the offending local named otherwise.
+  - The host half runs before the VM half; `return` and `...` keep their meaning in the VM tail.
+  - TRANSFORM (phase 2b) is the designed replacement for hand-splicing; `none` in 2a is the pre-TRANSFORM behavior and is documented as such.
+
+### Byte identity
+
+Builds whose source contains no `--@vm` are byte-identical to the pre-2a builder at the same seed and options (`balanced`/`max`/`fast`, verified by sha256 and by `make examples` leaving `dist/` untouched).
+
+### `info` fields
+
+Attributed builds report `info.tiers`: a list of `{ line, tier, name }` for every recognized attribute, in file order of attachment. Attribute-free builds carry no `tiers` field.
+
 ## `info` Fields
 
-Contains resolved build metadata: `preset`, `dialect`, `dialect_reason` (why auto-detection chose a non-`lua51` dialect; absent for the `lua51` default and for explicit choices), `seed`, `vm_used`, `size_in`, `size_out`, and optional payload/stage digests.
+Contains resolved build metadata: `preset`, `dialect`, `dialect_reason` (why auto-detection chose a non-`lua51` dialect; absent for the `lua51` default and for explicit choices), `seed`, `vm_used`, `size_in`, `size_out`, and optional payload/stage digests. Attributed builds report `info.tiers` (see the tiers section above).
 
 Run `luajit tools/luaprotect.lua --help all` for the complete list of CLI flags.

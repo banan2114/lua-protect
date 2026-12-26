@@ -16,3 +16,4 @@ luajit tools/luaprotect.lua app.lua -o dist/app.lua --vm selective --vm-fns chec
 
 - Read-only chunk locals are bridged across the boundary; reassigned locals are rejected with the variable name.
 - Available for `--dialect lua51` only.
+- Cannot be combined with `--@vm` attributes (`--vm selective|except` and the per-function tiers are two split mechanisms for one chunk); the literal `--@vm` is reserved — see `docs/api.md` (Per-function VM tiers).

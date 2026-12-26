@@ -728,6 +728,9 @@ function M.obfuscate(source, options)
             -- so the secure tier (max/secure_online/pure_online) can gate
             -- meta-instructions. Never reinterpreted elsewhere.
             preset = options.preset,
+            -- Phase 2a: per-proto tier map (innermost interval per line), or
+            -- nil for attribute-free builds, which must stay byte-identical.
+            tiers = options.tiers,
         })
     end
 

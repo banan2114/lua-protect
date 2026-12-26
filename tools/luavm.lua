@@ -1747,6 +1747,21 @@ end
 
 local function emit(program, source_name, options)
     options=options or {}
+    -- Phase 2a, per-function tier attributes: resolve the --@vm interval map
+    -- to a tier per proto once, up front. Attribute-free builds pass no
+    -- tiers and take the byte-identical path.
+    if options.tiers then
+        local tiers = options.tiers
+        for _, proto in ipairs(program.protos) do
+            local line = proto.linedefined or 0
+            for _, interval in ipairs(tiers) do -- innermost (smallest) first
+                if line >= interval.from and line <= interval["to"] then
+                    proto.tier = interval.tier
+                    break
+                end
+            end
+        end
+    end
     -- String literals: with the module present the pool rebuild runs in
     -- ox_vstr() instead of Lua (see STR_BODY_NATIVE). native.strings = false
     -- keeps the old Lua path for comparison builds.
@@ -2134,7 +2149,15 @@ local function emit(program, source_name, options)
     local function shuffled_proto(proto, fused, proto_id)
         local code, lines = fused.code, fused.lines
         local n = #code
-        if n < 2 or options.shuffle_blocks == false then
+        -- Phase 2a: shuffle is per-proto when a tier says so; otherwise the
+        -- build option governs everything, exactly as before.
+        local shuffle = options.shuffle_blocks
+        if proto.tier == "fast" then
+            shuffle = false
+        elseif proto.tier == "secure" then
+            shuffle = true
+        end
+        if n < 2 or shuffle == false then
             local copy = {}
             for key, value in pairs(proto) do copy[key] = value end
             copy.code, copy.lines = code, lines
@@ -2326,6 +2349,9 @@ local function emit(program, source_name, options)
         -- the run the C dispatcher can execute. find() runs again afterwards on
         -- the fused stream: what it returns then is what gets a NUM in front of
         -- it, so a region that fusion made unreachable is simply not used.
+        -- (The fusion catalogue is build-global; tiered protos take the same
+        -- catalogue. --no-superops empties it for the whole build, secure
+        -- tier included.)
         local frozen
         if num_enabled then
             local pre = numeric.find(original.code)

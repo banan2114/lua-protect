@@ -80,9 +80,16 @@ end
 local function mark(ctx, options)
     local vt, got = {}, {}
     for _, name in ipairs(options.names or {}) do vt[name] = true end
+    -- Phase 2a: `--@vm(none)` lifts named top-level functions out of the VM;
+    -- same matching rule as `names`, the other side of the boundary.
+    for _, name in ipairs(options.plain_names or {}) do vt[name] = "plain" end
     for _, def in ipairs(ctx.tops) do
         local simple = simple_name(def)
-        if vt[def.name] or (simple and vt[simple]) then got[def] = "vm" end
+        if vt[def.name] == "plain" or (simple and vt[simple] == "plain") then
+            got[def] = "plain"
+        elseif vt[def.name] or (simple and vt[simple]) then
+            got[def] = "vm"
+        end
     end
 
     local line = 1
@@ -351,7 +358,7 @@ local function build_only(ctx, got, options)
     -- they would point at exactly the lifted functions.
     local kept = {}
     for text in (plain .. "\n"):gmatch("([^\n]*)\n") do
-        if not text:match(PRAGMA) then kept[#kept + 1] = text end
+        if text:match(PRAGMA) or text:match("^%s*%-%-@vm%(") then kept[#kept + 1] = "" else kept[#kept + 1] = text end
     end
     plain = table.concat(kept, "\n")
 
@@ -486,9 +493,11 @@ local function build_except(ctx, got, options)
     end
 
     local vm_source = apply_edits(ctx.source, edits)
+    -- Phase 2a: attribute lines are blanked in place (not deleted), so the
+    -- VM half keeps the author's line numbers.
     local kept = {}
     for text in (vm_source .. "\n"):gmatch("([^\n]*)\n") do
-        if not text:match(PRAGMA) then kept[#kept + 1] = text end
+        if text:match(PRAGMA) or text:match("^%s*%-%-@vm%(") then kept[#kept + 1] = "" else kept[#kept + 1] = text end
     end
 
     return {

@@ -1282,6 +1282,10 @@ local function obfuscate_options(resolved, flow, dynamic_compiler, string_mode)
         -- Resolved-flag plumbing for the VM's secure-tier gate (VM 1c):
         -- preset max (or secure_online/pure_online) enables meta-instructions.
         preset = resolved.preset,
+        -- Phase 2a: transient, set by protect_impl when the source carries
+        -- --@vm attributes (innermost interval per line). Never accepted as a
+        -- user option: OPTION_KEYS does not list it.
+        tiers = resolved.tiers,
     }
     return options
 end
@@ -1403,6 +1407,92 @@ local function protect_selective(source, resolved, dynamic_compiler, warnings)
             plain_bytes = #plain_output,
             vm_bytes = #vm_output,
         },
+        dialect = resolved.dialect, dialect_reason = resolved.dialect_reason,
+        warnings = warnings,
+    }
+end
+
+-- Phase 2a: `--@vm(none)` on top-level definitions. The marked functions are
+-- kept at host speed with the `--vm except` machinery (same halves, same
+-- bridge table), the rest of the chunk is virtualized with the tier map, and
+-- both ship as one artifact. Nested secure/fast subtrees keep their tier.
+-- Nothing here runs for attribute-free builds.
+local function protect_tiers(source, resolved, dynamic_compiler, warnings, resolution)
+    -- The host table name stays fixed with --seed (per build) so it does not
+    -- collide with anything the program uses.
+    local salt = resolved.seed or math.random(0, 65535)
+    local table_name = string.format("__luaprotect_none_%04x", salt % 65536)
+    local names = {}
+    for _, def in ipairs(resolution.none_top) do
+        names[#names + 1] = def.name
+        if def.simple then names[#names + 1] = def.simple end
+    end
+
+    local parts, err = require("tools.vmselect").split(source, {
+        mode = "except", plain_names = names, table = table_name,
+        name = resolved.name or resolved.source_name,
+    })
+    if not parts then error(tostring(err), 3) end
+
+    -- The plain half is one source build: no tier map there. The VM half
+    -- keeps the author's line numbers, so the intervals resolve onto it.
+    local keep_tiers = resolved.tiers
+    resolved.tiers = nil
+    local plain_output, plain_info = build(parts.plain, resolved, false, nil)
+    if not plain_output then
+        error("the plain half does not build: " .. tostring(plain_info), 3)
+    end
+    resolved.tiers = keep_tiers
+    local vm_output, vm_info = build(parts.vm, resolved, true, dynamic_compiler, "lazy")
+    if not vm_output then
+        if resolved.allow_fallback ~= true then
+            error("VM mode failed on the virtualized half (--@vm(none) keeps " ..
+                "the marked functions at host speed): " .. tostring(vm_info) ..
+                "\nPass --allow-fallback to build the whole program at source level instead, " ..
+                "or keep the construct the VM compiler refused out of the VM.", 3)
+        end
+        warnings[#warnings + 1] = "the VM half did not compile, so the whole program was built " ..
+            "at source level and the --@vm tiers are inert: " .. tostring(vm_info)
+        resolved.tiers = nil
+        local output = build(source, resolved, false, dynamic_compiler)
+        if not output then error("obfuscation failed: " .. tostring(output), 3) end
+        output = provenance_prefix(resolved, nil) .. output
+        return output, {
+            mode = "source", fallback = tostring(vm_info), string_mode = plain_info.string_mode,
+            seed = plain_info.seed, bytes = #output, source_bytes = #source,
+            dialect = resolved.dialect, dialect_reason = resolved.dialect_reason,
+            warnings = warnings,
+        }
+    end
+
+    local output = plain_output .. "\n" .. vm_output
+    local valid, why = M.validate(output)
+    if not valid then
+        error("the combined artifact does not compile: " .. tostring(why), 3)
+    end
+    output = provenance_prefix(resolved, nil) .. output
+
+    local attributes = {}
+    for _, attribute in ipairs(resolution.attributes) do
+        attributes[#attributes + 1] = { line = attribute.line, tier = attribute.tier, name = attribute.name }
+    end
+    return output, {
+        mode = "vm",
+        string_mode = vm_info.string_mode,
+        seed = vm_info.seed,
+        strings = vm_info.strings,
+        bytes = #output,
+        source_bytes = #source,
+        dynamic_compiler = dynamic_compiler,
+        selective = {
+            mode = "none",
+            count = parts.count,
+            functions = parts.names,
+            table = parts.table,
+            plain_bytes = #plain_output,
+            vm_bytes = #vm_output,
+        },
+        tiers = attributes,
         dialect = resolved.dialect, dialect_reason = resolved.dialect_reason,
         warnings = warnings,
     }
@@ -2652,6 +2742,35 @@ local function protect_impl(source, options)
             " to pin it or --dialect lua51 to override"
     end
 
+    -- Phase 2a, per-function VM tiers: `--@vm(secure|fast|none)`. Resolved on the
+    -- author's source (line numbers are the author's lines; anti-tamper and dirt
+    -- add no lines). Attribute-free builds find nothing here and take the
+    -- untouched path.
+    local tier_resolution
+    do
+        local vmannotate = require("tools.vmannotate")
+        if vmannotate.scan(source) then
+            local label = tostring(resolved.name or resolved.source_name or "input")
+            if resolved.vm == "selective" or resolved.vm == "except" then
+                error("--@vm cannot be combined with --vm " .. resolved.vm ..
+                    ": two split mechanisms for one chunk. Use one or the other.", 2)
+            end
+            local vm_possible = resolved.vm ~= "off"
+                and resolved.dialect ~= "luau" and resolved.dialect ~= "lua52"
+                and resolved.dialect ~= "lua53" and resolved.dialect ~= "cfxlua"
+            if not vm_possible then
+                error("--@vm attribute on a build that never reaches the VM (vm = " ..
+                    tostring(resolved.vm) .. ", dialect = " .. tostring(resolved.dialect) ..
+                    "): the tiers are defined for the VM only, and this build has none. "
+                    .. "Use --preset balanced (or --vm on), or drop the attribute.", 2)
+            end
+            local r, rerr = vmannotate.resolve(source, label)
+            if not r and rerr then error(rerr, 2) end
+            tier_resolution = r
+            if r then resolved.tiers = r.intervals end
+        end
+    end
+
     -- max + a module that is rebuilt on this machine: the module is the boundary,
     -- so it is exactly the thing that must not be shared between builds. A leaked
     -- .so then opens one artifact instead of every artifact the customer has
@@ -3251,6 +3370,11 @@ local function protect_impl(source, options)
         resolved.live_decoys = true
     end
 
+    if tier_resolution and #tier_resolution.none_top > 0 then
+        -- top-level --@vm(none): splice the marked functions out of the VM.
+        return protect_tiers(source, resolved, dynamic_compiler, warnings, tier_resolution)
+    end
+
     if resolved.vm == "selective" or resolved.vm == "except" then
         return protect_selective(source, resolved, dynamic_compiler, warnings)
     end
@@ -3367,6 +3491,14 @@ local function protect_impl(source, options)
             output = decoy_prefix(output, resolved, source, "vm", marks)
             output = provenance_prefix(resolved, marks) .. stamp_prefix(resolved, marks) .. output
             local decoys = decoys_info(resolved, source, "vm", marks)
+            local tier_note
+            if tier_resolution then
+                tier_note = {}
+                for _, attribute in ipairs(tier_resolution.attributes) do
+                    tier_note[#tier_note + 1] = { line = attribute.line, tier = attribute.tier,
+                        name = attribute.name }
+                end
+            end
             return output, {
                 mode = "vm",
                 string_mode = info.string_mode,
@@ -3394,6 +3526,7 @@ local function protect_impl(source, options)
                 stego = resolved.stego,
                 shape = shape_info,
                 cover = cover_info,
+                tiers = tier_note,
                 dialect = resolved.dialect, dialect_reason = resolved.dialect_reason,
                 warnings = warnings,
             }

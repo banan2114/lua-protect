@@ -2174,5 +2174,407 @@ test("a visible max build's META handler is load-bearing", function()
         "sabotaging the META handler changed nothing (result " .. tostring(result) .. ")")
 end)
 
+
+-- Phase 2a, per-function VM tiers (--@vm(secure|fast|none)): resolution unit
+-- tests through tools.vmannotate and end-to-end builds through protect().
+
+local vmannotate = require("tools.vmannotate")
+local protect = require("tools.luaprotect").protect
+
+local function resolve_ok(source)
+    local r, err = vmannotate.resolve(source, "tier-test.lua")
+    assert(r, "resolve failed: " .. tostring(err))
+    return r
+end
+
+local function resolve_err(source)
+    local r, err = vmannotate.resolve(source, "tier-test.lua")
+    assert(r == nil, "expected a resolution error")
+    assert(type(err) == "string" and #err > 0, "expected an error message")
+    return err
+end
+
+local function attribute(resolution, name)
+    for _, attribute in ipairs(resolution.attributes) do
+        if attribute.name == name then return attribute end
+    end
+    return nil
+end
+
+test("vmannotate: secure on a top-level local function resolves", function()
+    local r = resolve_ok("--@vm(secure)\nlocal function f(x) return x end\nreturn f\n")
+    assert(#r.attributes == 1)
+    assert(r.attributes[1].tier == "secure" and r.attributes[1].name == "f")
+    assert(r.intervals[1].from == 2 and r.intervals[1]["to"] == 2)
+    assert(#r.effective == 1 and r.effective[1].explicit and r.effective[1].top)
+end)
+
+test("vmannotate: every recognized attachment form", function()
+    local r = resolve_ok(table.concat({
+        "--@vm(fast)",
+        "local function a() return 1 end",
+        "--@vm(secure)",
+        "function b() return 2 end",
+        "--@vm(secure)",
+        "local c = function() return 3 end",
+        "--@vm(fast)",
+        "d = function() return 4 end",
+        "local t = {}",
+        "--@vm(secure)",
+        "t.thing = function() return 5 end",
+        "return a, b, c, d, t.thing",
+    }, "\n"))
+    for name, tier in pairs({ a = "fast", b = "secure", c = "secure", d = "fast" }) do
+        assert(attribute(r, name).tier == tier, name)
+    end
+    -- the t.thing attribute sits directly above the statement
+    local found = attribute(r, "t.thing")
+    assert(found and found.tier == "secure", "t.thing resolved")
+end)
+
+test("vmannotate: nested functions inherit the parent tier by default", function()
+    local r = resolve_ok(table.concat({
+        "--@vm(secure)",
+        "local function outer()",
+        "    local function inner() return 1 end",
+        "    return inner",
+        "end",
+        "return outer",
+    }, "\n"))
+    local inner
+    for _, entry in ipairs(r.effective) do
+        if entry.name == "inner" then inner = entry end
+    end
+    assert(inner and inner.tier == "secure", "inner inherits secure")
+    assert(inner.explicit == false, "inner is inherited, not explicit")
+end)
+
+test("vmannotate: nested tiers switch and switch back (secure/fast/secure)", function()
+    local source = table.concat({
+        "--@vm(secure)",
+        "local function outer()",
+        "    --@vm(fast)",
+        "    local function mid()",
+        "        --@vm(secure)",
+        "        local function deep() return 1 end",
+        "        return deep",
+        "    end",
+        "    return mid",
+        "end",
+        "return outer",
+    }, "\n")
+    local r = resolve_ok(source)
+    local tiers = {}
+    for _, entry in ipairs(r.effective) do tiers[entry.name] = entry.tier end
+    assert(tiers.outer == "secure" and tiers.mid == "fast" and tiers.deep == "secure",
+        "switch chain: " .. table.concat({ tiers.outer or "-", tiers.mid or "-", tiers.deep or "-" }, ","))
+end)
+
+test("vmannotate: a top-level none subtree accepts nested none only", function()
+    local r = resolve_ok(table.concat({
+        "--@vm(none)",
+        "local function outer(x)",
+        "    --@vm(none)",
+        "    local function inner(y) return y + x end",
+        "    return inner(1)",
+        "end",
+        "return outer(41)",
+    }, "\n"))
+    assert(#r.none_top == 1 and r.none_top[1].name == "outer")
+    -- secure inside the none subtree is refused: the plain half cannot host VM tiers
+    local err = resolve_err(table.concat({
+        "--@vm(none)",
+        "local function outer()",
+        "    --@vm(secure)",
+        "    local function inner() return 1 end",
+        "    return inner",
+        "end",
+        "return outer",
+    }, "\n"))
+    assert(err:find("sits inside --@vm(none)", 1, true), err)
+end)
+
+test("vmannotate: none nested inside a VM subtree is refused", function()
+    -- inside a secure function
+    local err = resolve_err(table.concat({
+        "--@vm(secure)",
+        "local function outer()",
+        "    --@vm(none)",
+        "    local function inner() return 1 end",
+        "    return inner",
+        "end",
+        "return outer",
+    }, "\n"))
+    assert(err:find("sits inside the secure tier", 1, true), err)
+    -- inside an unannotated (VM-compiled) function
+    err = resolve_err(table.concat({
+        "local function outer()",
+        "    --@vm(none)",
+        "    local function inner() return 1 end",
+        "    return inner",
+        "end",
+        "return outer",
+    }, "\n"))
+    assert(err:find("sits inside a VM-compiled function", 1, true), err)
+end)
+
+test("vmannotate: unknown tier is a loud error", function()
+    local err = resolve_err("--@vm(turbo)\nlocal function f() return 1 end\nreturn f\n")
+    assert(err:find("unknown tier 'turbo'", 1, true), err)
+end)
+
+test("vmannotate: malformed attribute is a loud error", function()
+    for _, case in ipairs({
+        { "--@vm", "malformed" },
+        { "--@vm secure", "malformed" },
+        { "--@vm(secure", "malformed" },
+        { "--@vm(fast, secure)", "unknown tier" },
+    }) do
+        local err = resolve_err(case[1] .. "\nlocal function f() return 1 end\nreturn f\n")
+        assert(err:find(case[2], 1, true), case[1] .. " -> " .. err)
+    end
+end)
+
+test("vmannotate: a space between the dashes is a plain comment, not an attribute", function()
+    local source = "-- @vm(secure)\nlocal function f() return 1 end\nreturn f()\n"
+    local r, err = vmannotate.resolve(source, "tier-test.lua")
+    assert(r == nil and err == nil, "a spaced marker must be plain text")
+end)
+
+test("vmannotate: detached attribute is a loud error", function()
+    local err = resolve_err("--@vm(secure)\nlocal x = 1\nlocal function f() return 1 end\nreturn f\n")
+    assert(err:find("not attached to a supported definition", 1, true), err)
+    -- an attribute directly above a table-constructor callback is not an attachment
+    err = resolve_err("--@vm(fast)\nlocal t = { cb = function() return 1 end }\nreturn t\n")
+    assert(err:find("not attached to a supported definition", 1, true), err)
+end)
+
+test("vmannotate: ambiguous line is a loud error", function()
+    local err = resolve_err(
+        "--@vm(fast)\nlocal a = function() return 1 end local b = function() return 2 end\nreturn a, b\n")
+    assert(err:find("cannot tell which definition", 1, true), err)
+end)
+
+test("vmannotate: trailing or misplaced attribute is a loud error", function()
+    local err = resolve_err("local function f() return 1 end --@vm(secure)\nreturn f\n")
+    assert(err:find("misplaced", 1, true), err)
+end)
+
+test("vmannotate: duplicated attribute is a loud error", function()
+    local err = resolve_err("--@vm(secure)\n--@vm(fast)\nlocal function f() return 1 end\nreturn f\n")
+    assert(err:find("duplicated", 1, true), err)
+end)
+
+test("vmannotate: --@vm inside strings and long comments is data", function()
+    local source = table.concat({
+        'local doc = "--@vm(turbo) inside a short string"',
+        "local long = [[\n--@vm(bogus)\n]]",
+        "local function f() return #doc + #long end",
+        "return f()",
+    }, "\n")
+    local r = vmannotate.resolve(source, "tier-test.lua")
+    assert(r == nil, "an attribute-looking string must not resolve")
+    -- and a long comment masks too
+    source = "--[[ --@vm(turbo) \n local function g() end \n]]\nlocal function f() return 1 end\nreturn f()\n"
+    r = vmannotate.resolve(source, "tier-test.lua")
+    assert(r == nil, "a long comment must not resolve")
+end)
+
+test("vmannotate: --vm selective/except are refused", function()
+    local ok, err = pcall(protect, "--@vm(fast)\nlocal function f() return 1 end\nreturn f()\n",
+        { preset = "balanced", vm = "except", seed = 1 })
+    assert(not ok and tostring(err):find("cannot be combined", 1, true), tostring(err))
+end)
+
+test("vmannotate: attribute in a build that never reaches the VM is refused", function()
+    for _, options in ipairs({
+        { preset = "fast", seed = 1 },
+        { preset = "balanced", vm = "off", seed = 1 },
+        { preset = "balanced", dialect = "luau", seed = 1 },
+    }) do
+        local ok, err = pcall(protect, "--@vm(fast)\nlocal function f() return 1 end\nreturn f()\n", options)
+        assert(not ok and tostring(err):find("never reaches the VM", 1, true), tostring(err))
+    end
+end)
+
+local TIER_SAMPLE = [[
+local M = {}
+local captured = 100
+
+--@vm(fast)
+local function vfast(...)
+    return select("#", ...), ...
+end
+
+--@vm(secure)
+local function vsecure(...)
+    return select("#", ...), ...
+end
+
+--@vm(none)
+local function vnone(...)
+    return select("#", ...), ...
+end
+
+--@vm(fast)
+local function upfast(x)
+    return x + captured
+end
+
+--@vm(secure)
+local function upsecure(x)
+    return x + captured
+end
+
+--@vm(none)
+local function upnone(x, cap)
+    return x + cap
+end
+
+--@vm(fast)
+local function tailfast(n, acc)
+    if n == 0 then return acc end
+    return tailfast(n - 1, acc + 1)
+end
+
+--@vm(secure)
+local function tailsecure(n, acc)
+    if n == 0 then return acc end
+    return tailsecure(n - 1, acc + 1)
+end
+
+--@vm(none)
+local function tailnone(n, acc)
+    if n == 0 then return acc end
+    return tailnone(n - 1, acc + 1)
+end
+
+M.check = function()
+    local a, b = vfast(1, 2, 3)
+    local d, e = vsecure(4, 5)
+    local f = vnone(6, 7)
+    return table.concat({
+        tostring(a), tostring(b), tostring(d), tostring(e), tostring(f),
+        tostring(upfast(1)), tostring(upsecure(2)), tostring(upnone(3, captured)),
+        tostring(tailfast(5000, 0)), tostring(tailsecure(5000, 0)), tostring(tailnone(5000, 0)),
+    }, ",")
+end
+return M
+]]
+
+test("tiers end-to-end: varargs, upvalues and tail calls in every tier", function()
+    local out = protect(TIER_SAMPLE, { preset = "balanced", seed = 5150 })
+    local mod = loadstring(out, "@tier-sample.lua")()
+    assert(mod.check() == "3,1,2,4,2,101,102,103,5000,5000,5000", mod.check())
+end)
+
+test("tiers end-to-end: deep tail calls do not exhaust VM frames", function()
+    local out = protect([[
+--@vm(secure)
+local function loop(n, acc)
+    if n == 0 then return acc end
+    return loop(n - 1, acc + 1)
+end
+return loop(20000, 0)
+]], { preset = "balanced", seed = 11 })
+    assert(loadstring(out, "@tail-secure.lua")() == 20000)
+    out = protect([[
+--@vm(fast)
+local function loop(n, acc)
+    if n == 0 then return acc end
+    return loop(n - 1, acc + 1)
+end
+return loop(20000, 0)
+]], { preset = "balanced", seed = 11 })
+    assert(loadstring(out, "@tail-fast.lua")() == 20000)
+end)
+
+test("tiers end-to-end: switching tiers down and back at three levels", function()
+    local source = [[
+local M = {}
+--@vm(fast)
+local function outer()
+    --@vm(secure)
+    local function mid()
+        --@vm(fast)
+        local function deep(x)
+            return x * 3
+        end
+        --@vm(secure)
+        local function deeper(x)
+            return x * 5
+        end
+        return deep(2) + deeper(2)
+    end
+    return mid
+end
+M.run = function()
+    return outer()()
+end
+return M
+]]
+    local out = protect(source, { preset = "balanced", seed = 77 })
+    local mod = loadstring(out, "@switch-3.lua")()
+    assert(mod.run() == 6 + 10)
+end)
+
+test("tiers end-to-end: a top-level none function runs at host speed through the bridge", function()
+    local source = [[
+_CONSTS = { answer = 42 }
+
+--@vm(none)
+local function host_only(x)
+    return x + _CONSTS.answer
+end
+
+local function vm_side(y)
+    return host_only(y) * 2
+end
+
+return vm_side(1)
+]]
+    local out = protect(source, { preset = "balanced", seed = 99 })
+    assert(loadstring(out, "@none-bridge.lua")() == 86)
+end)
+
+test("tiers end-to-end: info reports the attributes", function()
+    local _, info = protect(TIER_SAMPLE, { preset = "balanced", seed = 5150 })
+    assert(info and type(info.tiers) == "table", "info.tiers missing")
+    local seen = {}
+    for _, entry in ipairs(info.tiers) do seen[entry.name] = entry.tier end
+    assert(seen.vfast == "fast" and seen.vsecure == "secure" and seen.vnone == "none",
+        "info.tiers does not list the attributes")
+end)
+
+test("tiers end-to-end: attribute-free builds carry no tiers note", function()
+    local out, info = protect("local function f() return 6 * 7 end\nreturn f()\n",
+        { preset = "balanced", seed = 1 })
+    assert(info.tiers == nil, "attribute-free build carries stale tiers")
+    assert(loadstring(out, "@noattr.lua")() == 42)
+end)
+
+test("tiers end-to-end: a secure-tier function in a max build gets META like every proto", function()
+    local source = "--@vm(secure)\nlocal function f(x)\n    local t = 0\n    for i = 1, 50 do t = t + i * x end\n    return t\nend\nreturn f(3)\n"
+    local out = protect(source, { preset = "max", seed = 7 })
+    local expected = 0
+    for i = 1, 50 do expected = expected + i * 3 end
+    assert(loadstring(out, "@max-secure.lua")() == expected)
+end)
+
+test("tiers end-to-end: none splice refuses a function that reads chunk locals", function()
+    local source = "local captured = 7\n--@vm(none)\nlocal function leaky()\n    return captured\nend\nreturn leaky()\n"
+    local ok, err = pcall(protect, source, { preset = "balanced", seed = 1 })
+    assert(not ok and tostring(err):find("cannot cross the VM boundary", 1, true), tostring(err))
+end)
+
+test("tiers end-to-end: secure in a max build and fast in a balanced build run", function()
+    local source = "--@vm(secure)\nlocal function s(a)\n    local t = 0\n    for i = 1, 100 do t = t + (i * a) % 31 end\n    return t\nend\n--@vm(fast)\nlocal function f(a)\n    local t = 0\n    for i = 1, 100 do t = t + (i * a) % 31 end\n    return t\nend\nreturn s(3), f(3)\n"
+    for _, preset in ipairs({ "balanced", "max" }) do
+        local out = protect(source, { preset = preset, seed = 777 })
+        local a, b = loadstring(out, "@both-tiers.lua")()
+        assert(a == b, preset)
+    end
+end)
+
 print(string.format("\n%d/%d VM tests passed", total - failed, total))
 if failed > 0 then os.exit(1) end

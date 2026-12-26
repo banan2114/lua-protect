@@ -1,6 +1,7 @@
 # PDB: debug symbols for protected builds (spec)
 
-**Status: specification only — nothing in this document is implemented yet.**
+**Status: the server half is implemented (§6, upload/fetch); the compiler
+side, the manager's upload call and `explain` itself are still specification.**
 Roadmap: `VM-Improvement-Plan.md` §5. Every section below states what exists
 today and what the feature needs; the last section lists what is explicitly
 out of scope for the first cut.
@@ -142,8 +143,8 @@ input was not an error line. The command is read-only: it never starts the
 server, never writes to `server-data/`.
 
 If the PDB is not in the local `server-data/pdb/`, the manager asks the
-server (`GET /pdb/<fp>`, admin-authenticated) — that is §6 work; the first
-cut reads the local file only.
+server (`GET /admin/pdb/<fp>`, admin-authenticated — that route exists, §6);
+the first cut of the command reads the local file only.
 
 ## 4. MVP: the Lua VM only
 
@@ -196,12 +197,98 @@ says, with exit code `2` and no traceback guessing.
 
 ## 6. What has to be built (future work)
 
-- **Compiler side** (`tools/luavm.lua`, `tools/luaprotect.lua`): emit the
-  map while compiling — proto ids as they are assigned, pc → source
-  position, slot → name, stage index — and write it only when `--pdb` is
-  given. Today `proto.lines` carries lines but not columns, and there is no
-  per-proto `stage` in the packed payload; both need a compile-time change,
-  not a runtime one.
+- **Compiler side — plan, design only, not implemented** (`--pdb` does not
+  exist). The map is collected while the build runs and written beside the
+  artifact; the artifact itself must not change (the hard rule below).
+
+  What the PDB needs, and where it does or does not exist today:
+
+  | needed | today | where |
+  |---|---|---|
+  | proto id | stage-local `pi`, 1-based order of `program.protos`; the runtime's `__F_id` is `base+pi`, i.e. it also counts what was mounted before | `tools/luavm/compiler.lua` `new_proto` (762-766); `tools/luavm.lua` `__append_program` `base=#__protos` (680) and `__F_id=base+pi` (725) |
+  | definition line | `p.linedefined` / `p.lastlinedefined` | compiler `compile_function` (858); serialised at 206-207 in `pack_payload`; runtime `__F_linedefined` |
+  | line per pc | `p.lines[pc]`, written by the emitter | compiler `emit` (`p.lines[#p.lines+1]=ctx.line or 1`, 768-771), `ctx.line=node.line` (872); read back at 2790-2797 |
+  | **column** | **no.** The lexer keeps a column on every token (`add(kind, value, l, c)`, 69; `<eof>` at 326), but no AST node keeps it — nodes are built `line=t.line` only (470, 484, 497, 506, 512-532) and `emit` stores just `ctx.line` | — |
+  | slot → name | yes while compiling (`define`, 775-778 → `p.local_names`, params via `p.params`), then replaced by `(stripped)` for release | compiler 776; stripped at `tools/luavm.lua` 2887-2893 |
+  | upvalue names | yes (`proto.upvalues[i].name`), stripped the same way | stripped at `tools/luavm.lua` 2887; serialised 190-196 |
+  | per-proto **stage** | **no field anywhere**: the art format has no place for it, and the mount numbers prototypes per payload | `pack_payload` 136-315, proto record 165-210 (no stage); `__append_program` 680 |
+
+  Steps, in the order they have to happen:
+
+  1. **Keep the column.** In `tools/luavm/compiler.lua`, put `col = t.col` on
+     the AST nodes the emitter turns into instructions and carry it beside the
+     line: `ctx.col = node.col or ctx.col` next to 872, and
+     `p.cols[#p.cols+1]=ctx.col` in `emit` (768-771). `p.cols` is a parallel
+     array, so `pack_payload` does not serialise it and the artifact does
+     not change. (Rule: 1-based, the first byte of the node that owns the
+     instruction. §5's `37:23` predates this rule — the first implementation
+     measures against it, and if the rule yields the `config` token instead,
+     the number in §5 is what gets corrected, in the same audited change, not
+     the compiler bent to hit an offset.)
+  2. **Copy the names before the strip.** In the emit loop, after the
+     per-proto rewrites and before 2887 replaces `local_names`/upvalue names
+     with `(stripped)`, copy them into the map. Do not switch
+     `__debug_symbols` on for this: that is a different option with a
+     different promise (names *in the artifact*), and it changes bytes.
+  3. **Map the pc where the permutation happens, not in the compiler.** The
+     pc the runtime sees is not the compiler's pc: instructions are fused
+     (`tools/luavm/superops.lua:431`, pc-preserving by construction), then
+     meta instructions are inserted (`place_meta`, `tools/luavm.lua:1676`,
+     called at 2752 — this *shifts* every later pc), then blocks are shuffled
+     (`shuffled_proto`, 2134: the `new_pc` table is built at 2190-2195, read
+     by `remap` 2208-2213, the new order appended at 2215-2218, with synthetic
+     fallthrough `JMP`s at 2232). Compose the inverse of all three in the
+     emit loop (`for pi,original_proto in ipairs(program.protos)`, 2747) and
+     record `pc → {line, col}` from the post-rewrite `proto.lines` plus the
+     carried `p.cols`, together with `slots`/`params` counts so the JSON can be
+     checked against `__F_slots`/`__F_params`.
+  4. **Stage.** With `--payload-stages N` the same program is mounted N times,
+     each mount shifting `base` by `#program.protos` (680/725), so `pi` is
+     stable across stages and the raw `__F_id` is not. The map writes
+     `stage = 1` unless stages are on, where the mount index is known.
+  5. **Plumbing.** `M.protect` already returns `(output, info)`
+     (`tools/luaprotect.lua`, option parsing at 4387-4480, `info` built at
+     1389-1400); the map goes in as `info.pdb` and `M.cli` writes it next to
+     the artifact (`<out>.pdb.json`), which is the same sidecar channel as the
+     `--native-names` header (2778-2786) — the builder stays without output
+     I/O of its own and tests can inspect `info.pdb` without touching disk.
+     `M.build_marks(seed, source, mode)` (1745-1773) already yields the 12-hex
+     `fp` the server keys on, and it is exported, so `tools/protect.sh` names
+     the file `<fp>.json` and POSTs it to `/admin/pdb/<fp>` with the admin
+     token it already holds. The alternative — `protect()` writing the file
+     itself — was rejected: `protect()` is pure today and the CLI owns `-o`,
+     so a path option would put file layout into the part that is tested
+     without a filesystem.
+  6. **Hard rule: `--pdb` must not change artifact bytes in the MVP.** No new
+     field in `pack_payload`, no `__debug_symbols`, no `line_numbers`
+     coercion, no footer. Same source, same seed, same options ⇒ the same
+     bytes, with the map as a second output of the build. The runtime footer
+     (the next bullet) is a **later, separate opt-in** and the only part of
+     this feature allowed to change an artifact at all.
+
+  Acceptance the implementation must pass (the first three are the ones that
+  decide whether the feature is honest):
+
+  1. **The §5 pair.** Artifact + PDB from `src/app.lua`, the pasted error, and
+     `sh manage.sh explain` rendering `src/app.lua:37` and `local 3 = config`;
+     and the same artifact with **no** PDB rendering only what the runtime
+     already says, exit code `2`, no traceback guessing.
+  2. **Release byte-identity with `--pdb` on and off.** The same source and
+     options built twice, once with `--pdb`: the artifact bytes are identical
+     (`cmp`), and the run without `--pdb` leaves no `*.pdb.json` behind.
+  3. **No source text in the JSON.** A build whose source contains a canary
+     string and a comment must produce a PDB that contains neither: only
+     identifiers, numeric positions and file paths — no string constants, no
+     statements.
+  4. **The map agrees with the runtime.** For every proto, `#pc` entries stay
+     below `#code`, every `locals` slot is below `__F_slots`, every
+     `upvalues` index is below `#__F_up`, and the `defined.line` equals
+     `__F_linedefined` for a `--line-numbers proto` build — the map cannot be
+     off by one and still explain anything.
+  5. **The existing suites do not move.** `tests/luavm.lua`,
+     `tests/luaprotect.lua`, the golden example bytes and the perf budget pass
+     unchanged with `--pdb` absent from the command line, which is every
+     command line that exists today.
 - **Runtime footer** (opt-in, debug builds only): on an uncaught error,
   append `at [proto N, pc M, fp F]` to the message. Without it the operator
   has to guess the pc from the line, and the mapping is only as good as that
@@ -225,10 +312,11 @@ says, with exit code `2` and no traceback guessing.
   (`application/json`) or `404` when there is none. There is deliberately no
   listing endpoint.
 - **Not implemented yet, and this is what the feature still needs**: the
-  compiler emitting the map (`--pdb` does not exist), the manager's upload
-  call from the build screen (`tools/protect.sh` / `sh manage.sh`), and the
+  compiler side (the plan above — `--pdb` does not exist), the manager's
+  upload call from the build screen (`tools/protect.sh` / `sh manage.sh`,
+  which needs the file from step 5 above to exist first), and the
   `sh manage.sh explain` command itself. The server half is in place; those
-  three are the rest.
+  three are the rest, in that order.
 - **Natural next targets** after the Lua VM: the native module (MSVC `.pdb`
   for Windows and DWARF for ELF are already produced by the build, and
   `native/ox.c` notes the PDB path in its crash text), and `--payload-stages`

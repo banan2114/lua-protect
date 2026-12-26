@@ -1534,6 +1534,129 @@ local function pure_activation_stmt(pure, payload_sum)
     })
 end
 
+-- Builtin globals the hidden loader may reference in its body. The entry
+-- mask binds exactly the ones a build uses; the rest never reach the text.
+-- Declared at file scope because the emitter is already at LuaJIT's
+-- 200-local ceiling.
+local ENTRY_BUILTINS = {}
+for _, name in ipairs({
+    "string", "table", "math", "type", "unpack", "select",
+    "setmetatable", "getmetatable", "rawset", "rawget", "rawequal",
+    "pairs", "ipairs", "next", "tostring", "tonumber",
+    "assert", "error", "pcall", "xpcall",
+    "_G", "debug", "bit", "bit32",
+    "loadstring", "load", "loadfile", "dofile",
+    "io", "os", "package", "require", "coroutine", "jit",
+    "collectgarbage", "gcinfo", "setfenv", "getfenv",
+    "newproxy", "module", "arg",
+}) do
+    ENTRY_BUILTINS[name] = true
+end
+
+-- Reserved words and mask-generated names never mix.
+local ENTRY_KEYWORDS = {}
+for _, word in ipairs({
+    "and", "break", "do", "else", "elseif", "end", "false", "for",
+    "function", "if", "in", "local", "nil", "not", "or", "repeat",
+    "return", "then", "true", "until", "while",
+}) do
+    ENTRY_KEYWORDS[word] = true
+end
+
+-- Entry-arguments masking (hidden builds): the loader no longer captures
+-- globals in its body. Every builtin the body references is bound to a
+-- parameter of the entry function; parameters and the arguments at the
+-- single invocation site are in a per-build order drawn from the same
+-- seed RNG (the caller passes its `rand`), and 1 + rand(3) decoy
+-- parameters -- never referenced in the body -- are interleaved. The one
+-- place the real globals are named is the invocation line; the body can
+-- only see them through parameters. Visible builds never reach here (they
+-- return the readable artifact before this call).
+-- Kept at file scope: emit is already at LuaJIT's 200-local ceiling.
+local function mask_entry_args(loader, rand)
+    local lexer = require("tools.lexer")
+    local tokens = lexer.lex(loader)
+    local used = {}
+    for _, token in ipairs(tokens) do
+        if token.kind == "symbol" and token.raw == "..." then
+            -- The body must not capture the main chunk's varargs; the
+            -- entry mask would bind them to the builtin list. Refuse to
+            -- ship an artifact that would read the wrong varargs.
+            error("entry masking: loader still captures varargs", 0)
+        end
+        if token.kind == "word" then used[token.raw] = true end
+    end
+    local function is_free_builtin(list, i)
+        local token = list[i]
+        if token.kind ~= "word" or not ENTRY_BUILTINS[token.raw] then return false end
+        if token.rename_binding then return false end
+        -- A builtin name in field position is a field of something else, not
+        -- a reference to the global: `ffi.load`, `x:pcall(...)`, `t.debug`.
+        local prev = list[i - 1]
+        local p = prev and prev.raw
+        if p == "." or p == ":" then return false end
+        -- `{ error = 1 }` -- an identifier used as a constructor key is a
+        -- field name, not a reference either.
+        local nxt = list[i + 1]
+        if nxt and nxt.raw == "=" and (p == "{" or p == ",") then return false end
+        return true
+    end
+    local real, seen = {}, {}
+    for i, token in ipairs(tokens) do
+        if is_free_builtin(tokens, i) and not seen[token.raw] then
+            seen[token.raw] = true
+            real[#real + 1] = token.raw
+        end
+    end
+    local alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+    local alnum = alphabet .. "0123456789"
+    local function random_char(pool)
+        local i = rand(#pool)
+        return pool:sub(i, i)
+    end
+    local function fresh_name()
+        while true do
+            local parts = { random_char(alphabet) }
+            for _ = 2, 6 do parts[#parts + 1] = random_char(alnum) end
+            local candidate = table.concat(parts)
+            if not used[candidate] and not ENTRY_KEYWORDS[candidate] then
+                used[candidate] = true
+                return candidate
+            end
+        end
+    end
+    local entries = {}
+    for _, name in ipairs(real) do
+        entries[#entries + 1] = { global = name, param = fresh_name() }
+    end
+    for _ = 1, 1 + rand(3) do
+        entries[#entries + 1] = { decoy = true, param = fresh_name() }
+    end
+    -- Fisher-Yates from the same seed stream (rand), never a new one.
+    for i = #entries, 2, -1 do
+        local j = rand(i)
+        entries[i], entries[j] = entries[j], entries[i]
+    end
+    local binding = {}
+    for _, entry in ipairs(entries) do
+        if entry.global then binding[entry.global] = entry.param end
+    end
+    for i, token in ipairs(tokens) do
+        if binding[token.raw] and is_free_builtin(tokens, i) then
+            token.raw = binding[token.raw]
+        end
+    end
+    local signature, arguments = {}, {}
+    for _, entry in ipairs(entries) do
+        signature[#signature + 1] = entry.param
+        arguments[#arguments + 1] = entry.global or "nil"
+    end
+    local entry_name = fresh_name()
+    return "local " .. entry_name .. "=function(" .. table.concat(signature, ",") .. ") "
+        .. lexer.to_source(tokens, { compact = true }) .. " end\n"
+        .. "return " .. entry_name .. "(" .. table.concat(arguments, ",") .. ")(...)\n"
+end
+
 local function emit(program, source_name, options)
     options=options or {}
     -- String literals: with the module present the pool rebuild runs in
@@ -4639,7 +4762,10 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
     mk_args = mk_args .. (options.secure_online and ",true" or ",nil")
     -- The frame pass-through flag: true only in a secure build, where the
     -- frames arrive decoded from ox_frame() instead of encoded.
-    local loader_tail = "return __mk(" .. mk_args .. ")(...)\n"
+    -- Hidden builds wrap the loader in the entry function built below: the
+    -- body returns the VM function, and the invocation site passes the main
+    -- chunk's varargs through. The visible path never sees this tail.
+    local loader_tail = "return __mk(" .. mk_args .. ")\n"
     if options.payload_stages > 1 then
         -- __lp_stage (the bootstrap's only door): collect frames 2..(last-1)
         -- into the next stage's blob, frames' last is its digest meta. In
@@ -4676,7 +4802,7 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         loader_stmts[#loader_stmts + 1] = "__build=function() local __first=__nf(1)" ..
             " if __first and __first:sub(1,7)=='LPSTG1:' then local __f=__ld(__first:sub(8)) if not __f then error('damaged payload') end return __f end" ..
             " return __mk(" .. mk_args .. ") end"
-        loader_tail = "__env.__lp_stage=__stage return __build()(...)\n"
+        loader_tail = "__env.__lp_stage=__stage return __build()\n"
     end
 
     -- Bind the loader's own calls to the early reads, but never inside a string
@@ -4823,6 +4949,10 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
             end)
             if ok and loadstring(mangled) then loader = mangled end
         end
+    end
+
+    if options.hide_runtime ~= false then
+        loader = mask_entry_args(loader, rand)
     end
 
     if native and native.payload then

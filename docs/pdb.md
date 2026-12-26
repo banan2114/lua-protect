@@ -207,12 +207,28 @@ says, with exit code `2` and no traceback guessing.
   has to guess the pc from the line, and the mapping is only as good as that
   guess. This is the one place where a debug build's artifact does differ
   from a release one — and it still carries no names.
-- **Upload**: `POST /pdb/<fp>` on the activation server, admin token,
-  `0600`, one file per fp, `--purge-data` removes the directory; the build
-  screen in `tools/protect.sh` (also reached through `sh manage.sh` →
-  Protection) calls it when `--pdb` is given and a server is configured, and
-  keeps a local copy when there is none.
-- **Fetch**: `GET /pdb/<fp>` for a manager that does not hold the build.
+- **Upload — implemented (server side)**: `POST /admin/pdb/<fp>` on the
+  existing admin socket (`127.0.0.1:8081`, `ACTIVATION_ADMIN` plus the
+  bearer token, the same guard as `/admin/status`). `fp` must be 12
+  lowercase hex digits (`400` otherwise -- that also makes `../`, an
+  uppercase mark and the 16-hex activation fingerprint unrepresentable); the
+  body must be a JSON object with `"version": 1` and `"fp"` equal to the
+  path (`400`, nothing written, if not); 16 MiB cap (`413`, nothing read
+  past the header); stored at `<data dir>/pdb/<fp>.json` mode `0600`,
+  atomic temp + fsync + rename like the store writes; overwriting the same
+  fingerprint replaces it. A server with no `ACTIVATION_STORE` has no data
+  directory and answers `409`. `--purge-data` removes the whole data
+  directory, `pdb/` included -- it is `rm -rf "$DATA"` in
+  `server/uninstall.sh`, so there is no separate purge path to add.
+- **Fetch — implemented (server side)**: `GET /admin/pdb/<fp>`, same guard
+  and the same fingerprint rule, `200` with the stored bytes
+  (`application/json`) or `404` when there is none. There is deliberately no
+  listing endpoint.
+- **Not implemented yet, and this is what the feature still needs**: the
+  compiler emitting the map (`--pdb` does not exist), the manager's upload
+  call from the build screen (`tools/protect.sh` / `sh manage.sh`), and the
+  `sh manage.sh explain` command itself. The server half is in place; those
+  three are the rest.
 - **Natural next targets** after the Lua VM: the native module (MSVC `.pdb`
   for Windows and DWARF for ELF are already produced by the build, and
   `native/ox.c` notes the PDB path in its crash text), and `--payload-stages`

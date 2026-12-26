@@ -1604,6 +1604,208 @@ class LiveFlow(unittest.TestCase):
 
 
 
+class AdminPdbEndpoint(unittest.TestCase):
+    """The PDB store on the admin socket (docs/pdb.md section 6, server half).
+
+    Its own server and its own data directory, so a PDB left by one test
+    cannot make another one pass, and the class that owns the config is this
+    one (AdminHandler.config is a class attribute).
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        import threading
+        cls.folder = tempfile.mkdtemp()
+        secret = os.path.join(cls.folder, "secret.key")
+        with open(secret, "wb") as handle:
+            handle.write(SECRET)
+        saved = dict(os.environ)
+        os.environ.clear()
+        os.environ.update({
+            "ACTIVATION_SECRET": secret,
+            "ACTIVATION_ADMIN": "1",
+            "ACTIVATION_ADMIN_TOKEN": "t" * 32,
+            "ACTIVATION_STORE": os.path.join(cls.folder, "store.json"),
+        })
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                cls.config = server.Config()
+        finally:
+            os.environ.clear()
+            os.environ.update(saved)
+        server.AdminHandler.config = cls.config
+        cls.admin = server.LoopbackServer(("127.0.0.1", 0), server.AdminHandler)
+        threading.Thread(target=cls.admin.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.admin.shutdown()
+        cls.admin.server_close()
+        shutil.rmtree(cls.folder, True)
+
+    def setUp(self):
+        self.port = self.admin.server_address[1]
+        for name in os.listdir(self.pdb_dir()) if os.path.isdir(self.pdb_dir()) else []:
+            os.unlink(os.path.join(self.pdb_dir(), name))
+
+    def pdb_dir(self):
+        return os.path.join(self.folder, "pdb")
+
+    def pdb_file(self, fp):
+        return os.path.join(self.pdb_dir(), fp + ".json")
+
+    def files_for(self, fp):
+        folder = self.pdb_dir()
+        if not os.path.isdir(folder):
+            return []
+        return sorted(name for name in os.listdir(folder)
+                      if name.startswith(fp))
+
+    def pdb_doc(self, fp, **changes):
+        doc = {"version": 1, "fp": fp, "protos": {}}
+        doc.update(changes)
+        return json.dumps(doc).encode("utf-8")
+
+    def call(self, method, path, body=None, token="t" * 32, headers=None):
+        import http.client
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        head = dict(headers or {})
+        if token is not None:
+            head["Authorization"] = "Bearer " + token
+        payload = body
+        if isinstance(payload, str):
+            payload = payload.encode("utf-8")
+        if payload is not None:
+            head.setdefault("Content-Type", "application/json")
+        conn.request(method, path, body=payload, headers=head)
+        reply = conn.getresponse()
+        blob = reply.read()
+        conn.close()
+        return reply.status, blob
+
+    def test_an_upload_comes_back_byte_for_byte(self):
+        fp = "0123456789ab"
+        doc = self.pdb_doc(fp, entry="src/app.lua",
+                           protos={"12": {"name": "load_config", "stage": 1}})
+        status, body = self.call("POST", "/admin/pdb/" + fp, doc)
+        self.assertEqual(status, 200, body)
+        self.assertEqual(json.loads(body)["fp"], fp)
+        self.assertTrue(json.loads(body)["created"])
+        status, got = self.call("GET", "/admin/pdb/" + fp)
+        self.assertEqual(status, 200)
+        self.assertEqual(got, doc)
+
+    def test_the_stored_file_is_0600(self):
+        import stat
+        fp = "aa00bb11cc22"
+        self.call("POST", "/admin/pdb/" + fp, self.pdb_doc(fp))
+        mode = stat.S_IMODE(os.stat(self.pdb_file(fp)).st_mode)
+        self.assertEqual(oct(mode), oct(0o600), "stored pdb mode is %o" % mode)
+
+    def test_a_missing_or_wrong_token_is_refused_like_admin_status(self):
+        fp = "0123456789ac"
+        body = self.pdb_doc(fp)
+        # Same guard, so the same answers: compare against the endpoint that
+        # already exists rather than against a copy of its behaviour here.
+        for token, label in ((None, "no token"), ("y" * 32, "wrong token")):
+            with self.subTest(label):
+                status, blob = self.call("POST", "/admin/pdb/" + fp, body,
+                                         token=token)
+                ref_status, ref_blob = self.call("POST", "/admin/revoke",
+                                                 b'{"fp": "x"}', token=token)
+                self.assertEqual((status, blob), (ref_status, ref_blob))
+                self.assertEqual(status, 401, blob)
+                status, blob = self.call("GET", "/admin/pdb/" + fp, token=token)
+                ref_status, ref_blob = self.call("GET", "/admin/status",
+                                                 token=token)
+                self.assertEqual((status, blob), (ref_status, ref_blob))
+                self.assertEqual(status, 401, blob)
+        self.assertEqual(self.files_for(fp), [], "a refused upload wrote a file")
+
+    def test_traversal_and_malformed_fingerprints_are_refused(self):
+        bad = ("../store", "..", "0123456789ABCD", "0123456789a", "0123456789abc",
+               "0123456789a%2e", "0123456789ag", "")
+        for fp in bad:
+            with self.subTest(fp=fp):
+                status, blob = self.call("GET", "/admin/pdb/" + fp)
+                self.assertEqual(status, 400, blob)
+                status, blob = self.call("POST", "/admin/pdb/" + fp,
+                                         self.pdb_doc("0123456789ab"))
+                self.assertEqual(status, 400, blob)
+        self.assertEqual(self.files_for(""), [], "a refused name wrote a file")
+        self.assertFalse(os.path.exists(os.path.join(self.folder, "store")),
+                         "a traversal escaped the pdb directory")
+
+    def test_an_oversize_upload_is_refused_without_reading_it(self):
+        fp = "0123456789ad"
+        # The declared length alone is over the cap: the handler refuses it
+        # before reading, so no 16 MiB body is ever buffered (in the test or
+        # in the server).
+        status, blob = self.call(
+            "POST", "/admin/pdb/" + fp, None,
+            headers={"Content-Length": str(server.PDB_MAX_BYTES + 1)})
+        self.assertEqual(status, 413, blob)
+        self.assertEqual(self.files_for(fp), [], "an oversize upload wrote a file")
+
+    def test_a_body_that_is_not_a_pdb_is_refused_and_nothing_is_left(self):
+        fp = "0123456789ae"
+        cases = {
+            "not json": b"{not json",
+            "not an object": b'["version", 1]',
+            "no version": json.dumps({"fp": fp}).encode(),
+            "wrong version": self.pdb_doc(fp, version=2),
+            "version as a bool": self.pdb_doc(fp, version=True),
+            "fp mismatch": json.dumps({"version": 1,
+                                       "fp": "ba9876543210"}).encode(),
+            "no fp": json.dumps({"version": 1}).encode(),
+        }
+        for label, body in cases.items():
+            with self.subTest(label):
+                status, blob = self.call("POST", "/admin/pdb/" + fp, body)
+                self.assertEqual(status, 400, blob)
+                self.assertEqual(self.files_for(fp), [],
+                                 "%s left a file behind" % label)
+        status, blob = self.call("POST", "/admin/pdb/" + fp, b"")
+        self.assertEqual(status, 400, blob)
+
+    def test_a_get_for_an_unknown_build_is_404(self):
+        status, blob = self.call("GET", "/admin/pdb/001122334455")
+        self.assertEqual(status, 404, blob)
+        self.assertIn("error", json.loads(blob))
+
+    def test_an_overwrite_replaces_the_content(self):
+        fp = "0123456789af"
+        first = self.pdb_doc(fp, note="first")
+        second = self.pdb_doc(fp, note="second")
+        self.assertEqual(self.call("POST", "/admin/pdb/" + fp, first)[0], 200)
+        status, blob = self.call("POST", "/admin/pdb/" + fp, second)
+        self.assertEqual(status, 200, blob)
+        self.assertFalse(json.loads(blob)["created"])
+        status, got = self.call("GET", "/admin/pdb/" + fp)
+        self.assertEqual((status, got), (200, second))
+        self.assertEqual(self.files_for(fp), [fp + ".json"],
+                         "the overwrite left a temporary file behind")
+
+    def test_there_is_no_listing_endpoint(self):
+        fp = "0123456789b0"
+        self.call("POST", "/admin/pdb/" + fp, self.pdb_doc(fp))
+        for path in ("/admin/pdb", "/admin/pdbs"):
+            with self.subTest(path):
+                status, blob = self.call("GET", path)
+                self.assertEqual(status, 404, blob)
+        # The directory itself is not a build name: the route answers 400 and
+        # never a listing.
+        status, blob = self.call("GET", "/admin/pdb/")
+        self.assertEqual(status, 400, blob)
+        self.assertNotIn(fp, blob.decode())
+
+    def test_a_config_without_a_store_has_no_pdb_directory(self):
+        handler = type("Fake", (), {})()
+        handler.config = type("Config", (), {})()
+        handler.config.store = server.Store(None, 600)
+        self.assertIsNone(server.AdminHandler._pdb_dir(handler))
+
+
 class PayloadEndpoint(unittest.TestCase):
     """Launcher mode (--online-payload): POST /payload hands the packed blob
     to a machine the lease checks let through, and to nobody else."""

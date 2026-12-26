@@ -1767,6 +1767,22 @@ class Handler(BaseHTTPRequestHandler):
         self._reply(200, PREFIX.decode() + " lease=" + lease.hex())
 
 
+# ---------------------------------------------------------------- pdb files --
+# A PDB (docs/pdb.md) is the build's symbol map, kept on the server and never
+# in the artifact. One file per build, named by the build mark the artifact
+# already carries: exactly 12 lowercase hex digits, which is also what makes
+# "../" and a 16-hex activation fingerprint unrepresentable -- the name is
+# validated, never sanitised.
+PDB_FP_LEN = 12
+PDB_HEX = "0123456789abcdef"
+PDB_MAX_BYTES = 16 * 1024 * 1024
+
+
+def pdb_fp_ok(value: str) -> bool:
+    """True for the only thing that may become a file name here."""
+    return len(value) == PDB_FP_LEN and not value.strip(PDB_HEX)
+
+
 class AdminHandler(BaseHTTPRequestHandler):
     """The operator's API, on its own listener.
 
@@ -1798,6 +1814,76 @@ class AdminHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(body)
+
+    def _reply_bytes(self, code: int, blob: bytes) -> None:
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(blob)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(blob)
+
+    def _pdb_dir(self):
+        """The `pdb/` directory beside the store file, or None.
+
+        A PDB is durable state, so it lives next to the store (`server-data/`
+        in a normal install) and goes away with `--purge-data`, which removes
+        that directory whole. Without ACTIVATION_STORE the server keeps no
+        data directory at all and there is nowhere to put one.
+        """
+        path = getattr(self.config.store, "path", None)
+        if not path:
+            return None
+        return os.path.join(os.path.dirname(os.path.abspath(path)), "pdb")
+
+    def _pdb_write(self, folder: str, fp: str, blob: bytes):
+        """Store `blob` at `<folder>/<fp>.json` atomically, mode 0600.
+
+        Same shape as `Store._save`: a temp file in the same directory,
+        flushed and fsynced, renamed over the target, then the directory
+        fsynced -- so a reader sees the old file or the new one, never half of
+        either. The temp file is created 0600, and a rename keeps that mode, so
+        an older wider file is replaced by a 0600 one.
+        """
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        target = os.path.join(folder, fp + ".json")
+        created = not os.path.exists(target)
+        tmp = target + ".tmp"
+        handle = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(handle, "wb") as stream:
+                stream.write(blob)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(tmp, target)
+        except OSError:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+        _fsync_dir(folder)
+        return target, created
+
+    def _raw_body(self, limit: int):
+        """(blob, None) or (None, (code, error)) -- the body, unparsed.
+
+        `_body()` parses JSON with a 64 KiB cap, which is right for the admin
+        verbs and wrong for a PDB: this one is checked for size first and read
+        as bytes, so a large upload is refused before it is read.
+        """
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            return None, (400, "Content-Length wants a number")
+        if length <= 0:
+            return None, (400, "empty body: a pdb is a JSON object")
+        if length > limit:
+            return None, (413, "pdb is larger than %d bytes" % limit)
+        blob = self.rfile.read(length)
+        if len(blob) != length:
+            return None, (400, "short body: %d of %d bytes" % (len(blob), length))
+        return blob, None
 
     def _guard(self) -> bool:
         """True when the caller may proceed; otherwise the reply is already out."""
@@ -1837,6 +1923,47 @@ class AdminHandler(BaseHTTPRequestHandler):
             return {}
         return data if isinstance(data, dict) else {}
 
+    def _post_pdb(self, fp: str) -> None:
+        """Store one build's PDB, after checking the name and the body."""
+        if not pdb_fp_ok(fp):
+            self._json(400, {"error": "fp wants 12 lowercase hex digits"})
+            return
+        folder = self._pdb_dir()
+        if folder is None:
+            self._json(409, {"error": "no data directory (ACTIVATION_STORE "
+                                      "is unset): nowhere to keep a pdb"})
+            return
+        blob, refusal = self._raw_body(PDB_MAX_BYTES)
+        if refusal is not None:
+            code, reason = refusal
+            self._json(code, {"error": reason})
+            return
+        try:
+            doc = json.loads(blob)
+        except (ValueError, UnicodeDecodeError):
+            self._json(400, {"error": "body is not JSON"})
+            return
+        if not isinstance(doc, dict):
+            self._json(400, {"error": "body is not a JSON object"})
+            return
+        version = doc.get("version")
+        if isinstance(version, bool) or version != 1:
+            self._json(400, {"error": "version wants 1"})
+            return
+        if doc.get("fp") != fp:
+            self._json(400, {"error": "the body's fp does not match the path"})
+            return
+        try:
+            target, created = self._pdb_write(folder, fp, blob)
+        except OSError as bad:
+            self._json(500, {"error": "cannot store the pdb: %s"
+                                      % (bad.strerror or bad)})
+            return
+        print("activate: stored pdb %s (%d bytes, %s)" % (
+            fp, len(blob), "new" if created else "replaced"), file=sys.stderr)
+        self._json(200, {"fp": fp, "bytes": len(blob), "created": created,
+                         "stored": os.path.basename(target)})
+
     def do_GET(self):                        # noqa: N802 - http.server API
         if not self._guard():
             return
@@ -1854,6 +1981,31 @@ class AdminHandler(BaseHTTPRequestHandler):
         if path == "/admin/requests":
             self._json(200, {"requests": store.snapshot()["requests"]})
             return
+        if path.startswith("/admin/pdb/"):
+            # The PDB the build's symbols live in (docs/pdb.md). Reads only:
+            # there is deliberately no listing endpoint -- a directory listing
+            # of every build's symbols is not something this API hands out.
+            fp = path[len("/admin/pdb/"):]
+            if not pdb_fp_ok(fp):
+                self._json(400, {"error": "fp wants 12 lowercase hex digits"})
+                return
+            folder = self._pdb_dir()
+            if folder is None:
+                self._json(409, {"error": "no data directory (ACTIVATION_STORE "
+                                          "is unset): nowhere to keep a pdb"})
+                return
+            try:
+                with open(os.path.join(folder, fp + ".json"), "rb") as handle:
+                    blob = handle.read()
+            except FileNotFoundError:
+                self._json(404, {"error": "no pdb for that build"})
+                return
+            except OSError as bad:
+                self._json(500, {"error": "cannot read the pdb: %s"
+                                          % (bad.strerror or bad)})
+                return
+            self._reply_bytes(200, blob)
+            return
         self._json(404, {"error": "not found"})
 
     def do_POST(self):                       # noqa: N802 - http.server API
@@ -1861,6 +2013,11 @@ class AdminHandler(BaseHTTPRequestHandler):
             return
         store = self.config.store
         path = self.path.split("?")[0]
+        if path.startswith("/admin/pdb/"):
+            # An upload, before `_body()`: that one parses JSON with a 64 KiB
+            # cap, and this body is checked for size and read as bytes.
+            self._post_pdb(path[len("/admin/pdb/"):])
+            return
         body = self._body()
         if path == "/admin/approve":
             machine = str(body.get("hwid", "")).lower()

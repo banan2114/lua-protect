@@ -11,7 +11,7 @@ local ITERATIONS = 20000
 local BUDGET_RATIO = 450
 local BUDGET_SIZE = 160000
 
--- The max preset pins threaded-code dispatch (`ret`): per-slot handlers cost
+-- The max preset (threaded handler-table dispatch, the old `ret`):
 -- extra work per instruction, measured at ~460x on the reference machine at
 -- v0.5.0 (the 120-statement max artifact there is ~94 KB, so the same size
 -- cap keeps the usual ~1.7x of headroom).
@@ -78,19 +78,19 @@ io.write(string.format(
     ITERATIONS, host_time * 1000, vm_time * 1000, ratio, BUDGET_RATIO))
 io.write(string.format("artifact, 120 statements: %d bytes  (budget %d)\n", size, BUDGET_SIZE))
 
--- max + ret: the protection-first preset pins threaded-code dispatch, so it
--- gets its own ratio budget instead of hiding inside the balanced one.
-local max_artifact = assert(protect.protect(SOURCE, { preset = "max", dispatch = "ret", seed = 2026 }))
-local max_chunk = assert(loadstring(max_artifact), "the max+ret perf build does not load")
-assert(max_chunk() == expected, "the max+ret perf build returned a wrong result")
+-- max + table: the protection-first preset (threaded handler-table
+-- dispatch) gets its own ratio budget instead of hiding inside the balanced one.
+local max_artifact = assert(protect.protect(SOURCE, { preset = "max", dispatch = "table", seed = 2026 }))
+local max_chunk = assert(loadstring(max_artifact), "the max+table perf build does not load")
+assert(max_chunk() == expected, "the max+table perf build returned a wrong result")
 local max_ratio = best_of(5, max_chunk) / math.max(host_time, 1e-6)
 
-local max_big = assert(protect.protect(largest_source(120), { preset = "max", dispatch = "ret", seed = 2027 }))
+local max_big = assert(protect.protect(largest_source(120), { preset = "max", dispatch = "table", seed = 2027 }))
 local max_size = #max_big
 
 io.write(string.format(
-    "max+ret loop %d: ratio %.0fx  (budget %.0fx)\n", ITERATIONS, max_ratio, BUDGET_RATIO_MAXRET))
-io.write(string.format("max+ret artifact, 120 statements: %d bytes  (budget %d)\n", max_size, BUDGET_SIZE))
+    "max+table loop %d: ratio %.0fx  (budget %.0fx)\n", ITERATIONS, max_ratio, BUDGET_RATIO_MAXRET))
+io.write(string.format("max+table artifact, 120 statements: %d bytes  (budget %d)\n", max_size, BUDGET_SIZE))
 
 local failed = false
 if ratio > BUDGET_RATIO then
@@ -102,11 +102,11 @@ if size > BUDGET_SIZE then
     failed = true
 end
 if max_ratio > BUDGET_RATIO_MAXRET then
-    io.write(string.format("perf: max+ret is %.0fx the interpreted host, budget is %.0fx\n", max_ratio, BUDGET_RATIO_MAXRET))
+    io.write(string.format("perf: max+table is %.0fx the interpreted host, budget is %.0fx\n", max_ratio, BUDGET_RATIO_MAXRET))
     failed = true
 end
 if max_size > BUDGET_SIZE then
-    io.write(string.format("perf: the max+ret artifact is %d bytes, budget is %d\n", max_size, BUDGET_SIZE))
+    io.write(string.format("perf: the max+table artifact is %d bytes, budget is %d\n", max_size, BUDGET_SIZE))
     failed = true
 end
 

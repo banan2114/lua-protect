@@ -2,7 +2,7 @@
 
 ## Completed
 
-- Custom Lua 5.1 bytecode VM with shuffled opcodes, position-rotated IDs, fused superinstructions, live decoys, and scattered-key dispatch (comparison tree in `balanced`, threaded-code handlers in `max`).
+- Custom Lua 5.1 bytecode VM with shuffled opcodes, position-rotated IDs, fused superinstructions, live decoys, and a per-build dispatcher family (scattered-key comparison tree / threaded handler table / flat chain, picked from the build seed).
 - Windowed frame payload encoding, masked string constants, and multi-stage nested loaders (`--payload-stages`).
 - Optional native C module (`native/ox.c`): Ed25519 lease verification, HWID binding, sealed `.text`/`.rodata`/`.data`, anti-debug and anti-reader sensors, key-perturbing sensor folds, and tamper telemetry (`LPREP1` reports, server-side aggregation and build revocation).
 - Online payload delivery and reference activation server (`tools/server.lua`), including the pure-Lua online payload for dialect hosts (`--dialect luau|lua52|lua53|cfxlua --online-payload` without `--native-lib`: the lease signature is verified in pure Lua against the issuer key, and the cached lease+blob is re-verified on every offline start).
@@ -11,7 +11,7 @@
 - Anti-automation decoy layers (`--ai-decoys`, `--live-decoys`, `--ai-game`, `--ai-vm`, `--ai-flood`, `--provenance`, and `--honeypot` canary tags the activation server logs and refuses).
 - Static GitHub Pages site (`site/`) documenting every topic in `docs/`, with an interactive CLI builder.
 - Per-ref concurrency group in `ci.yml`: a fresh push supersedes the queued PR run instead of duplicating it.
-- Performance gate (`tools/perf.lua`, run in CI): VM speed ratio and artifact size budgeted for both `balanced` and `max`+ret.
+- Performance gate (`tools/perf.lua`, run in CI): VM speed ratio and artifact size budgeted for both `balanced` and `max`+table (threaded handler-table dispatch).
 
 ## Open / Future Ideas
 

@@ -960,7 +960,7 @@ end)
 
 test("dispatch does not spell out opcode numbers", function()
     local output = vm.emit(vm.compile("local a=1 local b=2 return a+b"), "dispatch.lua",
-        { seed = 505, hide_runtime = false, rename_runtime = false })
+        { seed = 505, hide_runtime = false, rename_runtime = false, dispatch = "tree" })
     assert(not output:find("op == %d"), "dispatch still compares against literal opcode numbers")
     assert(output:find("__sp == 1", 1, true), "dispatch lost its slot switch")
     assert(assert(loadstring(output))() == 3, "slot dispatch changed execution")
@@ -974,7 +974,7 @@ local function visible(source, options)
 end
 
 test("dispatch is a comparison tree, not a flat chain", function()
-    local output = visible("local a=1 local b=2 return a+b", { seed = 507 })
+    local output = visible("local a=1 local b=2 return a+b", { seed = 507, dispatch = "tree" })
     assert(output:find("__sp <= ", 1, true), "no range splits: dispatch is not a tree")
     assert(not output:find("elseif __sp == ", 1, true),
         "dispatch still spells out an if/elseif chain over opcode slots")
@@ -1008,12 +1008,12 @@ test("--dispatch chain brings the flat chain back", function()
     assert(assert(loadstring(output))() == 3, "chain dispatch changed execution")
 end)
 
-test("--dispatch ret threads handlers with tail calls, no central switch", function()
-    local output = visible("local a=1 local b=2 return a+b", { seed = 507, dispatch = "ret" })
-    assert(not output:find("__sp <= ", 1, true), "ret mode still emits range splits")
-    assert(not output:find("elseif __sp == ", 1, true), "ret mode still emits a flat chain")
-    assert(not output:find("if __sp == ", 1, true), "ret mode still compares slots centrally")
-    assert(output:find("local __handlers={", 1, true), "ret mode lost its handler table")
+test("--dispatch table threads handlers with tail calls, no central switch", function()
+    local output = visible("local a=1 local b=2 return a+b", { seed = 507, dispatch = "table" })
+    assert(not output:find("__sp <= ", 1, true), "table mode still emits range splits")
+    assert(not output:find("elseif __sp == ", 1, true), "table mode still emits a flat chain")
+    assert(not output:find("if __sp == ", 1, true), "table mode still compares slots centrally")
+    assert(output:find("local __handlers={", 1, true), "table mode lost its handler table")
     assert(output:find("__h=__handlers[__sp]", 1, true), "fetch step does not hand off to the handler table")
     -- Every handler but RETURN ends by tail-calling the fetch step; RETURN
     -- already returns the program's results out of the chain.
@@ -1021,12 +1021,12 @@ test("--dispatch ret threads handlers with tail calls, no central switch", funct
     local tailed = select(2, output:gsub(";return __step%(%) end", ""))
     assert(handlers > 8, "expected the whole instruction set as handlers, found " .. handlers)
     assert(tailed >= handlers - 2, "handlers do not tail-call the fetch step: " .. tailed .. "/" .. handlers)
-    assert(assert(loadstring(output))() == 3, "ret dispatch changed execution")
+    assert(assert(loadstring(output))() == 3, "table dispatch changed execution")
     -- A tail call in the program must travel through the handler chain
     -- without growing the stack: 50000 nested tail calls return a constant.
     local deep = run("local function f(n) if n==0 then return 7 end return f(n-1) end return f(50000)",
-        { seed = 509, dispatch = "ret" })
-    assert(deep == 7, "tail calls do not propagate through ret handlers")
+        { seed = 509, dispatch = "table" })
+    assert(deep == 7, "tail calls do not propagate through table handlers")
 end)
 
 test("the dispatchers agree on every fixture", function()
@@ -1041,9 +1041,9 @@ test("the dispatchers agree on every fixture", function()
     for i, source in ipairs(fixtures) do
         local tree = run(source, { seed = 508, dispatch = "tree" })
         local chain = run(source, { seed = 508, dispatch = "chain" })
-        local ret = run(source, { seed = 508, dispatch = "ret" })
+        local table = run(source, { seed = 508, dispatch = "table" })
         assert(tree == chain, "fixture " .. i .. " differs: tree=" .. tostring(tree) .. " chain=" .. tostring(chain))
-        assert(tree == ret, "fixture " .. i .. " differs: tree=" .. tostring(tree) .. " ret=" .. tostring(ret))
+        assert(tree == table, "fixture " .. i .. " differs: tree=" .. tostring(tree) .. " table=" .. tostring(table))
     end
 end)
 
@@ -1142,7 +1142,7 @@ end)
 
 local function dispatch_bodies(seed)
     local output = vm.emit(vm.compile("return 1"), "slots.lua",
-        { seed = seed, hide_runtime = false, rename_runtime = false })
+        { seed = seed, hide_runtime = false, rename_runtime = false, dispatch = "tree" })
     local bodies = {}
     for body in output:gmatch("__sp == %d+ then ([^\n]*)") do bodies[#bodies + 1] = body end
     return bodies
@@ -1277,6 +1277,7 @@ return sum
         return vm.emit(vm.compile(source), "super.lua", {
             seed = seed, hide_runtime = false, rename_runtime = false,
             superops = extra,
+            dispatch = "tree",
         })
     end
     local plain = dispatch_text(9, false)

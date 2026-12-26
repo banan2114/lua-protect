@@ -613,7 +613,7 @@ local DECODE_SOURCE_CFX = B64_SOURCE .. DESC_SOURCE_CFX .. LZ_SOURCE
 -- runtime text. Both assert the shape they rewrite is still present -- a
 -- silent miss would ship the plain spelling in every build.
 local spelled_decode_source = DECODE_SOURCE
--- Handler-table text for --dispatch ret. emit() sits at the 200-local
+-- Handler-table text for the --dispatch table family (threaded code). emit() sits at the 200-local
 -- ceiling, so (like spelled_decode_source) this rides a file-scope slot.
 local ret_handlers_source = ""
 local function spell_decode_source(rand, mba_expr31, mba_fold, whole)
@@ -3154,11 +3154,24 @@ local function emit(program, source_name, options)
 
     -- Dispatch switches on a per-build slot key from a shuffled table, via a balanced
     -- comparison tree over scattered keys (not 1,2,3... which pattern-matchers key on).
-    -- --dispatch chain keeps the flat form for measurements; --dispatch ret replaces
-    -- the switch with a handler table and tail calls (threaded code).
+    -- Phase 1d, per-build dispatcher family: the build option selects the
+    -- dispatcher form the artifact carries. "auto" (the production default,
+    -- and what every preset pins) draws one value from the same build RNG
+    -- the rest of the emission uses, right here, so the pick reproduces
+    -- from the seed; the forced families draw nothing from the stream, so
+    -- a forced build emits exactly what the pre-1d builder emitted.
+    --   tree  - balanced comparison tree over scattered slot keys
+    --   table - handler table indexed by the permuted opcode slot keys;
+    --           handlers tail-call the fetch step (the old "ret" family)
+    --   chain - flat equality chain in shuffled slot order (measurements)
     for i=nops,2,-1 do local j=rand(i); slots[i],slots[j]=slots[j],slots[i] end
-    local dispatch_mode = options.dispatch or "tree"
-    if dispatch_mode ~= "chain" and dispatch_mode ~= "ret" then dispatch_mode = "tree" end
+    local dispatch_mode = options.dispatch or "auto"
+    if dispatch_mode == "ret" then dispatch_mode = "table" end -- alias
+    if dispatch_mode == "auto" then
+        dispatch_mode = ({ "tree", "table", "chain" })[rand(3)]
+    elseif dispatch_mode ~= "tree" and dispatch_mode ~= "table" and dispatch_mode ~= "chain" then
+        dispatch_mode = "tree"
+    end
     local slot_key={}
     do
         -- Tree keys are spread over a wide, arbitrary set instead of being the
@@ -3183,8 +3196,8 @@ local function emit(program, source_name, options)
     for i=1,nops do key_list[i]=tostring(slot_key[i]) end
     local dispatch
     ret_handlers_source=""
-    if dispatch_mode=="ret" then
-        -- RET (threaded-code) dispatch, as in real machine-code VMs: there is
+    if dispatch_mode=="table" then
+        -- TABLE (threaded-code) dispatch, as in real machine-code VMs: there is
         -- no central comparison tree or chain. Each slot is a handler
         -- function in a table keyed by the same scattered slot keys the tree
         -- uses; the fetch step tail-calls the handler for the decoded slot,
@@ -3794,7 +3807,7 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         -- Declared first and assigned second: `local f = function() ... f ... end`
         -- would not see `f` inside the body (its scope starts after the
         -- statement), and the self-hash would dump a nil.
-        (dispatch_mode=="ret" and (" local __loop\n __loop=function()\n" .. ret_handlers_source .. "__step=function()\n")
+        (dispatch_mode=="table" and (" local __loop\n __loop=function()\n" .. ret_handlers_source .. "__step=function()\n")
             or (" local __loop\n __loop=function() " .. __loop_open .. "\n")),
         (fuse.secure and "  local pc=__pc; local __m=__frame.__meta; __frame.__meta=nil; local ins=__cache[pc]; if not ins then local __o,__a=__decode(__proto,pc,__code,__m); if not __o then return nil end; __o=(__o-1+__delta+(pc*((__delta*7+(__proto.__F_id or 1)*13)%__nops))%__nops)%__nops+1; local __sp=__map[__o]; if not __sp then __bad(__o) end; ins={__sp,__a}; local __cn=__cache[true] or 0; if __cn>=__INS_LIMIT then __cache={}; __ins_cache[__proto]=__cache; __cn=0 end; __cache[pc]=ins; __cache[true]=__cn+1 end; local __sp=ins[1]; local args=ins[2]; local a,b,c,d,e,f=args[1],args[2],args[3],args[4],args[5],args[6]; __frame.pc=pc; __pc=__next[pc]\n"
         or "  local pc=__pc; local ins=__cache[pc]; if not ins then local __o,__a=__decode(__proto,pc,__code); if not __o then return nil end; __o=(__o-1+__delta+(pc*((__delta*7+(__proto.__F_id or 1)*13)%__nops))%__nops)%__nops+1; local __sp=__map[__o]; if not __sp then __bad(__o) end; ins={__sp,__a}; local __cn=__cache[true] or 0; if __cn>=__INS_LIMIT then __cache={}; __ins_cache[__proto]=__cache; __cn=0 end; __cache[pc]=ins; __cache[true]=__cn+1 end; local __sp=ins[1]; local args=ins[2]; local a,b,c,d,e,f=args[1],args[2],args[3],args[4],args[5],args[6]; __frame.pc=pc; __pc=__next[pc]\n"),
@@ -3817,7 +3830,7 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
             " __rver=__rver+1 if __rver>=4 then __rver=0 __verify() if __tainted~=0 then error('damaged payload') end end end" or ""),
         "\n",
         "  ",dispatch,"\n",
-        (dispatch_mode=="ret" and " end return __step() end\n" or (__loop_close .. " end\n")),
+        (dispatch_mode=="table" and " end return __step() end\n" or (__loop_close .. " end\n")),
         " local __result=__pack(__host_pcall(__loop))\n __budget.steps=__steps\n",
         (program.uses_close and " if __result[1] then local __ce=__close_pending_from(__pending,nil,nil); if __ce then __result[1]=false; __result[2]=__ce; __result.n=2 end else __result[2]=__close_pending_from(__pending,nil,__result[2]) end\n" or ""),
         " __frames[#__frames]=nil\n",

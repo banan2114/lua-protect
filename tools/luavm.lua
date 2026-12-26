@@ -1657,6 +1657,67 @@ local function mask_entry_args(loader, rand)
         .. "return " .. entry_name .. "(" .. table.concat(arguments, ",") .. ")(...)\n"
 end
 
+-- PDB collection (docs/pdb.md §2, §6 steps 2-3). The map is a side channel and
+-- never an artifact field: tools/luaprotect.lua opens the request before it
+-- calls the obfuscator and takes the result afterwards, so no option table has
+-- to change and a --pdb build is byte-for-byte the build without it.
+--
+-- emit() sits at LuaJIT's ceiling of 60 upvalues, so it cannot reference the
+-- state (nor this helper) directly: M.compile attaches the live state table to
+-- the program it returns, and emit reads `program.__pdb`. A program built any
+-- other way simply has no field there, and nothing is collected.
+
+-- One prototype's PDB entry: the pc -> line:col map as the *runtime* numbers
+-- the pcs (the token the record lands on, `perm[pc]`), the line the function is
+-- defined at, and the local/upvalue names the artifact itself stores as
+-- `(stripped)`. Everything comes from the compiler's arrays, so nothing here
+-- can disagree with what the shipped file does; `origin` is the source pc each
+-- surviving instruction stands for, carried through fusion, the numeric
+-- regions, the block shuffle and the meta insertion.
+local function pdb_entry(proto, original, perm, count, line_mode)
+    if not (proto.lines and proto.origin and original and original.lines) then return nil end
+    local defined = line_mode == "none" and 0 or math.max(original.linedefined or 0, 1)
+    local pcs = {}
+    for pc = 1, count do
+        local line = proto.lines[pc]
+        local token = perm[pc]
+        -- Sparse on purpose (§2): a pc on the function's own definition line
+        -- reads as `defined` and needs no entry of its own.
+        if line and line ~= defined and token then
+            local entry = { line = line }
+            local from = proto.origin[pc]
+            local col = from and original.cols and original.cols[from]
+            -- The column is only claimed when the slot still points at a node
+            -- of that same line: an instruction a rewrite left without an
+            -- origin says nothing about the column, and a guessed one would
+            -- point at a token the pc never executed.
+            if col and col > 0 and original.lines[from] == line then entry.col = col end
+            pcs[token] = entry
+        end
+    end
+    local locals_map, upvalues = {}, {}
+    local names = proto.local_names
+    if names then
+        local last = proto.slots or #names
+        if #names < last then last = #names end
+        for slot = 1, last do
+            if names[slot] then locals_map[slot] = names[slot] end
+        end
+    end
+    local up = proto.upvalues
+    if up then
+        for i = 1, #up do
+            local d = up[i]
+            if type(d) == "table" and d.name then upvalues[i] = d.name end
+        end
+    end
+    -- `code` is the number of instructions this prototype ships: it is not
+    -- part of §2, it is what lets a test prove `#pcs <= #code` without a second
+    -- copy of the pipeline, and the builder drops it when it writes the file.
+    return { defined = { line = defined }, stage = 1, code = count, pc = pcs,
+        locals = locals_map, upvalues = upvalues }
+end
+
 -- Meta-instructions (secure tier): pseudo-op records carrying seed-derived
 -- transform parameters. The covered instruction is stored pre-transformed, so a
 -- sequential decoder without meta state misdecodes it. Placement is drawn from
@@ -1673,7 +1734,7 @@ end
 -- are remapped shift-aware, and the meta sits strictly before its victim.
 -- NUM is allowed: the meta is consumed at decode time, before the handler
 -- decides whether to fall through or take the region exit.
-local function place_meta(code, lines, rand, nops, fused_op, density)
+local function place_meta(code, lines, rand, nops, fused_op, density, origin)
     local n = #code
     if n < 2 then return nil, nil, 0 end
     -- Target set, mirroring shuffled_proto's add_target rule.
@@ -1722,17 +1783,21 @@ local function place_meta(code, lines, rand, nops, fused_op, density)
         if t == n + 1 then return n + 1 + acc end
         return t + prefix[t]
     end
-    local newc, newl = {}, {}
+    local newc, newl, neworig = {}, {}, origin and {}
     for i = 1, n do
         if flagged[i] then
             newc[#newc + 1] = { "META", flagged[i].ops, flagged[i].opa }
             if lines then newl[#newl + 1] = lines[i] end
+            -- The META belongs to the instruction it covers, so it carries the
+            -- same source pc.
+            if neworig then neworig[#newc] = origin[i] end
         end
         local ins = {}
         for j, value in ipairs(code[i]) do ins[j] = value end
         if flagged[i] then ins.meta = flagged[i] end
         newc[#newc + 1] = ins
         if lines then newl[#newl + 1] = lines[i] end
+        if neworig then neworig[#newc] = origin[i] end
     end
     for i = 1, #newc do
         local ins = newc[i]
@@ -1742,7 +1807,7 @@ local function place_meta(code, lines, rand, nops, fused_op, density)
             if ins[1] == "NUM" then ins[3] = remap(ins[3]) end
         end
     end
-    return newc, newl, count
+    return newc, newl, count, neworig
 end
 
 local function emit(program, source_name, options)
@@ -2148,6 +2213,7 @@ local function emit(program, source_name, options)
     end
     local function shuffled_proto(proto, fused, proto_id)
         local code, lines = fused.code, fused.lines
+        local origin = fused.origin
         local n = #code
         -- Phase 2a: shuffle is per-proto when a tier says so; otherwise the
         -- build option governs everything, exactly as before.
@@ -2160,7 +2226,7 @@ local function emit(program, source_name, options)
         if n < 2 or shuffle == false then
             local copy = {}
             for key, value in pairs(proto) do copy[key] = value end
-            copy.code, copy.lines = code, lines
+            copy.code, copy.lines, copy.origin = code, lines, origin
             return copy
         end
 
@@ -2234,10 +2300,13 @@ local function emit(program, source_name, options)
             if not mapped then error("invalid VM branch target " .. tostring(target)) end
             return mapped
         end
-        local shuffled, shuffled_lines = {}, {}
-        local function append(ins, line)
+        local shuffled, shuffled_lines, shuffled_origin = {}, {}, origin and {}
+        local function append(ins, line, from)
             shuffled[#shuffled + 1] = ins
             shuffled_lines[#shuffled] = line or 0
+            -- The block permutation is its own inverse per slot: the pc that
+            -- lands on `shuffled[#shuffled]` is the one appended for it.
+            if shuffled_origin then shuffled_origin[#shuffled] = from end
         end
         for _, block in ipairs(order) do
             for pc = block.first, block.last do
@@ -2249,15 +2318,18 @@ local function emit(program, source_name, options)
                 elseif pos then
                     ins[pos] = remap(ins[pos])
                 end
-                append(ins, lines and lines[pc])
+                append(ins, lines and lines[pc], origin and origin[pc])
             end
             if needs_fallthrough_jump[block] then
+                -- A jump the shuffler had to add runs nowhere in the source: it
+                -- keeps the line of the block it closes and gets no origin, so
+                -- the pdb cannot claim a column for it.
                 append({ "JMP", remap(block.last + 1) }, lines and lines[block.last])
             end
         end
         local copy = {}
         for key, value in pairs(proto) do copy[key] = value end
-        copy.code, copy.lines = shuffled, shuffled_lines
+        copy.code, copy.lines, copy.origin = shuffled, shuffled_lines, shuffled_origin
         return copy
     end
 
@@ -2362,12 +2434,34 @@ local function emit(program, source_name, options)
                 end
             end
         end
-        local code, lines = superops.fuse(original.code, original.lines, {
+        -- For a --pdb build the line array handed to the fusion is a shadow of
+        -- pc ids instead of lines: `fuse` keeps `lines[unit.first]` for every
+        -- instruction it emits, so what comes back is the source pc of each
+        -- fused slot -- the inverse of the fusion, taken without a second call
+        -- (a second call would draw from the build's RNG and move every other
+        -- byte). No fusion decision reads the line values, so the units, the
+        -- carries and the RNG stream are the ones the build would have had.
+        local shadow
+        if program.__pdb and original.lines then
+            shadow = {}
+            for pc = 1, #original.code do shadow[pc] = pc end
+        end
+        local code, lines = superops.fuse(original.code, shadow or original.lines, {
             rules = fuse.rules, rng = rand,
             carry_pct = fuse.carry_pct, hoist = fuse.hoist,
             frozen = frozen,
         })
-        fused_protos[pi] = { code = code, lines = original.lines and lines or nil }
+        local origin
+        if shadow then
+            local ids = lines
+            origin, lines = {}, {}
+            for at = 1, #code do
+                local from = ids[at] or 0
+                origin[at] = from
+                lines[at] = original.lines[from] or 0
+            end
+        end
+        fused_protos[pi] = { code = code, lines = original.lines and lines or nil, origin = origin }
     end
 
     local vpool, vdesc, vid_of = "", {}, {}
@@ -2543,7 +2637,7 @@ local function emit(program, source_name, options)
                 end
             end
             newpc[n + 1] = at
-            local code, lines = {}, {}
+            local code, lines, origins = {}, {}, fused.origin and {}
             for pc = 1, n do
                 local region = insert[pc]
                 if region then
@@ -2552,6 +2646,7 @@ local function emit(program, source_name, options)
                     if region.hidden then num_hidden = num_hidden + 1 end
                     code[#code + 1] = { "NUM", region.id, newpc[region.last + 1] }
                     lines[#lines + 1] = fused.lines and fused.lines[pc] or 0
+                    if origins then origins[#code] = fused.origin[pc] end
                 end
                 if not hidden[pc] then
                     local ins = fused.code[pc]
@@ -2565,9 +2660,10 @@ local function emit(program, source_name, options)
                     end
                     code[#code + 1] = copy
                     lines[#lines + 1] = fused.lines and fused.lines[pc] or 0
+                    if origins then origins[#code] = fused.origin[pc] end
                 end
             end
-            return { code = code, lines = lines }
+            return { code = code, lines = lines, origin = origins }
         end
         for pi = 1, #program.protos do
             fused_protos[pi] = insert_regions(fused_protos[pi], boundary and boundary[pi])
@@ -2775,9 +2871,9 @@ local function emit(program, source_name, options)
     for pi,original_proto in ipairs(program.protos) do
         local proto = shuffled_proto(original_proto, fused_protos[pi], pi)
         if fuse.secure then
-            local recode, relines, inserted = place_meta(proto.code, proto.lines, rand, nops, fuse.meta.fused_op, fuse.meta.stats.density)
+            local recode, relines, inserted, rorigin = place_meta(proto.code, proto.lines, rand, nops, fuse.meta.fused_op, fuse.meta.stats.density, proto.origin)
             if recode then
-                proto.code, proto.lines = recode, relines
+                proto.code, proto.lines, proto.origin = recode, relines, rorigin
                 fuse.meta.stats.inserted = fuse.meta.stats.inserted + inserted
                 fuse.meta.stats.victims[#fuse.meta.stats.victims + 1] = { proto = pi, count = inserted }
             end
@@ -2911,6 +3007,14 @@ local function emit(program, source_name, options)
         for token = 1, count do raw_code_of[pi][token] = records[token] end
         if proto_chain then chain_seal(records, count) end
         local up={}; for i,d in ipairs(proto.upvalues) do up[i]={d.kind=="local" and 1 or 2,d.index,debug_symbols and d.name or "(stripped)"} end
+        -- §6 step 2: the names are read here, before the artifact's copy is
+        -- stripped, so the map keeps what the shipped file no longer says. The
+        -- artifact is untouched: `pdb_entry` reads `proto.*`, and the strip
+        -- below only rewrites the copy that travels into the payload.
+        if program.__pdb then
+            program.__pdb.protos[pi] =
+                program.__pdb.entry(proto, original_proto, perm, count, line_mode)
+        end
         local local_names=proto.local_names or {}
         if not debug_symbols then
             local_names={}
@@ -5161,8 +5265,32 @@ end
 -- lua53-tagged program under a lua51 emitter is a bad payload, not a build).
 -- Detection lives in the builder (tools/luaprotect.lua), where the resolved
 -- dialect reaches both the compiler and the emitter.
-M.compile=compiler.compile
+-- A program remembers whether a PDB was asked for before it was compiled: the
+-- state table rides on the program the emitter is handed, which is the only
+-- channel that costs emit() no upvalue (see the note at pdb_entry).
+local compile_program = compiler.compile
+M.compile = function(source, dialect)
+    local program = compile_program(source, dialect)
+    if M.__pdb and type(program) == "table" then program.__pdb = M.__pdb end
+    return program
+end
 M.emit=emit
+
+-- The PDB side channel (docs/pdb.md). `pdb_begin` arms the collector,
+-- `pdb_take` disarms it and hands back one entry per prototype (or nil when the
+-- emitter was never reached). Nothing else about a build changes: the collector
+-- only reads arrays the emitter already had.
+function M.pdb_begin()
+    M.__pdb = { protos = {}, entry = pdb_entry }
+end
+
+function M.pdb_take()
+    local state = M.__pdb
+    M.__pdb = nil
+    if not state then return nil end
+    if next(state.protos) == nil then return nil end
+    return state.protos
+end
 if ... == "tools.luavm" then return M end
 
 local function usage()

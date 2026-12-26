@@ -1,10 +1,11 @@
 # PDB: debug symbols for protected builds (spec)
 
-**Status: the server half is implemented (§6, upload/fetch); the compiler
-side, the manager's upload call and `explain` itself are still specification.**
-Roadmap: `VM-Improvement-Plan.md` §5. Every section below states what exists
-today and what the feature needs; the last section lists what is explicitly
-out of scope for the first cut.
+**Status: the server half (§6, upload/fetch) and the build side are
+implemented — `--pdb` collects the map while the build runs and the CLI writes
+it beside the artifact. The manager's upload call and `explain` itself are
+still specification.** Roadmap: `VM-Improvement-Plan.md` §5. Every section
+below states what exists today and what the feature needs; the last section
+lists what is explicitly out of scope for the first cut.
 
 The problem it solves: a release artifact carries no names. `tools/luavm.lua`
 only keeps local/upvalue names when it is told to (`__debug_symbols`); a
@@ -30,22 +31,27 @@ server**, bound to one build, never packed into what ships.
 | | release (default) | debug (`--pdb`) |
 |---|---|---|
 | PDB produced | no | yes, at build time |
-| PDB on the server | no file at all | `server-data/pdb/<fp>.json` |
+| Where it is written | nowhere | `<output>.pdb.json`, next to the artifact |
+| PDB on the server | no file at all | `server-data/pdb/<fp>.json` — **not wired yet**, the upload is §6 |
 | PDB in the artifact | **never** | **never** |
 | Local/upvalue names in the artifact | `(stripped)` | `(stripped)` |
-| Who uploads it | — | the build flow, during the build: `manage.sh`'s Protection screens or `tools/protect.sh` directly |
+| Who uploads it | — | the build flow, during the build: `manage.sh`'s Protection screens or `tools/protect.sh` directly (**not implemented**) |
 
 - **Release is the default** and stays exactly as today: no file is written,
   nothing is uploaded, the artifact is byte-for-byte what it is now. A
   release build can be explained only as far as §5 allows (function name and
   line that the runtime already reports) — no variable names.
-- **Debug** adds one side output: the build flow writes the PDB and uploads
-  it to the server that the build is activated against, at the moment the
+- **Debug** adds one side output: `--pdb` writes the map to
+  `<output>.pdb.json` (the CLI owns `-o`, so it owns the name; `protect()`
+  itself still does no file I/O). Uploading it to the server that the build is
+  activated against, at the moment the
   artifact is built — the same screen that already asks for the URL and the
   preset, whichever entry you came in by (`sh manage.sh` → Protection, or
   `sh tools/protect.sh app.lua` directly; the screens are the same). The file is `0600`, owned by whoever owns `server-data/` (the
   `lua-protect` service user once `setup.sh` has run), and it is the only
-  artifact of the process that names the program.
+  artifact of the process that names the program. Until the upload exists, the
+  file beside the artifact is the only copy, and it is created with the
+  builder's umask.
 - **The artifact never contains the PDB in either mode.** Debug does not
   change the payload, the symbols or the error strings: it is the same
   artifact, plus a file on the server. A build made without `--pdb` cannot be
@@ -104,6 +110,48 @@ Fields:
 The key is therefore the triple **(artifact, proto, pc)** → file, line,
 column, function, stage, names. Everything in a PDB is derived from a build
 the operator already has; nothing is invented at explain time.
+
+### What the implemented map actually records
+
+The rules below are what `--pdb` does today; where §6 predicted something
+different, this section is what the code does and §6 says why it changed.
+
+- **`protos.<id>`** is the prototype's 1-based position in the program. The
+  runtime numbers prototypes `__F_id = base + pi` with `base = #__protos`, which
+  is `0` for the program the loader mounts first — so for a single-payload
+  build the map's key *is* `__F_id`. Decoy prototypes (`--junk-protos`,
+  `live_decoys`) are appended after the real ones and take ids above them; they
+  never appear in the map. `stage` is `1`: a `--payload-stages` build is
+  refused, because there the id is only assigned when a stage mounts.
+- **`pc.<n>` is the token, not the compiler's pc.** Instructions are fused,
+  moved into numeric regions, shuffled into blocks and (in a `sec`-tier build)
+  interleaved with `META` records before they are numbered; the number the
+  dispatcher uses — and the one `__frame.pc` will report — is the slot the
+  record lands on. The map is keyed by that slot.
+- **Sparse.** An entry is written only where the instruction's line differs
+  from `defined.line`; a pc on the definition line reads as `defined`.
+- **`col`** is 1-based and points at the first byte of the node that owns the
+  instruction (for `config.retries` that is the `c` of `config`). It is left
+  out where a rewrite could not trace the slot back to one node — an injected
+  `META`, the shuffler's synthetic fallthrough `JMP` — rather than guessed.
+- **Line numbers are the author's; columns are the compiler's.** The builder
+  runs a source pass (identifier rename, constant folding, whitespace
+  normalization) before the VM compiler sees the chunk. That pass preserves
+  **lines** exactly — the §5 fixture goes in 43 lines and comes out 43 lines —
+  but it changes the length of individual lines. A column therefore refers to
+  the line as the compiler saw it. Measured on the §5 fixture, `config` sits at
+  byte **21** of the author's line 37 and at byte **15** of the line the
+  compiler saw (`    local retries = config.retries` becomes
+  `local retries=config.retries`). §5 is corrected below.
+- **`name` is not recorded.** The compiler does not track a function's name, and
+  the runtime message already names the chunk; §3's parser reads the function
+  name from the pasted error line. Why the map is still usable without it: the
+  line and the slot are what the traceback cannot say.
+- **`locals` / `upvalues`** are every name the compiler had: parameters
+  included (they are slots 1..n), and the helpers the source pass injects
+  (`__drift28` and friends) included — they are real locals of the chunk that
+  was compiled, and a pc can crash inside one. Slot numbers and upvalue
+  indices are the artifact's own (`__F_slots`, `__F_up`).
 
 ## 3. Lookup UX (`manage.sh`)
 
@@ -170,125 +218,159 @@ The case that motivated the spec — a nil index in a release build:
 40  end
 ```
 
-Build and run:
+Build and run (measured on the fixture as written above, `--seed 4211`):
 
 ```sh
-sh manage.sh protect src/app.lua --pdb          # --pdb does not exist yet (§6)
-lua dist/app.max.lua                            # crashes on line 37
+luajit tools/luaprotect.lua src/app.lua -o dist/app.lua --pdb
+lua dist/app.lua                                # crashes on line 37
 ```
 
-Today the operator sees `load_config:34: attempt to index a nil value` — the
-definition line of the function and nothing about statement 37 or the local
-`config` that was nil (a release build stores its names as `(stripped)`).
-
-With the MVP the same paste into `sh manage.sh explain` renders:
+The release artifact reports
 
 ```
-dist/app.max.lua    fp 1f3a9c2b0c41    stage 1    proto 12
-  pc 87                       ->  src/app.lua:37:23
-  function       load_config   (defined at src/app.lua:34)
-  locals         slot 3 = config     <- the value being indexed here
+luajit: app.lua:34: attempt to index a nil value
 ```
 
-Acceptance for the first implementation: this exact pair (artifact + PDB,
-error including the §6 footer) must render `src/app.lua:37` and `config`, and
-the same artifact with **no** PDB must render only what the runtime already
-says, with exit code `2` and no traceback guessing.
+— the definition line of the function, and nothing about statement 37 or the
+local `config` that was nil (a release build stores its names as `(stripped)`).
+The name in front of the line is the **chunk** name the build embedded, not the
+function name; this document used to print `load_config:34`.
 
-## 6. What has to be built (future work)
+With `--pdb` the map beside the artifact answers the part the runtime cannot:
 
-- **Compiler side — plan, design only, not implemented** (`--pdb` does not
-  exist). The map is collected while the build runs and written beside the
-  artifact; the artifact itself must not change (the hard rule below).
+```
+dist/app.lua.pdb.json   fp 5e0327b7edcd   proto 7   defined src/app.lua:34
+  pc 21, 34                  ->  src/app.lua:37:15
+  pc 38                      ->  src/app.lua:37:1
+  locals         slot 2 = config     <- the value being indexed here
+  locals         slot 1 = path       slot 3 = defaults   slot 4 = retries
+  upvalues       read_json, __drift28
+```
 
-  What the PDB needs, and where it does or does not exist today:
+Three corrections against the numbers this section used to carry, each measured
+rather than chosen:
 
-  | needed | today | where |
-  |---|---|---|
-  | proto id | stage-local `pi`, 1-based order of `program.protos`; the runtime's `__F_id` is `base+pi`, i.e. it also counts what was mounted before | `tools/luavm/compiler.lua` `new_proto` (762-766); `tools/luavm.lua` `__append_program` `base=#__protos` (680) and `__F_id=base+pi` (725) |
-  | definition line | `p.linedefined` / `p.lastlinedefined` | compiler `compile_function` (858); serialised at 206-207 in `pack_payload`; runtime `__F_linedefined` |
-  | line per pc | `p.lines[pc]`, written by the emitter | compiler `emit` (`p.lines[#p.lines+1]=ctx.line or 1`, 768-771), `ctx.line=node.line` (872); read back at 2817-2823 |
-  | **column** | **no.** The lexer keeps a column on every token (`add(kind, value, l, c)`, 69; `<eof>` at 326), but no AST node keeps it — nodes are built `line=t.line` only (470, 484, 497, 506, 512-532) and `emit` stores just `ctx.line` | — |
-  | slot → name | yes while compiling (`define`, 775-778 → `p.local_names`, params via `p.params`), then replaced by `(stripped)` for release | compiler 776; stripped at `tools/luavm.lua` 2913-2918 |
-  | upvalue names | yes (`proto.upvalues[i].name`), stripped the same way | stripped at `tools/luavm.lua` 2913; serialised 190-196 |
-  | per-proto **stage** | **no field anywhere**: the art format has no place for it, and the mount numbers prototypes per payload | `pack_payload` 136-313, proto record 165-210 (no stage); `__append_program` 680 |
+- The column is **15**, not 23. Columns are the compiler's, and the builder's
+  source pass rewrites `    local retries = config.retries` into
+  `local retries=config.retries` before compiling it: `config` starts at byte
+  15 there and at byte 21 in the file above. The *line* is unchanged (the pass
+  preserves lines), and 15 still points at the `c` of `config` in the line that
+  was compiled. §2's rule ("the first byte of the owning node") is what was
+  measured; the number in this section was the thing that was wrong.
+- `config` is **slot 2**, not 3. Slots come from the compiler: `path` is 1
+  (the parameter), `config` 2, `defaults` 3, `retries` 4.
+- The error line says the chunk name (`app.lua:34`), not `load_config`, and
+  `--line-numbers exact` on the same source says `app.lua:37` — the line the
+  map points at. The `at [proto N, pc M, fp F]` footer that would name the exact
+  pc is §6's next step and does not exist yet.
 
-  Steps, in the order they have to happen:
+Acceptance for the first implementation: this pair (artifact + PDB) must render
+`src/app.lua:37` and `config`; the same artifact with **no** PDB must render
+only what the runtime already says — which it does, unchanged to the byte.
 
-  1. **Keep the column.** In `tools/luavm/compiler.lua`, put `col = t.col` on
-     the AST nodes the emitter turns into instructions and carry it beside the
-     line: `ctx.col = node.col or ctx.col` next to 872, and
-     `p.cols[#p.cols+1]=ctx.col` in `emit` (768-771). `p.cols` is a parallel
-     array, so `pack_payload` does not serialise it and the artifact does
-     not change. (Rule: 1-based, the first byte of the node that owns the
-     instruction. §5's `37:23` predates this rule — the first implementation
-     measures against it, and if the rule yields the `config` token instead,
-     the number in §5 is what gets corrected, in the same audited change, not
-     the compiler bent to hit an offset.)
-  2. **Copy the names before the strip.** In the emit loop, after the
-     per-proto rewrites and before 2913 replaces `local_names`/upvalue names
-     with `(stripped)`, copy them into the map. Do not switch
-     `__debug_symbols` on for this: that is a different option with a
-     different promise (names *in the artifact*), and it changes bytes.
-  3. **Map the pc where the permutation happens, not in the compiler.** The
-     pc the runtime sees is not the compiler's pc: instructions are fused
-     (`tools/luavm/superops.lua:431`, pc-preserving by construction), then
-     meta instructions are inserted (`place_meta`, `tools/luavm.lua:1676`,
-     called at 2778 — this *shifts* every later pc), then blocks are shuffled
-     (`shuffled_proto`, 2149: the `new_pc` table is built at 2213-2218, read
-     by `remap` 2231-2236, the new order appended at 2238-2241, with synthetic
-     fallthrough `JMP`s at 2255). Compose the inverse of all three in the
-     emit loop (`for pi,original_proto in ipairs(program.protos)`, 2775) and
-     record `pc → {line, col}` from the post-rewrite `proto.lines` plus the
-     carried `p.cols`, together with `slots`/`params` counts so the JSON can be
-     checked against `__F_slots`/`__F_params`.
-  4. **Stage.** With `--payload-stages N` the same program is mounted N times,
-     each mount shifting `base` by `#program.protos` (680/725), so `pi` is
-     stable across stages and the raw `__F_id` is not. The map writes
-     `stage = 1` unless stages are on, where the mount index is known.
-  5. **Plumbing.** `M.protect` already returns `(output, info)`
-     (`tools/luaprotect.lua`, option parsing at 4520-4613, `info` built at
-     1392-1412); the map goes in as `info.pdb` and `M.cli` writes it next to
-     the artifact (`<out>.pdb.json`), which is the same sidecar channel as the
-     `--native-names` header (2897-2906) — the builder stays without output
-     I/O of its own and tests can inspect `info.pdb` without touching disk.
-     `M.build_marks(seed, source, mode)` (1835-1863) already yields the 12-hex
-     `fp` the server keys on, and it is exported, so `tools/protect.sh` names
-     the file `<fp>.json` and POSTs it to `/admin/pdb/<fp>` with the admin
-     token it already holds. The alternative — `protect()` writing the file
-     itself — was rejected: `protect()` is pure today and the CLI owns `-o`,
-     so a path option would put file layout into the part that is tested
-     without a filesystem.
-  6. **Hard rule: `--pdb` must not change artifact bytes in the MVP.** No new
-     field in `pack_payload`, no `__debug_symbols`, no `line_numbers`
-     coercion, no footer. Same source, same seed, same options ⇒ the same
-     bytes, with the map as a second output of the build. The runtime footer
-     (the next bullet) is a **later, separate opt-in** and the only part of
-     this feature allowed to change an artifact at all.
+## 6. What is built, and what is not
 
-  Acceptance the implementation must pass (the first three are the ones that
-  decide whether the feature is honest):
+### Build side — implemented (`--pdb`)
 
-  1. **The §5 pair.** Artifact + PDB from `src/app.lua`, the pasted error, and
-     `sh manage.sh explain` rendering `src/app.lua:37` and `local 3 = config`;
-     and the same artifact with **no** PDB rendering only what the runtime
-     already says, exit code `2`, no traceback guessing.
-  2. **Release byte-identity with `--pdb` on and off.** The same source and
-     options built twice, once with `--pdb`: the artifact bytes are identical
-     (`cmp`), and the run without `--pdb` leaves no `*.pdb.json` behind.
-  3. **No source text in the JSON.** A build whose source contains a canary
-     string and a comment must produce a PDB that contains neither: only
-     identifiers, numeric positions and file paths — no string constants, no
-     statements.
-  4. **The map agrees with the runtime.** For every proto, `#pc` entries stay
-     below `#code`, every `locals` slot is below `__F_slots`, every
-     `upvalues` index is below `#__F_up`, and the `defined.line` equals
-     `__F_linedefined` for a `--line-numbers proto` build — the map cannot be
-     off by one and still explain anything.
-  5. **The existing suites do not move.** `tests/luavm.lua`,
-     `tests/luaprotect.lua`, the golden example bytes and the perf budget pass
-     unchanged with `--pdb` absent from the command line, which is every
-     command line that exists today.
+The map is collected while the build runs and written beside the artifact; the
+artifact itself does not change. What each piece needs, and where it comes from
+(line numbers as of this change):
+
+| needed | how | where |
+|---|---|---|
+| proto id | the prototype's 1-based position, which is `__F_id` (`base+pi`) while the program is what the loader mounts first | `tools/luavm/compiler.lua` `new_proto` (763); `tools/luavm.lua` `__F_id=base+pi` (725) |
+| definition line | `p.linedefined`, clamped the way the artifact clamps it (`--line-numbers none` stores 0) | compiler `compile_function`; runtime `__F_linedefined` |
+| line per pc | `p.lines[pc]` after every rewrite that can move an instruction | compiler `emit` (768-774), `ctx.col` (886, 1003); read back in the record loop |
+| column | `p.cols[pc]`, carried beside the line | compiler `new_proto` (763), `emit` (773), `emit_at` (779) — the terminal instruction of `Index`/`Binary`/`Unary`/`Call` takes the position of the node that owns it, not of the last child emitted |
+| slot → name | `p.local_names` and `p.params`, read **before** the artifact's copy is replaced by `(stripped)` | compiler `define` (789); collected at `pdb_entry` (`tools/luavm.lua` 1693) |
+| upvalue names | `proto.upvalues[i].name`, read the same way | `pdb_entry` (1693) |
+| per-proto stage | always `1`: staged payloads are refused (below) | `pdb_entry` (1693) |
+
+The steps, as implemented:
+
+1. **The column exists.** Every AST node that carries `line = X.line` now also
+   carries `col = X.col`, `ctx.col` follows `ctx.line`, and `emit` appends to
+   the parallel `p.cols`. The rule is §6's: 1-based, the first byte of the node
+   that owns the instruction. `p.cols` is parallel and `pack_payload` does not
+   serialise it, so the artifact does not change. (Measured: the rule yields the
+   `config` token, not §5's old byte 23 — §5 is corrected, the compiler is not.)
+2. **Names are copied before the strip.** `pdb_entry` reads `proto.local_names`
+   and `proto.upvalues` in the record loop, a few lines above the point where
+   the artifact's own copies become `(stripped)`. `__debug_symbols` is
+   untouched: it is a different option with a different promise (names *in the
+   artifact*) and it changes bytes.
+3. **The pc is mapped where the pipeline numbers it.** The runtime pc is the
+   token a record lands on. The map is built by carrying one integer per
+   instruction — the source pc it stands for — through every rewrite:
+   the fusion (`superops.fuse` keeps `lines[unit.first]`, so handing it a shadow
+   array of pc ids returns exactly the preimage of each fused slot, without a
+   second call that would draw from the build's RNG), the numeric regions, the
+   block shuffle's own `new_pc`, and `place_meta`'s insertions (`META` inherits
+   the pc of the instruction it covers). `pdb_entry` then records
+   `token → {line, col}` from the post-rewrite `proto.lines` plus that origin,
+   and drops the column when the origin is gone or no longer on the same line.
+4. **Stage.** `stage` is `1` and `--payload-stages N` with `N > 1` is refused:
+   the id is only assigned when a stage mounts (`base = #__protos`), so a map
+   written at build time would name ids the runtime never uses.
+5. **Plumbing.** `build()` arms the collector (`vm.pdb_begin()`) before the
+   obfuscator and takes the result (`vm.pdb_take()`) after it, so `--pdb` is not
+   an option the artifact can see; `protect_impl` carries the result to
+   `info.pdb_map`, and `M.protect` turns it into the §2 document as `info.pdb`
+   (`pdb_document`, `tools/luaprotect.lua` 3697). `protect()` still does no file
+   I/O: `M.cli` writes `<out>.pdb.json` and re-stamps `built_at`, so two writes
+   of one build differ only in that field. `fp` is the mark the artifact itself
+   carries (`info.ai_mark`, i.e. `build_marks().build` unless `--ai-mark`
+   relabels the build), and `source_mark` is `build_marks().source`.
+6. **Hard rule: `--pdb` does not change artifact bytes.** No new field in
+   `pack_payload`, no `__debug_symbols`, no `line_numbers` coercion, no footer.
+   The runtime footer below is a **later, separate opt-in** and the only part of
+   this feature allowed to change an artifact at all.
+
+Refused on purpose, each message naming `--pdb` and the build that would have
+produced nothing usable:
+
+- `vm = "off"` (which is what `--preset fast` pins) — a source build has no VM
+  prototypes to map.
+- any dialect other than `lua51` — dialect sources are compiled to source.
+- `--vm selective` / `--vm except` — two halves built and glued separately; one
+  map for the pair would attribute the host half's pcs to the virtualized one.
+- `--payload-stages N`, `N > 1` — see step 4.
+- the CLI without `-o` (exit code `2`) — the map is named after the artifact and
+  stdout has no name; the refusal comes before the build, so nothing is written.
+- a build that falls back to source obfuscation produces no map at all, and the
+  CLI says so and exits `1` instead of writing an empty file.
+
+`--pdb` combined with `--@vm` tiers **is** allowed. The map then covers the VM
+half only: functions lifted out by `--@vm(none)` are host code, do not appear in
+`protos`, and the manager has nothing to look up for a pc in them.
+
+Acceptance — what is checked, and where:
+
+1. **The §5 pair.** `tests/luaprotect.lua` ("pdb: the §5 build maps the indexing
+   pc to line 37 and keeps `config`") builds the fixture at lines 34..40 with
+   `pdb = true`, asserts a pc of the `load_config` proto resolves to line 37
+   with a column, that the local named `config` is in the map with the slot the
+   compiler gave it, and that the artifact still reports line 34 while an
+   `--line-numbers exact` build reports line 37. `manage.sh explain` itself does
+   not exist yet, so the rendering in §3/§5 is what the manager will do with
+   this document, not something the suite runs.
+2. **Byte identity with `--pdb` on and off.** Same test, plus `tests/luavm.lua`
+   ("pdb: sparse map keyed by runtime pc, and the artifact does not move") at
+   the emitter. Measured by hand as well: `balanced` and `max` at seeds 4211 and
+   7 are byte-identical with and without `--pdb`, and `balanced`/`max`/`fast`
+   builds without it are byte-identical to the builder before this change.
+3. **No source text in the JSON.** The CLI test plants a canary string literal
+   in the source and greps it out of both the map and the artifact; the map
+   carries identifiers, numbers and the entry path, nothing else.
+4. **The map agrees with the runtime.** The emitter test asserts, per proto,
+   `#pcs <= #code`, every `locals` slot `<= __F_slots` (`proto.slots`), every
+   `upvalues` index `<= #__F_up` (`#proto.upvalues`), and
+   `defined.line == __F_linedefined`. It also asserts that no pc repeats the
+   definition line — the sparse rule is what keeps the file small.
+5. **The existing suites do not move.** `tests/luavm.lua` and
+   `tests/luaprotect.lua` pass unchanged, and `make examples` leaves `dist/`
+   untouched.
+
 - **Runtime footer** (opt-in, debug builds only): on an uncaught error,
   append `at [proto N, pc M, fp F]` to the message. Without it the operator
   has to guess the pc from the line, and the mapping is only as good as that
@@ -312,11 +394,15 @@ says, with exit code `2` and no traceback guessing.
   (`application/json`) or `404` when there is none. There is deliberately no
   listing endpoint.
 - **Not implemented yet, and this is what the feature still needs**: the
-  compiler side (the plan above — `--pdb` does not exist), the manager's
-  upload call from the build screen (`tools/protect.sh` / `sh manage.sh`,
-  which needs the file from step 5 above to exist first), and the
-  `sh manage.sh explain` command itself. The server half is in place; those
-  three are the rest, in that order.
+  runtime footer above, the manager's upload call from the build screen
+  (`tools/protect.sh` / `sh manage.sh`, which can now read
+  `<out>.pdb.json`), and the `sh manage.sh explain` command itself. The server
+  half and the build side are in place; those three are the rest, in that
+  order.
+- **`--pdb` is not listed in `--help` yet.** The help text is checked against a
+  flag count quoted in `README.md`, and that file is outside the change that
+  added the flag; the flag is documented here and in `docs/api.md` until the
+  count and the help line can move together.
 - **Natural next targets** after the Lua VM: the native module (MSVC `.pdb`
   for Windows and DWARF for ELF are already produced by the build, and
   `native/ox.c` notes the PDB path in its crash text), and `--payload-stages`

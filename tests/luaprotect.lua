@@ -1570,5 +1570,159 @@ test("T7 trust_host_transport without secure_online is refused", function()
         "accepted or wrong reason: " .. tostring(err))
 end)
 
+-- docs/pdb.md §5's fixture, line for line: the body sits on 34..40, the
+-- indexing statement on 37, and the literal is a canary that must never reach
+-- the map.
+local function pdb_source()
+    local out = { "-- docs/pdb.md §5 fixture (src/app.lua)" }
+    while #out < 32 do out[#out + 1] = "-- filler " .. (#out + 1) end
+    out[#out + 1] = "local function read_json(path) return nil end"   -- 33
+    out[#out + 1] = "local function load_config(path)"                -- 34
+    out[#out + 1] = "    local config = read_json(path)"              -- 35
+    out[#out + 1] = "    local defaults = {retries = 3}"              -- 36
+    out[#out + 1] = "    local retries = config.retries"              -- 37
+    out[#out + 1] = "    defaults.retries = retries"                  -- 38
+    out[#out + 1] = "    return defaults"                             -- 39
+    out[#out + 1] = "end"                                             -- 40
+    out[#out + 1] = ""
+    out[#out + 1] = "return load_config(\"CANARY-9f2b7c1d\")"         -- 42
+    return table.concat(out, "\n") .. "\n"
+end
+
+local function pdb_proto_for(pdb, definition_line)
+    for _, proto in pairs(pdb.protos or {}) do
+        if proto.defined.line == definition_line then return proto end
+    end
+end
+
+test("pdb: the §5 build maps the indexing pc to line 37 and keeps `config`", function()
+    local source = pdb_source()
+    local plain = protect.protect(source, { preset = "balanced", seed = 4211, name = "app.lua" })
+    local built, info = protect.protect(source, { preset = "balanced", seed = 4211,
+        name = "app.lua", pdb = true, entry = "src/app.lua" })
+
+    -- §1 and the hard rule: the artifact is the release artifact, to the byte.
+    assert(built == plain, "--pdb changed the artifact")
+    assert(not built:find("src/app.lua", 1, true), "the entry path reached the artifact")
+    assert(not built:find("CANARY-9f2b7c1d", 1, true), "a source literal reached the artifact")
+
+    local pdb = info.pdb
+    assert(type(pdb) == "table", "no pdb document on info")
+    assert(pdb.version == 1, "version is " .. tostring(pdb.version))
+    assert(pdb.fp == info.ai_mark, "fp is not the mark the artifact carries")
+    assert(pdb.fp == protect.build_marks(4211, source, "vm").build, "fp is not build_marks().build")
+    assert(pdb.source_mark == protect.build_marks(4211, source, "vm").source,
+        "source_mark is not the seed-independent mark")
+    assert(pdb.entry == "src/app.lua", "entry is " .. tostring(pdb.entry))
+    assert(pdb.options.preset == "balanced" and pdb.options.dialect == "lua51"
+        and pdb.options.stages == 1 and pdb.options.seed == 4211, "options are wrong")
+    assert(type(pdb.built_at) == "number", "built_at is not a time")
+    assert(not info.pdb_map, "the collector state leaked onto info")
+
+    local proto = pdb_proto_for(pdb, 34)
+    assert(proto, "the map has no entry for load_config (defined at 34)")
+    local slots, names = {}, {}
+    for _, name in pairs(proto.locals) do slots[name] = true; names[#names + 1] = name end
+    assert(slots.config, "the map has no local named config: " .. table.concat(names, ","))
+    assert(slots.path, "the map has no parameter named path")
+    -- The source pass that runs before the compiler keeps a helper of its own
+    -- on the chunk (the folded constant on line 36 reads it), so the upvalue
+    -- list is `read_json` plus that helper; both are names the artifact stores
+    -- as `(stripped)` and neither is invented here.
+    local upvalue_names = {}
+    for _, name in pairs(proto.upvalues) do upvalue_names[name] = true end
+    assert(upvalue_names.read_json, "the map lost the upvalue load_config closes over")
+    local line37, cols = 0, {}
+    for _, at in pairs(proto.pc) do
+        if at.line == 37 then line37 = line37 + 1; cols[#cols + 1] = at.col end
+    end
+    assert(line37 > 0, "no pc of load_config resolves to line 37")
+    assert(#cols == line37, "a pc on line 37 has no column")
+    for _, col in ipairs(cols) do assert(col >= 1, "column 0") end
+
+    -- Sparse: nothing repeats the definition line.
+    for _, at in pairs(proto.pc) do
+        assert(at.line ~= 34, "a pc on the definition line is not sparse")
+    end
+    -- §2's sanity numbers: every key is a number, every slot a slot.
+    for id, entry in pairs(pdb.protos) do
+        local text = tostring(id)
+        assert(tonumber(text), "a proto key is not a number: " .. text)
+        for slot in pairs(entry.locals) do
+            assert(type(slot) == "number" and slot >= 1, "a local key is not a slot")
+        end
+        assert(entry.defined.line >= 1, "a proto is defined at line 0")
+    end
+
+    -- What the runtime already says, against what the map adds: the release
+    -- build reports the definition line (34), an exact-lines build reports the
+    -- statement the map points at (37).
+    local plain_chunk = assert(loadstring(built, "@app.lua"))
+    local ok, err = pcall(plain_chunk)
+    assert(not ok and tostring(err):find("app.lua:34:", 1, true),
+        "the release artifact does not report line 34: " .. tostring(err))
+    local exact, exact_info = protect.protect(source, { preset = "balanced", seed = 4211,
+        name = "app.lua", pdb = true, line_numbers = "exact" })
+    assert(exact_info.pdb, "the exact-lines build lost the map")
+    local exact_chunk = assert(loadstring(exact, "@app.lua"))
+    local ok2, err2 = pcall(exact_chunk)
+    assert(not ok2 and tostring(err2):find("app.lua:37:", 1, true),
+        "the exact-lines artifact does not report line 37: " .. tostring(err2))
+end)
+
+test("pdb: refused where the map would name the wrong thing", function()
+    local source = "return 1\n"
+    local cases = {
+        { { preset = "fast", pdb = true }, "needs a VM build" },
+        { { vm = "off", pdb = true }, "needs a VM build" },
+        { { dialect = "luau", pdb = true }, "needs a Lua 5.1 VM build" },
+        { { vm = "selective", pdb = true }, "cannot be combined with --vm selective" },
+        { { vm = "except", pdb = true }, "cannot be combined with --vm except" },
+        { { payload_stages = 2, pdb = true }, "cannot map a --payload-stages build" },
+    }
+    for _, case in ipairs(cases) do
+        local ok, err = pcall(protect.protect, source, case[1])
+        assert(not ok, "accepted a build that cannot be mapped: " .. case[2])
+        assert(tostring(err):find("--pdb", 1, true),
+            "--pdb is not named in: " .. tostring(err))
+        assert(tostring(err):find(case[2], 1, true),
+            "wrong reason: " .. tostring(err))
+    end
+end)
+
+test("CLI: --pdb writes the map beside the artifact, never inside it", function()
+    local output = os.tmpname() .. ".pdb-out.lua"
+    local map_path = output .. ".pdb.json"
+    os.remove(output); os.remove(map_path)
+    local code, _, err = cli_inproc({ "-", "-o", output, "--pdb", "--seed", "31", "--quiet" },
+        pdb_source())
+    assert(code == 0, "the --pdb build exited " .. tostring(code) .. ": " .. tostring(err))
+
+    local file = assert(io.open(map_path, "rb"), "no map at " .. map_path)
+    local text = file:read("*a"); file:close()
+    local artifact_file = assert(io.open(output, "rb"))
+    local artifact = artifact_file:read("*a"); artifact_file:close()
+    os.remove(output); os.remove(map_path)
+
+    assert(text:find('"version":1', 1, true), "the map does not say version 1")
+    for _, field in ipairs({ '"fp":', '"source_mark":', '"built_at":', '"entry":', '"protos":' }) do
+        assert(text:find(field, 1, true), "the map has no " .. field)
+    end
+    assert(text:find('"pc":', 1, true) and text:find('"locals":', 1, true),
+        "the map has no pc table or no names")
+    assert(text:find('"config"', 1, true), "the map does not name the local")
+    assert(not text:find("CANARY-9f2b7c1d", 1, true),
+        "a source literal reached the map")
+    assert(not text:find("(stripped)", 1, true), "the map kept the release placeholder")
+    assert(not artifact:find("CANARY-9f2b7c1d", 1, true),
+        "a source literal reached the artifact")
+
+    -- No -o, no name for the map: refused before anything is built.
+    local code2, out2, err2 = cli_inproc({ "-", "--pdb" }, pdb_source())
+    assert(code2 == 2, "no -o exited " .. tostring(code2))
+    assert(tostring(err2):find("--pdb", 1, true), "the refusal does not name --pdb")
+    assert(out2 == "", "an artifact was written before the refusal")
+end)
+
 print(string.format("\n%d/%d luaprotect tests passed", total - failed, total))
 if failed > 0 then os.exit(1) end

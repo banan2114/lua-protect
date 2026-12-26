@@ -481,7 +481,7 @@ local function parse(source, dialect)
     local table_constructor
     local function call_arguments()
         if peek().value=="(" then return args() end
-        if peek().kind=="string" then local t=take(); return {{tag="Literal",value=t.value,line=t.line}} end
+        if peek().kind=="string" then local t=take(); return {{tag="Literal",value=t.value,line=t.line,col=t.col}} end
         if peek().kind=="punct" and peek().value=="{" then local t=take(); return {table_constructor(t)} end
         syntax(peek(),"expected function arguments")
     end
@@ -494,24 +494,24 @@ local function parse(source, dialect)
                 fields[#fields+1]={ key=key, value=expr(1) }
             elseif peek().kind=="name" and peek(1).value=="=" then
                 local key=take(); take()
-                fields[#fields+1]={ key={tag="Literal",value=key.value,line=key.line}, value=expr(1) }
+                fields[#fields+1]={ key={tag="Literal",value=key.value,line=key.line,col=key.col}, value=expr(1) }
             else
                 array_index=array_index+1
-                fields[#fields+1]={ key={tag="Literal",value=array_index,line=tok.line}, value=expr(1), array=true }
+                fields[#fields+1]={ key={tag="Literal",value=array_index,line=tok.line,col=tok.col}, value=expr(1), array=true }
             end
             if not accept(",") and not accept(";") then break end
             if peek().value=="}" then break end
         end
         expect("}")
-        return {tag="Table",fields=fields,line=tok.line}
+        return {tag="Table",fields=fields,line=tok.line,col=tok.col}
     end
 
     local function primary()
         local t=take()
         local node
-        if t.kind=="number" then node={tag="Literal",value=t.value,line=t.line}
+        if t.kind=="number" then node={tag="Literal",value=t.value,line=t.line,col=t.col}
         elseif t.kind=="string" then
-            node={tag="Literal",value=t.value,line=t.line}
+            node={tag="Literal",value=t.value,line=t.line,col=t.col}
             if luau then
                 while peek().kind=="interp" and peek().value=="{" do
                     take()
@@ -519,17 +519,17 @@ local function parse(source, dialect)
                     local close=take(); if close.kind~="interp" then syntax(close,"expected '}' to close interpolation") end
                     local chunk=take(); if not chunk or chunk.kind~="string" then syntax(chunk or t,"expected string chunk after interpolation") end
                     if not (e.tag=="Literal" and type(e.value)=="string") then
-                        e={tag="Call",fn={tag="Var",name="tostring",line=e.line},args={e},line=e.line}
+                        e={tag="Call",fn={tag="Var",name="tostring",line=e.line,col=e.col},args={e},line=e.line,col=e.col}
                     end
-                    node={tag="Binary",op="..",left=node,right=e,line=t.line}
-                    node={tag="Binary",op="..",left=node,right={tag="Literal",value=chunk.value,line=chunk.line},line=t.line}
+                    node={tag="Binary",op="..",left=node,right=e,line=t.line,col=t.col}
+                    node={tag="Binary",op="..",left=node,right={tag="Literal",value=chunk.value,line=chunk.line,col=chunk.col},line=t.line,col=t.col}
                 end
             end
-        elseif t.kind=="hash" then node={tag="Literal",value=joaat32(t.value),line=t.line}
-        elseif t.kind=="literal" then node={tag="Literal",value=(t.value=="nil" and nil or t.value=="true"),is_nil=t.value=="nil",line=t.line}
-        elseif t.kind=="name" then node={tag="Var",name=t.value,line=t.line}
-        elseif t.value=="..." then node={tag="Vararg",line=t.line}
-        elseif t.value=="(" then local inner=expr(1); expect(")"); node={tag="Paren",x=inner,line=t.line}
+        elseif t.kind=="hash" then node={tag="Literal",value=joaat32(t.value),line=t.line,col=t.col}
+        elseif t.kind=="literal" then node={tag="Literal",value=(t.value=="nil" and nil or t.value=="true"),is_nil=t.value=="nil",line=t.line,col=t.col}
+        elseif t.kind=="name" then node={tag="Var",name=t.value,line=t.line,col=t.col}
+        elseif t.value=="..." then node={tag="Vararg",line=t.line,col=t.col}
+        elseif t.value=="(" then local inner=expr(1); expect(")"); node={tag="Paren",x=inner,line=t.line,col=t.col}
         elseif t.value=="{" then node=table_constructor(t)
         elseif t.value=="function" then node=function_body(t,false)
         elseif luau and t.value=="if" then
@@ -537,21 +537,21 @@ local function parse(source, dialect)
             local cond=expr(1); expect("then")
             branches[#branches+1]={cond=cond,value=expr(1)}
             while accept("elseif") do cond=expr(1); expect("then"); branches[#branches+1]={cond=cond,value=expr(1)} end
-            local other={tag="Literal",is_nil=true,line=t.line}
+            local other={tag="Literal",is_nil=true,line=t.line,col=t.col}
             if accept("else") then other=expr(1) end
-            node={tag="IfExpr",branches=branches,other=other,line=t.line}
-        elseif t.value=="-" or t.value=="not" or t.value=="#" or t.value=="~" then node={tag="Unary",op=t.value,x=expr(11),line=t.line}
+            node={tag="IfExpr",branches=branches,other=other,line=t.line,col=t.col}
+        elseif t.value=="-" or t.value=="not" or t.value=="#" or t.value=="~" then node={tag="Unary",op=t.value,x=expr(11),line=t.line,col=t.col}
         else syntax(t,"expected expression") end
 
         while true do
-            if accept("[") then local key=expr(1); expect("]"); node={tag="Index",base=node,key=key,line=t.line}
-            elseif accept(".") then local key=take(); if key.kind~="name" then syntax(key,"expected field name") end; node={tag="Index",base=node,key={tag="Literal",value=key.value,line=key.line},line=t.line}
+            if accept("[") then local key=expr(1); expect("]"); node={tag="Index",base=node,key=key,line=t.line,col=t.col}
+            elseif accept(".") then local key=take(); if key.kind~="name" then syntax(key,"expected field name") end; node={tag="Index",base=node,key={tag="Literal",value=key.value,line=key.line,col=key.col},line=t.line,col=t.col}
             elseif accept(":") then
                 local m=take(); if m.kind~="name" then syntax(m,"expected method name") end
-                local fn={tag="Index",base=node,key={tag="Literal",value=m.value,line=m.line},line=m.line}
-                node={tag="Call",fn=fn,args=call_arguments(),self=node,line=t.line}
+                local fn={tag="Index",base=node,key={tag="Literal",value=m.value,line=m.line,col=m.col},line=m.line,col=m.col}
+                node={tag="Call",fn=fn,args=call_arguments(),self=node,line=t.line,col=t.col}
             elseif luau and peek().value=="::" then take(); parse_type()
-            elseif peek().value=="(" or peek().kind=="string" or (peek().kind=="punct" and peek().value=="{") then node={tag="Call",fn=node,args=call_arguments(),line=t.line}
+            elseif peek().value=="(" or peek().kind=="string" or (peek().kind=="punct" and peek().value=="{") then node={tag="Call",fn=node,args=call_arguments(),line=t.line,col=t.col}
             else break end
         end
         return node
@@ -564,7 +564,7 @@ local function parse(source, dialect)
             if not level or level<minp then break end
             take()
             local right=expr(level+((op=="^" or op=="..") and 0 or 1))
-            left={tag="Binary",op=op,left=left,right=right,line=left.line}
+            left={tag="Binary",op=op,left=left,right=right,line=left.line,col=left.col}
         end
         return left
     end
@@ -586,16 +586,16 @@ local function parse(source, dialect)
 
     statement=function()
         local t=peek()
-        if accept(";") then return {tag="Empty",line=t.line}
+        if accept(";") then return {tag="Empty",line=t.line,col=t.col}
         elseif accept("local") then
             if accept("function") then
                 local name=take(); if name.kind~="name" then syntax(name,"expected local function name") end
-                return {tag="LocalFunction",name=name.value,fn=function_body(name,false),line=t.line}
+                return {tag="LocalFunction",name=name.value,fn=function_body(name,false),line=t.line,col=t.col}
             end
             local names, attrs = {}, {}
             repeat local n=take(); if n.kind~="name" then syntax(n,"expected local name") end; names[#names+1]=n.value; if luau and accept(":") then parse_type() end; local at=false; if cfx and peek().value=="<" then take(); local a=take(); if a.kind~="name" or (a.value~="const" and a.value~="close") then syntax(a,"expected 'const' or 'close' in local attribute") end; expect(">"); at=a.value end; attrs[#attrs+1]=at until not accept(",")
             local values=accept("=") and exprlist() or {}
-            return {tag="Local",names=names,attrs=attrs,values=values,line=t.line}
+            return {tag="Local",names=names,attrs=attrs,values=values,line=t.line,col=t.col}
         elseif luau and t.kind=="name" and ((t.value=="type" and ts[p+1] and ts[p+1].kind=="name" and ts[p+2] and (ts[p+2].value=="=" or ts[p+2].value=="<"))
             or (t.value=="export" and ts[p+1] and ts[p+1].value=="type" and ts[p+2] and ts[p+2].kind=="name")) then
             -- `type Name<...> = Type` / `export type ...`: erased whole.
@@ -603,54 +603,54 @@ local function parse(source, dialect)
             take(); take()
             if accept("<") then skip_type_params() end
             expect("="); parse_type(); accept(";")
-            return {tag="Empty",line=t.line}
+            return {tag="Empty",line=t.line,col=t.col}
         elseif accept("function") then
             local n=take(); if n.kind~="name" then syntax(n,"expected function name") end
-            local target={tag="Var",name=n.value,line=n.line}
-            while accept(".") do local k=take(); if k.kind~="name" then syntax(k,"expected field name") end; target={tag="Index",base=target,key={tag="Literal",value=k.value,line=k.line},line=k.line} end
+            local target={tag="Var",name=n.value,line=n.line,col=n.col}
+            while accept(".") do local k=take(); if k.kind~="name" then syntax(k,"expected field name") end; target={tag="Index",base=target,key={tag="Literal",value=k.value,line=k.line,col=k.col},line=k.line,col=k.col} end
             local method=false
-            if accept(":") then local k=take(); if k.kind~="name" then syntax(k,"expected method name") end; target={tag="Index",base=target,key={tag="Literal",value=k.value,line=k.line},line=k.line}; method=true end
+            if accept(":") then local k=take(); if k.kind~="name" then syntax(k,"expected method name") end; target={tag="Index",base=target,key={tag="Literal",value=k.value,line=k.line,col=k.col},line=k.line,col=k.col}; method=true end
             local fn=function_body(t,method)
-            return {tag="Assign",targets={target},values={fn},line=t.line}
+            return {tag="Assign",targets={target},values={fn},line=t.line,col=t.col}
         elseif accept("if") then
             local branches={}
             local cond=expr(1); expect("then"); branches[#branches+1]={cond=cond,body=block({["elseif"]=true, ["else"]=true,["end"]=true})}
             while accept("elseif") do cond=expr(1); expect("then"); branches[#branches+1]={cond=cond,body=block({["elseif"]=true,["else"]=true,["end"]=true})} end
             local other={}; if accept("else") then other=block({["end"]=true}) end
-            expect("end"); return {tag="If",branches=branches,other=other,line=t.line}
+            expect("end"); return {tag="If",branches=branches,other=other,line=t.line,col=t.col}
         elseif accept("while") then
-            local cond=expr(1); expect("do"); local body=block({["end"]=true}); expect("end"); return {tag="While",cond=cond,body=body,line=t.line}
+            local cond=expr(1); expect("do"); local body=block({["end"]=true}); expect("end"); return {tag="While",cond=cond,body=body,line=t.line,col=t.col}
         elseif accept("repeat") then
-            local body=block({["until"]=true}); expect("until"); return {tag="Repeat",body=body,cond=expr(1),line=t.line}
-        elseif accept("do") then local body=block({["end"]=true}); expect("end"); return {tag="Do",body=body,line=t.line}
+            local body=block({["until"]=true}); expect("until"); return {tag="Repeat",body=body,cond=expr(1),line=t.line,col=t.col}
+        elseif accept("do") then local body=block({["end"]=true}); expect("end"); return {tag="Do",body=body,line=t.line,col=t.col}
         elseif accept("for") then
             local n=take(); if n.kind~="name" then syntax(n,"expected for variable") end
             if luau and accept(":") then parse_type() end
             if accept("=") then
-                local init=expr(1); expect(","); local limit=expr(1); local step=accept(",") and expr(1) or {tag="Literal",value=1,line=t.line}
+                local init=expr(1); expect(","); local limit=expr(1); local step=accept(",") and expr(1) or {tag="Literal",value=1,line=t.line,col=t.col}
                 expect("do"); local body=block({["end"]=true}); expect("end")
-                return {tag="ForNum",name=n.value,init=init,limit=limit,step=step,body=body,line=t.line}
+                return {tag="ForNum",name=n.value,init=init,limit=limit,step=step,body=body,line=t.line,col=t.col}
             end
             local names={n.value}; while accept(",") do local x=take(); if x.kind~="name" then syntax(x,"expected loop variable") end; names[#names+1]=x.value; if luau and accept(":") then parse_type() end end
             expect("in"); local values=exprlist(); expect("do"); local body=block({["end"]=true}); expect("end")
-            return {tag="ForIn",names=names,values=values,body=body,line=t.line}
+            return {tag="ForIn",names=names,values=values,body=body,line=t.line,col=t.col}
         elseif accept("::") then
             local n=take(); if n.kind~="name" then syntax(n,"expected label name") end
             expect("::"); accept(";")
-            return {tag="Label",name=n.value,line=t.line}
+            return {tag="Label",name=n.value,line=t.line,col=t.col}
         elseif t.kind=="name" and t.value=="goto" and ts[p+1] and ts[p+1].kind=="name" then
             -- `goto` stays an ordinary name everywhere else: `goto = 5` and
             -- `goto(x)` are assignments and calls on a variable called goto,
             -- and scripts written before 5.2 use it that way. Only the
             -- statement form -- the word followed by a label name -- is a jump.
             take(); local n=take(); accept(";")
-            return {tag="Goto",name=n.value,line=t.line}
-        elseif luau and accept("continue") then return {tag="Continue",line=t.line}
-        elseif accept("break") then return {tag="Break",line=t.line}
+            return {tag="Goto",name=n.value,line=t.line,col=t.col}
+        elseif luau and accept("continue") then return {tag="Continue",line=t.line,col=t.col}
+        elseif accept("break") then return {tag="Break",line=t.line,col=t.col}
         elseif accept("return") then
             local values={}
             if not ({["end"]=1,["else"]=1,["elseif"]=1,["until"]=1,[";"]=1,["<eof>"]=1})[peek().value] then values=exprlist() end
-            accept(";"); return {tag="Return",values=values,line=t.line}
+            accept(";"); return {tag="Return",values=values,line=t.line,col=t.col}
         end
 
         local first=expr(1)
@@ -659,19 +659,19 @@ local function parse(source, dialect)
             local value=expr(1)
             if first.tag=="Var" then
                 return {tag="Assign",targets={first},values={{tag="Binary",op=op,
-                    left={tag="Var",name=first.name,line=first.line},right=value,line=first.line}},line=t.line}
+                    left={tag="Var",name=first.name,line=first.line,col=first.col},right=value,line=first.line,col=first.col}},line=t.line,col=t.col}
             elseif first.tag=="Index" then
                 tmpn=tmpn+1
                 local to, tk = "\1obj"..tmpn, "\1key"..tmpn
                 local function ref()
-                    return {tag="Index",base={tag="Var",name=to,line=first.line},
-                        key={tag="Var",name=tk,line=first.line},line=first.line}
+                    return {tag="Index",base={tag="Var",name=to,line=first.line,col=first.col},
+                        key={tag="Var",name=tk,line=first.line,col=first.col},line=first.line,col=first.col}
                 end
                 return {tag="Do",body={
-                    {tag="Local",names={to},values={first.base},line=t.line},
-                    {tag="Local",names={tk},values={first.key},line=t.line},
-                    {tag="Assign",targets={ref()},values={{tag="Binary",op=op,left=ref(),right=value,line=t.line}},line=t.line},
-                },line=t.line}
+                    {tag="Local",names={to},values={first.base},line=t.line,col=t.col},
+                    {tag="Local",names={tk},values={first.key},line=t.line,col=t.col},
+                    {tag="Assign",targets={ref()},values={{tag="Binary",op=op,left=ref(),right=value,line=t.line,col=t.col}},line=t.line,col=t.col},
+                },line=t.line,col=t.col}
             end
             syntax(t,"compound assignment target is not a variable")
         end
@@ -679,10 +679,10 @@ local function parse(source, dialect)
             local targets={first}; while accept(",") do targets[#targets+1]=expr(1) end
             expect("="); local values=exprlist()
             for _,target in ipairs(targets) do if target.tag~="Var" and target.tag~="Index" then syntax(t,"assignment target is not a variable") end end
-            return {tag="Assign",targets=targets,values=values,line=t.line}
+            return {tag="Assign",targets=targets,values=values,line=t.line,col=t.col}
         end
         if first.tag~="Call" then syntax(t,"only function calls may be used as statements") end
-        return {tag="CallStmt",call=first,line=t.line}
+        return {tag="CallStmt",call=first,line=t.line,col=t.col}
     end
 
     local body=block({})
@@ -760,7 +760,7 @@ local function compile_ast(chunk_body)
     local used_close=false
     local emit_expr, emit_block, compile_function, emit_tail
     local function new_proto()
-        local p={code={},lines={},upvalues={},upvalue_map={},params={},local_names={},vararg=false,vararg_slot=nil}
+        local p={code={},lines={},cols={},upvalues={},upvalue_map={},params={},local_names={},vararg=false,vararg_slot=nil}
         protos[#protos+1]=p; p.id=#protos
         return p
     end
@@ -768,7 +768,20 @@ local function compile_ast(chunk_body)
     local function emit(ctx,op,...)
         local ins={op,...}; local p=ctx.proto
         p.code[#p.code+1]=ins; p.lines[#p.lines+1]=ctx.line or 1
+        -- Columns ride beside the lines and never reach the artifact: the
+        -- packed format has no field for them (docs/pdb.md, step 1).
+        p.cols[#p.cols+1]=ctx.col or 0
         return #p.code
+    end
+    -- An instruction emitted *for* a node after its children have been emitted
+    -- (GETTABLE after base and key, ADD after both operands) belongs to the
+    -- node, not to the last child: the cursor is put back for that one emit.
+    local function emit_at(ctx, line, col, op, ...)
+        local keep_line, keep_col = ctx.line, ctx.col
+        ctx.line, ctx.col = line, col
+        local n = emit(ctx, op, ...)
+        ctx.line, ctx.col = keep_line, keep_col
+        return n
     end
     local function scope_push(ctx) ctx.scopes[#ctx.scopes+1]={}; ctx.close_scopes[#ctx.close_scopes+1]={}; ctx.attr_scopes[#ctx.attr_scopes+1]={} end
     local function scope_pop(ctx) ctx.scopes[#ctx.scopes]=nil; ctx.close_scopes[#ctx.close_scopes]=nil; ctx.attr_scopes[#ctx.attr_scopes]=nil end
@@ -857,7 +870,7 @@ local function compile_ast(chunk_body)
         local p=new_proto()
         p.linedefined=fn.line or 0; p.lastlinedefined=max_line(fn.body,{})
         p.params={}; p.vararg=fn.vararg
-        local ctx={proto=p,parent=parent,scopes={},close_scopes={},attr_scopes={},next_slot=0,line=fn.line,loops={},jumps={}}
+        local ctx={proto=p,parent=parent,scopes={},close_scopes={},attr_scopes={},next_slot=0,line=fn.line,col=fn.col,loops={},jumps={}}
         scope_push(ctx)
         for _,name in ipairs(fn.params) do p.params[#p.params+1]=define(ctx,name) end
         p.vararg_slot=nil
@@ -870,12 +883,14 @@ local function compile_ast(chunk_body)
 
     emit_expr=function(ctx,node,multi)
         ctx.line=node.line or ctx.line
+        ctx.col=node.col or ctx.col
+        local at_line, at_col = ctx.line, ctx.col
         local tag=node.tag
         if tag=="Literal" then
             if node.is_nil then emit(ctx,"NIL") else emit(ctx,"CONST",node.value) end
         elseif tag=="Var" then emit_get(ctx,node.name,node.line)
         elseif tag=="Vararg" then if not ctx.proto.vararg then error("luavm:"..node.line..": '...' outside a vararg function",0) end; emit(ctx,multi and "VARARGM" or "VARARG1")
-        elseif tag=="Unary" then emit_expr(ctx,node.x,false); if node.op=="~" then used_bits=true end; emit(ctx,node.op=="-" and "NEG" or node.op=="not" and "NOT" or node.op=="~" and "BNOT" or "LEN")
+        elseif tag=="Unary" then emit_expr(ctx,node.x,false); if node.op=="~" then used_bits=true end; emit_at(ctx,at_line,at_col,node.op=="-" and "NEG" or node.op=="not" and "NOT" or node.op=="~" and "BNOT" or "LEN")
         elseif tag=="Binary" then
             emit_expr(ctx,node.left,false)
             if node.op=="and" then local j=emit(ctx,"JMPF_KEEP",0); emit_expr(ctx,node.right,false); ctx.proto.code[j][2]=#ctx.proto.code+1
@@ -890,7 +905,7 @@ local function compile_ast(chunk_body)
                 -- artifact, and identical bytes are what a signature compares.
                 if opcode=="BAND" or opcode=="BOR" or opcode=="BXOR" or opcode=="SHL" or opcode=="SHR" then used_bits=true end
                 if opcode=="IDIV" then used_idiv=true end
-                emit(ctx,opcode)
+                emit_at(ctx,at_line,at_col,opcode)
             end
         elseif tag=="IfExpr" then
             local exits={}
@@ -902,7 +917,7 @@ local function compile_ast(chunk_body)
             emit_expr(ctx,node.other,false)
             for _,j in ipairs(exits) do ctx.proto.code[j][2]=#ctx.proto.code+1 end
         elseif tag=="Paren" then emit_expr(ctx,node.x,false)
-        elseif tag=="Index" then emit_expr(ctx,node.base,false); emit_expr(ctx,node.key,false); emit(ctx,"GETTABLE")
+        elseif tag=="Index" then emit_expr(ctx,node.base,false); emit_expr(ctx,node.key,false); emit_at(ctx,at_line,at_col,"GETTABLE")
         elseif tag=="Table" then
             emit(ctx,"NEWTABLE")
             for i,field in ipairs(node.fields) do
@@ -911,16 +926,16 @@ local function compile_ast(chunk_body)
                 emit_expr(ctx,field.value,expand)
                 emit(ctx,expand and "SETLISTM_KEEP" or "SETTABLE_KEEP")
             end
-        elseif tag=="Function" then local id=compile_function(node,ctx); emit(ctx,"CLOSURE",id)
+        elseif tag=="Function" then local id=compile_function(node,ctx); emit_at(ctx,at_line,at_col,"CLOSURE",id)
         elseif tag=="Call" then
             if node.self then
                 emit_expr(ctx,node.self,false); emit(ctx,"DUP"); emit_expr(ctx,node.fn.key,false); emit(ctx,"GETTABLE"); emit(ctx,"SWAP")
                 for i,arg in ipairs(node.args) do emit_expr(ctx,arg,i==#node.args) end
-                emit(ctx,multi and "CALLM" or "CALL1",#node.args+1)
+                emit_at(ctx,at_line,at_col,multi and "CALLM" or "CALL1",#node.args+1)
             else
                 emit_expr(ctx,node.fn,false)
                 for i,arg in ipairs(node.args) do emit_expr(ctx,arg,i==#node.args) end
-                emit(ctx,multi and "CALLM" or "CALL1",#node.args)
+                emit_at(ctx,at_line,at_col,multi and "CALLM" or "CALL1",#node.args)
             end
         else error("internal compiler error: expression "..tostring(tag),0) end
     end
@@ -985,6 +1000,11 @@ local function compile_ast(chunk_body)
         end
         for _,s in ipairs(statements) do
             ctx.line=s.line or ctx.line
+            ctx.col=s.col or ctx.col
+            -- The statement's own position, for the instructions it emits
+            -- after it has walked its children (a store, a RETURN): those
+            -- belong to the statement, not to the last expression inside it.
+            local st_line, st_col = ctx.line, ctx.col
             local tag=s.tag
             if tag=="Local" then
                 if #s.values>0 then emit_values(ctx,s.values,true) end
@@ -995,7 +1015,7 @@ local function compile_ast(chunk_body)
                         if block_captures(body,name) then emit(ctx,"NEWCELL",slots[i]) end
                     end
                 end
-                emit(ctx,"INITLOCALS",slots,#s.values)
+                emit_at(ctx,st_line,st_col,"INITLOCALS",slots,#s.values)
                 -- Attributes (cfxlua dialect): <const>/<close> are remembered
                 -- for the assignment check; <close> slots are also registered
                 -- with the frame's pending list, which validates closability
@@ -1017,7 +1037,7 @@ local function compile_ast(chunk_body)
                 local slot=define(ctx,s.name)
                 if #ctx.loops>0 and block_captures(body,s.name) then emit(ctx,"NEWCELL",slot) end
                 -- bind before compiling body so recursion captures the local cell
-                local id=compile_function(s.fn,ctx); emit(ctx,"CLOSURE",id); emit(ctx,"SETL",slot)
+                local id=compile_function(s.fn,ctx); emit_at(ctx,st_line,st_col,"CLOSURE",id); emit_at(ctx,st_line,st_col,"SETL",slot)
             elseif tag=="Assign" then
                 for _,target in ipairs(s.targets) do
                     if target.tag == "Var" and scope_attr(ctx, target.name) then
@@ -1027,8 +1047,8 @@ local function compile_ast(chunk_body)
                 end
                 for _,target in ipairs(s.targets) do emit_ref(ctx,target) end
                 emit_values(ctx,s.values,true)
-                emit(ctx,"ASSIGN",#s.targets,#s.values)
-            elseif tag=="CallStmt" then emit_expr(ctx,s.call,true); emit(ctx,"POP")
+                emit_at(ctx,st_line,st_col,"ASSIGN",#s.targets,#s.values)
+            elseif tag=="CallStmt" then emit_expr(ctx,s.call,true); emit_at(ctx,st_line,st_col,"POP")
             elseif tag=="Return" then
                 -- `return f(...)` in tail position: let the runtime reuse the
                 -- frame instead of nesting a call, so deep tail recursion (state
@@ -1036,7 +1056,7 @@ local function compile_ast(chunk_body)
                 if #s.values==1 and s.values[1].tag=="Call" then
                     emit_tail(ctx,s.values[1])
                 else
-                    emit_values(ctx,s.values,true); emit(ctx,"RETURN",#s.values)
+                    emit_values(ctx,s.values,true); emit_at(ctx,st_line,st_col,"RETURN",#s.values)
                 end
             elseif tag=="If" then
                 local exits={}

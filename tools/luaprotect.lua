@@ -95,6 +95,7 @@ for _, key in ipairs({
     "vm_strings", "string_cache", "code_cache", "mangle_numbers", "shuffle_blocks",
     "encrypt_strings", "rename_locals", "superops", "hide_runtime", "string_cipher",
     "string_literal", "ai_decoys", "ai_plain", "ai_mark", "provenance", "ai_game", "ai_flood", "ai_vm", "honeypot",
+    "pdb", "entry",
     "obfuscate_loader", "debug_symbols", "anti_debug", "anti_emulator", "anti_tamper", "split_strings", "opaque_predicates", "cff", "proxify",
     "seed", "max_steps", "dynamic_compiler", "bind_probe", "bind_expect",
     "bind_auto", "bind_roots", "bind_tolerate", "native_lib", "native_lib32", "native_secret",
@@ -1291,13 +1292,20 @@ local function obfuscate_options(resolved, flow, dynamic_compiler, string_mode)
 end
 
 local function build(source, resolved, flow, dynamic_compiler, string_mode)
+    -- --pdb (docs/pdb.md): the map is a side channel, armed before the build
+    -- and taken after it, so it never becomes an option the artifact can see. A
+    -- source build arms nothing: there are no VM prototypes to describe.
+    local vm = require("tools.luavm")
+    if resolved.pdb and flow then vm.pdb_begin() end
     local ok, output, info = pcall(obfuscator.obfuscate, source,
         obfuscate_options(resolved, flow, dynamic_compiler, string_mode))
+    local pdb_map = vm.pdb_take()
     if not ok then return nil, tostring(output) end
     if resolved.validate ~= false then
         local valid, err = M.validate(output)
         if not valid then return nil, "generated chunk does not compile: " .. tostring(err) end
     end
+    if pdb_map and type(info) == "table" then info.pdb_map = pdb_map end
     return output, info
 end
 
@@ -1478,6 +1486,7 @@ local function protect_tiers(source, resolved, dynamic_compiler, warnings, resol
     end
     return output, {
         mode = "vm",
+        pdb_map = vm_info.pdb_map,
         string_mode = vm_info.string_mode,
         seed = vm_info.seed,
         strings = vm_info.strings,
@@ -2771,6 +2780,34 @@ local function protect_impl(source, options)
         end
     end
 
+    -- --pdb (docs/pdb.md): the map describes VM prototypes, so it needs a build
+    -- that has some, and it is keyed by ids the runtime assigns. Each refusal
+    -- names the flag and the build that would have produced nothing usable
+    -- rather than writing a map that is quietly wrong.
+    if resolved.pdb then
+        if resolved.vm == "off" then
+            error("--pdb needs a VM build to describe (vm = off, preset "
+                .. tostring(resolved.preset) .. "): a source build has no VM prototypes "
+                .. "to map. Use --preset balanced (or --vm on), or drop --pdb.", 2)
+        end
+        if resolved.dialect ~= "lua51" then
+            error("--pdb needs a Lua 5.1 VM build: dialect " .. tostring(resolved.dialect)
+                .. " is compiled to source, so there are no VM prototypes to map.", 2)
+        end
+        if resolved.vm == "selective" or resolved.vm == "except" then
+            error("--pdb cannot be combined with --vm " .. tostring(resolved.vm)
+                .. ": the two halves are built and glued separately, and one map for the "
+                .. "pair would attribute the host half's pcs to the virtualized one. "
+                .. "Use --vm on.", 2)
+        end
+        local stages = math.floor(tonumber(resolved.payload_stages) or 1)
+        if stages > 1 then
+            error("--pdb cannot map a --payload-stages build (stages = " .. tostring(stages)
+                .. "): a prototype's id is assigned when its stage mounts, so the ids in the "
+                .. "map would not be the ones the runtime reports. Use one payload stage.", 2)
+        end
+    end
+
     -- max + a module that is rebuilt on this machine: the module is the boundary,
     -- so it is exactly the thing that must not be shared between builds. A leaked
     -- .so then opens one artifact instead of every artifact the customer has
@@ -3501,6 +3538,9 @@ local function protect_impl(source, options)
             end
             return output, {
                 mode = "vm",
+                -- --pdb: the map the emitter collected, carried to the public
+                -- info where M.protect turns it into the §2 document.
+                pdb_map = info.pdb_map,
                 string_mode = info.string_mode,
                 vm_strings = resolved.vm_strings or "vm",
                 cipher = info.cipher,
@@ -3647,8 +3687,71 @@ end
 ---@param options table|nil
 ---@return string output
 ---@return table info  { mode, string_mode, seed, strings, bytes, fallback }
+-- The §2 document (docs/pdb.md): the build's own mark, the seed-independent
+-- source mark, and one entry per prototype — its definition line, a sparse
+-- pc -> line:col map, and the local/upvalue names the artifact stores as
+-- `(stripped)`. Built here rather than in the emitter because the emitter does
+-- not know the entry path, and because nothing in it may reach the artifact.
+-- `built_at` is stamped again by whoever writes the file (the CLI does), so two
+-- writes of the same build differ only in that field.
+local function pdb_document(raw, options, source, info)
+    if type(raw) ~= "table" then return nil end
+    local seed = (info and info.seed) or tonumber(options.seed) or 0
+    local marks = build_marks(seed, source, "vm")
+    local file = options.entry or options.name or "input"
+    -- Rebuilt field by field rather than passed through: the collector hands
+    -- over more than §2 spells (instruction counts, for the sanity checks), and
+    -- a map that leaks whatever the emitter happened to keep is how an internal
+    -- detail ends up in a file on the server.
+    local protos = {}
+    for id, proto in pairs(raw) do
+        if type(proto) == "table" and type(proto.defined) == "table" then
+            local pcs = {}
+            for token, entry in pairs(proto.pc or {}) do
+                if type(entry) == "table" and tonumber(token) then
+                    pcs[token] = { file = file, line = entry.line, col = entry.col }
+                end
+            end
+            local locals_map, upvalues = {}, {}
+            for slot, name in pairs(proto.locals or {}) do locals_map[slot] = name end
+            for index, name in pairs(proto.upvalues or {}) do upvalues[index] = name end
+            protos[id] = {
+                defined = { file = file, line = proto.defined.line },
+                stage = proto.stage or 1,
+                pc = pcs,
+                locals = locals_map,
+                upvalues = upvalues,
+            }
+        end
+    end
+    return {
+        version = 1,
+        -- The mark the artifact itself carries: --ai-mark relabels the build
+        -- record, so it relabels the map that points at it. Without one it is
+        -- build_marks().build, which is what activation compares.
+        fp = (info and info.ai_mark) or marks.build,
+        source_mark = marks.source,
+        built_at = os.time(),
+        entry = file,
+        options = {
+            preset = options.preset or "balanced",
+            dialect = (info and info.dialect) or options.dialect or "lua51",
+            stages = math.floor(tonumber(options.payload_stages) or 1),
+            seed = seed,
+        },
+        protos = protos,
+    }
+end
+
 function M.protect(source, options)
     local output, info = protect_impl(source, options)
+    -- --pdb: hand back the §2 document, or nothing at all when the build had no
+    -- VM prototypes to describe (the CLI says so instead of writing an empty
+    -- map). The raw collector state never leaves this function.
+    if info and type(options) == "table" and options.pdb then
+        info.pdb = pdb_document(info.pdb_map, options, source, info)
+        info.pdb_map = nil
+    end
     if info and type(options) == "table" then info.provenance = options.provenance end
     if info and type(options) == "table" then info.ai_game = options.ai_game end
     if info and type(options) == "table" then info.ai_flood = options.ai_flood end
@@ -4340,6 +4443,69 @@ local function print_marks(path, key_path)
     os.exit(1)
 end
 
+-- Deterministic JSON for the PDB (docs/pdb.md §2): keys sorted, integers
+-- unquoted, no float noise. The file is compared between builds and read by the
+-- manager, so a stable layout matters more than general JSON support.
+local function pdb_json(value)
+    local out = {}
+    local encode
+    local function text(key)
+        return '"' .. tostring(key):gsub('[%c"\\]', function(c)
+            if c == '"' then return '\\"' end
+            if c == "\\" then return "\\\\" end
+            if c == "\n" then return "\\n" end
+            if c == "\r" then return "\\r" end
+            if c == "\t" then return "\\t" end
+            return string.format("\\u%04x", c:byte())
+        end) .. '"'
+    end
+    local function order(a, b)
+        local ta, tb = type(a), type(b)
+        if ta == tb then
+            if ta == "number" then return a < b end
+            return tostring(a) < tostring(b)
+        end
+        return ta < tb
+    end
+    encode = function(v)
+        local kind = type(v)
+        if kind == "table" then
+            -- Every table in a PDB is a map, not a list: `protos`, `pc`,
+            -- `locals` and `upvalues` are keyed by id, pc or slot, and §2
+            -- spells them as objects even when the keys happen to be 1..n.
+            if next(v) == nil then out[#out + 1] = "{}" return end
+            local keys = {}
+            for key in pairs(v) do keys[#keys + 1] = key end
+            table.sort(keys, order)
+            out[#out + 1] = "{"
+            for i, key in ipairs(keys) do
+                if i > 1 then out[#out + 1] = "," end
+                out[#out + 1] = text(key)
+                out[#out + 1] = ":"
+                encode(v[key])
+            end
+            out[#out + 1] = "}"
+        elseif kind == "number" then
+            if v ~= v or v == math.huge or v == -math.huge then
+                error("luaprotect: cannot write " .. tostring(v) .. " as JSON", 0)
+            end
+            if v == math.floor(v) and math.abs(v) < 2 ^ 53 then
+                out[#out + 1] = string.format("%d", v)
+            else
+                out[#out + 1] = string.format("%.17g", v)
+            end
+        elseif kind == "string" then
+            out[#out + 1] = text(v)
+        elseif kind == "boolean" then
+            out[#out + 1] = v and "true" or "false"
+        else
+            error("luaprotect: cannot write a " .. kind .. " as JSON", 0)
+        end
+    end
+    encode(value)
+    return table.concat(out)
+end
+
 local function cli_main()
     local input, output
     local opts = { validate = true }
@@ -4438,6 +4604,10 @@ local function cli_main()
             opts.string_cache = need_number(i, a); i = i + 1
         elseif a == "--name" then
             opts.name = need_value(i, a); i = i + 1
+        elseif a == "--pdb" then
+            -- The map is a second output file, written next to the artifact
+            -- (docs/pdb.md). It never travels inside it.
+            opts.pdb = true
         elseif a == "--tamper-report" then opts.tamper_report = true
         elseif a == "--activate-url" then
             opts.activate_url = need_value(i, a); i = i + 1
@@ -4672,6 +4842,22 @@ local function cli_main()
         os.exit(1)
     end
 
+    -- --pdb needs a name for its second file, and stdout has none: say so
+    -- before the build rather than after writing an artifact nobody can
+    -- explain.
+    if opts.pdb and not output then
+        io.stderr:write("luaprotect: --pdb writes the map beside the artifact: " ..
+            "give -o PATH (there is nothing to name the map after on stdout)\n")
+        os.exit(2)
+    end
+
+    -- The entry path is the one the operator typed, not the base name embedded
+    -- in the chunk: a map that says `app.lua` for `src/app.lua` is useless to
+    -- whoever is reading the traceback. Only --pdb records it.
+    if opts.pdb and not opts.entry then
+        opts.entry = input == "-" and "stdin" or input
+    end
+
     local ok, result, info = pcall(M.protect, source, opts)
     if not ok then
         -- The builder raises at level 2 so a test sees where it was called
@@ -4694,6 +4880,28 @@ local function cli_main()
     end
     target:write(result, "\n")
     if output then target:close() end
+
+    -- --pdb (docs/pdb.md §2): the map is written beside the artifact, after it,
+    -- so a failed build cannot leave a map that describes nothing. It names the
+    -- program, which is why it is a separate file and never a field of the
+    -- artifact.
+    local pdb_path
+    if opts.pdb then
+        if not (info and info.pdb) then
+            io.stderr:write("luaprotect: --pdb produced no map: " ..
+                "this build has no VM prototypes to describe\n")
+            os.exit(1)
+        end
+        info.pdb.built_at = os.time()
+        pdb_path = output .. ".pdb.json"
+        local map_file, map_err = io.open(pdb_path, "wb")
+        if not map_file then
+            io.stderr:write("luaprotect: " .. tostring(map_err) .. "\n")
+            os.exit(1)
+        end
+        map_file:write(pdb_json(info.pdb), "\n")
+        map_file:close()
+    end
 
     if not quiet then
         local summary = string.format(
@@ -4780,6 +4988,12 @@ local function cli_main()
         end
         if info.fallback then
             summary = summary .. "\nluaprotect: VM unavailable, used source obfuscation: " .. info.fallback
+        end
+        if pdb_path then
+            local protos = 0
+            for _ in pairs(info.pdb.protos or {}) do protos = protos + 1 end
+            summary = summary .. string.format(
+                "\nluaprotect: pdb %s (%d prototypes, fp %s)", pdb_path, protos, info.pdb.fp)
         end
         for _, warning in ipairs(info.warnings or {}) do
             summary = summary .. "\nluaprotect: warning: " .. warning

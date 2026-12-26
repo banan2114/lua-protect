@@ -1047,6 +1047,96 @@ test("the dispatchers agree on every fixture", function()
     end
 end)
 
+local function dispatch_family_of(output)
+    -- The family leaves an unmistakable signature: the threaded handler
+    -- table is the only one with __handlers, the comparison tree is the
+    -- only one with range splits, the rest is the flat chain.
+    if output:find("__handlers={", 1, true) then return "table" end
+    if output:find("__sp <= ", 1, true) then return "tree" end
+    return "chain"
+end
+
+test("each dispatch family builds the same loopy program correctly", function()
+    local source = [[
+local total = 0
+for i = 1, 120 do
+    local j = i * i + i
+    total = total + j % 11
+    if total > 1000000 then total = total - 1000000 end
+end
+return total
+]]
+    local expected = (function()
+        local total = 0
+        for i = 1, 120 do
+            local j = i * i + i
+            total = total + j % 11
+            if total > 1000000 then total = total - 1000000 end
+        end
+        return total
+    end)()
+    for _, family in ipairs({ "tree", "table", "chain" }) do
+        local value = run(source, { seed = 7, dispatch = family })
+        assert(value == expected, family .. " dispatch changed the result: " .. tostring(value))
+    end
+end)
+
+test("the seed picks the family under auto (seeds 1..20 cover all families)", function()
+    local source = "local s=0\nfor i=1,50 do s=s+i end\nreturn s"
+    local seen = {}
+    for seed = 1, 20 do
+        local output = visible(source, { seed = seed, dispatch = "auto" })
+        local family = dispatch_family_of(output)
+        seen[family] = (seen[family] or 0) + 1
+        assert(assert(loadstring(output))() == 1275,
+            "auto seed " .. seed .. " returned the wrong value")
+    end
+    for _, family in ipairs({ "tree", "table", "chain" }) do
+        assert(seen[family], "no seed in 1..20 selected the " .. family .. " family")
+    end
+end)
+
+test("the META handler is load-bearing in every dispatch family", function()
+    local source = "local t = 0\nfor i = 1, 60 do t = t + i * i end\nreturn t"
+    local expected = 0
+    for i = 1, 60 do expected = expected + i * i end
+    for _, family in ipairs({ "tree", "table", "chain" }) do
+        local _, info = vm.emit(vm.compile(source), "meta-assert.lua", { seed = 7, preset = "max" })
+        assert(info and info.meta and info.meta.inserted > 0,
+            "no meta-instructions inserted with seed 7; the " .. family .. " check would be vacuous")
+
+        local build = vm.emit(vm.compile(source), "meta-visible.lua",
+            { seed = 7, preset = "max", dispatch = family,
+              hide_runtime = false, rename_runtime = false })
+        assert(dispatch_family_of(build) == family,
+            "the build did not select the forced " .. family .. " family")
+        local anchor = "__frame.__meta={ops=a,opa=b}"
+        local occurrences, p = 0, 1
+        while true do
+            local a, b = build:find(anchor, p, true)
+            if not a then break end
+            occurrences = occurrences + 1
+            p = b + 1
+        end
+        assert(occurrences >= 1, family .. ": META handler not found in the visible build")
+        local sabotaged, hits = build:gsub("__frame%.__meta={ops=a,opa=b}", "__frame.__meta=nil")
+        assert(hits == occurrences, family .. ": gsub replaced " .. hits .. " of " .. occurrences)
+
+        assert(loadstring(build)() == expected,
+            family .. ": the intact visible max build returned the wrong value")
+        local ok, result = pcall(function() return assert(loadstring(sabotaged))() end)
+        assert(not ok or result ~= expected,
+            family .. ": sabotaging the META handler changed nothing (result " .. tostring(result) .. ")")
+    end
+end)
+
+test("--dispatch ret is accepted as an alias for table", function()
+    local source = "local a=1 local b=2 return a+b"
+    local build = visible(source, { seed = 507, dispatch = "ret" })
+    assert(dispatch_family_of(build) == "table", "--dispatch ret did not select the table family")
+    assert(assert(loadstring(build))() == 3, "the ret build changed execution")
+end)
+
 test("anti-debug builds reject Lua wrappers around the host loader", function()
     local output = vm.emit(vm.compile("return 6*7"), "wrapped.lua", { seed = 506, anti_debug = true })
     local real = loadstring

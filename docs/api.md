@@ -35,7 +35,7 @@ local artifact, info = luaprotect.protect(source, {
 - `provenance`: one printable ownership line (<=160 bytes) prepended to the artifact with its build record; `--provenance` on the CLI.
 - `live_decoys`: run decoy prototypes once after the chunk (default: on in `max` VM builds, off elsewhere; `--no-live-decoys` opts out).
 
-## Per-function VM tiers (`--@vm(secure|fast|none)`, phase 2a)
+## Per-function VM tiers (`--@vm(secure|fast|none)`, phases 2a–2b)
 
 A line comment `--@vm(secure|fast|none)` on the line immediately preceding a supported function-definition statement attaches the tier to **that function only**:
 
@@ -100,11 +100,32 @@ The attribute must be on the line immediately above the **statement**; nothing m
 
 - **`secure`** — the function compiles with the max-equivalent per-proto knobs that exist today: the block shuffle is forced on for that proto (it overrides `--no-shuffle-blocks`), and the fusion catalogue (build-global) is used as drawn. **META and the dispatch family remain build-global in 2a: a secure-tier function in a non-secure build does NOT get META.** In a `max` (or `secure_online`/`pure_online`) build the secure function is covered like every other proto. Decoy synthesis (`junk_protos`/`live_decoys`), string virtualization, numeric regions and every other build-global pass are likewise *not* re-scoped per proto. `--no-superops` empties the fusion catalogue for the whole build, secure tier included.
 - **`fast`** — the balanced VM for that subtree with fusion ON and the block shuffle OFF for that proto (overriding the build default). Decoys stay build-global — they are copies of whole prototypes and there is no per-proto decoy pass.
-- **`none`** — the existing source-obfuscation pipeline for that subtree. **In 2a, `none` is pre-TRANSFORM**: the function is lifted out of the VM entirely with the `--vm except` machinery. The host half is a plain prologue holding the marked functions; the VM half is the rest of the chunk, with mentions re-pointed at the host table. Consequences, identical to `--vm except`:
+- **`none`** — the lifted function gets the full source-level pipeline as its compensating protection (phase 2b): **the four source-level passes (`cff`, `opaque_predicates`, `proxify`, `split_strings`) are forced on in the none half**, on top of the ordinary source build (rename, numbers, lazy strings). The function itself is lifted out of the VM with the `--vm except` machinery: the host half is a plain prologue holding the marked functions; the VM half is the rest of the chunk, with mentions re-pointed at the host table. Consequences, identical to `--vm except`:
   - Top level only (`local function`, `function a.b`, `name = function` at chunk scope). Nested `none` inside a top-level `none` definition stays plain with the rest of it.
-  - A lifted function **may not read chunk locals** — they now live in the VM half. Pass them as arguments or use globals; the build is refused with the offending local named otherwise.
+  - A lifted function **may not read chunk locals** — they now live in the VM half. Pass them as arguments or use globals; the build is refused with the offending local named otherwise. (The same check is conservative for nested closures: a nested closure may capture the outer function's locals, but may not mention its own parameters — pass values explicitly or keep the helper inside the function.)
+  - A dotted or method definition (`function a.b`, `function obj:m`) is emitted verbatim in the prologue, which runs **before any chunk statement**: the base table cannot be one the chunk creates — it has to exist when the artifact loads (a host-provided global works; a table the same chunk creates does not).
   - The host half runs before the VM half; `return` and `...` keep their meaning in the VM tail.
-  - TRANSFORM (phase 2b) is the designed replacement for hand-splicing; `none` in 2a is the pre-TRANSFORM behavior and is documented as such.
+  - See **TRANSFORM (phase 2b)** below for what the forced passes buy and the nil-vs-`false` rule.
+
+### TRANSFORM (phase 2b): what the none half receives
+
+The `none` tier is the host-speed escape hatch with the protection moved in, not removed. The plain-half build forces the four source-level passes **on** when they are unset — they are opt-in flags everywhere else in the builder:
+
+- **`cff`** wraps every function body and the chunk in a seeded state machine (`while` + shuffled-decoy `if/elseif`), so the none half reads as a dispatcher, not as linear code.
+- **`opaque_predicates`** prepends always-true/always-false branches that frustrate CFG analysis.
+- **`proxify`** wraps `local x = <literal>` initializers in a table-backed proxy call with a seed-derived key.
+- **`split_strings`** splits long string literals into concatenated fragments before string encryption (the "вынос констант" half: with `mangle_numbers` and string virtualization, which already run in source builds, string literals and number constants in the none half are rewritten or encrypted rather than singled out for clear text; anything a rewriter cannot recognize stays as it would in any source build).
+
+**The nil-vs-explicit-`false` rule.** An *unset* option (nil) is forced on **for the none half only**. An *explicit* `false` — `--no-cff` and friends, or `{ cff = false }` — is respected, exactly as a user would expect: you can take one pass back out of the none half without touching anything else. An explicit `true` behaves as before. The forcing is scoped to the `none` splice (`protect_tiers`): nothing is forced in attribute-free builds, in plain `--vm except`/`--vm selective` builds (their plain half is unchanged), or in the VM half. `resolved` is restored to its incoming value after the plain-half build returns, so the rest of the build sees exactly the user's options. `--vm off`, `--preset fast`, dialect sources and combined `selective`/`except` modes remain refused with `--@vm` as they were in 2a.
+
+**Attribute-free builds are byte-identical** to the previous builder at the same seed and options (`balanced`/`max`/`fast`, sha256-verified, and `make examples` leaves `dist/` untouched). Tiered builds necessarily differ from 2a artifacts: the none half carries these passes now.
+
+**Guidance — which tier, when.** This is the house rule for `--@vm` placement:
+
+- **Tick handlers, per-frame work, hot inner loops** → `--@vm(none)`. VM dispatch costs hundreds of times a native call; code whose cost profile is dominated by call frequency or loop overhead belongs at host speed with the source pipeline around it, not under the interpreter. `none` with 2b is the right default for that code — it is no longer plain-text-with-renames, it is flattened, proxified and split source.
+- **Warm code that enters rarely enough that VM speed is invisible** → `--@vm(fast)`: the balanced VM with fusion ON and the block shuffle OFF, for functions you want virtualized but not paying shuffle cost.
+- **Crypto verification, licence checks, activation and lease paths — anything entered on the order of once per run, or as rarely as an hourly refresh** → `--@vm(secure)` (in `max`/`secure_online`/`pure_online` builds it gets META like every proto; in non-secure builds it is the max per-proto knobs minus META). The whole point of the VM's cost is that the attacker pays it, not you, on code you enter once.
+- The intended shape of a client: `none` on the frame loop and the hot paths, `fast` on warm helpers, `secure` on the license and signature checks. If in doubt, measure with `tools/perf.lua` and put the tier on the checks that gate access, not on the loop that draws the frame.
 
 ### Byte identity
 

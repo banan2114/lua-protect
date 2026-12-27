@@ -30,6 +30,17 @@ luajit tools/luaprotect.lua app.lua -o dist/app.lua --preset max \
 - `--native-embed` — pack the compiled module into the single Lua output
   file. Without it the `.so`/`.dll` must sit next to the artifact at run
   time.
+- `--native-embed-sign` — authenticate the embedded blob with Ed25519 (needs
+  `--native-embed`; refused without it). The signature covers the **packed**
+  blob together with the base64 alphabet and the exact packed length that
+  decide what it decodes to, so the loader verifies it *before* the LZSS
+  reader touches the blob: a flipped byte anywhere in the blob is refused as
+  `native module signature mismatch`, whatever it would have decoded to, and
+  the module bytes are covered transitively. Damage that keeps the text
+  well-formed is caught by the signature, not by the decoder; a blob cut short
+  in a way that no longer parses as a Lua literal fails to load at all. The
+  verifier is inlined (sha256/ed25519), so the artifact carries no dependency
+  on the module for it.
 - `--native-secret PATH` — explicit secret key file, or `auto` to
   generate one. (The key is generated once per project, not per build.)
 

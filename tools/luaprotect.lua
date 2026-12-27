@@ -2182,18 +2182,14 @@ local function embed_native_module(native, resolved, native_mod)
     native.embedded = bytes
     if bytes32 then native.embedded32 = bytes32 end
     if native.embed_sign_seed then
-        -- Sign the raw module bytes (over their SHA-256): the loader verifies
-        -- before anything is written to a file or handed to dlopen, so a
-        -- swapped blob is refused instead of executed. Signing the packed
-        -- form would tie the signature to the packer; the bytes are the claim.
+        -- Only the public key is decided here. The signature itself is
+        -- computed by the emitter (tools/luavm.lua), because it covers the
+        -- packed text plus the runtime alphabet and the exact packed length
+        -- that decide what that text decodes to -- and only the emitter knows
+        -- those. Signing the packed form is what lets the loader verify before
+        -- the LZSS reader touches the blob; see embed_sign_message there.
         -- A dual embed signs both DLLs (one signature per blob, same key).
-        local ed = require("tools.ed25519")
-        local sha256 = require("tools.sha256").sha256
-        native.embed_pub = ed.public_key(native.embed_sign_seed)
-        native.embed_sig = ed.sign(native.embed_sign_seed, sha256(bytes))
-        if bytes32 then
-            native.embed_sig32 = ed.sign(native.embed_sign_seed, sha256(bytes32))
-        end
+        native.embed_pub = require("tools.ed25519").public_key(native.embed_sign_seed)
     end
     native.lib = resolved.native_lib:match("[^/\\]+$")
     native.temp_name = "ox_" .. native_mod.hex(native.salt) ..

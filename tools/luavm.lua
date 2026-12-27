@@ -439,22 +439,37 @@ local function embedded_load_source(name, abi, size, check, name32, size32)
     -- (arch mismatch, AV-eaten temp file and missing boilerplate all read
     -- the same until the OS text is attached).
     local dual = size32 ~= nil
-    local head
+    local head = dual and "local __a32=(__ff.arch=='x86')\n" or ""
+    if type(check) == "table" then
+        -- --native-embed-sign: the signature covers the packed text together
+        -- with the alphabet and the length that decide what it decodes to
+        -- (the emitter builds the same string, in that order). It is
+        -- checked here, before __unblob sees a byte, so a damaged blob is
+        -- refused by signature no matter which byte moved: the LZSS parser
+        -- never answers for data no signature has seen. The module bytes
+        -- themselves are covered transitively -- unpacking is a pure function
+        -- of (alphabet, length, text) -- and the bytes still reach dlopen only
+        -- after this check.
+        local verifier = dual and
+            ("if not __ed.verify(" .. quote(check.pub) .. ",__sha256.sha256(__a..'|'.." ..
+             "(__a32 and " .. size32 .. " or " .. size .. ")..'|'.." ..
+             "(__a32 and __emb32 or __emb))," ..
+             "(__a32 and " .. quote(check.sig32 or "") .. " or " .. quote(check.sig) .. "))")
+            or
+            ("if not __ed.verify(" .. quote(check.pub) .. ",__sha256.sha256(__a..'|" ..
+             size .. "|'..__emb)," .. quote(check.sig) .. ")")
+        head = head .. check.setup .. verifier ..
+            " then error('native module signature mismatch') end\n"
+    end
     if dual then
-        head = "local __a32=(__ff.arch=='x86')\n" ..
-            "__nb=__unblob((__a32 and __b64(__BLOB32__,__a) or __b64(__BLOB__,__a)):sub(1,__a32 and " ..
+        head = head ..
+            "__nb=__unblob((__a32 and __b64(__emb32,__a) or __b64(__emb,__a)):sub(1,__a32 and " ..
             size32 .. " or " .. size .. "))\n" ..
             "local __nm=__a32 and " .. quote(name32 or name) .. " or " .. quote(name) .. "\n"
     else
-        head = "__nb=__unblob(__b64(__BLOB__,__a):sub(1," .. size .. "))\n" ..
+        head = head ..
+            "__nb=__unblob(__b64(__emb,__a):sub(1," .. size .. "))\n" ..
             "local __nm=" .. quote(name) .. "\n"
-    end
-    if type(check) == "table" then
-        head = head .. check.setup ..
-            "if not __ed.verify(" .. quote(check.pub) .. ",__sha256.sha256(__nb)," ..
-            (dual and ("__a32 and " .. quote(check.sig32 or "") .. " or " .. quote(check.sig))
-             or quote(check.sig)) ..
-            ") then error('native module signature mismatch') end\n"
     end
     return head .. ([[
 __nx=(function(__bd)
@@ -4257,6 +4272,44 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
     if native_loader and options.hide_runtime == false then
         error("native loader needs the hidden runtime (drop --no-hide-runtime)", 3)
     end
+    -- An embedded module travels compressed (LZSS, then base64 with the
+    -- runtime's own alphabet: ~55% of the raw DLL) and the packing happens
+    -- here, before the loader statements, because the literal rides with the
+    -- decoder that consumes it (see below) instead of with the module plumbing
+    -- further down. Nothing here adds a local: emit() is at LuaJIT's 200-local
+    -- ceiling, so the results ride on the `native` table.
+    -- The signed message is the alphabet, the packed length and the packed
+    -- text, separated by '|': exactly the inputs the loader feeds to the
+    -- base64 reader (the alphabet's 65th byte is the separator it drops) and to
+    -- the LZSS reader (the length is where it stops, since base64 pads the last
+    -- group and the LZSS stream has no trailer to absorb it). Unpacking is a
+    -- pure function of those three, so the module bytes are covered
+    -- transitively, and the loader can verify before __unblob parses a byte --
+    -- embedded_load_source builds the same string, in that order.
+    if native and native.embedded then
+        native.embed_packed = pack_blob(native.embedded)
+        native.embed_size = #native.embed_packed
+        native.embed_text = b64_encode(native.embed_packed, runtime_alphabet, runtime_sep, runtime_gap)
+        native.embed_blob = quote(native.embed_text)
+        if native.embed_sign_seed then
+            native.embed_sig = require("tools.ed25519").sign(native.embed_sign_seed,
+                require("tools.sha256").sha256(runtime_alphabet .. "|" ..
+                    tostring(native.embed_size) .. "|" .. native.embed_text))
+        end
+        if native.embedded32 then
+            native.embed_packed32 = pack_blob(native.embedded32)
+            native.embed_size32 = #native.embed_packed32
+            native.embed_text32 = b64_encode(native.embed_packed32, runtime_alphabet,
+                runtime_sep, runtime_gap)
+            native.embed_blob32 = quote(native.embed_text32)
+            if native.embed_sign_seed then
+                native.embed_sig32 = require("tools.ed25519").sign(native.embed_sign_seed,
+                    require("tools.sha256").sha256(runtime_alphabet .. "|" ..
+                        tostring(native.embed_size32) .. "|" .. native.embed_text32))
+            end
+        end
+    end
+
     local loader_stmts = {}
     if native_runtime then
         -- No layers, no keys, no sizes: all of that lives in the module now.
@@ -4293,10 +4346,20 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         need_decoders = false
     end
     if need_decoders then
-        loader_stmts[#loader_stmts + 1] = (native_loader or native_runtime) and
-            ("__b64=(function()\n" .. B64_SOURCE .. "\nreturn __b64 end)()") or
-            ("__b64,__desc,__dig,__unblob=(function()\n" .. spelled_decode_source ..
-                "\nreturn __b64,__desc,__dig,__unblob end)()")
+        -- The embedded module's blob literal rides in the decoder's own
+        -- statement: the loader has to authenticate the text before anything
+        -- decodes it, and a statement is the unit the loader shuffler moves,
+        -- so keeping the two in one statement is what stops a layout pass from
+        -- separating the blob from the reader (and from the verifier that runs
+        -- between them).
+        loader_stmts[#loader_stmts + 1] =
+            ((native_loader or native_runtime) and
+                ("__b64=(function()\n" .. B64_SOURCE .. "\nreturn __b64 end)()") or
+                ("__b64,__desc,__dig,__unblob=(function()\n" .. spelled_decode_source ..
+                    "\nreturn __b64,__desc,__dig,__unblob end)()")) ..
+            ((native and native.embedded) and
+                (" __emb=" .. native.embed_blob ..
+                    (native.embed_blob32 and (" __emb32=" .. native.embed_blob32) or "")) or "")
     end
     -- An embedded module travels compressed (LZSS + base64 is smaller than
     -- base64 alone: 25 880 -> ~15 KB for the demo's libox.so), and the native
@@ -4473,30 +4536,21 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
             })
         end
         if native.embedded then
-            -- LZSS first (a shared object compresses to ~55%), then base64.
-            -- Parens matter: `gsub` returns two values, and an unparenthesised
-            -- call in argument position would pass the replacement count as
-            -- `gsub`'s third argument and silently substitute nothing.
-            -- The base64 reader pads the last group to three bytes, and the
-            -- LZSS stream has no trailer to absorb that: the exact length travels
-            -- in the loader, the same way each payload frame carries its size.
-            -- A dual-bitness Windows embed (native.embedded32) packs the x86
-            -- DLL the same way; the loader selects by ffi.arch.
-            local packed = pack_blob(native.embedded)
-            local blob_literal = (quote(b64_encode(packed,
-                runtime_alphabet, runtime_sep, runtime_gap)):gsub("%%", "%%%%"))
-            local packed32, blob32_literal
-            if native.embedded32 then
-                packed32 = pack_blob(native.embedded32)
-                blob32_literal = (quote(b64_encode(packed32,
-                    runtime_alphabet, runtime_sep, runtime_gap)):gsub("%%", "%%%%"))
+            -- The blob literal is emitted with the decoders above (the loader
+            -- reads it from there); what is left here is the verification and
+            -- the module plumbing.
+            -- --native-embed-sign: the signature is over the packed text, the
+            -- alphabet and the length (computed above, with the packing);
+            -- the verifier is the sha256/ed25519 sources, inlined as one local,
+            -- with ed25519's require("tools.sha512") bound to the copy beside
+            -- it. One signature per blob: a dual embed signs both DLLs. The
+            -- sources are module-level reads of tools/ed25519.lua and friends,
+            -- so a missing one is a broken checkout, not an option -- a build
+            -- that asked for authentication never quietly ships without it.
+            if native.embed_sign_seed and not (embedded_ed25519_source
+                and embedded_sha256_source and embedded_sha512_source) then
+                error("native embed signing needs the inlined verifier sources", 3)
             end
-            -- --native-embed-sign: verify before the bytes touch disk or the
-            -- dynamic loader. The signature is over the raw module bytes
-            -- (via their SHA-256), computed by the builder; the verifier is
-            -- the sha256/ed25519 sources above, inlined as one local, with
-            -- ed25519's require("tools.sha512") bound to the copy beside it.
-            -- One signature per blob: a dual embed signs both DLLs.
             local check
             if native.embed_sig and native.embed_pub
                 and embedded_ed25519_source and embedded_sha256_source
@@ -4512,11 +4566,9 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
                     sig32 = native.embed_sig32,
                 }
             end
-            local source = embedded_load_source(native.temp_name or "ox.tmp", NATIVE_ABI,
-                #packed, check, native.temp_name32, packed32 and #packed32 or nil)
-            source = source:gsub("__BLOB__", blob_literal)
-            if blob32_literal then source = source:gsub("__BLOB32__", blob32_literal) end
-            native_setup[#native_setup + 1] = source
+            native_setup[#native_setup + 1] = embedded_load_source(
+                native.temp_name or "ox.tmp", NATIVE_ABI, native.embed_size, check,
+                native.temp_name32, native.embed_size32)
         else
             -- The module travels next to the artifact, so that is where it is
             -- looked for first: the directory of the running script, the

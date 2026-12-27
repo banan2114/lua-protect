@@ -2051,5 +2051,220 @@ test("precheck: a marked function that is not self-contained refuses loudly", fu
         "a colon method was accepted as a marked function: " .. tostring(err7))
 end)
 
+test("tamper-probes: honest host runs; no probe or mechanism names in the artifact", function()
+    local source = table.concat({
+        "local acc = 0",
+        "for i = 1, 64 do acc = acc + i % 7 end",
+        "print('probecanary_' .. acc)",
+    }, "\n")
+    local output = assert(protect.protect(source,
+        { preset = "max", seed = 7, vm = "on",
+          tamper_probes = "clock,identity,debug-info,getfenv-roundtrip" }))
+    assert(not output:find("xyzzy_probe_never", 1, true))
+    for _, word in ipairs({ "tamper", "islclosure", "roundtrip", "getfenv", "setfenv",
+                            "debug-info" }) do
+        assert(not output:lower():find(word:lower(), 1, true),
+            "the artifact mentions '" .. word .. "'")
+    end
+    local printed
+    local saved_print = print
+    print = function(...)
+        local parts = {}
+        for i = 1, select("#", ...) do parts[i] = tostring((select(i, ...))) end
+        printed = table.concat(parts, "\t")
+    end
+    local ok, err = pcall(assert(loadstring(output)))
+    print = saved_print
+    assert(ok, "the honest probe artifact did not run: " .. tostring(err))
+    assert(printed == "probecanary_" .. tostring((function() local a = 0
+        for i = 1, 64 do a = a + i % 7 end
+        return a end)()))
+end)
+
+test("tamper-probes: a host whose observed answers are hooked gets a generic refusal", function()
+    local source = table.concat({
+        "local dead = 'xyzzy_probe_pool_marker'",
+        "local acc = 0",
+        "for i = 1, 32 do acc = acc + i end",
+        "print('pool=' .. tostring(acc))",
+    }, "\n")
+    local output = assert(protect.protect(source,
+        { preset = "max", seed = 977, vm = "on",
+          tamper_probes = "clock,identity,getfenv-roundtrip" }))
+    assert(not output:find("xyzzy_probe_pool_marker", 1, true),
+        "a pool marker reached the artifact")
+
+    local function run_with(mock)
+        local restored = {}
+        local function save(t, k) restored[#restored + 1] = { t, k, rawget(t, k) } end
+        local captured = {}
+        local saved_print = print
+        print = function(...)
+            local parts = {}
+            for i = 1, select("#", ...) do parts[i] = tostring((select(i, ...))) end
+            captured[#captured + 1] = table.concat(parts, "\t")
+        end
+        mock(save)
+        local ok, err = pcall(assert(loadstring(output)))
+        for i = #restored, 1, -1 do
+            rawset(restored[i][1], restored[i][2], restored[i][3])
+        end
+        print = saved_print
+        return ok, tostring(err), captured
+    end
+
+    local cases = {
+        { name = "a no-op setfenv", mock = function(save) save(_G, "setfenv")
+            _G.setfenv = function() return 0 end end },
+        { name = "an inverted rawequal", mock = function(save) save(_G, "rawequal")
+            _G.rawequal = function(a, b) return a ~= b end end },
+        { name = "a backwards clock", mock = function(save) save(os, "clock")
+            local t = 1000
+            os.clock = function() t = t - 1 return t end end },
+    }
+    for _, case in ipairs(cases) do
+        local ok, err, captured = run_with(case.mock)
+        assert(not ok, case.name .. ": the payload ran in the lying host")
+        -- The surface is generic by contract: the loader names nothing.
+        assert(err:find("damaged payload", 1, true) or err:find("instrumentation detected", 1, true),
+            case.name .. ": the failure surface was not generic: " .. err)
+        assert(#captured == 0,
+            case.name .. ": the lying host saw plaintext: " .. table.concat(captured, ","))
+        for _, word in ipairs({ "tamper", "probe", "islclosure", "roundtrip", "getfenv", "setfenv",
+                                "identity", "clock" }) do
+            assert(not err:lower():find(word, 1, true),
+                case.name .. ": the error names '" .. word .. "': " .. err)
+        end
+    end
+end)
+
+test("tamper-probes: composition with --precheck, off-state stays byte-identical", function()
+    local source = "local function stamp() return math.floor(6.9) end\nprint('pcprobe_' .. stamp())\n"
+    local off1 = assert(protect.protect(source,
+        { preset = "max", seed = 42, vm = "on", precheck = "stamp" }))
+    local off2 = assert(protect.protect(source,
+        { preset = "max", seed = 42, vm = "on", precheck = "stamp" }))
+    assert(off1 == off2, "precheck-only builds are not deterministic")
+    local with_probes = assert(protect.protect(source,
+        { preset = "max", seed = 42, vm = "on", precheck = "stamp",
+          tamper_probes = "clock,identity" }))
+    assert(with_probes ~= off1, "the probe fold changed nothing")
+    local printed
+    local saved_print = print
+    print = function(...)
+        local parts = {}
+        for i = 1, select("#", ...) do parts[i] = tostring((select(i, ...))) end
+        printed = table.concat(parts, "\t")
+    end
+    local ok, err = pcall(assert(loadstring(with_probes)))
+    print = saved_print
+    assert(ok, "the precheck+probes artifact did not run: " .. tostring(err))
+    assert(printed == "pcprobe_6", "the precheck+probes artifact printed the wrong thing")
+end)
+
+test("tamper-probes: refusal list", function()
+    local source = "local function stamp() return 42 end\nreturn stamp()\n"
+    local cases = {
+        { { preset = "balanced", tamper_probes = "clock" }, "secure tier" },
+        { { preset = "fast", tamper_probes = "clock" }, "VM mode" },
+        { { preset = "max", vm = "off", tamper_probes = "clock" }, "VM mode" },
+        { { preset = "max", vm = "selective", tamper_probes = "clock" }, "--vm selective" },
+        { { preset = "max", vm = "except", tamper_probes = "clock" }, "--vm except" },
+        { { preset = "max", hide_runtime = false, tamper_probes = "clock" }, "hidden runtime" },
+        { { preset = "max", dialect = "lua51", tamper_probes = "islclosure" }, "islclosure" },
+        { { preset = "max", dialect = "lua52", tamper_probes = "islclosure" }, "islclosure" },
+        { { preset = "max", dialect = "luau", tamper_probes = "islclosure" }, "islclosure" },
+        { { preset = "max", dialect = "lua52", tamper_probes = "getfenv-roundtrip" }, "getfenv-roundtrip" },
+        { { preset = "max", dialect = "lua53", tamper_probes = "getfenv-roundtrip" }, "getfenv-roundtrip" },
+        { { preset = "max", dialect = "luau", tamper_probes = "getfenv-roundtrip" }, "getfenv-roundtrip" },
+        { { preset = "max", tamper_probes = "nosuchprobe" }, "not a known probe" },
+        { { preset = "max", tamper_probes = "clock," }, "comma-separated" },
+        { { preset = "max", tamper_probes = "clock, clock" }, "twice" },
+        { { preset = "max", tamper_probes = "clo ck" }, "invalid probe name" },
+    }
+    for _, case in ipairs(cases) do
+        local ok, err = pcall(protect.protect, source, case[1])
+        assert(not ok, "accepted a combination that must refuse: " .. case[2])
+        assert(tostring(err):find(case[2], 1, true),
+            "wrong reason for " .. case[2] .. ": " .. tostring(err))
+    end
+end)
+
+test("tamper-probes: cfxlua islclosure and luau debug-info are accepted on their dialects", function()
+    local source = "return 1 + 1\n"
+    local cfx = assert(protect.protect(source,
+        { preset = "max", seed = 7, vm = "on", dialect = "cfxlua", tamper_probes = "islclosure,clock" }))
+    assert(type(cfx) == "string" and #cfx > 0)
+    local luau = assert(protect.protect(source,
+        { preset = "max", seed = 7, vm = "on", dialect = "luau", tamper_probes = "debug-info,identity,clock" }))
+    assert(type(luau) == "string" and #luau > 0)
+    local l52 = assert(protect.protect(source,
+        { preset = "max", seed = 7, vm = "on", dialect = "lua52", tamper_probes = "debug-info,identity,clock" }))
+    assert(type(l52) == "string" and #l52 > 0)
+    local l53 = assert(protect.protect(source,
+        { preset = "max", seed = 7, vm = "on", dialect = "lua53", tamper_probes = "debug-info,identity,clock" }))
+    assert(type(l53) == "string" and #l53 > 0)
+end)
+
+test("tamper-probes: probe chunks evaluate honestly and reject lying hosts (unit)", function()
+    local probes = require("tools.probes")
+    local function run(chunk)
+        local f, err = loadstring("return (function()\n" .. chunk .. "end)()", "probe-test")
+        assert(f, err)
+        local ok, v = pcall(f)
+        if not ok then return nil, v end
+        return v
+    end
+    for _, dialect in ipairs({ "cfxlua" }) do
+        local c = probes.chunk("islclosure", dialect)
+        assert(c, "no islclosure chunk for " .. dialect)
+        -- honest: a real function is a Lua closure, a number is not
+        _G.islclosure = function(v) return type(v) == "function" end
+        assert(run(c) == true, "islclosure probe failed on an honest host")
+        -- lying: constant true
+        _G.islclosure = function() return true end
+        assert(run(c) == false, "islclosure probe accepted a constant-true primitive")
+        -- lying: truthy non-boolean
+        _G.islclosure = function() return "yes" end
+        assert(run(c) == false, "islclosure probe accepted a truthy non-boolean answer")
+        -- absent
+        _G.islclosure = nil
+        assert(run(c) == false, "islclosure probe accepted a missing primitive")
+    end
+    -- debug-info: flip getinfo to a shape-wrong answer
+    local c = probes.chunk("debug-info", "lua51")
+    assert(run(c) == true, "debug-info probe failed on the honest host")
+    local saved_getinfo = debug.getinfo
+    debug.getinfo = function() return {} end
+    assert(run(c) == false, "debug-info probe accepted a shape-wrong answer")
+    debug.getinfo = saved_getinfo
+    assert(run(c) == true, "debug-info probe did not recover")
+    -- getfenv-roundtrip: a stubbed setfenv breaks the roundtrip
+    c = probes.chunk("getfenv-roundtrip", "lua51")
+    assert(run(c) == true, "getfenv-roundtrip probe failed on the honest host")
+    -- identity: an inverted rawequal breaks the object-identity checks
+    c = probes.chunk("identity", "lua51")
+    assert(run(c) == true, "identity probe failed on the honest host")
+    local saved_rawequal = rawequal
+    _G.rawequal = function(a, b) return a ~= b end
+    assert(run(c) == false, "identity probe accepted an inverted rawequal")
+    _G.rawequal = saved_rawequal
+    assert(run(c) == true, "identity probe did not recover")
+    -- clock: a backwards clock breaks monotonicity
+    c = probes.chunk("clock", "lua51")
+    assert(run(c) == true, "clock probe failed on the honest host")
+    local saved_clock = os.clock
+    local t = 1000
+    os.clock = function() t = t - 1 return t end
+    assert(run(c) == false, "clock probe accepted a backwards clock")
+    os.clock = saved_clock
+    assert(run(c) == true, "clock probe did not recover")
+    -- fold matches the build-side expectation
+    local p = assert(probes.prepare({ "clock", "identity" }, 123))
+    assert(type(p.offset) == "number" and p.offset ~= 0)
+    assert(#p.entries == 2 and p.entries[1].name == "clock" and p.entries[2].name == "identity")
+    assert(p.entries[1].salt ~= p.entries[2].salt)
+end)
+
 print(string.format("\n%d/%d luaprotect tests passed", total - failed, total))
 if failed > 0 then os.exit(1) end

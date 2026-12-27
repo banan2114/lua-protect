@@ -58,7 +58,7 @@ luajit tools/luaprotect.lua game/script.lua -o dist/script.lua --preset max \
     --native-lib native/libox.so --native-guard
 ```
 
-Flag reference by group: `--help`, `--help native`, `--help all` (all 122 flags).
+Flag reference by group: `--help`, `--help native`, `--help all` (all 123 flags).
 CLI exit codes: 0 — built, 1 — build failed, 2 — invalid command line.
 
 ## Presets
@@ -91,7 +91,7 @@ See [`docs/vm-select.md`](docs/vm-select.md) for boundary rules and measurements
 
 ## Commonly Used Flags
 
-- `--bind-auto` / `--bind-probe EXPR --bind-expect V` — bind payload opening to the host environment; `--precheck name,name...` re-evaluates marked functions at startup and folds their returns into the payload key (secure tier, VM only; see [`docs/api.md`](docs/api.md)).
+- `--bind-auto` / `--bind-probe EXPR --bind-expect V` — bind payload opening to the host environment; `--precheck name,name...` re-evaluates marked functions at startup and folds their returns into the payload key; `--tamper-probes name,name...` folds observed host-behaviour probes into the same key (both secure tier, VM only; see [`docs/api.md`](docs/api.md)).
 - `--anti-emulator` — checks against foreign Lua runtimes and sandboxes; run `luajit tools/hostcheck.lua` before shipping.
 - `--native-lib PATH` — keep keys inside `.so`/`.dll`; `--native-embed` packs it into one file, `--native-guard` adds tracer/DR/hook/HMAC checks, `--native-sealed` seals the code digest.
 - `--license @token.hex`, `--activate-url URL` — token or lease activation; `--activate-sign-key` enables Ed25519-signed leases. `--secure-online` is the end-to-end encrypted mode (LPACT2): the payload never leaves the server in the clear.

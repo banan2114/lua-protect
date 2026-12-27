@@ -63,6 +63,11 @@ usage: luajit tools/activate.lua <command> [options]
                       approve --hwid HEX [--force] [--days N]
                       deny    --hwid HEX
                       revoke  --fp HEX | unrevoke --fp HEX
+                      pdb-post --file PATH
+                                      upload one `--pdb` map to
+                                      /admin/pdb/<fp> (docs/pdb.md); the fp is
+                                      the file's own "fp", checked before
+                                      anything is sent
                     `--json` prints the raw reply instead of a summary.
 ]])
 end
@@ -235,6 +240,10 @@ local function admin(argv)
     end
 
     local path, body, method = nil, nil, "GET"
+    -- pdb-post reads the map and takes the fp from the map itself, so the name
+    -- on the server is the name in the file by construction (the server refuses
+    -- a mismatch too, but a round-trip to learn that is a wasted one).
+    local pdb_fp
     if command == "status" then
         path = "/admin/status"
     elseif command == "requests" then
@@ -258,6 +267,24 @@ local function admin(argv)
             payload[#payload + 1] = '"days": ' .. string.format("%d", days)
         end
         body = "{" .. table.concat(payload, ", ") .. "}"
+    elseif command == "pdb-post" then
+        if not fields.file then die("pdb-post needs --file (a <out>.pdb.json)") end
+        local text = read_file(fields.file)
+        local fp = text:match('"fp"%s*:%s*"([^"]*)"')
+        if not fp then
+            die(fields.file .. " has no \"fp\": it is not a pdb map (docs/pdb.md)")
+        end
+        -- The only thing that may become a path on the server: 12 lowercase hex
+        -- digits. Checked here so a wrong file, a wrong fp or `../` in one never
+        -- leaves this machine.
+        if #fp ~= 12 or fp:find("[^0-9a-f]") then
+            die(fields.file .. " has fp \"" .. fp .. "\": a pdb fp is 12 lowercase hex " ..
+                "digits (the build mark, docs/pdb.md section 2)")
+        end
+        pdb_fp = fp
+        path = "/admin/pdb/" .. fp
+        method = "POST"
+        body = text                 -- the map's bytes, unchanged
     elseif command == "revoke" or command == "unrevoke" then
         if not fields.fp then die(command .. " needs --fp") end
         path = "/admin/" .. command
@@ -339,6 +366,13 @@ local function admin(argv)
     end
     if command == "requests" then
         io.write(answer, "\n")
+        return 0
+    end
+    if command == "pdb-post" then
+        local bytes = answer:match('"bytes"%s*:%s*(%d+)') or "?"
+        local created = answer:match('"created"%s*:%s*(%a+)')
+        io.write(string.format("pdb %s uploaded: %s bytes, %s\n", pdb_fp, bytes,
+            created == "true" and "new" or "replaced"))
         return 0
     end
     io.write(answer, "\n")

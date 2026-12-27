@@ -50,6 +50,18 @@
 #               check. Own network only -- the lease is a bearer
 #               token; for anything facing the internet use a domain
 #               with TLS (server setup). Also: --allow-insecure-http
+#   LP_PDB=1    also build a debug map (--pdb) and upload it to the admin
+#               API, so a crash report from the artifact can be read back to
+#               source lines (docs/pdb.md). Off by default: without it the
+#               build is byte-for-byte the build it always was and no map is
+#               written. Needs a VM preset (balanced|max, not fast). The
+#               upload needs ACTIVATION_ADMIN_TOKEN (the token the admin API
+#               runs with) and LP_ADMIN_URL if the API is not on
+#               http://127.0.0.1:8081. A failed upload is a warning, not a
+#               failed build: the artifact is still the deliverable and the
+#               map stays at <output>.pdb.json. Also: --pdb / --no-pdb
+#   LP_ADMIN_URL  admin API base URL for the map upload
+#               (default: http://127.0.0.1:8081)
 #   LP_YES=1    never ask for confirmation (create server-data/, align
 #               secrets, ...)
 #
@@ -68,7 +80,7 @@ die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 usage() {
     cat <<'EOF'
 usage: sh tools/protect.sh [script.lua] [--yes] [--embed|--no-embed]
-       [--target windows|host] [--allow-insecure-http]
+       [--target windows|host] [--allow-insecure-http] [--pdb|--no-pdb]
 
 Asks for the script, activation URL and preset, sets the module secret
 (fresh per-build for signed leases, aligned with server-data/ for
@@ -83,9 +95,12 @@ action always passes it; missing cross compilers are installed with
 apt-get when run as root on Debian/Ubuntu). Answers can be
 preset with LP_INPUT, LP_OUTPUT, LP_URL, LP_PRESET, LP_EMBED,
 LP_TARGET, LP_SERVER_DATA, LP_LUAJIT, LP_ALLOW_INSECURE_HTTP and
-LP_YES=1; see the header. --allow-insecure-http lets a plain http
-activation URL off loopback through the builder's https check (own
-network only: the lease is a bearer token).
+LP_YES=1; see the header. --pdb (or LP_PDB=1) also writes a debug map
+(<output>.pdb.json) and uploads it to the admin API -- ACTIVATION_ADMIN_TOKEN
+plus LP_ADMIN_URL if the API is not on http://127.0.0.1:8081; a failed
+upload only warns, the artifact is still built. --allow-insecure-http lets
+a plain http activation URL off loopback through the builder's https check
+(own network only: the lease is a bearer token).
 EOF
 }
 
@@ -137,6 +152,14 @@ case "${LP_EMBED:-}" in
     1|true|yes|on|YES) EMBED=1; EMBED_SET=1 ;;
     0|false|no|off|NO) EMBED=0; EMBED_SET=1 ;;
 esac
+PDB=0
+case "${LP_PDB:-}" in
+    1|true|yes|on|YES) PDB=1 ;;
+    0|false|no|off|NO) PDB=0 ;;
+    "") ;;
+    *) die "LP_PDB must be 1 or 0 (got: $LP_PDB)" ;;
+esac
+ADMIN_URL=${LP_ADMIN_URL:-http://127.0.0.1:8081}
 TARGET=${LP_TARGET:-}
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -150,6 +173,8 @@ while [ "$#" -gt 0 ]; do
             TARGET=$1 ;;
         --target=*) TARGET=${1#--target=} ;;
         --allow-insecure-http) ALLOW_INSECURE_HTTP=1 ;;
+        --pdb) PDB=1 ;;
+        --no-pdb) PDB=0 ;;
         *) if [ -z "$POS1" ]; then POS1=$1; fi ;;
     esac
     shift
@@ -327,6 +352,11 @@ if [ -z "$EMBED_SET" ]; then
         esac
     fi
 fi
+# A debug map describes VM prototypes; a source-only build has none, so ask
+# for the preset that can produce it before the module rebuild starts.
+if [ "$PDB" = "1" ] && [ "$PRESET" = "fast" ]; then
+    die "--pdb needs a VM build: use preset balanced or max (fast is source-only, there are no VM prototypes to map)"
+fi
 if [ "$EMBED" = "1" ] && [ "$PRESET" = "fast" ]; then
     die "--embed needs VM mode: use preset balanced or max (fast is source-only, there is no VM loader to unpack the module with)"
 fi
@@ -461,6 +491,11 @@ fi
 if [ "$ALLOW_INSECURE_HTTP" = "1" ]; then
     set -- "$@" --allow-insecure-http
 fi
+# The map is a second output, never a field of the artifact: with --pdb the
+# builder also writes <output>.pdb.json (docs/pdb.md).
+if [ "$PDB" = "1" ]; then
+    set -- "$@" --pdb
+fi
 "$@"
 
 if [ "$EMBED" = "1" ]; then
@@ -490,6 +525,37 @@ else
     fi
 fi
 
+# -------------------------------------------------------------- debug map
+# The map is uploaded through the same admin plumbing the operator's other
+# commands use (tools/activate.lua admin). Nothing here may fail the build:
+# the artifact is the deliverable, the map is an aid for the next crash.
+PDB_SUMMARY=""
+if [ "$PDB" = "1" ]; then
+    PDB_MAP="$OUTPUT.pdb.json"
+    if [ ! -f "$PDB_MAP" ]; then
+        say "WARNING: --pdb wrote no map at $PDB_MAP -- nothing to upload."
+        PDB_SUMMARY="debug map: MISSING ($PDB_MAP was not written by the build)"
+    elif [ -z "${ACTIVATION_ADMIN_TOKEN:-}" ]; then
+        say "WARNING: no ACTIVATION_ADMIN_TOKEN -- the debug map was not uploaded."
+        say "  the map is at $PDB_MAP; upload it with the API's token in the environment:"
+        say "  ACTIVATION_ADMIN_TOKEN=... $LUAJIT_BIN tools/activate.lua admin --url $ADMIN_URL pdb-post --file $PDB_MAP"
+        PDB_SUMMARY="debug map: NOT uploaded (no admin token) -- kept at $PDB_MAP"
+    else
+        say "Uploading the debug map to $ADMIN_URL ..."
+        if _pdb_out=$("$LUAJIT_BIN" tools/activate.lua admin --url "$ADMIN_URL" \
+                pdb-post --file "$PDB_MAP" 2>&1); then
+            say "  $_pdb_out"
+            PDB_SUMMARY="debug map: uploaded to $ADMIN_URL"
+        else
+            say "WARNING: the debug map upload failed -- the artifact is still built and shippable,"
+            say "  but a crash report from it will not resolve to source lines."
+            say "  $_pdb_out"
+            say "  map kept at $PDB_MAP; retry: ACTIVATION_ADMIN_TOKEN=... $LUAJIT_BIN tools/activate.lua admin --url $ADMIN_URL pdb-post --file $PDB_MAP"
+            PDB_SUMMARY="debug map: UPLOAD FAILED -- kept at $PDB_MAP"
+        fi
+    fi
+fi
+
 # ------------------------------------------------------------------ finish
 say ""
 say "Done: $OUTPUT"
@@ -501,6 +567,9 @@ else
     say "  module copied beside it: $OUTDIR/$(basename "$LIB") (ship both files)"
 fi
 say "Run it with:  $LUAJIT_BIN $OUTPUT"
+if [ -n "$PDB_SUMMARY" ]; then
+    say "  $PDB_SUMMARY"
+fi
 
 if [ "$APPROVE" = "approve" ]; then
     say ""

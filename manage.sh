@@ -962,6 +962,58 @@ menu_pause() {
 }
 
 # ========================================================= the builds
+# Debug maps (docs/pdb.md). A PDB is the build's symbol map: with it, a crash
+# report from the artifact resolves back to source lines. Off unless asked for
+# (one question at build time, default no), because it is an extra file to
+# keep; LP_PDB=1/0 answers the question for scripts, and --pdb/--no-pdb do the
+# same from the CLI. When one is built it is uploaded to the admin API with the
+# same plumbing the operator's other commands use (tools/activate.lua admin);
+# a failed upload warns and keeps going -- the artifact is the deliverable.
+PDB_BUILD=0
+
+pdb_offer() { # pdb_offer MODE -- decide PDB_BUILD for this build
+    case "${LP_PDB:-}" in
+        1|true|yes|on|YES) PDB_BUILD=1; say "Debug map: on (LP_PDB) -- the build also writes a .pdb.json."; return 0 ;;
+        0|false|no|off|NO) PDB_BUILD=0; return 0 ;;
+        "") ;;
+        *) die "LP_PDB must be 1 or 0 (got: $LP_PDB)" ;;
+    esac
+    PDB_BUILD=0
+    printf 'Also write a debug map for crash reports (PDB)? [y/N]: ' >&2
+    _pdb_ans=""
+    IFS= read -r _pdb_ans || _pdb_ans=""
+    case "$_pdb_ans" in
+        y|Y|yes|YES) PDB_BUILD=1 ;;
+    esac
+    return 0
+}
+
+pdb_upload() { # pdb_upload ARTIFACT -- send ARTIFACT.pdb.json to the admin API
+    _map="$1.pdb.json"
+    if [ "$PDB_BUILD" != "1" ]; then return 0; fi
+    if [ ! -f "$_map" ]; then
+        say "WARNING: no debug map at $_map -- the build wrote none, nothing uploaded."
+        return 0
+    fi
+    if [ -z "${ACTIVATION_ADMIN_TOKEN:-}" ]; then
+        say "WARNING: ACTIVATION_ADMIN_TOKEN is not set -- the debug map was not uploaded."
+        say "  it is at $_map; upload it with:"
+        say "  ACTIVATION_ADMIN_TOKEN=... $LUAJIT_BIN tools/activate.lua admin --url ${LP_ADMIN_URL:-http://127.0.0.1:8081} pdb-post --file $_map"
+        return 0
+    fi
+    _admin=${LP_ADMIN_URL:-http://127.0.0.1:8081}
+    say "Uploading the debug map to $_admin ..."
+    if _pdb_out=$("$LUAJIT_BIN" tools/activate.lua admin --url "$_admin" \
+            pdb-post --file "$_map" 2>&1); then
+        say "  $_pdb_out"
+    else
+        say "WARNING: the debug map upload failed -- the artifact is still built and shippable,"
+        say "  but a crash report from it will not resolve to source lines."
+        say "  $_pdb_out"
+        say "  map kept at $_map; retry: ACTIVATION_ADMIN_TOKEN=... $LUAJIT_BIN tools/activate.lua admin --url $_admin pdb-post --file $_map"
+    fi
+    return 0
+}
 # All three flows build for the target the user picks on the "Build
 # for" screen -- Windows (the default) or this computer -- with the
 # internal preset and flags the user never has to see. Output is
@@ -996,6 +1048,9 @@ build_online() { # build_online INPUT TARGET
         _allow_flag=" --allow-insecure-http"
         printf 'Server address: plain (unencrypted) connection - fine on your own network; for the internet use Server setup with a domain.\n' >&2
     fi
+    pdb_offer online
+    _pdb_flag=""
+    if [ "$PDB_BUILD" = "1" ]; then _pdb_flag="--pdb"; fi
     say "Building Online Mode for $(target_label "$_target"): $_input -> $_outname"
     if [ "$_target" = "windows" ]; then
         _lib32=" --native-lib32 native/ox32.dll"
@@ -1010,6 +1065,7 @@ build_online() { # build_online INPUT TARGET
         --activate-url "$_url" \
         --activate-sign-key server-data/signer.key \
         --secure-online \
+        $_pdb_flag \
         --quiet; then
         say "The build failed -- see the message above."
         rm -f "$_before"
@@ -1028,6 +1084,7 @@ build_online() { # build_online INPUT TARGET
         say "cannot copy the 32-bit module next to the artifact (native/ox32.dll)"
         return 1
     fi
+    pdb_upload "$_outname"
     write_run_txt "$_out" "$_name" online "$_target"
     say ""
     say "Done: $_out/ -- ship the whole folder (artifact + module)."
@@ -1055,18 +1112,21 @@ build_lease() { # build_lease INPUT TARGET -- license check on first run, then o
         printf 'Server address: plain (unencrypted) connection - fine on your own network; for the internet use Server setup with a domain.\n' >&2
     fi
     _outname="$_out/$_name.lua"
+    pdb_offer lease
     say "Building Lease only for $(target_label "$_target"): $_input -> $_outname"
     # One file where the platform allows it; the module beside the
     # artifact otherwise. protect.sh does the heavy lifting (secret
     # alignment, module rebuild, embed) with its prompts answered.
+    # protect.sh owns this build end to end, upload included: LP_PDB carries
+    # the answer to the question above (1 also turns the upload on there).
     if LP_INPUT="$_input" LP_URL="$_url" LP_YES=1 LP_PRESET=max LP_EMBED=1 \
-        LP_TARGET="$_target" LP_ALLOW_INSECURE_HTTP="$_allow_http" \
+        LP_PDB="$PDB_BUILD" LP_TARGET="$_target" LP_ALLOW_INSECURE_HTTP="$_allow_http" \
         LP_OUTPUT="$_outname" sh tools/protect.sh; then
         :
     else
         say "The one-file build did not work out -- leaving the module next to the artifact instead."
         if ! LP_INPUT="$_input" LP_URL="$_url" LP_YES=1 LP_PRESET=max LP_EMBED=0 \
-            LP_TARGET="$_target" LP_ALLOW_INSECURE_HTTP="$_allow_http" \
+            LP_PDB="$PDB_BUILD" LP_TARGET="$_target" LP_ALLOW_INSECURE_HTTP="$_allow_http" \
             LP_OUTPUT="$_outname" sh tools/protect.sh; then
             say "The build failed -- see the message above."
             return 1
@@ -1101,6 +1161,7 @@ build_offline() { # build_offline INPUT TARGET -- no server anywhere; just hides
     rebuild_module "$_target" || return 1
     _lib=$(module_name "$_target")
     _outname="$_out/$_name.lua"
+    pdb_offer offline
     say "Building Offline for $(target_label "$_target"): $_input -> $_outname"
     if [ "$_target" = "windows" ]; then
         # Windows target: both bitnesses travel in the artifact; the
@@ -1113,11 +1174,14 @@ build_offline() { # build_offline INPUT TARGET -- no server anywhere; just hides
             --native-secret native/secret.key \
             --native-cc "$(module_cc "$_target")"
     fi
+    # Both attempts below reuse "$@", so one --pdb covers the pair.
+    if [ "$PDB_BUILD" = "1" ]; then set -- "$@" --pdb; fi
     if "$LUAJIT_BIN" tools/luaprotect.lua "$_input" -o "$_outname" \
         --preset max \
         "$@" \
         --native-embed \
         --quiet; then
+        pdb_upload "$_outname"
         write_run_txt "$_out" "$_name" offline "$_target"
         say ""
         say "Done: $_out/ -- one file: $_outname (the module is packed in)."
@@ -1139,6 +1203,7 @@ build_offline() { # build_offline INPUT TARGET -- no server anywhere; just hides
         # was asked off); the artifact loads ox.dll, the twin rides along.
         cp native/ox32.dll "$_out/" || { say "cannot copy the 32-bit module next to the artifact (native/ox32.dll)"; return 1; }
     fi
+    pdb_upload "$_outname"
     write_run_txt "$_out" "$_name" offline "$_target"
     say ""
     say "Done: $_out/ -- ship the whole folder (artifact + module)."

@@ -167,8 +167,23 @@ luajit tools/luaprotect.lua src/app.lua -o dist/app.lua --pdb
   `N > 1`. The CLI also refuses `--pdb` without `-o` (exit `2`, before the
   build) and a build that fell back to source obfuscation (exit `1`, no empty
   file). `--@vm` tiers are allowed; the map covers the VM half only.
-- The flag is not in `--help` yet: the help text is checked against a flag count
-  quoted in `README.md`, which this change does not touch.
+- `protos.<id>.name` is the name the syntax gave the definition (`local
+  function f`, `function a.b.c`, `function a:b`); the chunk and anonymous
+  closures carry no `name` key at all, and none is invented. The helpers the
+  source pass injects are real `local function __x` definitions, so they are
+  named the way the compiled text names them.
+- `--pdb` is listed in `--help` (the `debug` group).
+- **Upload is opt-in and cannot fail the build.** `luajit tools/activate.lua
+  admin pdb-post --file <out>.pdb.json` reads the map, takes the `fp` from the
+  map itself (a file whose `fp` is not 12 lowercase hex digits is refused
+  before anything is sent), and posts the bytes unchanged to
+  `POST /admin/pdb/<fp>` through the admin plumbing `status`/`approve` use.
+  `tools/protect.sh` does this after an `LP_PDB=1` (or `--pdb`) build, and
+  `sh manage.sh`'s Protection flows ask once per build (default no, `LP_PDB`
+  answers for scripts). No token, no server or a bad token prints a warning and
+  a line in the summary and the build still succeeds: the artifact is the
+  deliverable, the map stays at `<out>.pdb.json`, and re-running `pdb-post` is
+  the retry. Without the opt-in no map is written and nothing is sent.
 
 ## `info` Fields
 

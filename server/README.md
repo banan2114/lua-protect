@@ -279,9 +279,11 @@ The PDB routes are the server half of [`docs/pdb.md`](../docs/pdb.md): files
 live in `server-data/pdb/<fp>.json`, mode `0600`, written atomically, and
 `--purge-data` takes them with the rest of the data directory. There is
 deliberately no listing route — a directory of every build's symbols is not
-something this API hands out. The uploader is the build flow
-(`tools/protect.sh` and the `sh manage.sh` Protection screen, coming); the
-reader is the future `explain` command.
+something this API hands out. The uploader is the build flow, opt-in on both
+paths: `LP_PDB=1 sh tools/protect.sh` (or `--pdb`) and the `sh manage.sh`
+Protection screen's one question (default no) post the map with
+`luajit tools/activate.lua admin pdb-post --file <out>.pdb.json`; the reader
+is the future `explain` command.
 
 ### Why the admin API cannot be reached from the internet
 

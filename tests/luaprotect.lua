@@ -1349,6 +1349,9 @@ test("CLI: help is grouped and every group is reachable", function()
         assert(claimed == #documented,
             target.path .. " claims " .. claimed .. " flags, the help prints " .. #documented)
     end
+    -- --pdb was added to the build without a help line, and the map is the one
+    -- output nobody finds unless the help names it: pin the line.
+    assert(seen["--pdb"], "--help all does not list --pdb")
     for _, flag in ipairs(documented) do
         if not parsed[flag] then
             -- --[no-]native-strings stands for the pair; both halves exist.
@@ -1621,6 +1624,30 @@ test("pdb: the §5 build maps the indexing pc to line 37 and keeps `config`", fu
 
     local proto = pdb_proto_for(pdb, 34)
     assert(proto, "the map has no entry for load_config (defined at 34)")
+    -- §2 `name`: the syntax named this definition, so the map says so, and the
+    -- helper it calls is named too.
+    assert(proto.name == "load_config", "load_config's proto is named " .. tostring(proto.name))
+    local helper = pdb_proto_for(pdb, 33)
+    assert(helper and helper.name == "read_json",
+        "read_json's proto is named " .. tostring(helper and helper.name))
+    -- The chunk pseudo-function is anonymous: an id is not a name. It is the
+    -- proto at position 1 (§2: the key is the prototype's 1-based position),
+    -- and the table is keyed by number until pdb_json writes it.
+    local chunk_id, chunk
+    for id, entry in pairs(pdb.protos) do
+        if not chunk_id or id < chunk_id then chunk_id, chunk = id, entry end
+    end
+    assert(chunk_id == 1, "proto 1 is not the lowest id: " .. tostring(chunk_id))
+    assert(chunk.name == nil, "the chunk proto was given a name: " .. tostring(chunk.name))
+    -- No invented names: every name is an identifier the compiled text carries
+    -- (the source pass injects its helpers as real `local function __x` lines,
+    -- so they are named too, and their names start with `__`).
+    for id, entry in pairs(pdb.protos) do
+        if entry.name ~= nil then
+            assert(type(entry.name) == "string" and entry.name:match("^[%a_][%w_]*$"),
+                "proto " .. id .. " has a name that is not an identifier: " .. tostring(entry.name))
+        end
+    end
     local slots, names = {}, {}
     for _, name in pairs(proto.locals) do slots[name] = true; names[#names + 1] = name end
     assert(slots.config, "the map has no local named config: " .. table.concat(names, ","))

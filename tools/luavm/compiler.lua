@@ -590,7 +590,12 @@ local function parse(source, dialect)
         elseif accept("local") then
             if accept("function") then
                 local name=take(); if name.kind~="name" then syntax(name,"expected local function name") end
-                return {tag="LocalFunction",name=name.value,fn=function_body(name,false),line=t.line,col=t.col}
+                -- The definition name travels on the node: a debug map records
+                -- what a debugger would call the function, and the artifact has
+                -- no field for it (the runtime record's __F_name is the chunk).
+                -- Nothing serialises it -- see compile_function.
+                local fn=function_body(name,false); fn.name=name.value
+                return {tag="LocalFunction",name=name.value,fn=fn,line=t.line,col=t.col}
             end
             local names, attrs = {}, {}
             repeat local n=take(); if n.kind~="name" then syntax(n,"expected local name") end; names[#names+1]=n.value; if luau and accept(":") then parse_type() end; local at=false; if cfx and peek().value=="<" then take(); local a=take(); if a.kind~="name" or (a.value~="const" and a.value~="close") then syntax(a,"expected 'const' or 'close' in local attribute") end; expect(">"); at=a.value end; attrs[#attrs+1]=at until not accept(",")
@@ -607,10 +612,17 @@ local function parse(source, dialect)
         elseif accept("function") then
             local n=take(); if n.kind~="name" then syntax(n,"expected function name") end
             local target={tag="Var",name=n.value,line=n.line,col=n.col}
-            while accept(".") do local k=take(); if k.kind~="name" then syntax(k,"expected field name") end; target={tag="Index",base=target,key={tag="Literal",value=k.value,line=k.line,col=k.col},line=k.line,col=k.col} end
+            local defined=n.value
+            while accept(".") do local k=take(); if k.kind~="name" then syntax(k,"expected field name") end; target={tag="Index",base=target,key={tag="Literal",value=k.value,line=k.line,col=k.col},line=k.line,col=k.col}; defined=k.value end
             local method=false
-            if accept(":") then local k=take(); if k.kind~="name" then syntax(k,"expected method name") end; target={tag="Index",base=target,key={tag="Literal",value=k.value,line=k.line,col=k.col},line=k.line,col=k.col}; method=true end
+            if accept(":") then local k=take(); if k.kind~="name" then syntax(k,"expected method name") end; target={tag="Index",base=target,key={tag="Literal",value=k.value,line=k.line,col=k.col},line=k.line,col=k.col}; method=true; defined=k.value end
             local fn=function_body(t,method)
+            -- `function a.b.c()` and `function a:b()` name the function they
+            -- define, so the map says `c` / `b`. A plain `x = function() end`
+            -- is deliberately left unnamed: it desugars to the same assignment
+            -- tree as the form above, so naming it would mean deciding from the
+            -- target what the source did not say -- and no invented names.
+            fn.name=defined
             return {tag="Assign",targets={target},values={fn},line=t.line,col=t.col}
         elseif accept("if") then
             local branches={}
@@ -869,6 +881,10 @@ local function compile_ast(chunk_body)
     compile_function=function(fn,parent)
         local p=new_proto()
         p.linedefined=fn.line or 0; p.lastlinedefined=max_line(fn.body,{})
+        -- Only a definition the syntax named carries a name; the chunk pseudo
+        -- function and anonymous closures carry none, and pack_payload reads
+        -- the *runtime* record's name (the chunk name), never this field.
+        if fn.name then p.name=fn.name end
         p.params={}; p.vararg=fn.vararg
         local ctx={proto=p,parent=parent,scopes={},close_scopes={},attr_scopes={},next_slot=0,line=fn.line,col=fn.col,loops={},jumps={}}
         scope_push(ctx)

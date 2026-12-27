@@ -1714,8 +1714,14 @@ local function pdb_entry(proto, original, perm, count, line_mode)
     -- `code` is the number of instructions this prototype ships: it is not
     -- part of §2, it is what lets a test prove `#pcs <= #code` without a second
     -- copy of the pipeline, and the builder drops it when it writes the file.
-    return { defined = { line = defined }, stage = 1, code = count, pc = pcs,
+    -- `name` is only there when the syntax named the definition (see
+    -- compile_function); the chunk pseudo-prototype and anonymous closures
+    -- carry none, and a map that guessed one would be worse than a map that
+    -- says nothing.
+    local entry = { defined = { line = defined }, stage = 1, code = count, pc = pcs,
         locals = locals_map, upvalues = upvalues }
+    if original.name then entry.name = original.name end
+    return entry
 end
 
 -- Meta-instructions (secure tier): pseudo-op records carrying seed-derived

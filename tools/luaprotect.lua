@@ -3716,6 +3716,10 @@ local function pdb_document(raw, options, source, info)
             for slot, name in pairs(proto.locals or {}) do locals_map[slot] = name end
             for index, name in pairs(proto.upvalues or {}) do upvalues[index] = name end
             protos[id] = {
+                -- §2: `name` when the source named the definition, absent
+                -- otherwise (the chunk and anonymous closures have no name to
+                -- record, and none is invented).
+                name = proto.name,
                 defined = { file = file, line = proto.defined.line },
                 stage = proto.stage or 1,
                 pc = pcs,
@@ -3877,7 +3881,7 @@ function M.protect(source, options)
     return output, info
 end
 
--- A flat list of 120 flags is a wall. `--help` prints the group a first build
+-- A flat list of 121 flags is a wall. `--help` prints the group a first build
 -- needs plus an index, `--help GROUP` prints one group, `--help all` prints
 -- everything. The flags themselves never depend on the grouping.
 local USAGE_HEADER = [[
@@ -4310,6 +4314,10 @@ local USAGE_GROUPS = {
   --no-hide-runtime            keep the VM interpreter as readable source
                              (for hosts that do not expose loadstring)
   --debug-symbols             keep original local/upvalue names (VM mode)
+  --pdb                       write a debug map (<out>.pdb.json) beside the
+                              artifact: proto, pc, file:line:col and names.
+                              VM builds with one payload stage, needs -o.
+                              docs/pdb.md
   --no-validate               skip the final loadstring() compile check
 ]],
     },

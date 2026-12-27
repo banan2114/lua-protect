@@ -146,8 +146,12 @@ luajit tools/luaprotect.lua src/app.lua -o dist/app.lua --pdb
   `N > 1`. The CLI also refuses `--pdb` without `-o` (exit `2`, before the
   build) and a build that fell back to source obfuscation (exit `1`, no empty
   file). `--@vm` tiers are allowed; the map covers the VM half only.
-- The flag is not in `--help` yet: the help text is checked against a flag count
-  quoted in `README.md`, which this change does not touch.
+- `protos.<id>.name` is the name the syntax gave the definition (`local
+  function f`, `function a.b.c`, `function a:b`); the chunk and anonymous
+  closures carry no `name` key at all, and none is invented. The helpers the
+  source pass injects are real `local function __x` definitions, so they are
+  named the way the compiled text names them.
+- `--pdb` is listed in `--help` (the `debug` group).
 
 ## `info` Fields
 

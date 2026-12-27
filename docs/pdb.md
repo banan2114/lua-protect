@@ -143,10 +143,16 @@ different, this section is what the code does and §6 says why it changed.
   byte **21** of the author's line 37 and at byte **15** of the line the
   compiler saw (`    local retries = config.retries` becomes
   `local retries=config.retries`). §5 is corrected below.
-- **`name` is not recorded.** The compiler does not track a function's name, and
-  the runtime message already names the chunk; §3's parser reads the function
-  name from the pasted error line. Why the map is still usable without it: the
-  line and the slot are what the traceback cannot say.
+- **`name` is the definition's name, or absent.** The parser lifts it from the
+  syntax — `local function f` and `function a.b.c` / `function a:b` (the map says
+  `c` / `b`) — onto the node, `compile_function` copies it onto the proto and
+  the collector records it; nothing serialises it, so the artifact keeps the
+  bytes it had. The chunk pseudo-function and anonymous closures (`x =
+  function() end` is an assignment, not a definition) carry no `name` key and
+  none is invented. The helpers the source pass injects are `local function
+  __x` in the compiled text, so they carry those generated names. A named
+  definition is what a debugger shows; the runtime message names only the
+  chunk.
 - **`locals` / `upvalues`** are every name the compiler had: parameters
   included (they are slots 1..n), and the helpers the source pass injects
   (`__drift28` and friends) included — they are real locals of the chunk that
@@ -399,10 +405,6 @@ Acceptance — what is checked, and where:
   `<out>.pdb.json`), and the `sh manage.sh explain` command itself. The server
   half and the build side are in place; those three are the rest, in that
   order.
-- **`--pdb` is not listed in `--help` yet.** The help text is checked against a
-  flag count quoted in `README.md`, and that file is outside the change that
-  added the flag; the flag is documented here and in `docs/api.md` until the
-  count and the help line can move together.
 - **Natural next targets** after the Lua VM: the native module (MSVC `.pdb`
   for Windows and DWARF for ELF are already produced by the build, and
   `native/ox.c` notes the PDB path in its crash text), and `--payload-stages`

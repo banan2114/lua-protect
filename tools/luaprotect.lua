@@ -103,6 +103,7 @@ for _, key in ipairs({
     "obfuscate_loader", "debug_symbols", "anti_debug", "anti_emulator", "anti_tamper", "split_strings", "opaque_predicates", "cff", "proxify",
     "seed", "max_steps", "dynamic_compiler", "bind_probe", "bind_expect",
     "precheck",
+    "tamper_probes",
     "bind_auto", "bind_roots", "bind_tolerate", "native_lib", "native_lib32", "native_secret",
     "native_embed", "native_embed_sign", "native_guard", "native_loader", "native_strings", "native", "native_key",
     "anti_reader",
@@ -477,6 +478,58 @@ local function resolve_options(options, source)
         if resolved.hide_runtime == false then
             error("precheck needs the hidden runtime (drop --no-hide-runtime)", 2)
         end
+    end
+    if resolved.tamper_probes ~= nil then
+        local list = resolved.tamper_probes
+        if type(list) == "string" then
+            local names = {}
+            local pos = 1
+            while true do
+                local s = list:find(",", pos, true)
+                local part = list:sub(pos, s and s - 1 or #list)
+                part = part:gsub("^%s+", ""):gsub("%s+$", "")
+                names[#names + 1] = part
+                if not s then break end
+                pos = s + 1
+            end
+            for _, name in ipairs(names) do
+                if name == "" then
+                    error("tamper-probes must be a comma-separated list of probe names " ..
+                        "(no empty entries)", 2)
+                end
+                if not name:match("^[%a][%w-]*$") then
+                    error("tamper-probes contains an invalid probe name: " .. tostring(name), 2)
+                end
+            end
+            list = names
+            resolved.tamper_probes = list
+        end
+        if type(list) ~= "table" or #list == 0 then
+            error("tamper-probes must be a comma-separated list of probe names", 2)
+        end
+        -- The fold lives in the payload key, which only the VM loader
+        -- derives; there is nothing to gate in source mode, and the
+        -- secure tier is the tier the payload-key schedule is built for.
+        if resolved.vm == "off" then
+            error("tamper-probes needs VM mode: the fold lives in the payload key", 2)
+        end
+        if resolved.vm == "selective" or resolved.vm == "except" then
+            error("tamper-probes cannot use --vm " .. resolved.vm ..
+                ": the fold spans the whole payload", 2)
+        end
+        local secure = resolved.preset == "max" or resolved.secure_online
+            or resolved.pure_online
+        if not secure then
+            error("tamper-probes needs the secure tier: --preset max, " ..
+                "--secure-online or --pure-online", 2)
+        end
+        if resolved.hide_runtime == false then
+            error("tamper-probes needs the hidden runtime (drop --no-hide-runtime)", 2)
+        end
+        local dialect = resolved.dialect or "lua51"
+        local validated, why = require("tools.probes").validate(list, dialect,
+            resolved.source_name or resolved.name or "input")
+        if not validated then error(why, 2) end
     end
     require_boolean("live_decoys", resolved.live_decoys)
     if resolved.live_decoys and resolved.vm == "off" then
@@ -1352,6 +1405,7 @@ local function obfuscate_options(resolved, flow, dynamic_compiler, string_mode)
         bind_probe = resolved.bind_probe,
         bind_expect = resolved.bind_expect,
         precheck = resolved.precheck,
+        tamper_probes = resolved.tamper_probes,
         source_name = resolved.source_name,
         anti_emulator = resolved.anti_emulator,
         native = resolved.native,
@@ -3702,6 +3756,11 @@ local function protect_impl(source, options)
             "source-level obfuscation has nothing to gate", 2)
     end
 
+    if resolved.tamper_probes then
+        error("tamper-probes need VM mode: the payload is virtualized, " ..
+            "source-level obfuscation has nothing to gate", 2)
+    end
+
     if resolved.anti_emulator then
         error("anti-emulator checks need VM mode: the payload is virtualized, " ..
             "source-level obfuscation has nothing to gate", 2)
@@ -3979,7 +4038,7 @@ function M.protect(source, options)
     return output, info
 end
 
--- A flat list of 122 flags is a wall. `--help` prints the group a first build
+-- A flat list of 123 flags is a wall. `--help` prints the group a first build
 -- needs plus an index, `--help GROUP` prints one group, `--help all` prints
 -- everything. The flags themselves never depend on the grouping.
 local USAGE_HEADER = [[
@@ -4177,6 +4236,9 @@ local USAGE_GROUPS = {
   --precheck a,b,c             name functions the host must produce the same
                              answer for at startup; their return values are
                              mixed into the payload key (VM, secure tier only)
+  --tamper-probes a,b,c        name host-behaviour probes the host must pass
+                             at startup; their observed answers are mixed
+                             into the payload key (VM, secure tier only)
 ]],
     },
     {
@@ -4889,6 +4951,8 @@ local function cli_main()
             opts.bind_expect = need_value(i, a); i = i + 1
         elseif a == "--precheck" then
             opts.precheck = need_value(i, a); i = i + 1
+        elseif a == "--tamper-probes" then
+            opts.tamper_probes = need_value(i, a); i = i + 1
         elseif a == "--anti-debug" then opts.anti_debug = true
         elseif a == "--no-anti-debug" then opts.anti_debug = false
         elseif a == "--debug-symbols" then opts.debug_symbols = true

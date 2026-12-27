@@ -81,6 +81,54 @@ luaprotect app.lua -o app.lua --preset max --precheck stamp,tag
 
 Non-`--precheck` builds are byte-identical to the pre-3b builder at the same seed and options (verified at seeds 7 and 1002 in both `balanced` and `max`, plus `max` + `--bind-probe`).
 
+## Anti-tamper probes: the host must behave like a host (`--tamper-probes`, phase 3c)
+
+Gated builds (`--preset max`, `--secure-online`, `--pure-online`) can name host-behaviour probes that the loader evaluates at startup. What the host actually observes is folded into the payload key — exactly where `--bind-probe`, the anti-emulator checks and `--precheck` land, and exactly as silently:
+
+```
+luaprotect app.lua -o app.lua --preset max --tamper-probes islclosure,debug-info
+```
+
+**Why predicates, not captured values.** Raw host answers (clock readings, addresses) differ between the builder's host and every target host, so folding them would refuse every honest host. Each probe reduces to a canonical boolean whose honest outcome is known at build time: the builder folds `true`, the loader folds what it observes — the anti-emulator pattern, applied to named probes. Clock probes fold monotonicity/type predicates, never raw readings. **Every step is pcall-wrapped and every failure degrades to a wrong digest — never to an error.** A host whose observed answers differ gets exactly what a damaged payload gets (`damaged payload`), with no message naming the mechanism and no observable branch.
+
+**The probe menu and per-dialect availability** (asserted at build time; a probe the user asked for is never silently skipped — either it runs, or the build refuses loudly for that dialect):
+
+| probe | lua51 | lua52 | lua53 | luau | cfxlua |
+|---|---|---|---|---|---|
+| `islclosure` | refused | refused | refused | refused | yes |
+| `debug-info` | yes¹ | yes¹ | yes¹ | yes² | yes¹ |
+| `getfenv-roundtrip` | yes | refused | refused | refused | yes |
+| `identity` | yes | yes | yes | yes | yes |
+| `clock` | yes | yes | yes | yes | yes |
+
+¹ Shape check of `debug.getinfo` (called with `'S'`): `what` must be a string, `linedefined` a number, `short_src` a string — the 5.x shapes all agree here.
+² Existence/type of `debug.info` only. The Luau call shape is host-version dependent, so calling it could false-refuse honest hosts whose signature differs; a host without `debug.info` fails the type check.
+
+`lua51` (the reference host) supports the full menu except `islclosure` (an extension of FiveM/GMod, not of 5.1). The other dialects support the named, smaller sets above; choosing the dialect is opting into its set, and asking for a probe outside it is a loud build-time refusal naming the probe, the option and the dialect. Any other `--dialect` value refuses the same way.
+
+**The probes:**
+
+- `islclosure` (cfxlua): the `islclosure` primitive must exist, be a function, answer `true` for a Lua closure and `false` for a number. Constant-truthy primitives fail the `== true`/`== false` comparisons.
+- `debug-info`: the debug library's info accessor must exist and answer with the expected shape (see table).
+- `getfenv-roundtrip` (lua51/cfxlua): `setfenv(f, t)` then `getfenv(f)` must return the very table `t`. A no-op `setfenv` or a fresh-table `getfenv` breaks the equality.
+- `identity`: repeated global reads resolve to the same object (`rawequal(string, string)`, `rawequal(table, table)`, `rawequal(math.floor, math.floor)`, `rawequal(type, type)`, `rawequal(tostring, tostring)`), `pcall` stays a function, and `math.pi` brackets the true constant — no raw value is folded.
+- `clock`: `os.clock` exists, answers a number and does not run backwards over a tight loop. Only the monotonicity predicate is folded; a frozen clock still passes (`t1 >= t0`), a backwards clock does not. The loop exists to give a coarse clock a chance to advance; its size carries no information.
+
+**Fold site and order.** The probes fold into the same payload-key assembly line as the other folds — `payload_key = (payload_key_base + runtime_sum + bind_offset + emu_offset + precheck_offset + probes_offset) % 2147483647` — after the anti-emulator checks and after the `--precheck` fold, before the key is used. Each probe digests `tostring(observed)` as `true`/`false`/`?` (`?` covers a probe that errored or returned a non-boolean), with the same FNV-style fold `h = (h*131 + byte) % 2147483647` from `2166136261 + salt` and `salt = (floor(seed)*2654435761 + i*40503) % 1000003` (i = 1-based option order); the per-probe digests sum into `probes_offset`, which the builder precomputes (no host evaluation at build time — every honest answer is the predicate's `true`), so emitting needs no new loader locals.
+
+**No new plaintext surface.** Probe chunks travel through the same hidden `__ld(...)` envelope the rest of the loader uses, and every host identifier a probe reads is assembled from byte escapes at load (`string.char(105,115,...)`), so no probe name, no host identifier and no mechanism name ever appears in the artifact as text (verified: the artifact contains none of them, including escaped forms). stderr never names anything either: this mechanism has no error of its own.
+
+**Not the same as `--anti-tamper`.** `--anti-tamper` is a runtime integrity check that *refuses loudly* with a message; `--tamper-probes` poisons the payload key and refuses with the generic `damaged payload` surface. The two have separate names, separate docs and separate code paths; keep them that way.
+
+**Scope (refused loudly everywhere else).** The secure tier only (`--preset max`, `--secure-online`, `--pure-online`); VM mode only (`--vm off`/`selective`/`except` refused); the hidden runtime required (`--no-hide-runtime` refused); no source-level mode. `--allow-fallback` does not degrade it. Unknown probe names, empty entries, duplicates and invalid names are all build-time errors.
+
+**Composition.** Orthogonal to `--precheck` (both folds land in the same key), `--@vm(...)` tiers (a tier decides how a function is compiled; the flag decides what the host must behave like), `--native-*`, `--anti-emulator` and `--bind-probe` — each contributes its own term on the same assembly line.
+
+**Cost** (honest numbers, this machine, LuaJIT 2.1.0-beta3, ~68 KB max-preset artifact, all four lua51 probes, means over 3 runs): cold loadstring + run went from ~9.8 ms to ~10.1 ms (+0.3 ms); warm in-memory runs from ~9.9 ms to ~10.4 ms (+0.5 ms). Run-to-run noise on this box is ±0.5 ms; the delta is the one-time probe evaluations at load and does not scale with payload size. (An earlier build with a 200 000-iteration clock loop measured +0.8/+1.2 ms — the loop size changes nothing about the predicate, so it is now 2 000 iterations.)
+
+**What this is not.** Not a signature, not a licence check, not access control and not a sandbox: it is an arithmetic fold into the payload key. A host that behaves like an honest host passes regardless of intent; a host that does not — mock or fake primitives, a patched loader — gets garbage. There is no "probe failed" signal anywhere, by design. It is not a substitute for the module-held key in `--native-*` builds.
+
+Non-`--tamper-probes` builds are byte-identical to the pre-3c builder at the same seed and options (verified: `plain`, `balanced` at seeds 7 and 1002, `max` at seeds 7 and 1002, `max` + `--bind-probe` seed 7, and `max` + `--precheck` seed 7 with probes off — all sha256-identical to `main`).
 ## Per-function VM tiers (`--@vm(secure|fast|none)`, phases 2a–2b)
 
 A line comment `--@vm(secure|fast|none)` on the line immediately preceding a supported function-definition statement attaches the tier to **that function only**:

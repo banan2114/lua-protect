@@ -4289,6 +4289,9 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
     -- needs no new locals at the 200-local ceiling. With the option off the
     -- term evaluates to 0 and the payload key is bit-identical to a build
     -- without it: the artifact is byte-identical.
+    -- Phase 3c (--tamper-probes): the fold rides the same line; the builder
+    -- precomputes options.tamper_probes.offset from the honest expected
+    -- answers (all predicates returning `true`). Same off-state guarantee.
     local emu_checks, emu_salts, emu_offset = {}, {}, 0
     if options.anti_emulator then
         if options.hide_runtime == false then
@@ -4448,7 +4451,7 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
     end
     -- The program key is derived from the runtime digest: patching one blob
     -- without the other produces garbage instead of a working script.
-    local payload_key = (payload_key_base + runtime_sum + bind_offset + emu_offset + (options.precheck and options.precheck.offset or 0)) % 2147483647
+    local payload_key = (payload_key_base + runtime_sum + bind_offset + emu_offset + (options.precheck and options.precheck.offset or 0) + (options.tamper_probes and options.tamper_probes.offset or 0)) % 2147483647
     if payload_key == 0 then payload_key = 1 end
     local payload_texts, payload_digests, payload_lens = frame_payload(pack_payload(constants, prototypes, compiler_payload, append_payload, opcode_pairs, seed, vpool, vdesc, line_mode == "exact", fuse.secure), payload_key, payload_digest_key, payload_frames, b64_alphabet, b64_sep, b64_gap)
     -- One text per frame in the artifact; the concatenation exists only for
@@ -4996,6 +4999,33 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
                 " local __ph=", mba_add("2166136261", tostring(entry.salt)), " ",
                 " for __i=1,#__pv do ", mba_step("__ph", "__pv:byte(__i)"), " end",
                 " __rd=", mba_add("__rd", "__ph"),
+            })
+            loader_stmts[#loader_stmts + 1] = block
+        end
+    end
+
+    if options.tamper_probes then
+        -- Phase 3c (--tamper-probes): each requested probe travels as an
+        -- inline chunk the host evaluates at startup; what the host observes
+        -- digests into the payload key exactly like the checks above. The
+        -- honest answer to every probe is `true`, which is what the builder
+        -- folded. Every step degrades to a wrong digest, never to an
+        -- error: a host whose behaviour differs gets a damaged payload, not
+        -- a diagnostic. No probe text and no host identifier appears in the
+        -- artifact (probe bodies byte-assemble every identifier they read).
+        local probe_entries = options.tamper_probes.entries
+        local probe_mod = require("tools.probes")
+        for _, entry in ipairs(probe_entries) do
+            local chunk = probe_mod.chunk(entry.name, options.dialect or "lua51")
+            if not chunk then
+                error("tamper-probes: probe '" .. tostring(entry.name) .. "' has no chunk for --dialect " .. tostring(options.dialect), 3)
+            end
+            local block = table.concat({
+                "local __qf=__ld(", quote("return (function()\n" .. chunk .. "end)()"), ") local __qv='?'",
+                " if __qf then local __ok,__v=pcall(__qf) if __ok and type(__v)=='boolean' then __qv=__v and 'true' or 'false' end end",
+                " __qe=", mba_add("2166136261", tostring(entry.salt)),
+                " for __i=1,#__qv do ", mba_step("__qe", "__qv:byte(__i)"), " end",
+                " __rd=", mba_add("__rd", "__qe"),
             })
             loader_stmts[#loader_stmts + 1] = block
         end

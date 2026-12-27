@@ -688,6 +688,23 @@ function M.obfuscate(source, options)
         precheck_result = prepared
     end
 
+    -- Phase 3c, --tamper-probes: no host evaluation at build time (every
+    -- honest answer is the predicate's `true`, folded like the
+    -- anti-emulator checks). validate() already ran in resolve_options;
+    -- prepare() derives the salts and the sum the payload key adds. The
+    -- chunks themselves ride into vm.emit and are resolved per dialect at
+    -- emission time.
+    local probes_result
+    if options.tamper_probes and not options.flow then
+        error("tamper-probes need VM mode: the payload is virtualized, " ..
+            "source-level obfuscation has nothing to gate", 2)
+    end
+    if options.tamper_probes then
+        local prepared, why = require("tools.probes").prepare(options.tamper_probes, seed)
+        if not prepared then error(why, 2) end
+        probes_result = prepared
+    end
+
     local mangle_numbers = options.mangle_numbers ~= false
     -- The token-level pre-passes below speak Lua 5.1 only (tools.lexer);
     -- on a Luau source they would choke on types/interpolation. The VM
@@ -753,6 +770,9 @@ function M.obfuscate(source, options)
             -- Phase 3b: the captured marked functions (see above). nil when
             -- --precheck was not passed; the emitter draws nothing then.
             precheck = precheck_result,
+            -- Phase 3c: the requested probes with their derived salts and
+            -- offset (see above). nil when --tamper-probes was not passed.
+            tamper_probes = probes_result,
         })
     end
 

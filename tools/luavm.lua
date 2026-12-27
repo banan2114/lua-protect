@@ -903,6 +903,60 @@ local STR_BODY_NATIVE_TRANSIENT = "local d=__vdesc[a] " .. STR_NATIVE_DECODE ..
 -- converts the marker into the same __i64c template the eager unpack used
 -- to build at load, then serves fresh copies -- two reads of the same
 -- constant are never rawequal, exactly like the eager path.
+-- Phase 3a (decoy transient): the live-decoy startup pass decodes CONST reads
+-- so decoy prototypes run with real values, but the pass must not populate the
+-- constant pool -- otherwise constants of the copied protos materialize at
+-- load, before any real call. These twins decode exactly as the lazy readers do
+-- but skip every write-back while __decoy_mode is set. They are only emitted in
+-- gated builds with live decoys; everywhere else the base lazy readers (or the
+-- eager ones) are used, which is what keeps those builds byte-identical.
+local function make_lazy_getconst(base, arms)
+    local out = base
+    for _, arm in ipairs(arms) do
+        local plain, repl, count = arm[1], arm[2], arm[3] or 1
+        local at = 1
+        local seen = 0
+        while true do
+            local s, e = out:find(plain, at, true)
+            if not s then break end
+            out = out:sub(1, s - 1) .. repl .. out:sub(e + 1)
+            seen = seen + 1
+            at = s + #repl
+        end
+        assert(seen == count, "lazy getconst arm matched " .. seen .. " times, expected " .. count .. ": " .. plain)
+    end
+    return "local __decoy_mode=false\n" .. out
+end
+
+local LAZY_WRITEBACK_SHARED = {
+    -- wide-int marker conversion (both variants)
+    { "__constants[i]={__i64c=c}; return __copy_i64(c)",
+      "if not __decoy_mode then __constants[i]={__i64c=c} end; return __copy_i64(c)" },
+    -- number arm (both variants)
+    { "__unmask(v.__F_nummask,i)); __constants[i]=v; return v",
+      "__unmask(v.__F_nummask,i)); if not __decoy_mode then __constants[i]=v end; return v" },
+}
+-- NB: `{unpack(t), extra}` keeps only t[1] (a multi-return in non-final
+-- position shrinks to one value), so the shared arms are copied explicitly.
+local function merge_arms(extra)
+    local t = {}
+    for _, arm in ipairs(LAZY_WRITEBACK_SHARED) do t[#t + 1] = arm end
+    for _, arm in ipairs(extra) do t[#t + 1] = arm end
+    return t
+end
+local LAZY_WRITEBACK_LUA = merge_arms({
+    -- string arm, Lua reader: the `end` after the write-back closes the
+    -- `if type(v)=='table'` wrapper, so the guarded form needs one `end` for
+    -- the guard and one for the wrapper.
+    { "v=table.concat(o); __constants[i]=v end; return v",
+      "v=table.concat(o); if not __decoy_mode then __constants[i]=v end end; return v" },
+})
+local LAZY_WRITEBACK_NATIVE = merge_arms({
+    -- string arm, native reader
+    { "v=__ffi.string(__vbuf,tonumber(__vlen[0])) __constants[i]=v end return v",
+      "v=__ffi.string(__vbuf,tonumber(__vlen[0])) if not __decoy_mode then __constants[i]=v end end return v" },
+})
+
 local GETCONST_LUA_LAZY = "local function __getconst(i) local v=__constants[i]; if type(v)=='table' and v.__F_bigint then local c=__mk_i64(v.__F_bigint, v.__F_unsigned == true); __constants[i]={__i64c=c}; return __copy_i64(c) end; if type(v)=='table' and v.__i64c then return __copy_i64(v.__i64c) end; if type(v)=='table' then if v.__F_nummask then v=tonumber(__unmask(v.__F_nummask,i)); __constants[i]=v; return v end; local raw=v[1]; local key=(__seed+i*37)%251+1; local o={} for j=1,#raw do o[j]=string.char((raw:byte(j)-key-(j*11)%256)%256) end; v=table.concat(o); __constants[i]=v end; return v end\n"
 
 local GETCONST_NATIVE_LAZY = "local function __getconst(i) local v=__constants[i]; if type(v)=='table' and v.__F_bigint then local c=__mk_i64(v.__F_bigint, v.__F_unsigned == true); __constants[i]={__i64c=c}; return __copy_i64(c) end; " ..
@@ -931,6 +985,8 @@ superops.lazy = {
     append = APPEND_SOURCE_LAZY,
     append_cfx = APPEND_SOURCE_CFX_LAZY,
     mix_fold = lazy_mix_fold,
+    getconst_lua_decoy = make_lazy_getconst(GETCONST_LUA_LAZY, LAZY_WRITEBACK_LUA),
+    getconst_native_decoy = make_lazy_getconst(GETCONST_NATIVE_LAZY, LAZY_WRITEBACK_NATIVE),
 }
 
 -- Bitwise operators. LuaJIT accepts them, so a build that refused them refused
@@ -2137,7 +2193,11 @@ local function emit(program, source_name, options)
     -- Fused with the meta gate's tier predicate (the meta gate itself is
     -- set further down). This function is at LuaJIT's 200-local ceiling: no
     -- new locals, the lazy machinery rides superops.
-    local getconst_src = (options.preset == "max" or options.secure_online ~= nil or options.pure_online ~= nil) and (native_strings and superops.lazy.getconst_native or superops.lazy.getconst_lua) or (native_strings and GETCONST_NATIVE or GETCONST_LUA)
+    local lazy_secure = options.preset == "max" or options.secure_online ~= nil or options.pure_online ~= nil
+    local getconst_src = lazy_secure
+        and ((options.live_decoys and (native_strings and superops.lazy.getconst_native_decoy or superops.lazy.getconst_lua_decoy))
+            or (native_strings and superops.lazy.getconst_native or superops.lazy.getconst_lua))
+        or (native_strings and GETCONST_NATIVE or GETCONST_LUA)
     -- Bitwise handlers only in a build whose program uses them: the helpers they
     -- call are identical bytes in every artifact, and identical bytes are what a
     -- signature compares. A program that never shifts or ands pays nothing.
@@ -4132,12 +4192,20 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         "__make_closure=function(id,env,up,budget) local state={env=env,up=up,proto=id}; local fn; fn=function(...) return __run(id,state.env,up,__pack(...),budget,fn,state) end; __vm_functions[fn]=state; __ours[fn]=true; return fn end\n",
         live_decoys and ("local __decoy_ids={" .. table.concat(decoy_ids, ",") .. "}\n"
             .. "local function __decoy_pass() local ids=__decoy_ids; "
+            -- The decoy pass decodes constants so decoys run with real values,
+            -- but it must not populate the constant pool: while it runs, the
+            -- transient flag makes the lazy readers skip their write-back. Each
+            -- decoy runs inside pcall, so a decoy that errors cannot skip the
+            -- reset; the flag is cleared once the pass is over.
+            .. (getconst_src:find("__decoy_mode", 1, true) and "__decoy_mode=true; " or "")
             .. "for __i=1,#ids do "
             .. "local __sandbox={} "
             .. "local __env=setmetatable({},{__index=function() return nil end,"
             .. "__newindex=function(__t,__k,__v) __sandbox[__k]=__v end}) "
             .. "__host_pcall(__make_closure(ids[__i],__env,{},{steps=0,cap=" .. tostring(decoy_cap) .. "})) "
-            .. "end end\n") or "",
+            .. "end "
+            .. (getconst_src:find("__decoy_mode", 1, true) and "__decoy_mode=false " or "")
+            .. "end\n") or "",
         dynamic_compiler and ((sliced and "" or "local __dynamic_compiler; ") .. "if __host_loadstring then local chunk=__host_loadstring(__compiler_source," .. quote(embedded_name) .. "); if chunk then __dynamic_compiler=chunk() end end\n") or "",
         dynamic_compiler and ((layout.vord == 1)
             and "local function __writeu(out,v) v=math.floor(v); local g={}; repeat g[#g+1]=v%128; v=math.floor(v/128) until v==0; for i=#g,1,-1 do local b=g[i]; if i>1 then b=b+128 end; out[#out+1]=string.char(b) end end\n"

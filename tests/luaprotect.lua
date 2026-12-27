@@ -564,6 +564,54 @@ test("lazy constants (phase 3a): unread constants never enter the load path", fu
     end
 end)
 
+test("lazy constants (phase 3a): the live decoy pass does not materialize constants", function()
+    -- The live-decoy startup pass executes cheap copies of real prototypes so
+    -- a trace cannot tell living code from dead code by "never ran". It must
+    -- not leak their constants into the pool: the pass decodes CONST reads to
+    -- run the decoys, so those reads have to skip the constant cache.
+    -- Preset max, live decoys left at their default. Before the fix this
+    -- failed: the returned closure's reachable upvalue chain led to the pool
+    -- with 111.111 already decoded, before any real call.
+    local source = "local function dead1() return 111.111 end return dead1\n"
+    local canary = 111.111
+    local output = assert(protect.protect(source, { preset = "max", seed = 122, vm = "on" }))
+    local chunk = assert(loadstring(output))
+    local fn = chunk()
+    assert(type(fn) == "function")
+    -- Bounded walk over the closure's reachable upvalues: tables are walked by
+    -- key, closures by upvalue, depth 6, and the process-wide tables are
+    -- skipped. The walk only reports numeric leaves equal to the canary.
+    local function walk(v, seen, depth)
+        if depth > 6 then return false end
+        local kind = type(v)
+        if kind ~= "table" and kind ~= "function" then return false end
+        if seen[v] then return false end
+        seen[v] = true
+        if kind == "function" then
+            local i = 1
+            while true do
+                local name, value = debug.getupvalue(v, i)
+                if not name then break end
+                if walk(value, seen, depth + 1) then return true end
+                i = i + 1
+            end
+            return false
+        end
+        for key, value in pairs(v) do
+            if key ~= "_G" and key ~= "loaded" then
+                if type(value) == "number" and value == canary then return true end
+                if walk(value, seen, depth + 1) then return true end
+            end
+        end
+        return false
+    end
+    assert(not walk(fn, {}, 0),
+        "canary constant was decoded before the first real call (live decoy pass populated the pool)")
+    assert(fn() == canary, "dead1 returned the wrong value")
+    assert(walk(fn, {}, 0),
+        "canary constant was not cached after the real call")
+end)
+
 test("lazy constants (phase 3a): the format's field names are aliased in gated artifacts", function()
     -- The lazy markers ride the same per-build field substitution as the rest
     -- of the format: a static reader of a gated artifact finds none of the

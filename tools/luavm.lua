@@ -4284,6 +4284,11 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
     -- that fails one check never gets a working decoder and never learns which
     -- check it tripped. The build assumes the honest answer (`true`) for each
     -- check; anything else shifts the key.
+    -- Phase 3b (--precheck): the fold rides the payload key below; the sum
+    -- is precomputed by the builder (options.precheck.offset) so emitting it
+    -- needs no new locals at the 200-local ceiling. With the option off the
+    -- term evaluates to 0 and the payload key is bit-identical to a build
+    -- without it: the artifact is byte-identical.
     local emu_checks, emu_salts, emu_offset = {}, {}, 0
     if options.anti_emulator then
         if options.hide_runtime == false then
@@ -4443,7 +4448,7 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
     end
     -- The program key is derived from the runtime digest: patching one blob
     -- without the other produces garbage instead of a working script.
-    local payload_key = (payload_key_base + runtime_sum + bind_offset + emu_offset) % 2147483647
+    local payload_key = (payload_key_base + runtime_sum + bind_offset + emu_offset + (options.precheck and options.precheck.offset or 0)) % 2147483647
     if payload_key == 0 then payload_key = 1 end
     local payload_texts, payload_digests, payload_lens = frame_payload(pack_payload(constants, prototypes, compiler_payload, append_payload, opcode_pairs, seed, vpool, vdesc, line_mode == "exact", fuse.secure), payload_key, payload_digest_key, payload_frames, b64_alphabet, b64_sep, b64_gap)
     -- One text per frame in the artifact; the concatenation exists only for
@@ -4948,6 +4953,54 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         })
     end
 
+    if options.precheck then
+        local precheck_entries = options.precheck.entries
+        -- Phase 3b (--precheck): the marked functions travel as inline copies
+        -- the host evaluates at startup; their returns digest into the payload
+        -- key exactly like the probe and checks above. Every step degrades to
+        -- a wrong digest, never to an error: a host that cannot reproduce the
+        -- build-time answers gets a damaged payload, not a diagnostic.
+        loader_stmts[#loader_stmts + 1] =
+            "local __pe=__ld(" .. quote(require("tools.precheck").sandbox_chunk()) ..
+            ") __penv=nil if __pe then" ..
+            " local __ok,__e=pcall(__pe)" ..
+            " if __ok and type(__e)=='table' then __penv=__e end end"
+        for _, entry in ipairs(precheck_entries) do
+            local block = table.concat({
+                "local __pf=__ld(", quote(entry.bytes), ") local __pv='?'",
+                " if __pf and __penv then",
+                "  local __ok,__shim,__f=pcall(__pf)",
+                "  if __ok and type(__f)=='function' and type(__shim)=='function' then",
+                "   local __s=pcall(setfenv,__f,__penv)",
+                "   if __s then",
+                "    __penv[", quote(entry.name), "]=__f",
+                "    local __cok,__rn,__res=pcall(__shim)",
+                "    if __cok then",
+                "     __pv=''",
+                "     for __j=1,__rn do",
+                "      local __v=__res[__j]",
+                "      local __vt=type(__v)",
+                "      if __vt=='nil' then __pv=__pv..'n|'",
+                "      elseif __vt=='boolean' then __pv=__pv..(__v and 'b1|' or 'b0|')",
+                "      elseif __vt=='number' then",
+                "       if __v==__v and __v~=math.huge and __v~=-math.huge then",
+                "        __pv=__pv..'d'..string.format('%.17g',__v)..'|'",
+                "       end",
+                "      elseif __vt=='string' then __pv=__pv..'s'..#__v..':'..__v..'|'",
+                "      end",
+                "     end",
+                "    end",
+                "   end",
+                "  end",
+                " end",
+                " local __ph=", mba_add("2166136261", tostring(entry.salt)), " ",
+                " for __i=1,#__pv do ", mba_step("__ph", "__pv:byte(__i)"), " end",
+                " __rd=", mba_add("__rd", "__ph"),
+            })
+            loader_stmts[#loader_stmts + 1] = block
+        end
+    end
+
     -- Native key holder (native/ox.c). The artifact carries a salt and the
     -- module name, never the key: ox_open() mixes the module's embedded secret
     -- into __rd, and the payload key is that sum. Without the binary the key
@@ -5420,6 +5473,7 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
     -- The slice-fetch closure and its tables need loader locals; the buffer
     -- dance scratch lives inside the closure, so no mode needs extra ones.
     local loader_locals = ",__fetch" .. (native_runtime and "" or ",__so,__sc,__sk,__bo,__fmask")
+        .. (options.precheck and ",__penv" or "")
     local loader = ((options.dialect == "luau" or options.dialect == "lua52" or options.dialect == "lua53" or options.dialect == "cfxlua") and "local unpack = table.unpack or unpack local getfenv = getfenv or function() return _G end local setfenv = setfenv or function(f) return f end\n" or "") ..
         ((options.native_lib and (options.dialect == "lua52" or options.dialect == "lua53" or options.dialect == "cfxlua")) and string.format("local __ox_fn,__ox_err=package.loadlib(%q,'luaopen_ox') local __ox=__ox_fn and __ox_fn() or require('ox') if not __ox or not __ox.open then error('failed to load native ox module: '..tostring(__ox_err),0) end\n", options.native_lib) or "") ..
         "local __r,__a,__k,__n,__g,__p,__dk,__d,__rd,__ld,__mk,__env,__cfn,__t,__s,__pc,__er,__ex,__pkg," ..

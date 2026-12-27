@@ -102,6 +102,7 @@ for _, key in ipairs({
     "pdb", "entry",
     "obfuscate_loader", "debug_symbols", "anti_debug", "anti_emulator", "anti_tamper", "split_strings", "opaque_predicates", "cff", "proxify",
     "seed", "max_steps", "dynamic_compiler", "bind_probe", "bind_expect",
+    "precheck",
     "bind_auto", "bind_roots", "bind_tolerate", "native_lib", "native_lib32", "native_secret",
     "native_embed", "native_embed_sign", "native_guard", "native_loader", "native_strings", "native", "native_key",
     "anti_reader",
@@ -413,6 +414,68 @@ local function resolve_options(options, source)
         end
         if (tonumber(resolved.payload_stages) or 1) > 1 then
             error("dialect '" .. resolved.dialect .. "' cannot use payload_stages > 1: stages load through loadstring", 2)
+        end
+    end
+    if resolved.precheck ~= nil then
+        local list = resolved.precheck
+        if type(list) == "string" then
+            local names = {}
+            local pos = 1
+            while true do
+                local s = list:find(",", pos, true)
+                local part = list:sub(pos, s and s - 1 or #list)
+                part = part:gsub("^%s+", ""):gsub("%s+$", "")
+                names[#names + 1] = part
+                if not s then break end
+                pos = s + 1
+            end
+            for _, name in ipairs(names) do
+                if not name:match("^[%a_][%w_]*$") then
+                    if name == "" then
+                        error("precheck must be a comma-separated list of function names " ..
+                            "(no empty entries)", 2)
+                    end
+                    error("precheck contains an invalid function name: " .. tostring(name), 2)
+                end
+            end
+            list = names
+            resolved.precheck = list
+        end
+        if type(list) ~= "table" or #list == 0 then
+            error("precheck must be a comma-separated list of function names", 2)
+        end
+        local seen = {}
+        for _, name in ipairs(list) do
+            if type(name) ~= "string" or not name:match("^[%a_][%w_]*$") then
+                error("precheck contains an invalid function name: " .. tostring(name), 2)
+            end
+            if seen[name] then
+                error("precheck lists '" .. name .. "' twice", 2)
+            end
+            seen[name] = true
+        end
+        -- The fold lives in the payload key, which only the VM loader
+        -- derives; there is nothing to gate in source mode, and the
+        -- secure tier is the tier the payload-key schedule is built for.
+        if resolved.vm == "off" then
+            error("precheck needs VM mode: the fold lives in the payload key", 2)
+        end
+        if resolved.vm == "selective" or resolved.vm == "except" then
+            error("precheck cannot use --vm " .. resolved.vm ..
+                ": the fold spans the whole payload", 2)
+        end
+        local secure = resolved.preset == "max" or resolved.secure_online
+            or resolved.pure_online
+        if not secure then
+            error("precheck needs the secure tier: --preset max, " ..
+                "--secure-online or --pure-online", 2)
+        end
+        if resolved.dialect ~= "lua51" then
+            error("precheck supports --dialect lua51 only (the reference " ..
+                "Lua 5.1 host); got '" .. tostring(resolved.dialect) .. "'", 2)
+        end
+        if resolved.hide_runtime == false then
+            error("precheck needs the hidden runtime (drop --no-hide-runtime)", 2)
         end
     end
     require_boolean("live_decoys", resolved.live_decoys)
@@ -1288,6 +1351,8 @@ local function obfuscate_options(resolved, flow, dynamic_compiler, string_mode)
         proto_chain = resolved.proto_chain,
         bind_probe = resolved.bind_probe,
         bind_expect = resolved.bind_expect,
+        precheck = resolved.precheck,
+        source_name = resolved.source_name,
         anti_emulator = resolved.anti_emulator,
         native = resolved.native,
         pure_online = resolved.pure_online,
@@ -3632,6 +3697,11 @@ local function protect_impl(source, options)
             "source-level obfuscation has nothing to gate", 2)
     end
 
+    if resolved.precheck then
+        error("precheck needs VM mode: the payload is virtualized, " ..
+            "source-level obfuscation has nothing to gate", 2)
+    end
+
     if resolved.anti_emulator then
         error("anti-emulator checks need VM mode: the payload is virtualized, " ..
             "source-level obfuscation has nothing to gate", 2)
@@ -3909,7 +3979,7 @@ function M.protect(source, options)
     return output, info
 end
 
--- A flat list of 121 flags is a wall. `--help` prints the group a first build
+-- A flat list of 122 flags is a wall. `--help` prints the group a first build
 -- needs plus an index, `--help GROUP` prints one group, `--help all` prints
 -- everything. The flags themselves never depend on the grouping.
 local USAGE_HEADER = [[
@@ -4104,6 +4174,9 @@ local USAGE_GROUPS = {
                              its value is mixed into the payload key (VM only)
   --bind-expect VALUE          value EXPR must produce; anything else leaves the
                              payload undecodable (rebuild when the game updates)
+  --precheck a,b,c             name functions the host must produce the same
+                             answer for at startup; their return values are
+                             mixed into the payload key (VM, secure tier only)
 ]],
     },
     {
@@ -4814,6 +4887,8 @@ local function cli_main()
             opts.bind_probe = need_value(i, a); i = i + 1
         elseif a == "--bind-expect" then
             opts.bind_expect = need_value(i, a); i = i + 1
+        elseif a == "--precheck" then
+            opts.precheck = need_value(i, a); i = i + 1
         elseif a == "--anti-debug" then opts.anti_debug = true
         elseif a == "--no-anti-debug" then opts.anti_debug = false
         elseif a == "--debug-symbols" then opts.debug_symbols = true

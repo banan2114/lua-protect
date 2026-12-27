@@ -669,6 +669,25 @@ function M.obfuscate(source, options)
     local cosmetic_seed = (seed * 131 + source_digest(source)) % 2147483647
     if cosmetic_seed == 0 then cosmetic_seed = 1 end
 
+    -- Phase 3b, --precheck: capture the marked functions against the
+    -- pristine source (before any of the rewrites below run), twice, in
+    -- sandboxes. The result rides into vm.emit as a build input; the
+    -- artifact carries the copies and folds their returns into the
+    -- payload key. A capture failure is a loud build error naming the
+    -- function, never a silent skip.
+    local precheck_result
+    if options.precheck and not options.flow then
+        error("precheck needs VM mode: the payload is virtualized, " ..
+            "source-level obfuscation has nothing to gate", 2)
+    end
+    if options.precheck then
+        local prepared, why = require("tools.precheck").prepare(
+            source, seed, options.precheck,
+            options.source_name or options.name or "input")
+        if not prepared then error(why, 2) end
+        precheck_result = prepared
+    end
+
     local mangle_numbers = options.mangle_numbers ~= false
     -- The token-level pre-passes below speak Lua 5.1 only (tools.lexer);
     -- on a Luau source they would choke on types/interpolation. The VM
@@ -731,6 +750,9 @@ function M.obfuscate(source, options)
             -- Phase 2a: per-proto tier map (innermost interval per line), or
             -- nil for attribute-free builds, which must stay byte-identical.
             tiers = options.tiers,
+            -- Phase 3b: the captured marked functions (see above). nil when
+            -- --precheck was not passed; the emitter draws nothing then.
+            precheck = precheck_result,
         })
     end
 

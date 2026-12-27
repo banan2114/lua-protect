@@ -1446,8 +1446,25 @@ local function protect_tiers(source, resolved, dynamic_compiler, warnings, resol
     -- keeps the author's line numbers, so the intervals resolve onto it.
     local keep_tiers = resolved.tiers
     resolved.tiers = nil
+    -- Phase 2b: the none tier is the host-speed escape hatch, so it gets the
+    -- full source-level treatment as its compensating protection. The four
+    -- SOURCE_ONLY passes are opt-in flags everywhere else (off by default,
+    -- and refused outright for --vm on), but here an unset option means
+    -- "give me the plain half protected like any source build", not "plain
+    -- text with renamed locals": an unset (nil) option is forced on for the
+    -- plain half only, an explicit user false (--no-cff and friends) is
+    -- respected. The forcing stays scoped to this build() call; resolved is
+    -- restored right after, mirroring resolved.tiers above. The VM half is
+    -- built with flow=true, where these flags are never read.
+    local keep_source = {}
+    for _, key in ipairs(SOURCE_ONLY) do
+        keep_source[key] = resolved[key]
+        if resolved[key] == nil then resolved[key] = true end
+    end
     local plain_output, plain_info = build(parts.plain, resolved, false, nil)
+    for _, key in ipairs(SOURCE_ONLY) do resolved[key] = keep_source[key] end
     if not plain_output then
+        resolved.tiers = keep_tiers
         error("the plain half does not build: " .. tostring(plain_info), 3)
     end
     resolved.tiers = keep_tiers

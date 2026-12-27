@@ -2576,6 +2576,229 @@ test("tiers end-to-end: secure in a max build and fast in a balanced build run",
     end
 end)
 
+-- Phase 2b (TRANSFORM): the none tier's plain half is built with the four
+-- source-level passes (cff, opaque_predicates, proxify, split_strings) forced
+-- on when the option is unset, so the shapes CFF is most likely to break are
+-- exercised under it, not just VM-adjacent happy paths. A none function may
+-- not read chunk locals, so scratch state lives behind globals and siblings.
+local NONE_CORPUS = [[
+CORPUS = { label = "CORPUS_LABEL_CONSTANT_0123456789", seed_answer = 42 }
+
+--@vm(none)
+local function none_deep_loops(n)
+    local hits = 0
+    for i = 1, n do
+        local j = 0
+        while j < 4 do
+            j = j + 1
+            if j == 2 then break end
+            hits = hits + i
+        end
+        if hits > 100 then break end
+    end
+    return hits
+end
+
+--@vm(none)
+local function none_early_returns(mode)
+    for i = 1, 10 do
+        if mode == "a" and i == 2 then return "alpha-" .. i end
+        if mode == "b" and i == 3 then return "beta-" .. i end
+        if mode == "c" then return "gamma" end
+    end
+    return "none-" .. mode
+end
+
+--@vm(none)
+local function none_varargs(...)
+    local t = { ... }
+    local total = 0
+    for i = 1, #t do total = total + (tonumber(t[i]) or 0) end
+    return #t, total, select(2, ...)
+end
+
+--@vm(none)
+local function none_closure_upvalues(base)
+    local acc = 0
+    local function bump()
+        acc = acc * 2 + base
+        return acc
+    end
+    bump(); bump(); bump(); bump()
+    return acc
+end
+
+--@vm(none)
+local function none_tail_base(x)
+    return x + 40
+end
+
+--@vm(none)
+local function none_tail_caller(x)
+    return none_tail_base(x + 1)
+end
+
+--@vm(none)
+local function none_fib(a, b, n)
+    if n == 0 then return a end
+    return none_fib(b, a + b, n - 1)
+end
+
+--@vm(none)
+local function none_constants()
+    local greeting = "A_LONG_CONSTANT_STRING_FOR_SPLIT_1234"
+    local esc = "esc\65ped"
+    local small = "tiny"
+    local big = 1234567 + 0.25
+    local neg = -9876
+    return greeting, esc, small, big, neg
+end
+
+--@vm(none)
+local function none_repeat_until(n)
+    local i, acc = 0, 0
+    repeat
+        i = i + 1
+        acc = acc + i * i
+    until i >= n
+    return acc
+end
+
+local function vm_main()
+    local vn, vt, s2, s3, s4 = none_varargs(4, 5, 6, 7)
+    local greeting, esc, small, big, neg = none_constants()
+    return none_deep_loops(30),
+        none_early_returns("a"), none_early_returns("b"),
+        none_early_returns("c"), none_early_returns("z"),
+        vn, vt, s2, s3, s4,
+        none_closure_upvalues(3),
+        none_tail_caller(1),
+        none_fib(0, 1, 15),
+        greeting, esc, small, big, neg,
+        none_repeat_until(5),
+        CORPUS.seed_answer
+end
+return vm_main()
+]]
+
+local function none_corpus_expected()
+    return 105,
+        "alpha-2", "beta-3", "gamma", "none-z",
+        4, 22, 5, 6, 7,
+        45, 42, 610,
+        "A_LONG_CONSTANT_STRING_FOR_SPLIT_1234", "escAped", "tiny", 1234567.25, -9876,
+        55, 42
+end
+
+test("tiers 2b none: forced-transform corpus runs across presets and seeds", function()
+    for _, preset in ipairs({ "balanced", "max" }) do
+        for _, seed in ipairs({ 7, 1002 }) do
+            local out = protect(NONE_CORPUS, { preset = preset, seed = seed })
+            assert(out:find("__luaprotect_none_%x+"), "the plain half bridge is gone")
+            local values = { loadstring(out, "@none-corpus.lua")() }
+            local expected = { none_corpus_expected() }
+            assert(#values == #expected, preset .. "/" .. seed .. ": returns " .. #values)
+            for i = 1, #expected do
+                assert(values[i] == expected[i],
+                    string.format("%s seed %s: return %d: %s ~= %s", preset, seed, i,
+                        tostring(values[i]), tostring(expected[i])))
+            end
+        end
+    end
+end)
+
+test("tiers 2b none: dotted and method none defs attach to a host-provided global", function()
+    -- A dotted/method kept-out definition is emitted verbatim in the prologue,
+    -- which runs before any chunk statement: the base table cannot be one the
+    -- chunk creates, it has to exist when the artifact loads (host global).
+    _G.corpus_obj = { label = "tagged" }
+    local source = [[
+--@vm(none)
+function corpus_obj.helper(x)
+    return x * 6 + 1
+end
+--@vm(none)
+function corpus_obj:method(y)
+    return tostring(self.label) .. "/" .. y
+end
+corpus_obj.dotty = function(a, b)
+    return a * 10 + b
+end
+local function vm_main()
+    return corpus_obj.helper(3), corpus_obj:method("hey"), corpus_obj.dotty(4, 2)
+end
+return vm_main()
+]]
+    for _, preset in ipairs({ "balanced", "max" }) do
+        local out = protect(source, { preset = preset, seed = 2024 })
+        local a, b, c = loadstring(out, "@none-dotted.lua")()
+        _G.corpus_obj = nil
+        assert(a == 19 and b == "tagged/hey" and c == 42, preset)
+        _G.corpus_obj = { label = "tagged" }
+    end
+    _G.corpus_obj = nil
+end)
+
+test("tiers 2b none: none siblings coexist with secure and fast in one chunk", function()
+    local source = [[
+--@vm(secure)
+local function secure_sum(n)
+    local t = 0
+    for i = 1, n do t = t + i * 3 end
+    return t
+end
+--@vm(fast)
+local function fast_sum(n)
+    local t = 0
+    for i = 1, n do t = t + i * 3 end
+    return t
+end
+--@vm(none)
+local function none_sum(n)
+    local t = 0
+    for i = 1, n do t = t + i * 3 end
+    return t
+end
+local function vm_main()
+    return secure_sum(10) + fast_sum(10) + none_sum(10)
+end
+return vm_main()
+]]
+    for _, preset in ipairs({ "balanced", "max" }) do
+        local out = protect(source, { preset = preset, seed = 314 })
+        assert(loadstring(out, "@none-siblings.lua")() == 495, preset)
+    end
+end)
+
+test("tiers 2b none: explicit --no-cff and friends are respected", function()
+    local forced = protect(NONE_CORPUS, { preset = "balanced", seed = 1002 })
+    local none_on = protect(NONE_CORPUS, { preset = "balanced", seed = 1002,
+        cff = false, opaque_predicates = false, proxify = false, split_strings = false })
+    assert(forced ~= none_on, "the four transforms did not change the artifact")
+    local function run(out)
+        return { loadstring(out, "@none-respect.lua")() }
+    end
+    local a, b = run(forced), run(none_on)
+    assert(#a == #b, "return arity changed with transforms off")
+    for i = 1, #a do assert(a[i] == b[i], "return " .. i .. " changed with transforms off") end
+    for _, key in ipairs({ "cff", "opaque_predicates", "proxify", "split_strings" }) do
+        local off = protect(NONE_CORPUS, { preset = "balanced", seed = 1002, [key] = false })
+        assert(off ~= forced, key .. " = false produced the forced artifact")
+        assert(run(off)[1] == a[1], key .. " = false broke the none half")
+    end
+end)
+
+test("tiers 2b none: opaque_predicates and proxify no longer collide (regression)", function()
+    -- Both passes draw their first gen_name from the same seeded sequence, so
+    -- the opaque prelude's `local x = <number>` sat on the proxify helper's
+    -- name: the shadowing left the helper dead and the next proxified call
+    -- died at runtime. Refused here so the combination stays usable.
+    local source = "local scale = 7\nlocal y = 0\nif scale > 3 then y = y + 1 end\nreturn y + scale\n"
+    local out = protect(source, { preset = "fast", vm = "off",
+        opaque_predicates = true, proxify = true, seed = 42 })
+    assert(loadstring(out, "@opaque-proxify.lua")() == 8)
+end)
+
 -- PDB collection (docs/pdb.md §2/§6 steps 1-3). The map is a side channel:
 -- collected only when asked, keyed by the pc the *runtime* numbers (the token a
 -- record lands on), and never a byte of the artifact.

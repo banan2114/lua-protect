@@ -13,9 +13,9 @@
 # The menu is three screens deep: Protection > (Online Mode / Lease
 # only / Offline / Back), then "Build for: Windows" (the default) /
 # "This computer" / Back, and Server > (Status / Approve a machine /
-# Run server here / Set up the server / Revoke a build / Back). Doctor
-# and Clean stay on the main screen. The user never sees a builder
-# flag: each flow builds for the target picked on the "Build for"
+# Run server here / Set up the server / Revoke a build / Back). Doctor,
+# Clean and Explain an error stay on the main screen. The user never sees
+# a builder flag: each flow builds for the target picked on the "Build for"
 # screen, decides everything else from server-data/config.env (creating
 # it with defaults when missing), asks at most one question per screen
 # (which file; Windows or this computer), and drops the result in
@@ -83,6 +83,15 @@ usage: sh manage.sh [command] [args]
                         init | doctor | run | status
                         approve --hwid HEX [--days N]
                         deny --hwid HEX | revoke --fp HEX | unrevoke --fp HEX
+  explain [--fp FP] [--text FILE] [--local]
+                      turn a customer's crash report back into the source
+                      line (tools/pdb.lua; needs a build made with --pdb):
+                      paste the error + traceback, get the function, its
+                      source line and the locals the map has. Local maps
+                      (server-data/pdb/) first, the admin API otherwise;
+                      the token is $ACTIVATION_ADMIN_TOKEN or, when that is
+                      unset, server-data/config.env's. Read-only: no build,
+                      nothing written, the server is never started.
   doctor              if a server-data/ exists: its doctor. Otherwise:
                       which prerequisites (luajit, compiler, python3)
                       are present or missing.
@@ -1014,6 +1023,60 @@ pdb_upload() { # pdb_upload ARTIFACT -- send ARTIFACT.pdb.json to the admin API
     fi
     return 0
 }
+# Explain an error (docs/pdb.md §3): paste what the customer pasted, get the
+# original location back. The token comes from the operator's shell and, when
+# that is empty, from the server-data/config.env this machine was set up with --
+# the lookup runs on the server box, and asking that server is the point.
+explain_flow() { # explain_flow [--fp FP] [--text FILE] [--local]
+    need_luajit || return 1
+    _admin=${LP_ADMIN_URL:-}
+    if [ -z "$_admin" ]; then
+        _aport=$(cfg_value ACTIVATION_ADMIN_PORT server-data/config.env || true)
+        _admin="http://127.0.0.1:${_aport:-8081}"
+    fi
+    if [ -z "${ACTIVATION_ADMIN_TOKEN:-}" ] && [ -f server-data/config.env ]; then
+        ACTIVATION_ADMIN_TOKEN=$(cfg_value ACTIVATION_ADMIN_TOKEN server-data/config.env)
+        export ACTIVATION_ADMIN_TOKEN
+    fi
+    "$LUAJIT_BIN" tools/pdb.lua explain --dir server-data/pdb --url "$_admin" "$@"
+}
+
+menu_explain() { # paste an error, explain it (read-only: no build, no write)
+    _paste=$(mktemp "${TMPDIR:-/tmp}/lp-paste.XXXXXX" 2>/dev/null) || _paste=""
+    if [ -z "$_paste" ]; then
+        say "ERROR: cannot create a temporary file for the paste."
+        return 1
+    fi
+    say "Paste the error the customer sent: the line the runtime printed, plus the"
+    say "traceback if there is one. An empty line ends the paste."
+    : > "$_paste"
+    _lines=0
+    while IFS= read -r _line; do
+        [ -z "$_line" ] && break
+        printf '%s\n' "$_line" >> "$_paste"
+        _lines=$((_lines + 1))
+    done
+    if [ "$_lines" -eq 0 ]; then
+        say "Nothing pasted -- nothing to explain."
+        rm -f "$_paste"
+        return 1
+    fi
+    _rc=0
+    explain_flow --text "$_paste" || _rc=$?
+    # Exit 3 with nothing resolved is almost always a report without the build
+    # mark: ask for it once instead of sending the operator back to the docs.
+    if [ "$_rc" = 3 ]; then
+        printf 'Build mark (12 hex digits; LP_BUILD_MARK=1 <artifact> prints it): ' >&2
+        _fp=""
+        IFS= read -r _fp || _fp=""
+        if [ -n "$_fp" ]; then
+            explain_flow --text "$_paste" --fp "$_fp" || true
+        fi
+    fi
+    rm -f "$_paste"
+    return 0
+}
+
 # All three flows build for the target the user picks on the "Build
 # for" screen -- Windows (the default) or this computer -- with the
 # internal preset and flags the user never has to see. Output is
@@ -1301,7 +1364,7 @@ screen_question() {
 
 screen_count() {
     case "$_MENU_SCREEN" in
-        main) printf '5' ;;
+        main) printf '6' ;;
         protection) printf '4' ;;
         target) printf '3' ;;
         server) printf '6' ;;
@@ -1326,7 +1389,8 @@ screen_item_label() { # screen_item_label N
         main:2) printf '%s' "Server          >" ;;
         main:3) printf '%s' "Doctor" ;;
         main:4) printf '%s' "Clean" ;;
-        main:5) printf '%s' "Quit" ;;
+        main:5) printf '%s' "Explain an error" ;;
+        main:6) printf '%s' "Quit" ;;
         protection:1) printf '%s' "Online Mode  -- code lives on the server; internet needed every run" ;;
         protection:2) printf '%s' "Lease only   -- checks the license once, then offline until it expires" ;;
         protection:3) printf '%s' "Offline      -- no server, no activation; just hides the code (weak)" ;;
@@ -1375,7 +1439,8 @@ menu_action() {
                 2) menu_push server ;;
                 3) doctor || true ;;
                 4) sh tools/clean.sh || true ;;
-                5) return 10 ;;
+                5) menu_explain || true ;;
+                6) return 10 ;;
             esac
             ;;
         protection)
@@ -1838,6 +1903,7 @@ case "$_command" in
         shift
         if [ "$_verb" = "doctor" ]; then doctor "$@"; else server_lua "$_verb" "$@"; fi
         ;;
+    explain) shift; explain_flow "$@" ;;
     doctor) shift; doctor "$@" ;;
     status|run|init|approve|deny|revoke|unrevoke)
         _verb=$_command; shift; server_lua "$_verb" "$@" ;;

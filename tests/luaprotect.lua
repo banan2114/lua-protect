@@ -1867,5 +1867,189 @@ test("CLI: --pdb writes the map beside the artifact, never inside it", function(
     assert(out2 == "", "an artifact was written before the refusal")
 end)
 
+test("precheck: marked functions fold into the payload key (multi returns, all types, marked calls marked)", function()
+    local source = table.concat({
+        "local function inner() return 6 end",
+        "local function outer() return inner() * 7 end",
+        "local function multi() return 1, 'two', true, nil, -3.5 end",
+        "local function empty() end",
+        "local first, second, third, fourth, fifth = multi()",
+        "print('precheck|' .. outer() .. '|' .. tostring(first) .. '|' .. tostring(second) .. '|' ..",
+        "    tostring(third) .. '|' .. tostring(fourth) .. '|' .. tostring(fifth) .. '|' ..",
+        "    tostring((empty())))",
+    }, "\n")
+    for _, seed in ipairs({ 7, 1002 }) do
+        local output = assert(protect.protect(source,
+            { preset = "max", seed = seed, vm = "on", precheck = "inner,outer,multi,empty" }))
+        local printed
+        local saved_print = print
+        print = function(...)
+            local parts = {}
+            for i = 1, select("#", ...) do parts[i] = tostring((select(i, ...))) end
+            printed = table.concat(parts, "\t")
+        end
+        local ok, err = pcall(assert(loadstring(output)))
+        print = saved_print
+        assert(ok, "precheck artifact did not run (seed " .. seed .. "): " .. tostring(err))
+        assert(printed == "precheck|42|1|two|true|nil|-3.5|nil",
+            "precheck artifact printed the wrong thing (seed " .. seed .. "): " .. tostring(printed))
+    end
+end)
+
+test("precheck: a host that cannot reproduce the marked returns gets a damaged payload", function()
+    local source = table.concat({
+        "local function stamp() return math.floor(6.9) end",
+        "local function tag() return string.format('%s-%d', 'pcmarker9x', 424242) end",
+        "print('pccanary_' .. stamp() .. '_' .. tag())",
+    }, "\n")
+    local output = assert(protect.protect(source,
+        { preset = "max", seed = 977, vm = "on", precheck = "stamp,tag" }))
+    assert(not output:find("pcmarker9x", 1, true), "a marked-function literal reached the artifact")
+    assert(not output:find("424242", 1, true), "a marked-function literal reached the artifact")
+
+    local printed
+    local saved_print = print
+    print = function(...)
+        local parts = {}
+        for i = 1, select("#", ...) do parts[i] = tostring((select(i, ...))) end
+        printed = table.concat(parts, "\t")
+    end
+    local ok, err = pcall(assert(loadstring(output)))
+    print = saved_print
+    assert(ok, "the honest artifact did not run: " .. tostring(err))
+    assert(printed == "pccanary_6_pcmarker9x-424242",
+        "the honest artifact printed the wrong thing: " .. tostring(printed))
+
+    -- Mock host: the marked functions alone cannot reproduce the build-time
+    -- answers. Everything else behaves: the loader, the decoder, the VM.
+    local saved_floor = math.floor
+    local saved_format = string.format
+    local captured = {}
+    math.floor = function(x) return x == 6.9 and 9 or saved_floor(x) end
+    string.format = function(fmt, ...)
+        if fmt == "%s-%d" then return "pcmarker9x-0" end
+        return saved_format(fmt, ...)
+    end
+    print = function(...)
+        local parts = {}
+        for i = 1, select("#", ...) do parts[i] = tostring((select(i, ...))) end
+        captured[#captured + 1] = table.concat(parts, "\t")
+    end
+    local ok2, err2 = pcall(assert(loadstring(output)))
+    math.floor = saved_floor
+    string.format = saved_format
+    print = saved_print
+    assert(not ok2, "the mock host ran the payload")
+    assert(tostring(err2):find("damaged payload", 1, true),
+        "the mock host did not get a damaged payload: " .. tostring(err2))
+    assert(#captured == 0,
+        "the mock host saw plaintext: " .. table.concat(captured, ","))
+    for _, mechanism in ipairs({ "precheck", "stamp", "tag", "marked" }) do
+        assert(not tostring(err2):find(mechanism, 1, true),
+            "the error names the mechanism (" .. mechanism .. "): " .. tostring(err2))
+    end
+end)
+
+test("precheck: the marked copies never materialize constants in the mock host", function()
+    -- The payload never decodes in the mock host, so no pool constant can
+    -- exist; walk whatever the failed artifact left behind anyway (the
+    -- returned closure cannot exist, so this reduces to asserting the
+    -- marker never shows up in any reachable string).
+    local source = table.concat({
+        "local function stamp() return math.floor(6.9) end",
+        "local dead = 'xyzzy_precheck_pool_marker'",
+        "print('pool=' .. tostring(stamp()))",
+    }, "\n")
+    local output = assert(protect.protect(source,
+        { preset = "max", seed = 978, vm = "on", precheck = "stamp" }))
+    local saved_floor = math.floor
+    local captured = {}
+    math.floor = function(x) return x == 6.9 and 9 or saved_floor(x) end
+    local saved_print = print
+    print = function(...)
+        local parts = {}
+        for i = 1, select("#", ...) do parts[i] = tostring((select(i, ...))) end
+        captured[#captured + 1] = table.concat(parts, "\t")
+    end
+    local ok, err = pcall(assert(loadstring(output)))
+    math.floor = saved_floor
+    print = saved_print
+    assert(not ok, "the mock host ran the payload")
+    assert(tostring(err):find("damaged payload", 1, true), tostring(err))
+    for _, chunk in ipairs(captured) do
+        assert(not chunk:find("xyzzy_precheck_pool_marker", 1, true),
+            "a payload constant materialized in the mock host: " .. chunk)
+    end
+    assert(#captured == 0, "the mock host printed: " .. table.concat(captured, ","))
+end)
+
+test("precheck: refusal list", function()
+    local source = "local function stamp() return 42 end\nreturn stamp()\n"
+    local cases = {
+        { { preset = "balanced", precheck = "stamp" }, "secure tier" },
+        { { preset = "fast", precheck = "stamp" }, "VM mode" },
+        { { preset = "max", vm = "off", precheck = "stamp" }, "VM mode" },
+        { { preset = "max", vm = "selective", precheck = "stamp" }, "--vm selective" },
+        { { preset = "max", vm = "except", precheck = "stamp" }, "--vm except" },
+        { { preset = "max", dialect = "lua52", precheck = "stamp" }, "lua51" },
+        { { preset = "max", dialect = "luau", precheck = "stamp" }, "lua51" },
+        { { preset = "max", hide_runtime = false, precheck = "stamp" }, "hidden runtime" },
+        { { preset = "max", precheck = "nosuchfn" }, "does not name a function" },
+        { { preset = "max", precheck = "stamp," }, "comma-separated" },
+        { { preset = "max", precheck = "stamp, stamp" }, "twice" },
+        { { preset = "max", precheck = "sta mp" }, "invalid function name" },
+    }
+    for _, case in ipairs(cases) do
+        local ok, err = pcall(protect.protect, source, case[1])
+        assert(not ok, "accepted a combination that must refuse: " .. case[2])
+        assert(tostring(err):find(case[2], 1, true),
+            "wrong reason for " .. case[2] .. ": " .. tostring(err))
+    end
+end)
+
+test("precheck: a marked function that is not self-contained refuses loudly", function()
+    local chunk_local = "local secret = 5\nlocal function leak() return secret * 2 end\nreturn leak()\n"
+    local ok, err = pcall(protect.protect, chunk_local,
+        { preset = "max", seed = 7, vm = "on", precheck = "leak" })
+    assert(not ok, "a chunk-local dependency built successfully")
+    assert(tostring(err):find("'leak'", 1, true), "the error does not name the function: " .. tostring(err))
+
+    local variadic = "local function v(...) return 1 end\nreturn v()\n"
+    local ok2, err2 = pcall(protect.protect, variadic,
+        { preset = "max", seed = 7, vm = "on", precheck = "v" })
+    assert(not ok2 and tostring(err2):find("variadic", 1, true),
+        "a variadic marked function was accepted: " .. tostring(err2))
+
+    local table_ret = "local function t() return {} end\nreturn 1\n"
+    local ok3, err3 = pcall(protect.protect, table_ret,
+        { preset = "max", seed = 7, vm = "on", precheck = "t" })
+    assert(not ok3 and tostring(err3):find("'t'", 1, true),
+        "a table-returning marked function was accepted: " .. tostring(err3))
+
+    local self_ref = "local function cap() return cap end\nreturn 1\n"
+    local ok4, err4 = pcall(protect.protect, self_ref,
+        { preset = "max", seed = 7, vm = "on", precheck = "cap" })
+    assert(not ok4 and tostring(err4):find("'cap'", 1, true),
+        "a self-referential marked function was accepted: " .. tostring(err4))
+
+    local later_call = "local function outer() return inner() end\nlocal function inner() return 6 end\nreturn outer()\n"
+    local ok5, err5 = pcall(protect.protect, later_call,
+        { preset = "max", seed = 7, vm = "on", precheck = "outer,inner" })
+    assert(not ok5 and tostring(err5):find("'outer'", 1, true),
+        "a marked function calling a later marked function was accepted: " .. tostring(err5))
+
+    local ambiguous = "local function dup() return 1 end\nlocal function dup() return 2 end\nreturn dup()\n"
+    local ok6, err6 = pcall(protect.protect, ambiguous,
+        { preset = "max", seed = 7, vm = "on", precheck = "dup" })
+    assert(not ok6 and tostring(err6):find("ambiguous", 1, true),
+        "an ambiguous marked name was accepted: " .. tostring(err6))
+
+    local method = "local obj = {}\nfunction obj:m() return 1 end\nreturn obj:m()\n"
+    local ok7, err7 = pcall(protect.protect, method,
+        { preset = "max", seed = 7, vm = "on", precheck = "m" })
+    assert(not ok7 and tostring(err7):find("method", 1, true),
+        "a colon method was accepted as a marked function: " .. tostring(err7))
+end)
+
 print(string.format("\n%d/%d luaprotect tests passed", total - failed, total))
 if failed > 0 then os.exit(1) end

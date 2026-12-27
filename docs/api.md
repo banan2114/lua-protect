@@ -53,6 +53,34 @@ Two preset semantics change with phase 3a, deliberately:
 
 Non-gated builds are byte-identical to the pre-3a builder at the same seed and options (verified at seeds 7/1002); gated artifacts change bytes as designed. Limits to know: in native builds prototypes with id ≤ the requested one decode eagerly on first touch; the dynamic-compiler path builds its wide-integer cdata eagerly at runtime-compile time (the lazy constant path covers the build-time payload); the fold binds the *fingerprint* of the referenced constants, so it refuses to open a prototype whose constants were substituted wholesale, but it is not a signature over the program.
 
+## Precheck: the host must produce the same answers (`--precheck`, phase 3b)
+
+Gated builds (`--preset max`, `--secure-online`, `--pure-online`) can name plain Lua 5.1 functions that the host must compute the same way at startup as the builder did at build time. Their return values are digested at build time and folded into the payload key — exactly where the `--bind-probe` and anti-emulator folds land, and exactly as silently:
+
+```
+luaprotect app.lua -o app.lua --preset max --precheck stamp,tag
+```
+
+`--precheck a,b,c` names functions in option order. They ride the same option channel as `--bind-probe`; they are not an attribute and do not interact with `--@vm(...)` per-function tiers (a function may carry both).
+
+**Why this shape.** The fold lives in the payload key, which only the VM loader derives, so a name list on the option channel is the whole feature: the secure tier, the fold site and the silence are all shared with the existing host-binding machinery. An attribute would entangle the declaration with per-function tier resolution for no gain.
+
+**Capture (build time).** The builder lexes the source, finds each named function's definition (`local function a`, `function a`, `local a = function()`, `a = function()` — plain, non-method definitions only), anonymizes it into a self-contained chunk and evaluates it twice, in two independent sandboxed environments holding only a fixed, platform-stable subset of the standard library: `math` (exact operations only: floor, ceil, abs, min, max, fmod, modf, pi, huge), `string` (sub, upper, lower, byte, len, char, rep, reverse, find, match, gmatch, gsub, format), `table` (concat, insert, remove, sort, unpack) and the base library (tostring, tonumber, type, select, pairs, ipairs, next, pcall, error, assert, rawequal, rawget, rawset, setmetatable, getmetatable, unpack). No `os`, `io`, `debug`, `ffi`, `package`, `jit`, `coroutine`, `load` or `math.random`; missing keys raise, they do not read as nil. Any capture failure — a free reference, a host global, an enclosing-scope dependency, a non-finite number, a table/function return, a variadic parameter, non-determinism between the two passes — is a loud build error naming the function, never a silent skip. Marked functions are called with zero arguments; fixed parameter lists are legal (parameters are nil on both sides). A marked function may reference an earlier marked function by name (option order is the binding order); referencing a later one or itself is refused loudly.
+
+**Canonicalization** (identical on both sides). A return tuple canonicalizes as, concatenated left to right: nil → `n|`, false/true → `b0|`/`b1|`, a finite number → `d` + `%.17g` + `|`, a string → `s` + length + `:` + verbatim + `|`. Tuple arity comes from `select('#', ...)`. It is once per marked function, salted by option index, and digested with the same FNV-style fold `h = (h*131 + byte) % 2147483647` from `2166136261 + salt` with `salt = (floor(seed)*2654435761 + i*40503) % 1000003` (i = 1-based option position). The digests sum into the payload key; the loader folds each digest into `__rd` after the anti-emulator checks, so the frames open only in a host that recomputes every marked answer bit-for-bit.
+
+**Runtime.** The marked functions are inlined into the hidden loader as self-contained copies in an environment built from the same whitelist, evaluated in option order before the key is used. Every step is pcall-wrapped and every failure degrades to a wrong digest — never to an error: a host that cannot reproduce the build-time answers gets exactly what a damaged payload gets (`damaged payload`), with no message naming the mechanism and no plaintext materialized.
+
+**Scope (refused loudly everywhere else).** The secure tier only (`--preset max`, `--secure-online`, `--pure-online`); VM mode only; `--vm selective`/`except` refused; Lua 5.1 dialect only; the hidden runtime required (`--no-hide-runtime` refused); `--allow-fallback` does not degrade it to source mode.
+
+**Composition.** `--precheck` is orthogonal to `--@vm(secure|fast|none)` and to `--native-*`: tiers decide how a function is compiled, the option decides which host answers fold into the key. Marking a function the tiers would keep in source changes nothing about the capture — the copies are evaluated by the host, not the VM.
+
+**Cost** (honest numbers, this machine, LuaJIT 2.1.0-beta3, 68 KB max-preset artifact, 3 marked functions): cold loadstring + decode of a full artifact went from ~9.3 ms to ~10.0 ms per load (+0.6 ms); warm re-runs of the compiled chunk went from ~7.4 ms to ~7.9 ms (+0.4 ms). The delta is the one-time strict-environment build, the marked calls and their digests; it does not scale with payload size.
+
+**What this is not.** Not a signature, not a licence check and not access control: it is a fold into the payload key. A host that computes the same numbers opens the payload regardless of intent; a host that cannot — mock or fake stdlib, a wrong platform, a patched loader — gets garbage. There is no "precheck failed" signal anywhere, by design. And because a fold is arithmetic, it is not a substitute for the module-held key in `--native-*` builds.
+
+Non-`--precheck` builds are byte-identical to the pre-3b builder at the same seed and options (verified at seeds 7 and 1002 in both `balanced` and `max`, plus `max` + `--bind-probe`).
+
 ## Per-function VM tiers (`--@vm(secure|fast|none)`, phases 2a–2b)
 
 A line comment `--@vm(secure|fast|none)` on the line immediately preceding a supported function-definition statement attaches the tier to **that function only**:

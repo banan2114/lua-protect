@@ -241,6 +241,16 @@ since none of those is an answer about the crash. The difference is in the
 message, not the number: `no pdb for build <fp>` is about the build, `the pdb
 at <path> is for build <fp>, not <fp>` is about the file that was named.
 
+Whatever the shell put in front of the message is stripped, never mistaken for
+the file name: `luajit:`, `lua5.1:`, `/usr/bin/luajit:`,
+`/opt/homebrew/bin/lua5.4:`, `C:\LuaJIT\luajit.exe:`, a quoted
+`"C:\Program Files\LuaJIT\luajit.exe":`, a relative or `~`-relative path, and
+`ERROR:`. The rule that keeps a real source line intact is the line number: a
+program prefix ends at a colon followed by whitespace and never ends in
+`:number`, while `app.lua:34:` has the number right after its colon — so a paste
+with no prefix, a Windows source path (`C:\work\app.lua:34:`) and a path with a
+space in it (`my app/app.lua:34:`) all still parse as the file they name.
+
 Exit `2` is deliberate: a build made without `--pdb` has no map at all, and the
 message says so and names the command that uploads one. Nothing is ever
 fabricated to avoid an exit code — a refusal such as `damaged payload` is a

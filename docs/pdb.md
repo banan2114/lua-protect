@@ -399,12 +399,27 @@ Acceptance — what is checked, and where:
   and the same fingerprint rule, `200` with the stored bytes
   (`application/json`) or `404` when there is none. There is deliberately no
   listing endpoint.
+- **Upload — implemented (build side)**: `luajit tools/activate.lua admin
+  pdb-post --file <out>.pdb.json` reads the map, takes `fp` from the map's own
+  `"fp"`, refuses locally -- exit `2`, nothing sent -- when the file is not a
+  map or its `fp` is not 12 lowercase hex digits, and posts the bytes
+  unchanged to the
+  server's `POST /admin/pdb/<fp>` through the same curl + bearer plumbing as
+  `status`/`approve` (so the url, the token and the error mapping are the ones
+  those commands already use). `tools/protect.sh` turns it on with `LP_PDB=1`
+  (or `--pdb`), builds with `--pdb` and uploads what the build wrote;
+  `LP_ADMIN_URL` points the upload at another admin base URL. `sh manage.sh`'s
+  Protection flows ask once per build, default no, `LP_PDB` answering for
+  scripts. A failed upload (no token, no server, bad token) is a loud warning
+  and a line in the summary, never a failed build: the artifact is the
+  deliverable and the map stays at `<out>.pdb.json`. An upload failure is not
+  retried and nothing is queued: the map sits next to the artifact, and
+  `pdb-post --file` is the retry.
 - **Not implemented yet, and this is what the feature still needs**: the
-  runtime footer above, the manager's upload call from the build screen
-  (`tools/protect.sh` / `sh manage.sh`, which can now read
-  `<out>.pdb.json`), and the `sh manage.sh explain` command itself. The server
-  half and the build side are in place; those three are the rest, in that
-  order.
+  runtime footer above, and the `sh manage.sh explain` command itself -- the
+  one that reads `ftrace`/a pasted traceback, finds the map by `fp` and prints
+  `file:line`. The server half, the build half and the upload are in place;
+  those two are the rest.
 - **Natural next targets** after the Lua VM: the native module (MSVC `.pdb`
   for Windows and DWARF for ELF are already produced by the build, and
   `native/ox.c` notes the PDB path in its crash text), and `--payload-stages`

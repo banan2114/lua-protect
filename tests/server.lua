@@ -295,6 +295,226 @@ else
 end)
 end
 
+-- ------------------------------------------------------------ pdb upload --
+-- The upload half of docs/pdb.md §6: `activate.lua admin pdb-post`, and the
+-- two build paths that call it (`tools/protect.sh` with LP_PDB, and through it
+-- the manager). curl is stubbed, so the assertions are on the request itself --
+-- path, bearer header, bytes, and whether one was made at all -- instead of on
+-- a server's answer; the builder is stubbed for the protect.sh tests, which is
+-- the point: what is under test is the upload, not the build.
+local REPO_ROOT = (function()
+    local pipe = io.popen("pwd")
+    local text = pipe:read("*a")
+    pipe:close()
+    return (text:gsub("%s+$", ""))
+end)()
+
+-- The real interpreter, by absolute path: the protect.sh harness puts a
+-- stand-in `luajit` first on PATH, and `arg[-1]` is often the bare name, which
+-- that stand-in would then find and call itself.
+local REAL_LUAJIT = (function()
+    local pipe = io.popen("command -v '" .. INTERP .. "' 2>/dev/null")
+    local text = pipe and (pipe:read("*a") or "") or ""
+    if pipe then pipe:close() end
+    text = text:gsub("%s+$", "")
+    return text ~= "" and text or INTERP
+end)()
+
+local function pdb_map(fp)
+    return table.concat({
+        '{"version": 1, "fp": "' .. fp .. '", "source_mark": "9a71f0c3",',
+        ' "protos": {"12": {"name": "load_config",',
+        ' "defined": {"file": "src/app.lua", "line": 34}}}}', "\n",
+    })
+end
+
+-- (exit ok, output) for one shell command.
+local function capture_status(command)
+    local out = DIR .. "/capture.out"
+    local code = os.execute(command .. " >'" .. out .. "' 2>&1")
+    return (code == 0 or code == true), (read_file(out) or "")
+end
+
+-- A curl that never leaves the machine: it records its arguments and the file
+-- it was told to send, then answers the way the admin API answers an upload.
+local function stub_curl(bin, log)
+    sh("mkdir -p '" .. bin .. "'")
+    write_file(bin .. "/curl", table.concat({
+        "#!/bin/sh\n",
+        "printf '%s\\n' \"$*\" >> '" .. log .. "/argv'\n",
+        "for a in \"$@\"; do case \"$a\" in @*) body=\"${a#@}\" ;; esac; done\n",
+        "[ -n \"$body\" ] && cp \"$body\" '" .. log .. "/body'\n",
+        "printf '{\"fp\": \"x\", \"bytes\": 42, \"created\": true, \"stored\": \"x.json\"}\\n'\n",
+    }))
+    sh("chmod +x '" .. bin .. "/curl'")
+end
+
+local PDB_DIR = DIR .. "/pdb"
+sh("mkdir -p '" .. PDB_DIR .. "'")
+local SYSTEM_PATH = os.getenv("PATH") or "/usr/bin:/bin"
+
+test("pdb-post posts the map to /admin/pdb/<fp> with the bearer header", function()
+    local bin, log = PDB_DIR .. "/post-bin", PDB_DIR .. "/post-log"
+    sh("mkdir -p '" .. log .. "'")
+    stub_curl(bin, log)
+    local map = PDB_DIR .. "/good.pdb.json"
+    write_file(map, pdb_map("1f3a9c2b0c41"))
+    local cmd = "PATH='" .. bin .. ":" .. SYSTEM_PATH .. "' ACTIVATION_ADMIN_TOKEN=tok "
+        .. "'" .. INTERP .. "' tools/activate.lua admin --url http://127.0.0.1:65530 "
+        .. "pdb-post --file '" .. map .. "'"
+    local ok, out = capture_status(cmd)
+    local argv = read_file(log .. "/argv") or ""
+    assert(ok, "pdb-post failed:\n" .. out)
+    assert(argv:find("-X POST", 1, true),
+        "the upload was not a POST: " .. argv)
+    assert(argv:find("Authorization: Bearer tok", 1, true),
+        "the upload carried no bearer token: " .. argv)
+    -- The path's fp is the file's fp, by construction: pdb-post reads it.
+    assert(argv:find("http://127.0.0.1:65530/admin/pdb/1f3a9c2b0c41", 1, true),
+        "the upload did not reach /admin/pdb/<the map's fp>: " .. argv)
+    assert(read_file(log .. "/body") == pdb_map("1f3a9c2b0c41"),
+        "the uploaded bytes are not the map's bytes")
+    assert(out:find("uploaded: 42 bytes", 1, true), "no upload summary:\n" .. out)
+end)
+
+test("pdb-post refuses a bad fp locally, before anything is sent", function()
+    local bin, log = PDB_DIR .. "/refuse-bin", PDB_DIR .. "/refuse-log"
+    sh("mkdir -p '" .. log .. "'")
+    stub_curl(bin, log)
+    local cases = {
+        { body = '{"version": 1, "fp": "../../etc/passwd"}', want = "12 lowercase hex" },
+        { body = '{"version": 1, "fp": "41EA8B4598B9"}',     want = "12 lowercase hex" },
+        { body = '{"version": 1, "fp": "1f3a9c2b0c4"}',      want = "12 lowercase hex" },
+        { body = 'not a map at all',                         want = "not a pdb map" },
+    }
+    for index, case in ipairs(cases) do
+        local map = PDB_DIR .. "/bad" .. index .. ".pdb.json"
+        write_file(map, case.body)
+        local cmd = "PATH='" .. bin .. ":" .. SYSTEM_PATH .. "' ACTIVATION_ADMIN_TOKEN=tok "
+            .. "'" .. INTERP .. "' tools/activate.lua admin --url http://127.0.0.1:65530 "
+            .. "pdb-post --file '" .. map .. "'"
+        local ok, out = capture_status(cmd)
+        assert(not ok, "a bad map was accepted: " .. case.body)
+        assert(out:find(case.want, 1, true),
+            "the refusal does not say why: " .. out)
+    end
+    -- Nothing reached curl: no request left the machine for any of them.
+    assert(read_file(log .. "/argv") == nil,
+        "a refused map was still sent: " .. (read_file(log .. "/argv") or ""))
+end)
+
+-- The protect.sh half: a stand-in luajit answers the build (an artifact, and a
+-- map when the builder was asked for one) and hands the upload to the real
+-- activate.lua; make/cc are stand-ins because the module is not what this test
+-- builds. curl is a stub for the success case, the real one for a dead port.
+local function pdb_repo(name)
+    local repo = PDB_DIR .. "/" .. name
+    sh("rm -rf '" .. repo .. "' && mkdir -p '" .. repo .. "/tools' '" .. repo .. "/native' "
+        .. "'" .. repo .. "/server-data' '" .. repo .. "/dist' '" .. repo .. "/bin' "
+        .. "'" .. repo .. "/curlbin' '" .. repo .. "/log'")
+    sh("cp tools/protect.sh '" .. repo .. "/tools/'")
+    write_file(repo .. "/tools/luaprotect.lua", "-- stand-in: the fake luajit answers the build\n")
+    write_file(repo .. "/native/ox.c", "/* stand-in */\n")
+    local secret = string.rep("\x5a", 32)
+    write_file(repo .. "/native/secret.key", secret)
+    write_file(repo .. "/server-data/secret.key", secret)
+    write_file(repo .. "/app.lua", "return 1\n")
+    write_file(repo .. "/log/map", pdb_map("0badc0ffee42"))
+    write_file(repo .. "/bin/luajit", table.concat({
+        "#!/bin/sh\n",
+        "echo \"$*\" >> '" .. repo .. "/log/build-argv'\n",
+        "case \"$1\" in\n",
+        "  tools/luaprotect.lua)\n",
+        "    out=\"\"; pdb=0\n",
+        "    while [ $# -gt 0 ]; do\n",
+        "      case \"$1\" in -o) shift; out=\"$1\" ;; --pdb) pdb=1 ;; esac\n",
+        "      shift\n",
+        "    done\n",
+        "    printf 'artifact\\n' > \"$out\"\n",
+        "    if [ \"$pdb\" = 1 ]; then cp '" .. repo .. "/log/map' \"$out.pdb.json\"; fi\n",
+        "    exit 0 ;;\n",
+        "  tools/activate.lua) shift; exec env LUA_PATH='" .. REPO_ROOT .. "/?.lua;;' \\\n",
+        "      \"$REAL_LUAJIT\" '" .. REPO_ROOT .. "/tools/activate.lua' \"$@\" ;;\n",
+        "  *) exit 0 ;;\n",
+        "esac\n",
+    }))
+    sh("chmod +x '" .. repo .. "/bin/luajit'")
+    -- make and cc: the module rebuild is not what this test builds.
+    write_file(repo .. "/bin/make", "#!/bin/sh\nexit 0\n")
+    write_file(repo .. "/bin/cc", "#!/bin/sh\nexit 0\n")
+    sh("chmod +x '" .. repo .. "/bin/make' '" .. repo .. "/bin/cc'")
+    stub_curl(repo .. "/curlbin", repo .. "/log")
+    return repo
+end
+
+local function run_protect(repo, envline, with_stub_curl)
+    local path = (with_stub_curl and (repo .. "/curlbin:") or "") .. repo .. "/bin:" .. SYSTEM_PATH
+    local cmd = "PATH='" .. path .. "' REAL_LUAJIT='" .. REAL_LUAJIT .. "' LP_LUAJIT='"
+        .. repo .. "/bin/luajit' LP_INPUT=app.lua LP_OUTPUT=dist/app.lua LP_EMBED=1 "
+        .. "LP_YES=1 LP_PRESET=max LP_URL=https://lic.example.com/activate "
+        .. "LP_SERVER_DATA=server-data " .. envline .. " sh tools/protect.sh"
+    return capture_status("cd '" .. repo .. "' && " .. cmd)
+end
+
+if not jit or jit.os == "Windows" then
+    skip("protect.sh uploads the map it built (LP_PDB=1)", "needs a POSIX shell")
+    skip("protect.sh warns loudly when the upload fails", "needs a POSIX shell")
+    skip("protect.sh without LP_PDB builds no map and sends nothing", "needs a POSIX shell")
+else
+    test("protect.sh uploads the map it built (LP_PDB=1)", function()
+        local repo = pdb_repo("upload")
+        local ok, out = run_protect(repo,
+            "LP_PDB=1 ACTIVATION_ADMIN_TOKEN=tok LP_ADMIN_URL=http://127.0.0.1:65530", true)
+        assert(ok, "the LP_PDB build failed:\n" .. out)
+        assert(read_file(repo .. "/dist/app.lua") == "artifact\n", "no artifact was built")
+        assert(read_file(repo .. "/dist/app.lua.pdb.json") == pdb_map("0badc0ffee42"),
+            "the map the build wrote is gone")
+        assert((read_file(repo .. "/log/build-argv") or ""):find("--pdb", 1, true),
+            "the build was not asked for a map: " .. (read_file(repo .. "/log/build-argv") or ""))
+        local argv = read_file(repo .. "/log/argv") or ""
+        assert(argv:find("/admin/pdb/0badc0ffee42", 1, true),
+            "the map was not posted to its own fp: " .. argv)
+        assert(argv:find("Authorization: Bearer tok", 1, true),
+            "the upload carried no bearer token: " .. argv)
+        assert(read_file(repo .. "/log/body") == pdb_map("0badc0ffee42"),
+            "the uploaded bytes are not the map's bytes")
+        assert(out:find("debug map: uploaded to http://127.0.0.1:65530", 1, true),
+            "the summary does not report the upload:\n" .. out)
+    end)
+
+    test("protect.sh warns loudly when the upload fails, and still ships", function()
+        local repo = pdb_repo("deadport")
+        -- Port 1 is refused; the real curl answers what an operator would see
+        -- with the server down. The build must still be the deliverable.
+        local ok, out = run_protect(repo,
+            "LP_PDB=1 ACTIVATION_ADMIN_TOKEN=tok LP_ADMIN_URL=http://127.0.0.1:1", false)
+        assert(ok, "a failed upload failed the build (exit was not 0):\n" .. out)
+        assert(read_file(repo .. "/dist/app.lua") == "artifact\n",
+            "the artifact went missing because the upload failed")
+        assert(read_file(repo .. "/dist/app.lua.pdb.json") == pdb_map("0badc0ffee42"),
+            "the map was deleted after the failed upload")
+        assert(out:find("WARNING: the debug map upload failed", 1, true),
+            "no warning about the failed upload:\n" .. out)
+        assert(out:find("debug map: UPLOAD FAILED", 1, true),
+            "the summary does not say the upload failed:\n" .. out)
+    end)
+
+    test("protect.sh without LP_PDB builds no map and sends nothing", function()
+        local repo = pdb_repo("off")
+        local ok, out = run_protect(repo, "", true)
+        assert(ok, "the plain build failed:\n" .. out)
+        assert(read_file(repo .. "/dist/app.lua") == "artifact\n", "no artifact was built")
+        assert(read_file(repo .. "/dist/app.lua.pdb.json") == nil,
+            "a map was written without LP_PDB")
+        assert(not ((read_file(repo .. "/log/build-argv") or ""):find("--pdb", 1, true)),
+            "the build was asked for a map without LP_PDB")
+        assert(read_file(repo .. "/log/argv") == nil,
+            "something was uploaded without LP_PDB: " .. (read_file(repo .. "/log/argv") or ""))
+        assert(not out:find("debug map", 1, true),
+            "the summary mentions a debug map nobody asked for:\n" .. out)
+    end)
+end
+
 stop_server()
 print(string.format("%d/%d server tests passed, %d skipped",
     passed, passed + failed, skipped))

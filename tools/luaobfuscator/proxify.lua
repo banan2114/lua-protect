@@ -38,6 +38,33 @@ function M.mutate(tokens, seed)
     local p_val = gen_name(rng)
     local p_key = gen_name(rng)
     local p_tbl = gen_name(rng)
+    -- The helper goes in at chunk scope and every rewritten
+    -- `local x = <literal>` reaches it through fn_name, so fn_name must be
+    -- clear of every word already in the chunk. Two passes draw from the
+    -- same seed with the same gen_name sequence, so --opaque-predicates
+    -- (which sets `local x = <number>` prelude locals) used to produce the
+    -- very first name this pass draws: `local vx = <fn>(...)` left the
+    -- helper shadowed for everything after it, and the next proxified call
+    -- site died with "attempt to call a number" at runtime. Redraw (the rng
+    -- only moves when there is a clash, so builds without one are
+    -- byte-identical to before) until the whole family is clear.
+    local guard = 0
+    while true do
+        local clash = false
+        for _, t in ipairs(tokens) do
+            if t.kind == "word" and (t.raw == fn_name or t.raw == p_val
+                or t.raw == p_key or t.raw == p_tbl) then
+                clash = true
+                break
+            end
+        end
+        if not clash then break end
+        guard = guard + 1
+        if guard > 64 then
+            error("proxify: cannot draw a helper name that clears the chunk", 2)
+        end
+        fn_name, p_val, p_key, p_tbl = gen_name(rng), gen_name(rng), gen_name(rng), gen_name(rng)
+    end
     local changed = false
 
     for i = 1, #tokens do

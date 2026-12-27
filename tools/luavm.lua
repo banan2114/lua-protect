@@ -133,7 +133,7 @@ local function mask_number(text, index, seed)
     return table.concat(out)
 end
 
-local function pack_payload(constants, prototypes, compiler_source, append_source, opcode_pairs, seed, vpool, vdesc, exact_lines)
+local function pack_payload(constants, prototypes, compiler_source, append_source, opcode_pairs, seed, vpool, vdesc, exact_lines, lazy)
     local out = {}
     put_u(out, #constants)
     for i = 1, #constants do
@@ -208,6 +208,10 @@ local function pack_payload(constants, prototypes, compiler_source, append_sourc
         out[#out+1] = proto.vararg and "\1" or "\0"
         put_u(out, proto.varslot or 0)
         put_u(out, proto.slots or 0)
+        -- Gated (secure-preset) builds carry the factory mix: one number,
+        -- material derived from this prototype's own constants. Absent in
+        -- every other build, which is what keeps their bytes identical.
+        if lazy then put_u(out, proto.mix or 0) end
     end
     put_str(out, compiler_source or "")
     put_str(out, append_source or "")
@@ -686,6 +690,51 @@ local function mba_expr31(rand, mba_fold, acc, add, fold_ok)
     return mba_fold("((" .. acc .. "*31)+" .. add .. ")")
 end
 
+-- Phase 3a: score a prototype's own constants into one number. The fold is
+-- deterministic, nonzero, and independent of the build seed: it binds a
+-- prototype's record keystream to the exact constants that prototype
+-- references (the v15.2 factory pattern), so the seed alone does not open it.
+-- `refs` carries the interned constant ids referenced by CONST/GETG/SETG/REFG
+-- operands; `str_refs` carries the pool descriptor ids of virtualized string
+-- constants referenced the same way. Plaintext spelling is %.17g / tostring
+-- of the cdata, matching the unpack side's canonical forms.
+local function lazy_mix_fold(constants, refs, str_refs, vdesc)
+    local h = 5381
+    for _, ref in ipairs(refs) do
+        local c = constants[ref]
+        local t
+        if type(c) == "number" then
+            t = string.format("%.17g", c)
+        elseif type(c) == "table" and c.__i64 then
+            t = tostring(c.__i64)
+        elseif type(c) == "table" and c.__num ~= nil then
+            t = tostring(c.__num)
+        elseif type(c) == "string" then
+            t = c
+        else
+            t = tostring(c)
+        end
+        h = (h * 31 + ref) % 2147483647
+        for j = 1, #t do h = (h * 31 + t:byte(j) + ref) % 2147483647 end
+    end
+    for _, id in ipairs(str_refs) do
+        h = (h * 31 + id) % 2147483647
+        local d = vdesc and vdesc[id]
+        if d then
+            local a, b = d[1], d[2]
+            h = (h * 31 + (a % 256)) % 2147483647
+            h = (h * 31 + (math.floor(a / 256) % 256)) % 2147483647
+            h = (h * 31 + (math.floor(a / 65536) % 256)) % 2147483647
+            if b then
+                h = (h * 31 + (b % 256)) % 2147483647
+                h = (h * 31 + (math.floor(b / 256) % 256)) % 2147483647
+            end
+        end
+    end
+    if h == 0 then h = 1 end
+    return h
+end
+
 -- The cfxlua twin of APPEND_SOURCE (built below once the plain source is
 -- defined): addconst there also has to turn a {__num=...} spelling marker
 -- into the host number instead of storing the table as a string constant.
@@ -745,6 +794,41 @@ return __append_program
 end
 ]]
 
+-- Phase 3a: factory-keyed twins of the append source. The runtime-mounted
+-- prototypes fold the constants they reference into one `mixl` number and
+-- key their records with it, exactly like build-time prototypes -- the
+-- build seed alone does not open a mounted chunk. `mixl` rides the record
+-- as __F_mix; decode reads it from there. Every rewrite is asserted: a
+-- silent no-op here would ship unkeyed records.
+local function make_lazy_append(base)
+    local n
+    -- canon helper: plaintext constant -> the text the fold mixes in
+    local canon = "  local function __canon(v) if type(v)=='string' then return v elseif type(v)=='number' then return string.format('%%.17g',v) elseif type(v)=='boolean' then return v and 't' or 'f' elseif type(v)=='table' then local s=v.__i64 or v.__num or 'x' return tostring(s) end return '?' end\n"
+    base, n = base:gsub("(  local function addconst%(v%)[^\n]*\n)", "%1" .. canon, 1)
+    assert(n == 1, "lazy append: addconst anchor")
+    -- per-prototype scratch slots, before the per-proto loop
+    base, n = base:gsub("  for pi,p in ipairs%(program%.protos%) do\n    local chunks={}\n",
+        "  for pi,p in ipairs(program.protos) do\n    local chunks={}\n    local mixrefs={}\n    local mixl=0\n", 1)
+    assert(n == 1, "lazy append: proto loop anchor")
+    -- collect the material while operands are translated (v is plaintext here)
+    base, n = base:gsub("          v=addconst%(v%)\n",
+        "          local __cid=addconst(v) mixrefs[#mixrefs+1]={__cid,__canon(v)} v=__cid\n", 1)
+    assert(n == 1, "lazy append: addconst call anchor")
+    -- fold once, right before the successor-chain rebuild (v is ciphered by then)
+    base, n = base:gsub("    local next_tokens={}\n",
+        "    do local h=5381 for _,r in ipairs(mixrefs) do h=(h*31+r[1])%%2147483647 local t=r[2] for j=1,#t do h=(h*31+t:byte(j)+r[1])%%2147483647 end end if h==0 then h=1 end mixl=h end\n    local next_tokens={}\n", 1)
+    assert(n == 1, "lazy append: fold anchor")
+    -- the per-record keystream mixes it in
+    base, n = base:gsub("j%*__MIX_OFF%)%%256%)%%256%) end",
+        "j*__MIX_OFF+mixl)%%256)%%256) end", 1)
+    assert(n == 1, "lazy append: keystream anchor")
+    -- and the record carries it to the runtime
+    base, n = base:gsub("{__F_code=cipher,__F_dyn=1,",
+        "{__F_mix=mixl,__F_code=cipher,__F_dyn=1,", 1)
+    assert(n == 1, "lazy append: record anchor")
+    return base
+end
+
 -- cfxlua variant: addconst also converts {__num=...} spelling markers via
 -- the host tonumber. Plain find/sub keeps the base source untouched.
 local APPEND_SOURCE_CFX = (function()
@@ -756,6 +840,10 @@ local APPEND_SOURCE_CFX = (function()
         " elseif type(v)=='table' and v.__num~=nil then __constants[id]=tonumber(v.__num)" ..
         APPEND_SOURCE:sub(cut + 1)
 end)()
+
+-- Gated twins of both: the factory keystream for runtime-mounted prototypes.
+local APPEND_SOURCE_LAZY = make_lazy_append(APPEND_SOURCE)
+local APPEND_SOURCE_CFX_LAZY = make_lazy_append(APPEND_SOURCE_CFX)
 
 -- Strings are not decoded by a named function: the STR handler rebuilds each
 -- literal from the pool inside the dispatch loop, so there is no single
@@ -810,6 +898,22 @@ local STR_BODY_NATIVE_TRANSIENT = "local d=__vdesc[a] " .. STR_NATIVE_DECODE ..
 
 -- Constant-table strings use a per-index key instead of a selector; ox_vstr()
 -- takes it as `sel` with offset 0, so one C entry point covers both pools.
+-- Phase 3a lazy readers (gated builds). Decoded material is cached in
+-- place: marker tables become plain values on first read. The i64 arm
+-- converts the marker into the same __i64c template the eager unpack used
+-- to build at load, then serves fresh copies -- two reads of the same
+-- constant are never rawequal, exactly like the eager path.
+local GETCONST_LUA_LAZY = "local function __getconst(i) local v=__constants[i]; if type(v)=='table' and v.__F_bigint then local c=__mk_i64(v.__F_bigint, v.__F_unsigned == true); __constants[i]={__i64c=c}; return __copy_i64(c) end; if type(v)=='table' and v.__i64c then return __copy_i64(v.__i64c) end; if type(v)=='table' then if v.__F_nummask then v=tonumber(__unmask(v.__F_nummask,i)); __constants[i]=v; return v end; local raw=v[1]; local key=(__seed+i*37)%251+1; local o={} for j=1,#raw do o[j]=string.char((raw:byte(j)-key-(j*11)%256)%256) end; v=table.concat(o); __constants[i]=v end; return v end\n"
+
+local GETCONST_NATIVE_LAZY = "local function __getconst(i) local v=__constants[i]; if type(v)=='table' and v.__F_bigint then local c=__mk_i64(v.__F_bigint, v.__F_unsigned == true); __constants[i]={__i64c=c}; return __copy_i64(c) end; " ..
+    "if type(v)=='table' and v.__i64c then return __copy_i64(v.__i64c) end; " ..
+    "if type(v)=='table' and v.__F_nummask then v=tonumber(__unmask(v.__F_nummask,i)); __constants[i]=v; return v end; " ..
+    "if type(v)=='table' then local raw=v[1] local key=(__seed+i*37)%251+1 local n=#raw " ..
+    "if __vcap==nil or __vcap<n then __vcap=n>0 and n or 1 __vbuf=__ffi.new('uint8_t[?]',__vcap) " ..
+    "__vlen=__ffi.new('size_t[1]') end " ..
+    "if __nx.ox_vstr(raw,n,0,n,key,__vbuf,__vcap,__vlen)~=0 then error('damaged payload') end " ..
+    "v=__ffi.string(__vbuf,tonumber(__vlen[0])) __constants[i]=v end return v end\n"
+
 local GETCONST_LUA = "local function __getconst(i) local v=__constants[i]; if type(v)=='table' then if v.__i64c then return __copy_i64(v.__i64c) end; local raw=v[1]; local key=(__seed+i*37)%251+1; local o={} for j=1,#raw do o[j]=string.char((raw:byte(j)-key-(j*11)%256)%256) end; v=table.concat(o); __constants[i]=v end; return v end\n"
 
 local GETCONST_NATIVE = "local function __getconst(i) local v=__constants[i]; if type(v)=='table' and v.__i64c then return __copy_i64(v.__i64c) end; " ..
@@ -818,6 +922,16 @@ local GETCONST_NATIVE = "local function __getconst(i) local v=__constants[i]; if
     "__vlen=__ffi.new('size_t[1]') end " ..
     "if __nx.ox_vstr(raw,n,0,n,key,__vbuf,__vcap,__vlen)~=0 then error('damaged payload') end " ..
     "v=__ffi.string(__vbuf,tonumber(__vlen[0])) __constants[i]=v end return v end\n"
+
+-- emit() is at LuaJIT's 60-upvalue ceiling; the lazy machinery rides the
+-- superops table (one existing upvalue), not a new file-scope local.
+superops.lazy = {
+    getconst_lua = GETCONST_LUA_LAZY,
+    getconst_native = GETCONST_NATIVE_LAZY,
+    append = APPEND_SOURCE_LAZY,
+    append_cfx = APPEND_SOURCE_CFX_LAZY,
+    mix_fold = lazy_mix_fold,
+}
 
 -- Bitwise operators. LuaJIT accepts them, so a build that refused them refused
 -- whole programs -- hashing, checksums, flag arithmetic. Numbers go through the
@@ -2017,9 +2131,13 @@ local function emit(program, source_name, options)
         for _, j in ipairs(list) do set[j] = true end
         name_at[op] = set
     end
+    fuse.mixrefs, fuse.mixvrefs = {}, {}
     local handlers = {}
     local str_body = native_strings and STR_BODY_NATIVE or STR_BODY
-    local getconst_src = native_strings and GETCONST_NATIVE or GETCONST_LUA
+    -- Fused with the meta gate's tier predicate (the meta gate itself is
+    -- set further down). This function is at LuaJIT's 200-local ceiling: no
+    -- new locals, the lazy machinery rides superops.
+    local getconst_src = (options.preset == "max" or options.secure_online ~= nil or options.pure_online ~= nil) and (native_strings and superops.lazy.getconst_native or superops.lazy.getconst_lua) or (native_strings and GETCONST_NATIVE or GETCONST_LUA)
     -- Bitwise handlers only in a build whose program uses them: the helpers they
     -- call are identical bytes in every artifact, and identical bytes are what a
     -- signature compares. A program that never shifts or ands pays nothing.
@@ -2124,6 +2242,10 @@ local function emit(program, source_name, options)
         -- marks prototypes built at run time by the embedded compiler: their
         -- code is not encrypted with a per-prototype key
         "dyn",
+        -- phase 3a: factory mix, the lazy-stub marker and the lazy constant
+        -- markers (numbers and wide integers). Drawn after the historic 16, so a
+        -- non-gated build aliases every pre-existing field exactly as before.
+        "mix", "lazy", "nummask", "bigint", "unsigned",
     }
     local proto_alias, used_field = {}, {}
     local field_state = (seed * 31 + 17) % 2147483647
@@ -2178,10 +2300,17 @@ local function emit(program, source_name, options)
     -- Per-record masking: the keystream depends on the record's position in
     -- the prototype, so two records never share a mask and a dumped record
     -- cannot be decoded without knowing where it sits.
-    local function encode_record(record, proto_id, slot)
+    -- Per-record masking: the keystream depends on the record's position in
+    -- the prototype, so two records never share a mask and a dumped record
+    -- cannot be decoded without knowing where it sits. In gated (secure)
+    -- builds a per-prototype `mix` derived from the prototype's own
+    -- constants rides along (phase 3a, the factory pattern); `nil` keeps the
+    -- legacy keystream byte-for-byte.
+    local function encode_record(record, proto_id, slot, mix)
         local out = {}
+        local mx = mix or 0
         for j = 1, #record do
-            local key = (seed + proto_id * mix_id + slot * mix_i + j * mix_off) % 256
+            local key = (seed + proto_id * mix_id + slot * mix_i + j * mix_off + mx) % 256
             out[j] = string.char((record:byte(j) + key) % 256)
         end
         return table.concat(out)
@@ -2931,6 +3060,7 @@ local function emit(program, source_name, options)
         -- prototype id, so it is not stored anywhere either.
         local pk = (delta * 7 + pi * 13) % nops
         local records, stored_lines = {}, {}
+        if fuse.secure then fuse.mixrefs[pi] = {}; fuse.mixvrefs[pi] = {} end
         local function source_line(pc)
             if line_mode == "none" then return 0 end
             if line_mode == "exact" then return (proto.lines and proto.lines[pc]) or 0 end
@@ -2947,6 +3077,7 @@ local function emit(program, source_name, options)
                 -- a pool descriptor and the handler rebuilds the bytes.
                 op = "STR"
                 args[1] = const_vid
+                if fuse.secure then fuse.mixvrefs[pi][#fuse.mixvrefs[pi] + 1] = const_vid end
             end
             -- Fused key operands travel like a CONST operand: a pool descriptor
             -- when strings are virtualised, a plain constant index otherwise.
@@ -2958,15 +3089,19 @@ local function emit(program, source_name, options)
                 local v=ins[j]
                 if names and names[j] then
                     v=intern(v)
+                    if fuse.secure then fuse.mixrefs[pi][#fuse.mixrefs[pi] + 1] = v end
                 elseif keys and keys[j] then
                     if superops.POOLED[op] then
                         v=vid_of[v]
                         if v==nil then error("luavm: "..ins[1].." key is missing from the pool",0) end
+                        if fuse.secure then fuse.mixvrefs[pi][#fuse.mixvrefs[pi] + 1] = v end
                     else
                         v=intern(v)
+                        if fuse.secure then fuse.mixrefs[pi][#fuse.mixrefs[pi] + 1] = v end
                     end
                 elseif (op=="CONST" and j==2) or ((op=="GETG" or op=="SETG" or op=="REFG") and j==2) then
                     v=intern(v)
+                    if fuse.secure then fuse.mixrefs[pi][#fuse.mixrefs[pi] + 1] = v end
                 elseif jump == j or (op == "NUM" and j == 3) then
                     -- NUM's first operand is a region id and stays a plain
                     -- number; only its exit is an address that becomes a token.
@@ -3041,13 +3176,16 @@ local function emit(program, source_name, options)
             local_names={}
             for i=1,(proto.slots or 0) do local_names[i]="(stripped)" end
         end
+        if fuse.secure then
+            fuse.last_mix = superops.lazy.mix_fold(constants, fuse.mixrefs[pi] or {}, fuse.mixvrefs[pi] or {}, vdesc)
+        end
         local encoded = {}
-        for token = 1, count do encoded[token] = encode_record(records[token], pi, token) end
+        for token = 1, count do encoded[token] = encode_record(records[token], pi, token, fuse.secure and fuse.last_mix or nil) end
         -- "proto" reports the enclosing function's line, and the main chunk is
         -- "defined" at line 0, which would read as "unknown": clamp it to 1 the
         -- way the old per-instruction array did.
         local stored_linedefined = line_mode == "none" and 0 or math.max(proto.linedefined or 0, 1)
-        prototypes[pi]={code=encoded,id=pi,lines=stored_lines,next_seed=perm_seed,delta=delta,up=up,params=proto.params,local_names=local_names,linedefined=stored_linedefined,lastlinedefined=proto.lastlinedefined or 0,vararg=proto.vararg and true or false,varslot=proto.vararg_slot or 0,slots=proto.slots or 0,name=source_name}
+        prototypes[pi]={code=encoded,mix=fuse.secure and fuse.last_mix or nil,id=pi,lines=stored_lines,next_seed=perm_seed,delta=delta,up=up,params=proto.params,local_names=local_names,linedefined=stored_linedefined,lastlinedefined=proto.lastlinedefined or 0,vararg=proto.vararg and true or false,varslot=proto.vararg_slot or 0,slots=proto.slots or 0,name=source_name}
     end
 
     -- Decoy prototypes: real-looking functions nobody calls. They carry a
@@ -3094,12 +3232,13 @@ local function emit(program, source_name, options)
             -- Decoys sit between real ids, and the runtime walks ids in order,
             -- so a decoy has to decrypt like a real prototype.
             if proto_chain then chain_seal(code, #code) end
-            for token = 1, #code do code[token] = encode_record(code[token], id, token) end
+            for token = 1, #code do code[token] = encode_record(code[token], id, token, from.mix) end
         else
             code = from.code
         end
         prototypes[id] = {
             code = code,
+            mix = from.mix,
             id = id,
             lines = from.lines,
             next_seed = from.next_seed,
@@ -3706,13 +3845,15 @@ local function __unpack_payload()
   local constants={}
   for i=1,cn do
     local tag=s:byte(p); p=p+1
-    if tag==1 then local t; t,p=__str(s,p); constants[i]=tonumber(__unmask(t,i))
+    if tag==1 then local t; t,p=__str(s,p); constants[i]=]],(fuse.secure and [[{__F_nummask=t}]] or [[tonumber(__unmask(t,i))]]),[[
     elseif tag==2 then local raw; raw,p=__str(s,p); constants[i]={__mkconst(raw,i)}
     elseif tag==3 then constants[i]=true
     elseif tag==4 then constants[i]=false
-    elseif tag==5 then local t; t,p=__str(s,p); constants[i]={__i64c=__mk_i64(t,false)}
-    elseif tag==6 then local t; t,p=__str(s,p); constants[i]={__i64c=__mk_i64(t,true)}]],((options.dialect == "lua53" or options.dialect == "cfxlua") and [[
-    elseif tag==7 then local t; t,p=__str(s,p); constants[i]=tonumber(__unmask(t,i))]] or ""),[[
+    elseif tag==5 then local t; t,p=__str(s,p); constants[i]=]],(fuse.secure and [[{__F_bigint=t, __F_unsigned=false}]] or [[{__i64c=__mk_i64(t,false)}]]),[[
+    elseif tag==6 then local t; t,p=__str(s,p); constants[i]=]],(fuse.secure and [[{__F_bigint=t, __F_unsigned=true}]] or [[{__i64c=__mk_i64(t,true)}]]),[[
+]],((options.dialect == "lua53" or options.dialect == "cfxlua") and (fuse.secure and [[
+    elseif tag==7 then local t; t,p=__str(s,p); constants[i]={__F_nummask=t}]] or [[
+    elseif tag==7 then local t; t,p=__str(s,p); constants[i]=tonumber(__unmask(t,i))]]) or ""),[[
     else error('bad payload') end
   end
   local pn; pn,p=__u(s,p)
@@ -3744,7 +3885,8 @@ local function __unpack_payload()
     va=s:byte(p)==1; p=p+1
     vs,p=__u(s,p)
     slots,p=__u(s,p)
-    protos[i]={__F_code=code,__F_id=i,__F_lines=lines,__F_next=nxt,__F_delta=delta,__F_up=up,__F_params=params,__F_local_names=names,__F_linedefined=ld,__F_lastlinedefined=lld,__F_vararg=va,__F_varslot=vs,__F_slots=slots,__F_name=name}
+]],(fuse.secure and [[    local __mix; __mix,p=__u(s,p)
+    protos[i]={__F_mix=__mix,__F_code=code,__F_id=i,]] or [[    protos[i]={__F_code=code,__F_id=i,]]),[[__F_lines=lines,__F_next=nxt,__F_delta=delta,__F_up=up,__F_params=params,__F_local_names=names,__F_linedefined=ld,__F_lastlinedefined=lld,__F_vararg=va,__F_varslot=vs,__F_slots=slots,__F_name=name}
   end
   local compiler_source; compiler_source,p=__str(s,p)
   local append_source; append_source,p=__str(s,p)
@@ -3769,14 +3911,14 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         "local __code_cache=setmetatable({}, {__mode='k'}); local __code_order={}; local __code_used={}; "
         .. "local __CODE_LIMIT=" .. tostring(code_cache_limit) .. "; "
         .. chain_state
-        .. "local function __decode_core(proto) local s=proto.__F_code; local id=proto.__F_id; local key,ck; "
+        .. (fuse.secure and "local function __decode_core(proto) local s=proto.__F_code; local id=proto.__F_id; local mx=proto.__F_mix or 0; local key,ck; " or "local function __decode_core(proto) local s=proto.__F_code; local id=proto.__F_id; local key,ck; ")
         .. "if __need_step and not proto.__F_dyn then key=__STEP(id) end; "
         .. chain_get
         .. "if not __need_step then proto.__F_code=nil end; "
         .. "local raw={}; local h=" .. mba_add("0", "5381") .. "; "
         .. "for k=1,#s do local rec=s[k]; "
         .. "if key then rec=__xor_stream(rec," .. mba_add_big(rand, mba_fold, "key", "(k*2654435761)") .. ") end; "
-        .. "local o,on={},0; for j=1,#rec do on=on+1; o[on]=(rec:byte(j)-((__seed+id*__MIX_ID+k*__MIX_I+j*__MIX_OFF)%256))%256 end; "
+        .. (fuse.secure and "local o,on={},0; for j=1,#rec do on=on+1; o[on]=(rec:byte(j)-((__seed+id*__MIX_ID+k*__MIX_I+j*__MIX_OFF+mx)%256))%256 end; " or "local o,on={},0; for j=1,#rec do on=on+1; o[on]=(rec:byte(j)-((__seed+id*__MIX_ID+k*__MIX_I+j*__MIX_OFF)%256))%256 end; ")
         .. "local one=string.char(unpack(o,1,on)); "
         .. chain_unseal
         .. "raw[k]=one end; "
@@ -4108,7 +4250,7 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
     if options.hide_runtime == false then
         -- Compatibility escape hatch: hosts without loadstring get the VM as
         -- plain source (the packed payload still hides the program itself).
-        local payload_texts, payload_digests, payload_lens = frame_payload(pack_payload(constants, prototypes, compiler_payload, append_payload, opcode_pairs, seed, vpool, vdesc, line_mode == "exact"), payload_key_base, payload_digest_key, payload_frames, b64_alphabet, b64_sep, b64_gap)
+        local payload_texts, payload_digests, payload_lens = frame_payload(pack_payload(constants, prototypes, compiler_payload, append_payload, opcode_pairs, seed, vpool, vdesc, line_mode == "exact", fuse.secure), payload_key_base, payload_digest_key, payload_frames, b64_alphabet, b64_sep, b64_gap)
         local literals = {}
         for i = 1, #payload_texts do literals[i] = quote(payload_texts[i]) end
         local body = runtime:gsub("^return ", "", 1)
@@ -4235,7 +4377,7 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
     -- without the other produces garbage instead of a working script.
     local payload_key = (payload_key_base + runtime_sum + bind_offset + emu_offset) % 2147483647
     if payload_key == 0 then payload_key = 1 end
-    local payload_texts, payload_digests, payload_lens = frame_payload(pack_payload(constants, prototypes, compiler_payload, append_payload, opcode_pairs, seed, vpool, vdesc, line_mode == "exact"), payload_key, payload_digest_key, payload_frames, b64_alphabet, b64_sep, b64_gap)
+    local payload_texts, payload_digests, payload_lens = frame_payload(pack_payload(constants, prototypes, compiler_payload, append_payload, opcode_pairs, seed, vpool, vdesc, line_mode == "exact", fuse.secure), payload_key, payload_digest_key, payload_frames, b64_alphabet, b64_sep, b64_gap)
     -- One text per frame in the artifact; the concatenation exists only for
     -- the two consumers that cannot slice by frame: the module header
     -- (--native-payload) and the pairing digest the artifact keeps.

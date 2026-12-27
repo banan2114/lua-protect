@@ -67,7 +67,11 @@ local PRESETS = {
         anti_debug = true,
         self_hash = 131072,
         code_cache = 16,
-        proto_chain = true,
+        -- Phase 3a: the max tier binds each prototype's records to that
+        -- prototype's own constants (factory mix), which only works while the
+        -- records of one prototype decode independently of the others. The chain
+        -- forces ascending-id decode and is refused with the secure tier below.
+        proto_chain = false,
         obfuscate_loader = true,
     },
 }
@@ -347,6 +351,17 @@ local function resolve_options(options, source)
         end
     end
     require_boolean("proto_chain", resolved.proto_chain)
+    if resolved.proto_chain and (resolved.preset == "max" or resolved.secure_online or resolved.pure_online
+        or (resolved.online_payload and resolved.native_lib == nil)) then
+        -- Phase 3a: the secure tier keys each prototype's records with a factory
+        -- mix folded from that prototype's own constants (and, in native builds,
+        -- with the ox_step state machine). The successor chain seals records with
+        -- a key the previous prototype derived, which would put the chain itself
+        -- in the decode path -- and the secure tier promises independent decode.
+        error("proto_chain cannot be used with the secure preset (--preset max): "
+            .. "the secure tier decodes prototypes independently, and the chain is "
+            .. "refused rather than half-working (option 'proto_chain')", 2)
+    end
     require_integer("payload_frames", resolved.payload_frames, 1, 32)
     -- The budget is what bounds the plaintext the runtime holds at once:
     -- 0 turns it off (frames then come from payload_frames alone).

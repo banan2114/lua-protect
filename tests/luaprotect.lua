@@ -522,6 +522,61 @@ test("int64 literals build in both modes and keep their value", function()
     end
 end)
 
+test("lazy constants (phase 3a): wide ints keep their identity rules", function()
+    -- Every evaluation of a wide-integer constant must produce a fresh cdata,
+    -- exactly like a host `LL` literal; the lazy first-touch path was built
+    -- to match the eager one (copy out of the stored marker, never hand out
+    -- the marker itself).
+    local source = table.concat({
+        "local function same(a) return rawequal(a, a) end",
+        "return tostring(rawequal(9223372036854775807LL, 9223372036854775807LL)) .. '|' ..",
+        "    tostring(same(5LL)) .. '|' ..",
+        "    tostring(9223372036854775807LL + 1LL) .. '|' ..",
+        "    tostring(0xFFFFFFFFFFFFFFFFULL)",
+    }, "\n")
+    local expected = "false|true|-9223372036854775808LL|18446744073709551615ULL"
+    for _, preset in ipairs({ "balanced", "max" }) do
+        local output = assert(protect.protect(source, { preset = preset, seed = 121, vm = "on" }))
+        local chunk = assert(loadstring(output))
+        local ok, result = pcall(chunk)
+        assert(ok and result == expected,
+            "lazy i64 path changed semantics (" .. preset .. "): " .. tostring(result))
+    end
+end)
+
+test("lazy constants (phase 3a): unread constants never enter the load path", function()
+    -- Every one of these constants is cold: if the loader eagerly decoded
+    -- anything, this build could not start or would materialize plaintext.
+    local source = table.concat({
+        "local function dead()",
+        "    return 1234567890123456.25, 9007199254740993LL, 'xyzzy_unread_marker'",
+        "end",
+        "local total = 0",
+        "for i = 1, 3 do total = total + i * 4 end",
+        "return tostring(total)",
+    }, "\n")
+    for _, preset in ipairs({ "balanced", "max" }) do
+        local output = assert(protect.protect(source, { preset = preset, seed = 122, vm = "on" }))
+        local chunk = assert(loadstring(output))
+        local ok, result = pcall(chunk)
+        assert(ok and result == "24",
+            "artifact did not run correctly (" .. preset .. "): " .. tostring(result))
+    end
+end)
+
+test("lazy constants (phase 3a): the format's field names are aliased in gated artifacts", function()
+    -- The lazy markers ride the same per-build field substitution as the rest
+    -- of the format: a static reader of a gated artifact finds none of the
+    -- build-time names, in any tier.
+    local source = "local function f() return 3.25 end\nreturn f()\n"
+    local output = assert(protect.protect(source, { preset = "max", seed = 123, vm = "on" }))
+    for _, marker in ipairs({ "__F_nummask", "__F_bigint", "__F_unsigned", "__F_mix", "__F_lazy",
+            "__nummask", "__i64d", "__mix_fold" }) do
+        assert(not output:find(marker, 1, true),
+            "field name leaked into a gated artifact: " .. marker)
+    end
+end)
+
 test("option typos are rejected instead of silently ignored", function()
     local cases = {
         { "line_numbers", "weird", "line_numbers must be" },
@@ -1041,9 +1096,10 @@ test("native strings need the module and a boolean flag", function()
         "bad native strings flag accepted: " .. tostring(err2))
 end)
 
-test("prototype keys are chained in max and keep behaviour elsewhere", function()
-    -- main() opens the last prototype first, so on-demand decoding would skip
-    -- the links between it and the chunk.
+test("proto_chain is refused with the secure preset and kept elsewhere", function()
+    -- Phase 3a: the secure tier decodes prototypes independently, so the chain
+    -- (which forces ascending-id decode) is a hard build-time error there, and
+    -- max no longer turns it on by itself. Other tiers keep it.
     local source = [[
 local function f3(x) return x * 3 end
 local function f2(x) return f3(x) + 1 end
@@ -1053,20 +1109,32 @@ local function f6(n) local s = 0 for i = 1, n do s = s + f5(i) end return s end
 return f6(9)
 ]]
     local expected = assert(loadstring(source))()
-    local function build(extra)
-        return assert(protect.protect(source, {
-            preset = "max", vm = "on", seed = 8, proto_chain = extra }))
-    end
-    local on = build(true)
-    local off = build(false)
-    assert(on ~= off, "proto_chain changed nothing in the artifact")
-    assert(assert(loadstring(on))() == expected, "the chained build changed the result")
-    assert(assert(loadstring(off))() == expected, "the flat build changed the result")
 
-    -- max turns it on by default, balanced leaves it off unless asked.
+    -- In the secure tier the option is refused loudly, in the option's name.
+    local refused, err = pcall(protect.protect, source,
+        { preset = "max", vm = "on", seed = 8, proto_chain = true })
+    assert(not refused, "the secure preset accepted proto_chain")
+    assert(tostring(err):find("proto_chain", 1, true),
+        "the refusal does not name the option: " .. tostring(err))
+
+    -- max therefore builds without the chain by default, and it runs.
     local max_default = assert(protect.protect(source,
         { preset = "max", vm = "on", seed = 8 }))
-    assert(max_default == on, "max does not enable the chain by default")
+    assert(assert(loadstring(max_default))() == expected, "the max build changed the result")
+
+    -- secure_online and the pure-Lua online path (online_payload without a
+    -- native module, which the builder turns into pure_online) are refused
+    -- for the same reason.
+    local refused2, err2 = pcall(protect.protect, source,
+        { preset = "balanced", vm = "on", seed = 8, proto_chain = true, secure_online = true })
+    assert(not refused2 and tostring(err2):find("proto_chain", 1, true),
+        "the secure_online refusal does not name the option: " .. tostring(err2))
+    local refused3, err3 = pcall(protect.protect, source,
+        { preset = "balanced", vm = "on", seed = 8, proto_chain = true, online_payload = true })
+    assert(not refused3 and tostring(err3):find("proto_chain", 1, true),
+        "the pure-online refusal does not name the option: " .. tostring(err3))
+
+    -- Elsewhere the chain stays available and unchanged.
     local balanced = assert(protect.protect(source,
         { preset = "balanced", vm = "on", seed = 8 }))
     local balanced_on = assert(protect.protect(source,

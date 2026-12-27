@@ -36,6 +36,23 @@ local artifact, info = luaprotect.protect(source, {
 - `live_decoys`: run decoy prototypes once after the chunk (default: on in `max` VM builds, off elsewhere; `--no-live-decoys` opts out).
 - `pdb`: collect a debug map while the build runs and return it as `info.pdb` (see "Debug map" below). Off by default; the artifact is byte-for-byte the build without it. `entry`: the source path recorded in the map (the CLI sets it to the input it was given). `docs/pdb.md`.
 
+## Lazy decryption (gated builds, phase 3a)
+
+Gated builds — `--preset max`, `--secure-online`, `--pure-online` — do not decode their constants at load time:
+
+- **Constants materialize on first read.** Number and wide-integer constants ship in the payload as masked markers with per-build-aliased field names; the masked bytes and the marker tables are all a loader ever assembles. Reading the constant — the first `CONST`/`GETG`/`REF` operand that needs it — unmasks it in place and caches the plaintext; strings already behaved this way. An unread constant is never decoded, at load or later.
+- **Prototype records carry a factory mix.** Each prototype's records are keyed, in addition to the per-position keystream, with a mix folded from the constants that prototype references: the interned constant ids, the pool descriptor ids and the numeric fingerprints of their plaintext (a 5381-fold over `%.17g` / digit spellings — deterministic, independent of the build seed once the seed is spent). The seed alone does not open a prototype; it takes the constants themselves, which is the same factory pattern the runtime-mounted chunks use.
+- **Non-native gated builds decode prototypes independently.** No chain, no step machine: any prototype opens when the program first calls it.
+- **Native builds (`max` + `--native-*`) keep `ox_step` load-bearing.** Records are additionally wrapped under the module's key chain, and prototypes decode in ascending id order through the same `__chain_to` walk the chain build uses — so calling a high-numbered prototype pulls its predecessors along, and deleting the `ox_step` call leaves ciphertext behind (the decode-on-first-use property for those prototypes is traded for the patch-out-the-call integrity promise). Constants stay lazy in native builds.
+- **Runtime-mounted chunks fold the same factory mix.** The embedded compiler keys the records of a chunk it loads with a mix folded from that chunk's own constants (`__F_mix`), so a mounted chunk is opened by its contents, not by the build seed.
+
+Two preset semantics change with phase 3a, deliberately:
+
+- `max` no longer enables `proto_chain` by default. The chain forces ascending-id decode, which contradicts independent per-prototype decode.
+- `--proto-chain` with the secure tier is a hard build-time error naming the option. `balanced` and the other non-secure tiers keep `proto_chain` available and unchanged.
+
+Non-gated builds are byte-identical to the pre-3a builder at the same seed and options (verified at seeds 7/1002); gated artifacts change bytes as designed. Limits to know: in native builds prototypes with id ≤ the requested one decode eagerly on first touch; the dynamic-compiler path builds its wide-integer cdata eagerly at runtime-compile time (the lazy constant path covers the build-time payload); the fold binds the *fingerprint* of the referenced constants, so it refuses to open a prototype whose constants were substituted wholesale, but it is not a signature over the program.
+
 ## Per-function VM tiers (`--@vm(secure|fast|none)`, phases 2a–2b)
 
 A line comment `--@vm(secure|fast|none)` on the line immediately preceding a supported function-definition statement attaches the tier to **that function only**:

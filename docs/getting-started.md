@@ -22,7 +22,7 @@ menu draws on the alternate screen, so nothing lands in your scrollback
 and your shell screen comes back exactly as it was when you leave --
 menu actions run inside that same buffer, so the screen never flips to
 your shell and back. The items follow the workflow -- `Protection >`,
-`Server >`, then Doctor and Clean -- and the
+`Server >`, then Doctor, Clean and Explain an error -- and the
 menu loops back after each
 action. Without a usable terminal (pipes, `TERM=dumb`, or a window
 smaller than 72x22) it automatically falls back to the classic
@@ -32,13 +32,16 @@ the block for the new size (and switches to the numbered form below
 72x22). Every step below is also a
 subcommand of it (`sh manage.sh protect app.lua`, `sh manage.sh clean`,
 `sh manage.sh server-setup`, `sh manage.sh approve --hwid HEX --days 30`,
+`sh manage.sh explain`,
 `sh manage.sh protect --online|--lease|--offline [script] [--target windows|host]`)
 for scripting. The top level is short: `Protection >` (Online Mode --
 real protection, the code lives on the server and needs internet every
 run; Lease only -- the server checks the license once and the app runs
 offline until it expires; Offline -- no server at all, just hides the
 code), `Server >` (status, approving a machine, running the server,
-setup, revoking a build), Doctor and Clean. Each protection flow asks
+setup, revoking a build), Doctor, Clean and Explain an error (paste a crash
+report from a `--pdb` build, get the source line back -- read-only, and the
+only one of them that needs no build). Each protection flow asks
 for exactly two things -- which `.lua` file to build, and which computer
 the app will run on: a `Build for: Windows` / `This computer` screen,
 with `Build for: Windows` first and selected by default (Enter means

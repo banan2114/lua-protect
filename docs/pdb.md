@@ -161,44 +161,115 @@ different, this section is what the code does and §6 says why it changed.
 
 ## 3. Lookup UX (`manage.sh`)
 
-One new item on the main screen, next to Doctor and Clean:
+One item on the main screen, next to Doctor and Clean:
 
 ```
-Protection > Build / Server / Doctor / Clean / **Explain an error** / Quit
+Protection > Server / Doctor / Clean / **Explain an error** / Quit
 ```
 
-Flow: paste the error (the line, plus the stack if there is one), blank line
-to finish. The parser takes whatever identifiers it finds — the function and
-line the runtime prints, and `proto`/`pc` once the runtime footer of §6
-exists. Then:
+The menu item pastes the report — the error line, plus the traceback if there
+is one, an empty line to finish — and prints the source location. The engine
+behind it is `tools/pdb.lua`, which is a command of its own as well:
 
 ```
-$ sh manage.sh explain
-Paste the error line(s), then an empty line:
-  load_config:34: attempt to index a nil value (field 'config')
-  at [proto 12, pc 87, fp 1f3a9c2b0c41]     <- the §6 footer
->
-dist/app.max.lua    fp 1f3a9c2b0c41    stage 1    proto 12
-  pc 87                       ->  src/app.lua:42:11
-  function       load_config   (defined at src/app.lua:34)
-  locals         slot 3 = config     <- the value being indexed here
-  upvalues       DEFAULTS
+luajit tools/pdb.lua explain [--text FILE] [--fp FP] [--map PATH] [--dir DIR]
+                             [--local] [--url URL] [--token TOKEN]
 ```
 
-The `at [proto N, pc M, fp F]` line is the §6 runtime footer, and it is what
-makes the pc exact. Without it the parser has only the function and its
-definition line: the PDB can then name the function and its locals, and must
-say plainly that the statement is a guess over that prototype rather than
-pointing at one pc.
+- `--text FILE` the report; `-` or nothing reads stdin. `--fp` supplies the
+  build mark when the pasted text does not carry one (`LP_BUILD_MARK=1
+  <artifact>` prints it). `--map PATH` reads one map file (the
+  `<artifact>.pdb.json` the build wrote) instead of a directory.
+- `--dir DIR` where the maps live; the manager passes `server-data/pdb`, the
+  default here is the same. `--local` never asks the server.
+- `--url` / `--token` default to `$LP_ADMIN_URL` / `$ACTIVATION_ADMIN_TOKEN`,
+  the same two the `admin` commands use.
 
-Exit codes: `0` explained, `2` no PDB for that fingerprint (the build was
-made in release mode, or the file was never uploaded — say which), `3` the
-input was not an error line. The command is read-only: it never starts the
-server, never writes to `server-data/`.
+### What it prints
 
-If the PDB is not in the local `server-data/pdb/`, the manager asks the
-server (`GET /admin/pdb/<fp>`, admin-authenticated — that route exists, §6);
-the first cut of the command reads the local file only.
+A report with the §6 footer, whose pc the map has:
+
+```
+$ luajit tools/pdb.lua explain --text crash.txt --map dist/app.max.lua.pdb.json
+build 1f3a9c2b0c41   entry src/app.lua
+  built with preset max, seed 4211, dialect lua51
+  proto 12   load_config          stage 1
+  pc 87              -> src/app.lua:42:11
+  function           load_config   defined at src/app.lua:34
+  locals             slot 1 = path   slot 2 = config   slot 3 = DEFAULTS
+  upvalues           DEFAULTS
+  value          the nil value is local 'config' (slot 2 of load_config)
+```
+
+The same report without the footer — the shape every build produces today,
+because the footer is §6's runtime change:
+
+```
+  proto 12   load_config          stage 1
+  function           load_config   defined at src/app.lua:34
+
+  statement      not determined: the runtime prints the function's definition
+                 line, and this report carries no pc. Not a guess -- the
+                 map's candidate source lines are 35, 37, 42 (12 mapped pcs;
+                 every other pc is on the definition line).
+                 A report carrying [proto N, pc M, fp F] pins the exact one.
+  locals             slot 1 = path   slot 2 = config   slot 3 = DEFAULTS
+  upvalues           DEFAULTS
+  value          the error names no variable: the locals above are the
+                 prototype's, and without the pc nothing says which one was nil.
+```
+
+That is the whole honesty rule: the runtime names the chunk and the function's
+*definition* line, so without a pc the answer is the prototype, its locals and
+the candidate lines — never one of them picked. `(local 'config')` in the
+message, when the runtime manages to print one, is matched against the map's
+`locals` and named with its slot; `(field 'x')`/`(global 'x')` are reported as
+named but un-slotted, since the map holds no field names.
+
+### Exit codes
+
+| code | meaning |
+|---|---|
+| `0` | a location was printed: the pc's `file:line:col`, or the prototype's definition line |
+| `1` | the map was found and the report explained, but no single location is determined: a loader refusal, a refusal by name, or a definition line several prototypes share |
+| `2` | no map for that build: `no pdb for build <fp>`, where it looked, and the server's own answer when it asked |
+| `3` | the text is not a crash report, names no build mark, or carries an `LPREP1` line (whose `build=` is a module salt, not the 12-hex mark) |
+
+`2` is also what a tool problem exits with — an unreadable `--text`, a `--map`
+that is not a map, a `--map` built for another fingerprint, a bad option —
+since none of those is an answer about the crash. The difference is in the
+message, not the number: `no pdb for build <fp>` is about the build, `the pdb
+at <path> is for build <fp>, not <fp>` is about the file that was named.
+
+Exit `2` is deliberate: a build made without `--pdb` has no map at all, and the
+message says so and names the command that uploads one. Nothing is ever
+fabricated to avoid an exit code — a refusal such as `damaged payload` is a
+loader refusal, not an application error, and it prints no source line.
+
+The command is read-only: it never starts the server, never writes to
+`server-data/`, and never touches an artifact.
+
+### Getting the map onto the machine
+
+The manager looks in `server-data/pdb/<fp>.json` first and asks the admin API
+(`GET /admin/pdb/<fp>`, §6) only when that misses. On a support laptop there is
+no server, so the map comes to the map — or the operator goes to it:
+
+```
+# on the server: pull one map into the local server-data/pdb/, where the
+# manager looks first. The fp is validated here, before anything is sent.
+luajit tools/activate.lua admin pdb-get --fp 1f3a9c2b0c41 \
+    --out server-data/pdb/1f3a9c2b0c41.json
+
+# or on the server box itself, with no copy at all:
+ssh server 'cd /srv/lua-protect && sh manage.sh explain'
+```
+
+`pdb-get` is the read side of the `pdb-post` route and reuses its curl + bearer
+plumbing: `--fp` must be 12 lowercase hex digits (refused locally, exit `2`,
+nothing sent), `--out` writes the bytes and without it they go to stdout, and a
+server with no such map exits non-zero with `no pdb for build <fp>` plus the
+server's own `{"error": ...}`.
 
 ## 4. MVP: the Lua VM only
 
@@ -268,7 +339,10 @@ rather than chosen:
 - The error line says the chunk name (`app.lua:34`), not `load_config`, and
   `--line-numbers exact` on the same source says `app.lua:37` — the line the
   map points at. The `at [proto N, pc M, fp F]` footer that would name the exact
-  pc is §6's next step and does not exist yet.
+  pc is §6's next step and does not exist yet, so `manage.sh explain` resolves
+  this pair to the prototype: `load_config`, its locals with `config` at slot 2,
+  the candidate lines 34..40, and the plain statement that the statement is not
+  determined. `src/app.lua:37:15` arrives with the footer.
 
 Acceptance for the first implementation: this pair (artifact + PDB) must render
 `src/app.lua:37` and `config`; the same artifact with **no** PDB must render
@@ -357,9 +431,11 @@ Acceptance — what is checked, and where:
    `pdb = true`, asserts a pc of the `load_config` proto resolves to line 37
    with a column, that the local named `config` is in the map with the slot the
    compiler gave it, and that the artifact still reports line 34 while an
-   `--line-numbers exact` build reports line 37. `manage.sh explain` itself does
-   not exist yet, so the rendering in §3/§5 is what the manager will do with
-   this document, not something the suite runs.
+   `--line-numbers exact` build reports line 37. The lookup itself is
+   `tests/pdb.lua`: it builds a fixture with `--pdb`, crashes it, and explains
+   the captured paste, so §3's rendering is the tool's own output rather than a
+   sketch (the pc row is exercised with a synthetic footer, since the runtime
+   does not print one until §6's change lands).
 2. **Byte identity with `--pdb` on and off.** Same test, plus `tests/luavm.lua`
    ("pdb: sparse map keyed by runtime pc, and the artifact does not move") at
    the emitter. Measured by hand as well: `balanced` and `max` at seeds 4211 and
@@ -398,7 +474,10 @@ Acceptance — what is checked, and where:
 - **Fetch — implemented (server side)**: `GET /admin/pdb/<fp>`, same guard
   and the same fingerprint rule, `200` with the stored bytes
   (`application/json`) or `404` when there is none. There is deliberately no
-  listing endpoint.
+  listing endpoint. The client half is `activate admin pdb-get --fp <fp>
+  [--out FILE]`: the same pre-flight fingerprint rule as `pdb-post` (refused
+  locally, exit `2`, nothing sent), the bytes saved to `--out` or printed to
+  stdout, and a non-zero exit naming the build when the server has none.
 - **Upload — implemented (build side)**: `luajit tools/activate.lua admin
   pdb-post --file <out>.pdb.json` reads the map, takes `fp` from the map's own
   `"fp"`, refuses locally -- exit `2`, nothing sent -- when the file is not a
@@ -416,10 +495,10 @@ Acceptance — what is checked, and where:
   retried and nothing is queued: the map sits next to the artifact, and
   `pdb-post --file` is the retry.
 - **Not implemented yet, and this is what the feature still needs**: the
-  runtime footer above, and the `sh manage.sh explain` command itself -- the
-  one that reads `ftrace`/a pasted traceback, finds the map by `fp` and prints
-  `file:line`. The server half, the build half and the upload are in place;
-  those two are the rest.
+  runtime footer above, and that is all of it. The server half, the build half,
+  the upload, the fetch (`pdb-get`) and the lookup (`manage.sh explain`,
+  `tools/pdb.lua`) are in place; everything the lookup prints without the
+  footer is the prototype and its locals, marked as such (§3).
 - **Natural next targets** after the Lua VM: the native module (MSVC `.pdb`
   for Windows and DWARF for ELF are already produced by the build, and
   `native/ox.c` notes the PDB path in its crash text), and `--payload-stages`

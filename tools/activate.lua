@@ -68,6 +68,11 @@ usage: luajit tools/activate.lua <command> [options]
                                       /admin/pdb/<fp> (docs/pdb.md); the fp is
                                       the file's own "fp", checked before
                                       anything is sent
+                      pdb-get --fp FP [--out PATH]
+                                      fetch a map back from /admin/pdb/<fp>
+                                      (stdout, or PATH); --fp is checked here
+                                      before anything is asked, and a build
+                                      with no map is a clear refusal
                     `--json` prints the raw reply instead of a summary.
 ]])
 end
@@ -237,6 +242,28 @@ local function admin(argv)
             fields[key] = value
             j = j + 2
         end
+    end
+
+    -- pdb-get is answered by tools/pdb.lua's fetch, so `explain` and this
+    -- command ask the server the same question the same way (docs/pdb.md §3).
+    if command == "pdb-get" then
+        if not fields.fp then
+            die("pdb-get needs --fp (the 12-hex build mark; LP_BUILD_MARK=1 <artifact> prints it)")
+        end
+        -- The only thing that may become a path on the server: 12 lowercase hex
+        -- digits. Checked here, so a typo or `../` never leaves this machine.
+        if #fields.fp ~= 12 or fields.fp:find("[^0-9a-f]") then
+            die("--fp " .. fields.fp .. ": a pdb fp is 12 lowercase hex digits "
+                .. "(the build mark, docs/pdb.md section 2)")
+        end
+        local pdb = require("tools.pdb")
+        local map, err = pdb.fetch{ url = url, token = token, fp = fields.fp, curl = curl }
+        if not map then die(err) end
+        write_out(map, fields.out)
+        if fields.out then
+            io.write(string.format("pdb %s saved: %d bytes, %s\n", fields.fp, #map, fields.out))
+        end
+        return 0
     end
 
     local path, body, method = nil, nil, "GET"

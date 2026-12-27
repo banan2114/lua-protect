@@ -2799,5 +2799,82 @@ test("tiers 2b none: opaque_predicates and proxify no longer collide (regression
     assert(loadstring(out, "@opaque-proxify.lua")() == 8)
 end)
 
+-- PDB collection (docs/pdb.md §2/§6 steps 1-3). The map is a side channel:
+-- collected only when asked, keyed by the pc the *runtime* numbers (the token a
+-- record lands on), and never a byte of the artifact.
+test("pdb: sparse map keyed by runtime pc, and the artifact does not move", function()
+    local source = table.concat({
+        "local function load_config(path)",       -- 1
+        "    local config = read_json(path)",     -- 2
+        "    local retries = config.retries",     -- 3
+        "    return retries",                     -- 4
+        "end",                                   -- 5
+        "return load_config('x')",               -- 6
+    }, "\n")
+    local options = { seed = 91, line_numbers = "exact" }
+
+    local plain = vm.emit(vm.compile(source, "lua51"), "pdb.lua", options)
+    assert(vm.pdb_take() == nil, "a build that never asked handed back a map")
+
+    vm.pdb_begin()
+    local program = vm.compile(source, "lua51")
+    assert(type(program.__pdb) == "table", "the request did not reach the program")
+    local built = vm.emit(program, "pdb.lua", options)
+    local map = vm.pdb_take()
+    assert(built == plain, "--pdb changed the artifact")
+    assert(vm.pdb_take() == nil, "the map was handed out twice")
+    assert(type(map) == "table", "no map")
+
+    local seen, load_config = 0, nil
+    for id, entry in pairs(map) do
+        seen = seen + 1
+        local proto = program.protos[tonumber(id)]
+        assert(proto, "the map names a prototype the program does not have: " .. tostring(id))
+        local pcs = 0
+        for token, at in pairs(entry.pc) do
+            pcs = pcs + 1
+            assert(type(token) == "number" and token >= 1 and token == math.floor(token),
+                "a pc key is not a pc: " .. tostring(token))
+            assert(type(at.line) == "number" and at.line >= 1, "a pc has no line")
+            assert(at.col == nil or (type(at.col) == "number" and at.col >= 1),
+                "a pc has a column that is not a column")
+            assert(at.line ~= entry.defined.line,
+                "pc " .. tostring(token) .. " is not sparse: it repeats the definition line")
+        end
+        -- §2's sanity checks, against the same numbers the artifact stores
+        -- (__F_linedefined, __F_slots, #__F_up) and the instruction count.
+        assert(pcs <= entry.code, "#pcs > #code for proto " .. tostring(id))
+        assert(entry.defined.line == math.max(proto.linedefined or 0, 1),
+            "defined.line is not __F_linedefined for proto " .. tostring(id))
+        for slot in pairs(entry.locals) do
+            assert(slot <= (proto.slots or 0),
+                "local slot " .. tostring(slot) .. " is outside __F_slots")
+        end
+        for index in pairs(entry.upvalues) do
+            assert(index <= #(proto.upvalues or {}),
+                "upvalue " .. tostring(index) .. " is outside __F_up")
+        end
+        if entry.defined.line == 1 and pcs > 0 then load_config = entry end
+    end
+    assert(seen > 0, "the map is empty")
+
+    -- §5's case, at the emitter: the indexing pc resolves to the statement, and
+    -- the column is the first byte of the expression that owns the GETTABLE.
+    -- No source pass runs here, so the column is the author's: `config` starts
+    -- at byte 21 of "    local retries = config.retries".
+    assert(load_config, "the map has no entry for the function at line 1")
+    local found, col = false, nil
+    for _, at in pairs(load_config.pc) do
+        if at.line == 3 then found = true; col = at.col or col end
+    end
+    assert(found, "no pc of load_config resolves to line 3")
+    assert(col == 21, "the indexing pc points at byte " .. tostring(col) .. ", not 21")
+
+    local names = {}
+    for _, name in pairs(load_config.locals) do names[name] = true end
+    assert(names.config, "the map lost the local that was indexed")
+    assert(names.path, "the map lost the parameter")
+end)
+
 print(string.format("\n%d/%d VM tests passed", total - failed, total))
 if failed > 0 then os.exit(1) end

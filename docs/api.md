@@ -34,6 +34,7 @@ local artifact, info = luaprotect.protect(source, {
 - `honeypot`: plant a break-glass canary tag in the decoy paperwork (`--honeypot` / `--no-honeypot`); the tag is reported back as `info.honeypot_tag` for registration as `ACTIVATION_HONEYPOT_TAGS` on the server (`docs/anti-ai.md`, `server/README.md`).
 - `provenance`: one printable ownership line (<=160 bytes) prepended to the artifact with its build record; `--provenance` on the CLI.
 - `live_decoys`: run decoy prototypes once after the chunk (default: on in `max` VM builds, off elsewhere; `--no-live-decoys` opts out).
+- `pdb`: collect a debug map while the build runs and return it as `info.pdb` (see "Debug map" below). Off by default; the artifact is byte-for-byte the build without it. `entry`: the source path recorded in the map (the CLI sets it to the input it was given). `docs/pdb.md`.
 
 ## Per-function VM tiers (`--@vm(secure|fast|none)`, phases 2a–2b)
 
@@ -135,8 +136,45 @@ Builds whose source contains no `--@vm` are byte-identical to the pre-2a builder
 
 Attributed builds report `info.tiers`: a list of `{ line, tier, name }` for every recognized attribute, in file order of attachment. Attribute-free builds carry no `tiers` field.
 
+## Debug map (`--pdb`)
+
+`--pdb` is a second output of the build, never a field of the artifact
+(`docs/pdb.md` is the specification and the data model):
+
+```sh
+luajit tools/luaprotect.lua src/app.lua -o dist/app.lua --pdb
+# writes dist/app.lua and dist/app.lua.pdb.json
+```
+
+- The map is `{version: 1, fp, source_mark, built_at, entry, options, protos}`
+  where `protos.<id>.pc.<token>` is a sparse `{file, line, col}` and
+  `protos.<id>.locals` / `upvalues` are the names the artifact stores as
+  `(stripped)`. One entry per prototype, keyed the way the runtime numbers it.
+- **The artifact does not change.** Same source, same seed, same options ⇒ the
+  same bytes with and without `--pdb`; the map is collected on the side
+  (`vm.pdb_begin`/`vm.pdb_take` in `tools/luavm.lua`) and turned into the
+  document by `protect()` (`info.pdb`), which still writes no files. `built_at`
+  is re-stamped by the CLI, so two writes of one build differ only in that
+  field.
+- **Columns are the compiler's.** The builder's source pass preserves line
+  numbers but can change a line's length, so `col` points at the same token in
+  the line the VM compiled, not necessarily at the same byte of the file on
+  disk (`docs/pdb.md` §2 measures the §5 fixture: byte 15 there, byte 21 in the
+  author's file).
+- **Refused, naming `--pdb`**, where the map would describe something the
+  runtime does not do: `vm = "off"` / `--preset fast`, any dialect other than
+  `lua51`, `--vm selective` / `--vm except`, and `--payload-stages N` with
+  `N > 1`. The CLI also refuses `--pdb` without `-o` (exit `2`, before the
+  build) and a build that fell back to source obfuscation (exit `1`, no empty
+  file). `--@vm` tiers are allowed; the map covers the VM half only.
+- The flag is not in `--help` yet: the help text is checked against a flag count
+  quoted in `README.md`, which this change does not touch.
+
 ## `info` Fields
 
 Contains resolved build metadata: `preset`, `dialect`, `dialect_reason` (why auto-detection chose a non-`lua51` dialect; absent for the `lua51` default and for explicit choices), `seed`, `vm_used`, `size_in`, `size_out`, and optional payload/stage digests. Attributed builds report `info.tiers` (see the tiers section above).
+Builds made with `pdb = true` report `info.pdb`, the §2 document above (and
+`info.pdb_map` never survives: it is the collector's raw state and is removed
+by `protect()`).
 
 Run `luajit tools/luaprotect.lua --help all` for the complete list of CLI flags.

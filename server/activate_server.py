@@ -27,6 +27,7 @@ import json
 import math
 import os
 import shutil
+import signal
 import struct
 import sys
 import threading
@@ -268,10 +269,14 @@ class StoreCorrupt(RuntimeError):
     considered broken. `main()` turns this into stderr + exit 1.
     """
 
-    def __init__(self, path: str, copy_path: str | None, reason: str):
+    def __init__(self, path: str, copy_path: str | None, reason: str,
+                 hint: str | None = None):
         self.path = path
         self.copy_path = copy_path
         self.reason = reason
+        # What the operator should do about it, when the file is not the
+        # snapshot (the replay log has no `.bak` to restore).
+        self.hint = hint
         super().__init__("store %s is unreadable (%s); a copy is at %s"
                          % (path, reason, copy_path or "(none: the copy failed)"))
 
@@ -286,7 +291,8 @@ def _store_fatal(broken: StoreCorrupt) -> str:
     lines.append("activate: FATAL: refusing to start empty: that forgets the "
                  "deny/revoke lists and the replay window, so a revoked build "
                  "would lease again.")
-    lines.append("activate: restore it from %s.bak, or delete the broken file "
+    lines.append(broken.hint or
+                 "activate: restore it from %s.bak, or delete the broken file "
                  "to start empty on purpose." % broken.path)
     return "\n".join(lines)
 
@@ -435,7 +441,22 @@ class Store:
     -- the quota counts distinct machines over the store's lifetime, and only
     an admin `deny` takes one back.
 
-    Two rules keep that file from costing you a release:
+    Three files, because the two things it stores have different durability
+    needs. The replay window has to be durable *before* the reply goes out --
+    a nonce answered but forgotten is a captured request line that can be
+    replayed once -- while the rest (counters, the request log, honeypots) is
+    operator bookkeeping that can trail memory by a fraction of a second:
+
+    * `<path>` -- the snapshot: nonces, machines, approvals, denied, revoked,
+      requests, honeypots, as one JSON object. Written by `_save` when the
+      batch is due (see `_mark_dirty`), immediately for an admin decision,
+      and on `close`.
+    * `<path>.nonces` -- append-only log, one JSON line per accepted nonce,
+      fsynced inside `accept`. Replayed over the snapshot on load and
+      truncated once a snapshot holds its records.
+    * `<path>.bak` -- the previous snapshot, one generation, kept by `_save`.
+
+    Two rules keep those files from costing you a release:
 
     * A missing file starts empty (first run); a file that exists but cannot be
       read is fatal (`StoreCorrupt`) -- never a silent empty start, which would
@@ -445,12 +466,34 @@ class Store:
       those bytes reuses it instead of writing another (`_corrupt`).
     * Every save keeps exactly one previous generation in `<path>.bak` (see
       `_save`), so "restore it from the backup" is a real answer.
+
+    The log has one rule of its own: only its *last* line can be torn (a crash
+    in the middle of an append), so a torn tail is dropped and the file is
+    truncated back to the last whole record; anything unreadable earlier is
+    corruption like any other and stops the start with a copy kept.
     """
 
-    def __init__(self, path: str | None, window: int):
+    # How much bookkeeping may be in memory only: whichever comes first.
+    # Small enough that a kill loses a fraction of a second of request-log
+    # entries, large enough that a burst of activations shares one rewrite.
+    FLUSH_SECONDS = 0.25
+    FLUSH_EVENTS = 256
+
+    def __init__(self, path: str | None, window: int, flush: str = "batch"):
+        # flush="every-event" is the pre-log behaviour (a full snapshot after
+        # each change). Nothing in the server uses it; the bench does, to
+        # price the split against what it replaced, and the durability tests
+        # use it where they want a generation boundary per mutation.
+        if flush not in ("batch", "every-event"):
+            raise ValueError("flush wants 'batch' or 'every-event'")
+        self.flush = flush
         self.path = path
         self.window = window
         self.lock = threading.Lock()
+        self.log_path = path + ".nonces" if path else None
+        self._dirty = 0
+        self._saves = 0
+        self._last_flush = time.monotonic()
         self.nonces: dict[str, int] = {}
         self.machines: dict[str, int] = {}
         # The approval flow (ACTIVATION_APPROVE). Three sets and one log:
@@ -475,7 +518,7 @@ class Store:
         self.honeypot_hits: dict[str, dict] = {}
         self._load()
 
-    def _quarantined_copy(self) -> str | None:
+    def _quarantined_copy(self, path: str | None = None) -> str | None:
         """An existing `<path>.corrupt-*` holding exactly the broken bytes.
 
         `None` when there is no such copy -- including when a stored copy
@@ -483,11 +526,12 @@ class Store:
         the caller copies the file as it always did, and the copy-failure path
         below still reports a real failure.
         """
-        folder = os.path.dirname(self.path) or "."
-        prefix = os.path.basename(self.path) + ".corrupt-"
+        broken_path = path or self.path
+        folder = os.path.dirname(broken_path) or "."
+        prefix = os.path.basename(broken_path) + ".corrupt-"
         try:
             names = sorted(os.listdir(folder))
-            broken = _file_digest(self.path)
+            broken = _file_digest(broken_path)
         except OSError:
             return None
         for name in names:
@@ -501,7 +545,7 @@ class Store:
                 continue
         return None
 
-    def _corrupt(self, reason: str) -> StoreCorrupt:
+    def _corrupt(self, reason: str, path: str | None = None) -> StoreCorrupt:
         """Keep a byte-for-byte copy of the broken file and describe it.
 
         The copy is what an operator can inspect (or hand to a bug report)
@@ -516,26 +560,47 @@ class Store:
         is written; different bytes are a different corruption and still get
         their own copy.
         """
-        same = self._quarantined_copy()
+        broken_path = path or self.path
+        same = self._quarantined_copy(broken_path)
         if same is not None:
-            return StoreCorrupt(self.path, same, reason)
+            return StoreCorrupt(broken_path, same, reason, self._log_hint(broken_path))
         stamp = int(time.time())
-        copy_path = "%s.corrupt-%d" % (self.path, stamp)
+        copy_path = "%s.corrupt-%d" % (broken_path, stamp)
         serial = 1
         while os.path.exists(copy_path):
-            copy_path = "%s.corrupt-%d.%d" % (self.path, stamp, serial)
+            copy_path = "%s.corrupt-%d.%d" % (broken_path, stamp, serial)
             serial += 1
         try:
-            shutil.copyfile(self.path, copy_path)
+            shutil.copyfile(broken_path, copy_path)
         except OSError as failed:
-            return StoreCorrupt(self.path, None,
+            return StoreCorrupt(broken_path, None,
                                 "%s; keeping a copy failed too: %s"
-                                % (reason, failed.strerror or failed))
-        return StoreCorrupt(self.path, copy_path, reason)
+                                % (reason, failed.strerror or failed),
+                                self._log_hint(broken_path))
+        return StoreCorrupt(broken_path, copy_path, reason, self._log_hint(broken_path))
+
+    def _log_hint(self, broken_path: str) -> str | None:
+        """The way out when it is the replay log, not the snapshot, that broke.
+
+        Deleting the log is the only repair it has (there is no `.bak` of an
+        append-only file), and it costs exactly what the file held: the
+        nonces accepted since the last snapshot -- a bounded replay window the
+        operator is choosing to give up.
+        """
+        if broken_path != self.log_path:
+            return None
+        return ("activate: the snapshot is untouched; delete %s to drop the "
+                "nonces accepted since the last snapshot -- those request "
+                "lines could then be replayed once -- or copy it away first."
+                % broken_path)
 
     def _load(self):
-        if not self.path or not os.path.exists(self.path):
-            return
+        """Read the snapshot, then replay the log over it -- in that order."""
+        if self.path and os.path.exists(self.path):
+            self._load_snapshot()
+        self._load_nonce_log()
+
+    def _load_snapshot(self):
         try:
             with open(self.path, "r", encoding="utf-8") as handle:
                 data = json.load(handle)
@@ -566,6 +631,139 @@ class Store:
             # map belongs, and so on). Same rule as above: say it, do not guess.
             raise self._corrupt("unexpected structure: %s" % bad) from bad
 
+    def _load_nonce_log(self):
+        """Replay the nonces accepted since the last snapshot.
+
+        Only the last line can be torn (a crash in the middle of the append),
+        so an unreadable *last* line is dropped and the file is truncated back
+        to the last whole record; an unreadable line anywhere else is
+        corruption, with the same copy-and-refuse rule as the snapshot.
+        Replaying is idempotent: a record the snapshot already holds writes the
+        same nonce/time pair again, which is why the truncation can lag the
+        snapshot by a crash without consequence.
+        """
+        if not self.log_path or not os.path.exists(self.log_path):
+            return
+        try:
+            with open(self.log_path, "rb") as handle:
+                raw = handle.read()
+        except OSError as bad:
+            raise self._corrupt("cannot read it: %s"
+                                % (bad.strerror or bad), self.log_path) from bad
+        now = int(time.time())
+        lines = raw.split(b"\n")
+        if lines[-1] == b"":                 # the file ends with a newline
+            lines.pop()
+        good = 0                             # bytes covered by whole records
+        for index, line in enumerate(lines):
+            last = index == len(lines) - 1
+            try:
+                record = json.loads(line.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError) as bad:
+                if last:
+                    break                    # torn tail: the append never finished
+                raise self._corrupt("line %d is not JSON (%s)" % (index + 1, bad),
+                                    self.log_path) from bad
+            try:
+                key, stamp = record["k"], record["v"]
+                if (not isinstance(key, str) or len(key) != 16
+                        or key.strip("0123456789abcdef")
+                        or isinstance(stamp, bool) or not isinstance(stamp, int)):
+                    raise TypeError("wants {k: 16 hex, v: unix time}")
+            except (KeyError, TypeError) as bad:
+                raise self._corrupt("line %d is not a nonce record: %s"
+                                    % (index + 1, bad), self.log_path) from bad
+            good += len(line) + 1
+            if stamp > now - self.window:    # expired records need no replay
+                self.nonces[key] = max(stamp, self.nonces.get(key, stamp))
+        if good > len(raw):
+            # The record parsed but its newline did not land: end the line so
+            # the next append starts on a whole one (truncating "up" to `good`
+            # would extend the file with NULs and break the next load).
+            self._close_last_line()
+        elif good != len(raw):
+            self._truncate_log(good)
+
+    def _close_last_line(self) -> None:
+        """Terminate a record whose trailing newline was lost, durably."""
+        try:
+            with open(self.log_path, "a", encoding="utf-8") as handle:
+                handle.write("\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+        except OSError as bad:
+            raise StoreCorrupt(self.log_path, None,
+                               "cannot finish the last record: %s"
+                               % (bad.strerror or bad),
+                               "activate: the snapshot is untouched; copy %s "
+                               "away and delete it to start again." % self.log_path) from bad
+
+    def _truncate_log(self, size: int) -> None:
+        """Cut the log back to `size` bytes and make that durable.
+
+        Fatal when it fails: the next append would land behind a torn record
+        and turn a recoverable tail into a log no start can read.
+        """
+        if not self.log_path or not os.path.exists(self.log_path):
+            return
+        try:
+            with open(self.log_path, "r+b") as handle:
+                handle.truncate(size)
+                handle.flush()
+                os.fsync(handle.fileno())
+        except OSError as bad:
+            raise StoreCorrupt(self.log_path, None,
+                               "cannot truncate the torn tail: %s"
+                               % (bad.strerror or bad),
+                               "activate: the snapshot is untouched; copy %s "
+                               "away and delete it to start again." % self.log_path) from bad
+
+    def _append_nonce(self, key: str, stamp: int) -> None:
+        """Make one accepted nonce durable before its reply goes out.
+
+        The snapshot is batched; this is not, on purpose. A nonce that is
+        answered but forgotten is a captured request line that can be replayed
+        once -- the one thing this window exists to stop -- so it costs one
+        small fsynced append per activation instead of a rewrite of the store.
+        """
+        if not self.log_path:
+            return
+        created = not os.path.exists(self.log_path)
+        line = json.dumps({"k": key, "v": stamp}) + "\n"
+        with open(self.log_path, "a", encoding="utf-8") as handle:
+            handle.write(line)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if created:
+            # The append created the file, so the write is only half durable:
+            # the bytes are on disk but the *name* is a directory entry, and a
+            # crash before the directory is fsynced can leave a log that is not
+            # there -- exactly the lost nonce this write exists to prevent.
+            # Only on creation: later appends add no entry, and the file's own
+            # fsync above already covers their bytes.
+            _fsync_dir(os.path.dirname(os.path.abspath(self.log_path)))
+
+    def _mark_dirty(self) -> None:
+        """Memory is ahead of the file: write it when the batch is worth it.
+
+        Called with the lock held, by the handlers' bookkeeping
+        (`note_request`, `note_honeypot`) and by `accept`. Admin decisions do
+        not come through here -- they call `_save` directly, because an
+        operator who just pressed approve should not learn about a lost
+        approval from a crash.
+        """
+        self._dirty += 1
+        if (self.flush == "every-event"
+                or self._dirty >= self.FLUSH_EVENTS
+                or time.monotonic() - self._last_flush >= self.FLUSH_SECONDS):
+            self._save()
+
+    def close(self) -> None:
+        """Write what the batching still owes: shutdown, tests, a clean stop."""
+        with self.lock:
+            if self._dirty:
+                self._save()
+
     def _save(self):
         """Write the store so a crash cannot leave a half-written file.
 
@@ -581,6 +779,10 @@ class Store:
         nobody can tell apart.
         """
         if not self.path:
+            # Memory-only store (`ACTIVATION_STORE` unset): nothing to write,
+            # but clear the batch so `_mark_dirty` stops asking every event.
+            self._dirty = 0
+            self._last_flush = time.monotonic()
             return
         payload = json.dumps({
             "nonces": self.nonces,
@@ -613,6 +815,14 @@ class Store:
             _fsync_dir(folder)
         os.replace(tmp, self.path)
         _fsync_dir(folder)
+        # The snapshot now holds every nonce the log has: the log can start
+        # over. A crash between the rename above and this truncation only
+        # means the same records are replayed over a snapshot that already
+        # has them (idempotent by construction, see `_load_nonce_log`).
+        self._truncate_log(0)
+        self._dirty = 0
+        self._saves += 1
+        self._last_flush = time.monotonic()
 
     # ------------------------------------------------------------- approvals --
     def note_request(self, hwid: bytes, fingerprint: bytes, tag: bytes,
@@ -632,7 +842,7 @@ class Store:
             entry["fp"] = fingerprint.hex()
             entry["tag"] = tag.hex()
             self.requests[key] = entry
-            self._save()
+            self._mark_dirty()
 
     def note_honeypot(self, tag: bytes, hwid: bytes, fingerprint: bytes,
                       now: int) -> None:
@@ -651,7 +861,7 @@ class Store:
             entry["hwid"] = hwid.hex()
             entry["fp"] = fingerprint.hex()
             self.honeypot_hits[key] = entry
-            self._save()
+            self._mark_dirty()
 
     def decision(self, hwid: bytes, fingerprint: bytes,
                  now: int | None = None) -> str | None:
@@ -794,7 +1004,8 @@ class Store:
                 return E_QUOTA
             self.nonces[key] = now
             self.machines[machine] = live + 1
-            self._save()
+            self._append_nonce(key, now)     # durable before the reply
+            self._mark_dirty()
         return None
 
 
@@ -2163,10 +2374,26 @@ def main():
     if config.host not in ("127.0.0.1", "localhost", "::1"):
         print("activate: reachable from other hosts -- terminate TLS in front",
               file=sys.stderr)
+
+    def _stop(signum, frame):
+        # One shutdown path for both ways out: Ctrl-C already raises this,
+        # `systemctl stop` / `docker stop` send SIGTERM, and the batch has to
+        # be flushed on either (see the `Store` docstring for the loss window).
+        raise KeyboardInterrupt
+
+    try:
+        signal.signal(signal.SIGTERM, _stop)
+    except (AttributeError, ValueError, OSError):
+        pass                      # no SIGTERM here (Windows), or not main thread
+
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
+    finally:
+        # Whatever the batching still owes goes out on a clean stop. A SIGKILL
+        # or a power cut is the documented loss window (`Store.FLUSH_SECONDS`).
+        config.store.close()
 
 
 if __name__ == "__main__":

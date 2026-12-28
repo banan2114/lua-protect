@@ -186,6 +186,52 @@ certificate storage, the apt source/keyring `setup.sh` added and the port
 flag is behind its own confirmation (`--yes` skips them), and re-running
 the script is safe.
 
+## What the store keeps on disk
+
+`ACTIVATION_STORE` points at a snapshot and its two neighbours, in the same
+directory:
+
+| file | what it holds | written |
+|---|---|---|
+| `store.json` | nonces, `machines`, `approvals`, `denied`, `revoked`, `requests`, `honeypots` | batched: at most `FLUSH_SECONDS` (0.25 s) or `FLUSH_EVENTS` (256) after a change, and straight away on an admin decision and on a clean stop |
+| `store.json.nonces` | one line per accepted nonce since the last snapshot | append + `fsync` before the reply goes out |
+| `store.json.bak` | the previous snapshot, byte for byte | with every save (`_save`) |
+
+**Why two kinds of write.** An accepted nonce has to survive the process --
+that is what stops a captured request line from being replayed -- so it costs
+one small fsynced append, and the cost of an activation does not follow the
+size of the store. Counters, the request log and honeypot hits are operator
+bookkeeping: they ride the batch, because rewriting 2 MB of history under the
+lock to record that one machine asked again is what made a 10k-machine store
+cost tens of milliseconds per activation. `python3 server/bench_store.py`
+prints both prices on your disk.
+
+**What a crash may cost.** The nonces are safe: they are on disk before the
+reply. Everything else can trail memory by up to the batch above -- a `SIGKILL`
+or a power cut loses the requests/counters of the last quarter second, never an
+approval, a denial or a revocation (those are written at once). A clean stop
+(`SIGTERM` handled as `KeyboardInterrupt`, `docker stop`) flushes the batch, so
+the window closes to zero there.
+
+**Corruption, in both files.** A file that exists but cannot be read stops the
+start with a `activate: store … is unreadable` line, keeps a byte-for-byte copy
+at `store.json.corrupt-<unix time>` and never starts empty over it. Every save
+leaves the previous generation in `store.json.bak`, so "restore it from the
+backup" is a real answer. The log has the same rule with one exception: only
+its **last** line can be half-written (a crash in the middle of an append), so
+a torn tail is dropped and the file is truncated back to the last whole record;
+an unreadable line anywhere else is corruption, with the copy-and-stop rule
+above. There is no `.bak` of an append-only file -- the way out, printed in the
+error, is to delete the log: the snapshot is untouched, and the cost is the
+nonces accepted since the last snapshot (those request lines could be replayed
+once, which is the risk you are choosing).
+
+**Migration.** Nothing to do. A `store.json` written by an older server loads
+as it always did -- the snapshot format did not change -- and the log appears
+on the first accepted activation. Dropping `store.json.nonces` by hand is
+always safe in the same way (you give up the replay window), and the file
+shrinks to nothing on the next save anyway.
+
 ## Approving machines (the operator's side)
 
 By default every machine that has never been seen becomes a **request** for the
@@ -433,7 +479,7 @@ artifact loads.
 | `ACTIVATION_BURST` | `20` | how many may arrive at once |
 | `ACTIVATION_DENY_FP` | — | revoked build fingerprints, comma separated 16-hex; their requests get `error=revoked` |
 | `ACTIVATION_HONEYPOT_TAGS` | — | canary tags planted by `--honeypot` builds (16-hex, comma separated); presenting one is logged under `honeypots` in `/admin/status` and refused like a denial, never leased |
-| `ACTIVATION_STORE` | — | JSON file for nonces and machines; unset = memory only |
+| `ACTIVATION_STORE` | — | JSON file for nonces and machines; unset = memory only. Two files live beside it: `.nonces` (the fsynced append log) and `.bak` (the previous snapshot) -- see "What the store keeps on disk" |
 | `ACTIVATION_APPROVE` | `approve` | every new machine waits for the operator (see above). `open` is opt-in: machines activate on their own, and the server prints a warning at startup |
 | `ACTIVATION_SECURE` | off | `1` turns on secure mode (LPACT2). It refuses to start without `LP_MASTER_KEY_HEX` or `LP_MASTER_KEY_FILE` (32+ bytes) and without `ACTIVATION_SIGN_KEY` |
 | `LP_MASTER_KEY_HEX` / `LP_MASTER_KEY_FILE` | — | the server master key, from which each activation's CK is derived. Never commit it. The file must be mode 0600 |
@@ -512,6 +558,8 @@ python3 server/test_activate_server.py
 The suite covers the lease layout byte by byte, the MAC against an independent
 HMAC, request parsing, the replay window, the quota, a restart, the store's
 fail-closed load and its one-generation backup, the approval queue and timed
-subscriptions, honeypot hits, and -- when the module is built -- the server's
+subscriptions, honeypot hits, the batched writer and its replay log (torn
+tail, unreadable line, a kill between an accept and the next snapshot, an old
+store loading without one), and -- when the module is built -- the server's
 lease checked by `tools/activate.lua verify`, which applies the module's own
 rules. So a lease that would fail on a customer's machine fails here first.

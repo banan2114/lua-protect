@@ -773,6 +773,10 @@ function M.obfuscate(source, options)
             -- Phase 3c: the requested probes with their derived salts and
             -- offset (see above). nil when --tamper-probes was not passed.
             tamper_probes = probes_result,
+            -- Phase 3d: the deser loader flag. A plain boolean; the emitter
+            -- materializes the serialized loader program only for the
+            -- secure tier. nil when --deser-vm was not passed.
+            deser_vm = options.deser_vm,
         })
     end
 

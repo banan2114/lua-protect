@@ -2190,6 +2190,217 @@ test("tamper-probes: refusal list", function()
     end
 end)
 
+test("deser-vm: the loader VM unpacks and runs, output matches the direct path", function()
+    local source = table.concat({
+        "local function classify(n)",
+        "    if n > 10 then return 'big' elseif n > 3 then return 'mid' end",
+        "    return 'small'",
+        "end",
+        "local out = {}",
+        "for i = 1, 4 do out[i] = classify(i * 4) end",
+        "print('deser-ok ' .. table.concat(out, '|'))",
+    }, "\n")
+    local direct = assert(protect.protect(source,
+        { preset = "max", seed = 4242, vm = "on" }))
+    local loaded = assert(protect.protect(source,
+        { preset = "max", seed = 4242, vm = "on", deser_vm = true }))
+    assert(loaded ~= direct, "the deser payload was not used")
+
+    local printed = {}
+    local saved_print = print
+    print = function(...)
+        local parts = {}
+        for i = 1, select("#", ...) do parts[i] = tostring((select(i, ...))) end
+        printed[#printed + 1] = table.concat(parts, "\t")
+    end
+    local ok1, err1 = pcall(assert(loadstring(direct)))
+    local ok2, err2 = pcall(assert(loadstring(loaded)))
+    print = saved_print
+    assert(ok1, "direct artifact failed: " .. tostring(err1))
+    assert(ok2, "deser artifact failed: " .. tostring(err2))
+    assert(printed[1] == printed[2],
+        "the deser artifact printed '" .. tostring(printed[2]) ..
+        "', the direct artifact printed '" .. tostring(printed[1]) .. "'")
+    assert(printed[1] == "deser-ok mid|mid|big|big", "unexpected output: " .. tostring(printed[1]))
+end)
+
+test("deser-vm: off-state is deterministic and identical at the same options", function()
+    local source = "local function answer() return 42 end\nprint('deser-off ' .. answer())\n"
+    local a = assert(protect.protect(source, { preset = "max", seed = 99, vm = "on" }))
+    local b = assert(protect.protect(source, { preset = "max", seed = 99, vm = "on" }))
+    local c = assert(protect.protect(source, { preset = "max", seed = 99, vm = "on", deser_vm = false }))
+    assert(a == b, "the same build twice gave different bytes")
+    assert(a == c, "an explicit false flag changed the bytes")
+end)
+
+test("deser-vm: honest host runs; lying host gets the generic refusal, sees nothing", function()
+    local source = table.concat({
+        "local function stamp() return math.floor(6.9) + 36 end",
+        "local dead = 'xyzzy_deser_pool_marker'",
+        "print('deser-ok ' .. stamp())",
+    }, "\n")
+    local output = assert(protect.protect(source,
+        { preset = "max", seed = 977, vm = "on",
+          precheck = "stamp", tamper_probes = "clock,identity",
+          deser_vm = true }))
+    assert(not output:find("xyzzy_deser_pool_marker", 1, true),
+        "a payload constant reached the artifact")
+
+    local printed
+    local saved_print = print
+    local saved_floor = math.floor
+    print = function(...)
+        local parts = {}
+        for i = 1, select("#", ...) do parts[i] = tostring((select(i, ...))) end
+        printed = table.concat(parts, "\t")
+    end
+    -- honest
+    local ok, err = pcall(assert(loadstring(output)))
+    print = saved_print
+    assert(ok, "the honest deser artifact did not run: " .. tostring(err))
+    assert(printed == "deser-ok 42", "the honest deser artifact printed the wrong thing")
+    -- lying: the marked function's host answers differently
+    math.floor = function(x) return x == 6.9 and 9 or saved_floor(x) end
+    printed = nil
+    print = function(...)
+        local parts = {}
+        for i = 1, select("#", ...) do parts[i] = tostring((select(i, ...))) end
+        printed = table.concat(parts, "\t")
+    end
+    local ok2, err2 = pcall(assert(loadstring(output)))
+    math.floor = saved_floor
+    print = saved_print
+    assert(not ok2, "the lying host ran the payload")
+    assert(tostring(err2):find("damaged payload", 1, true),
+        "the lying host did not get a damaged payload: " .. tostring(err2))
+    assert(printed == nil,
+        "the lying host saw plaintext: " .. tostring(printed))
+    for _, word in ipairs({ "deser", "precheck", "tamper", "probe", "stamp", "marked" }) do
+        assert(not tostring(err2):lower():find(word, 1, true),
+            "the error names '" .. word .. "': " .. tostring(err2))
+    end
+end)
+
+test("deser-vm: a corrupted frame is refused generically with nothing printed", function()
+    -- Flip one byte inside the artifact's encoded regions. Whether the byte
+    -- lands in the runtime blob or in a payload frame, the artifact must fail
+    -- closed: nothing printed, and no mechanism or payload string in the
+    -- error. The precheck fold guarantees the failure surface is the generic
+    -- one in the payload case; the runtime case fails earlier, also without
+    -- naming anything.
+    local source = table.concat({
+        "local dead = 'xyzzy_deser_pool_marker'",
+        "print('deser-ok ' .. tostring(1 + 1))",
+    }, "\n")
+    local output = assert(protect.protect(source,
+        { preset = "max", seed = 978, vm = "on", deser_vm = true }))
+    assert(not output:find("xyzzy_deser_pool_marker", 1, true),
+        "a payload constant reached the artifact")
+    -- The payload frame bytes travel as a base64 text literal with a
+    -- per-build separator; it is the first of the two giant alphabet-
+    -- class runs in the artifact (the other is the runtime blob).
+    -- Corrupt one symbol inside it: the frame digest then disagrees
+    -- and the artifact fails closed.
+    local target_a, target_b
+    for a, b in output:gmatch("()[A-Za-z0-9+/~=!._-]+()") do
+        if b - a >= 1000 then target_a, target_b = a, b - 1 break end
+    end
+    assert(target_a, "no payload literal found to corrupt")
+    local flip = math.floor((target_a + target_b) / 2)
+    while not output:sub(flip, flip):match("[A-Za-z0-9]") do
+        flip = flip + 1
+        assert(flip <= target_b, "no alphabet symbol found to corrupt")
+    end
+    local ch = output:byte(flip)
+    local replacement = (ch == 65) and 66 or 65 -- 'A' <-> 'B'
+    output = output:sub(1, flip - 1) .. string.char(replacement) .. output:sub(flip + 1)
+    local printed = {}
+    local saved_print = print
+    print = function(...)
+        local parts = {}
+        for i = 1, select("#", ...) do parts[i] = tostring((select(i, ...))) end
+        printed[#printed + 1] = table.concat(parts, "\t")
+    end
+    local ok, err = pcall(assert(loadstring(output)))
+    print = saved_print
+    assert(not ok, "the corrupted artifact ran")
+    assert(#printed == 0,
+        "the corrupted artifact printed: " .. table.concat(printed, ","))
+    assert(not tostring(err):find("xyzzy_deser_pool_marker", 1, true),
+        "the error leaked a payload constant")
+end)
+
+test("deser-vm: refusal list", function()
+    local source = "local function stamp() return 42 end\nreturn stamp()\n"
+    local cases = {
+        { { preset = "balanced", deser_vm = true }, "secure tier" },
+        { { preset = "fast", deser_vm = true }, "VM mode" },
+        { { preset = "max", vm = "off", deser_vm = true }, "VM mode" },
+        { { preset = "max", vm = "selective", deser_vm = true }, "--vm selective" },
+        { { preset = "max", vm = "except", deser_vm = true }, "--vm except" },
+        { { preset = "max", hide_runtime = false, deser_vm = true }, "hidden runtime" },
+        { { preset = "max", payload_stages = 2, deser_vm = true }, "payload-stages" },
+        { { preset = "max", native_lib = "ox.so", deser_vm = true }, "--native-lib" },
+        { { preset = "max", native_embed = true, deser_vm = true }, "--native-embed" },
+        { { preset = "max", native_embed_sign = true, deser_vm = true }, "--native-embed-sign" },
+        { { preset = "max", native_strings = true, deser_vm = true }, "--native-strings" },
+        { { preset = "max", native_num = true, deser_vm = true }, "--native-num" },
+    }
+    for _, case in ipairs(cases) do
+        local ok, err = pcall(protect.protect, source, case[1])
+        assert(not ok, "accepted a combination that must refuse: " .. case[2])
+        assert(tostring(err):find(case[2], 1, true),
+            "wrong reason for " .. case[2] .. ": " .. tostring(err))
+    end
+    -- single-stage staging and non-native builds compose fine
+    local ok, err = pcall(protect.protect, source,
+        { preset = "max", seed = 7, vm = "on", payload_stages = 1, deser_vm = true })
+    assert(ok, "payload_stages=1 with deser_vm refused: " .. tostring(err))
+end)
+
+test("deser-vm: dispatch modes compose and run", function()
+    local source = "local acc = 0\nfor i = 1, 24 do acc = acc + i * i % 7 end\nprint('deser-ok ' .. acc)\n"
+    for _, dispatch in ipairs({ "auto", "tree", "table", "chain" }) do
+        local output = assert(protect.protect(source,
+            { preset = "max", seed = 4242, vm = "on", dispatch = dispatch, deser_vm = true }))
+        local saved_print = print
+        print = function() end
+        local ok, err = pcall(assert(loadstring(output)))
+        print = saved_print
+        assert(ok, "dispatch " .. dispatch .. " failed: " .. tostring(err))
+    end
+end)
+
+test("deser-vm: the dynamic compiler composes (loadstring inside the artifact)", function()
+    local source = table.concat({
+        "local chunk, err = loadstring('return 6 * 7')",
+        "print('deser-dyn ' .. tostring(chunk and chunk() or err))",
+    }, "\n")
+    local output = assert(protect.protect(source,
+        { preset = "max", seed = 4242, vm = "on", deser_vm = true }))
+    local printed
+    local saved_print = print
+    print = function(...)
+        local parts = {}
+        for i = 1, select("#", ...) do parts[i] = tostring((select(i, ...))) end
+        printed = table.concat(parts, "\t")
+    end
+    local ok, err = pcall(assert(loadstring(output)))
+    print = saved_print
+    assert(ok, "the deser artifact with dynamic compilation did not run: " .. tostring(err))
+    assert(printed == "deser-dyn 42", "the deser artifact printed the wrong thing")
+end)
+
+test("deser-vm: the artifact does not name the machine", function()
+    local source = "local acc = 0\nfor i = 1, 8 do acc = acc + i end\nprint('deser-ok ' .. acc)\n"
+    local output = assert(protect.protect(source,
+        { preset = "max", seed = 4242, vm = "on", deser_vm = true }))
+    for _, word in ipairs({ "deser_vm", "deser-vm", "__deser", "unpack_payload", "loader program" }) do
+        assert(not output:lower():find(word:lower(), 1, true),
+            "the artifact mentions '" .. word .. "'")
+    end
+end)
+
 test("tamper-probes: cfxlua islclosure and luau debug-info are accepted on their dialects", function()
     local source = "return 1 + 1\n"
     local cfx = assert(protect.protect(source,

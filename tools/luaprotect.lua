@@ -104,6 +104,7 @@ for _, key in ipairs({
     "seed", "max_steps", "dynamic_compiler", "bind_probe", "bind_expect",
     "precheck",
     "tamper_probes",
+    "deser_vm",
     "bind_auto", "bind_roots", "bind_tolerate", "native_lib", "native_lib32", "native_secret",
     "native_embed", "native_embed_sign", "native_guard", "native_loader", "native_strings", "native", "native_key",
     "anti_reader",
@@ -530,6 +531,50 @@ local function resolve_options(options, source)
         local validated, why = require("tools.probes").validate(list, dialect,
             resolved.source_name or resolved.name or "input")
         if not validated then error(why, 2) end
+    end
+
+    if resolved.deser_vm then
+        -- The deser machine is a loader for the packed payload; source mode
+        -- has nothing to unpack and the fold-less call sites are VM-only.
+        if resolved.vm == "off" then
+            error("deser-vm needs VM mode: the loader VM unpacks the payload, " ..
+                "source-level obfuscation has nothing to unpack", 2)
+        end
+        if resolved.vm == "selective" or resolved.vm == "except" then
+            error("deser-vm cannot use --vm " .. resolved.vm ..
+                ": the loader unpacks the whole payload", 2)
+        end
+        local secure = resolved.preset == "max" or resolved.secure_online
+            or resolved.pure_online
+        if not secure then
+            error("deser-vm needs the secure tier: --preset max, " ..
+                "--secure-online or --pure-online", 2)
+        end
+        if resolved.hide_runtime == false then
+            error("deser-vm needs the hidden runtime (drop --no-hide-runtime)", 2)
+        end
+        -- Payload stages re-run the stage loader with a mounted blob; the
+        -- deser unpack expects the frames it was given. Refuse rather than
+        -- silently drop either.
+        if resolved.payload_stages ~= nil and tonumber(resolved.payload_stages) ~= nil
+            and tonumber(resolved.payload_stages) > 1 then
+            error("deser-vm does not support --payload-stages " ..
+                tostring(resolved.payload_stages) ..
+                ": the loader unpacks the payload in one pass", 2)
+        end
+        -- The whole native family (key holder, embedded module, strings,
+        -- regions, sealed text) is untested with the deser loader. Refuse
+        -- loudly rather than ship a composition nobody verified.
+        for key, value in pairs(resolved) do
+            if type(key) == "string"
+                and (key == "native" or key:match("^native_"))
+                and value ~= nil and value ~= false then
+                error("deser-vm does not compose with --" ..
+                    key:gsub("_", "-") ..
+                    " yet (the native boundary is untested with the deser " ..
+                    "loader, so it refuses instead of breaking)", 2)
+            end
+        end
     end
     require_boolean("live_decoys", resolved.live_decoys)
     if resolved.live_decoys and resolved.vm == "off" then
@@ -1406,6 +1451,7 @@ local function obfuscate_options(resolved, flow, dynamic_compiler, string_mode)
         bind_expect = resolved.bind_expect,
         precheck = resolved.precheck,
         tamper_probes = resolved.tamper_probes,
+        deser_vm = resolved.deser_vm,
         source_name = resolved.source_name,
         anti_emulator = resolved.anti_emulator,
         native = resolved.native,
@@ -3761,6 +3807,11 @@ local function protect_impl(source, options)
             "source-level obfuscation has nothing to gate", 2)
     end
 
+    if resolved.deser_vm then
+        error("deser-vm needs VM mode: the payload is virtualized, " ..
+            "source-level obfuscation has nothing to unpack", 2)
+    end
+
     if resolved.anti_emulator then
         error("anti-emulator checks need VM mode: the payload is virtualized, " ..
             "source-level obfuscation has nothing to gate", 2)
@@ -4038,7 +4089,7 @@ function M.protect(source, options)
     return output, info
 end
 
--- A flat list of 123 flags is a wall. `--help` prints the group a first build
+-- A flat list of 124 flags is a wall. `--help` prints the group a first build
 -- needs plus an index, `--help GROUP` prints one group, `--help all` prints
 -- everything. The flags themselves never depend on the grouping.
 local USAGE_HEADER = [[
@@ -4239,6 +4290,9 @@ local USAGE_GROUPS = {
   --tamper-probes a,b,c        name host-behaviour probes the host must pass
                              at startup; their observed answers are mixed
                              into the payload key (VM, secure tier only)
+  --deser-vm                   the loader rebuilds its tables by running a
+                             small serialized loader program from the payload
+                             itself (VM, secure tier only)
 ]],
     },
     {
@@ -4953,6 +5007,7 @@ local function cli_main()
             opts.precheck = need_value(i, a); i = i + 1
         elseif a == "--tamper-probes" then
             opts.tamper_probes = need_value(i, a); i = i + 1
+        elseif a == "--deser-vm" then opts.deser_vm = true
         elseif a == "--anti-debug" then opts.anti_debug = true
         elseif a == "--no-anti-debug" then opts.anti_debug = false
         elseif a == "--debug-symbols" then opts.debug_symbols = true

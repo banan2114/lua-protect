@@ -66,7 +66,7 @@ NATIVE_SHARED ?= -shared
 NATIVE_LIB ?= $(NATIVE_DIR)/libox.so
 endif
 
-.PHONY: test lint docs secrets check fuzz bench examples native native-force native-named native-secret native-test protect clean
+.PHONY: test lint docs secrets check fuzz bench bench-store examples native native-force native-named native-secret native-test protect clean
 
 test: ## Run smoke, VM, inline, unroll, obfuscator, release-builder, decoy, signature, embed, pdb, and native tests
 	$(LUAJIT) tests/smoke.lua
@@ -130,6 +130,9 @@ fuzz: ## Fuzz flag combinations and verify each build matches its options
 
 bench: ## Compare execution time of plain LuaJIT vs protected builds
 	$(LUAJIT) tools/bench.lua $(BENCH_ARGS)
+
+bench-store: ## Cost of one activation against a big store (legacy vs batched writes)
+	python3 server/bench_store.py $(STORE_BENCH_ARGS)
 
 perf: ## Gate: VM speed and artifact size against budgets (run in CI)
 	$(LUAJIT) tools/perf.lua

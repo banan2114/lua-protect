@@ -86,9 +86,9 @@ CapabilityBoundingSet=
 
 `ProtectSystem=strict` makes the whole filesystem read-only to the service
 and `ReadWritePaths` opens exactly one directory again: `server-data/`
-(`$DATA`), which holds the keys, `store.json` and its `.bak`. Everything
-else -- the checkout itself -- is read-only, which is all a lease signer
-needs. `ProtectHome=read-only` rather than `true` is deliberate: `true`
+(`$DATA`), which holds the keys, `store.json`, its `.bak` and its `.nonces`
+log. Everything else -- the checkout itself -- is read-only, which is all a
+lease signer needs. `ProtectHome=read-only` rather than `true` is deliberate: `true`
 would hide `/home` completely, and a checkout under a home directory would
 stop being readable. `CapabilityBoundingSet=` is empty because the backend
 listens on a high port (18080 by default); binding a port below 1024 would
@@ -367,15 +367,32 @@ backup is written the same way, so a torn file means the disk, a full
 filesystem, or an editor -- not a normal shutdown. `--purge-data` in
 `server/uninstall.sh` removes the whole data directory, store included.
 
+That covers the snapshot. The nonces accepted since the last snapshot live in
+`<store>.nonces`, one JSON line each, appended and fsynced before the reply
+goes out -- an activation costs one small append rather than a rewrite of the
+whole file, which is what makes a 10k-machine store cheap to run
+(`python3 server/bench_store.py` prints the difference). The snapshot is then
+written on a batch (0.25 s or 256 changes) instead of on every change, so a
+`SIGKILL` may lose the last quarter second of `requests`/`honeypots`/counter
+updates -- never a nonce (on disk before the reply), an approval, a denial or
+a revocation (written at once), and never anything at all on a clean stop,
+which flushes. The log is truncated whenever a snapshot absorbs it. It has no
+backup, because an append-only file has no previous generation: only its last
+line can be torn by a crash, and that tail is dropped and truncated off. An
+unreadable line *before* the tail refuses the start with the same copy kept,
+and the way out -- printed in the message -- is `rm store.json.nonces`: the
+snapshot is untouched and the cost is the replay window since it was written.
+
 **One backend process per store.** The server is supported as a single
 process, and that is what `setup.sh` installs: one unit, one port, one
 `store.json`. The lock that keeps the quota and the replay window consistent
 is in memory, in one process -- it is not a file lock, so two instances
 pointed at the same `store.json` will race: each one loads, decides and saves
 the whole file, so one instance's `deny`/`approve`/seen-nonce can be
-overwritten by the other's next save (lost updates), and their replay windows
-drift apart, which is the one thing that list exists to prevent. Run a second
-instance only with its own `--dir` and its own store. Scaling past one
+overwritten by the other's next save (lost updates), no snapshot absorbs the
+other's log, and their replay windows drift apart, which is the one thing that
+list exists to prevent. Run a second instance only with its own `--dir` and its
+own store. Scaling past one
 process is a shared store with the same two operations, not a second writer:
 see the `Store` docstring in `server/activate_server.py` for the contract
 (`seen(nonce)` answers "this nonce was accepted before", `machines(hwid)`

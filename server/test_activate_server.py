@@ -308,6 +308,7 @@ class HoneypotStore(unittest.TestCase):
     def test_hits_survive_a_reload(self):
         store = self.make()
         store.note_honeypot(TAG, HWID, FP, 1000)
+        store.close()                       # batched: the clean stop writes it
         again = server.Store(store.path, 600)
         self.assertEqual(again.snapshot()["honeypots"][TAG.hex()]["count"], 1)
 
@@ -696,7 +697,8 @@ class StoreDurability(HermeticCase):
 
     def test_the_backup_holds_the_previous_state_byte_for_byte(self):
         store = server.Store(self.path, window=600)
-        store.note_request(HWID, FP, TAG, 1000)          # save 1
+        store.note_request(HWID, FP, TAG, 1000)
+        store.close()                                     # save 1 (batched)
         first = self.read(self.path)
         store.approve(HWID.hex())                        # save 2
         second = self.read(self.path)
@@ -721,7 +723,8 @@ class StoreDurability(HermeticCase):
         store = server.Store(self.path, window=600)
         store.note_request(HWID, FP, TAG, 1000)
         store.approve(HWID.hex())
-        store.note_request(HWID, FP, TAG, 1100)          # so .bak carries the approval
+        store.note_request(HWID, FP, TAG, 1100)
+        store.close()                                     # so .bak carries the approval
         self.write(b'{"nonces": {"0011')                 # crash mid-write, say
         with self.assertRaises(server.StoreCorrupt):
             server.Store(self.path, window=600)
@@ -758,6 +761,328 @@ class StoreDurability(HermeticCase):
         self.assertIn(copy_path, text)
         self.assertIn("%s.bak" % self.path, text)
         self.assertIn("refusing to start empty", text)
+
+
+class StoreBatching(HermeticCase):
+    """What reaches the disk when: the batching half of the store split.
+
+    The snapshot is bookkeeping (counters, the request log, honeypots) and may
+    trail memory by `FLUSH_SECONDS`/`FLUSH_EVENTS`; the replay window may not
+    (see `StoreReplayLog`). These tests pin both sides of that line.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.folder = tempfile.mkdtemp()
+        self.path = os.path.join(self.folder, "store.json")
+        self.addCleanup(shutil.rmtree, self.folder, True)
+
+    def store(self, **knobs):
+        store = server.Store(self.path, window=600)
+        for name, value in knobs.items():
+            setattr(store, name, value)
+        return store
+
+    def test_a_mutation_does_not_rewrite_the_store_every_time(self):
+        store = self.store(FLUSH_SECONDS=3600, FLUSH_EVENTS=1000)
+        for step in range(5):
+            store.note_request(HWID, FP, TAG, 1000 + step)
+        self.assertEqual(store._saves, 0)
+        self.assertFalse(os.path.exists(self.path))
+        store.close()                       # the clean stop writes what it owes
+        self.assertEqual(store._saves, 1)
+        self.assertTrue(os.path.exists(self.path))
+
+    def test_the_event_threshold_writes_the_snapshot(self):
+        store = self.store(FLUSH_SECONDS=3600, FLUSH_EVENTS=3)
+        store.note_request(HWID, FP, TAG, 1000)
+        store.note_honeypot(TAG, HWID, FP, 1001)
+        self.assertEqual(store._saves, 0)
+        store.note_request(HWID, FP, TAG, 1002)      # third event: the batch is due
+        self.assertEqual(store._saves, 1)
+
+    def test_the_time_window_writes_the_snapshot(self):
+        store = self.store(FLUSH_SECONDS=0, FLUSH_EVENTS=1000)
+        store.note_request(HWID, FP, TAG, 1000)
+        store.note_request(HWID, FP, TAG, 1001)
+        self.assertEqual(store._saves, 2)
+
+    def test_an_admin_decision_is_written_at_once(self):
+        store = self.store(FLUSH_SECONDS=3600, FLUSH_EVENTS=1000)
+        store.note_request(HWID, FP, TAG, 1000)
+        self.assertTrue(store.approve(HWID.hex()))
+        data = json.loads(self.read(self.path))
+        self.assertIn(HWID.hex(), data["approvals"])
+        self.assertIn(HWID.hex(), data["requests"])
+
+    def test_a_kill_keeps_the_nonce_and_loses_the_bookkeeping(self):
+        # The defined loss window: the accepted nonce is on disk (fsynced
+        # append before the reply), the request-log entry is not (batched).
+        store = self.store(FLUSH_SECONDS=3600, FLUSH_EVENTS=1000)
+        store.note_request(HWID, FP, TAG, 1000)
+        self.assertIsNone(store.accept(NONCE, HWID, 0, int(time.time())))
+        del store                            # no close(): a kill, not a stop
+        again = server.Store(self.path, window=600)
+        self.assertIn(NONCE.hex(), again.nonces)
+        self.assertEqual(again.requests, {})
+
+    def test_a_clean_stop_makes_the_bookkeeping_durable(self):
+        store = self.store(FLUSH_SECONDS=3600, FLUSH_EVENTS=1000)
+        store.note_request(HWID, FP, TAG, 1000)
+        store.close()
+        again = server.Store(self.path, window=600)
+        self.assertEqual(again.requests[HWID.hex()]["count"], 1)
+
+    def test_a_hundred_activations_on_a_ten_thousand_machine_store(self):
+        # Loose on purpose: this is a smoke test for the shape of the cost, not
+        # a benchmark (that is server/bench_store.py). It fails only if the
+        # per-activation path went back to full rewrites -- 100 of those at
+        # 10k machines is ~4 s even on a fast disk.
+        store = self.store(FLUSH_SECONDS=3600, FLUSH_EVENTS=100000)
+        for index in range(10000):
+            store.machines["%032x" % index] = 1
+            store.requests["%032x" % index] = {"first": 1000, "last": 1000,
+                                               "count": 1, "fp": FP.hex(),
+                                               "tag": TAG.hex()}
+        start = time.monotonic()
+        for index in range(100):
+            self.assertIsNone(store.accept(bytes.fromhex("%016x" % index),
+                                           HWID, 0, int(time.time())))
+        elapsed = time.monotonic() - start
+        self.assertLess(elapsed, 2.0, "100 activations took %.2fs" % elapsed)
+
+    def read(self, path):
+        with open(path, "rb") as handle:
+            return handle.read()
+
+
+class StoreCleanStop(HermeticCase):
+    """A stop signal is a clean stop: the batch goes out before the exit.
+
+    `systemctl stop` and `docker stop` send SIGTERM, which used to end the
+    process where it stood (exit status -15, whatever the batch held lost).
+    The handler routes it through the same `finally` as Ctrl-C, and exit
+    status 0 is the proof it ran -- a killed interpreter would not report 0.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.folder = tempfile.mkdtemp(prefix="lp-stop-")
+        self.addCleanup(shutil.rmtree, self.folder, True)
+        self.path = os.path.join(self.folder, "store.json")
+        self.secret = os.path.join(self.folder, "secret.key")
+        with open(self.secret, "wb") as handle:
+            handle.write(bytes(range(32)))
+        os.chmod(self.secret, 0o600)
+
+    @unittest.skipIf(sys.platform == "win32",
+                     "no SIGTERM delivery on Windows; the server is POSIX-deployed")
+    def test_sigterm_flushes_the_batch_before_the_process_goes(self):
+        import signal
+        import socket
+        import subprocess
+        import urllib.request
+        probe = socket.socket()
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+        probe.close()
+        env = dict(os.environ)
+        env.update({"ACTIVATION_SECRET": self.secret, "ACTIVATION_STORE": self.path,
+                    "ACTIVATION_HOST": "127.0.0.1", "ACTIVATION_PORT": str(port),
+                    "ACTIVATION_APPROVE": "open"})
+        child = subprocess.Popen([sys.executable, server.__file__], env=env,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                 text=True)
+        self.addCleanup(lambda: child.poll() is None and child.kill())
+        self.addCleanup(child.stderr.close)
+        base = "http://127.0.0.1:%d" % port
+        deadline = time.monotonic() + 30
+        while True:
+            try:
+                with urllib.request.urlopen(base + "/health", timeout=1):
+                    break
+            except OSError:
+                if child.poll() is not None or time.monotonic() > deadline:
+                    self.fail("the server did not come up: %s" % child.stderr.read())
+                time.sleep(0.05)
+        body = request_line(now=int(time.time()))          # already bytes
+        request = urllib.request.Request(base + "/activate", data=body)
+        with urllib.request.urlopen(request, timeout=10) as reply:
+            answer = reply.read().decode()
+        self.assertIn("LPACT1 lease=", answer)
+        child.send_signal(signal.SIGTERM)
+        child.wait(timeout=30)
+        self.assertEqual(child.returncode, 0, child.stderr.read())
+        again = server.Store(self.path, window=600)
+        self.assertEqual(again.requests[HWID.hex()]["count"], 1)
+        self.assertEqual(again.machines[HWID.hex()], 1)
+        self.assertIn(NONCE.hex(), again.nonces)
+        # The snapshot absorbed the log on the way out, so nothing is owed.
+        self.assertFalse(os.path.exists(self.path + ".nonces")
+                         and os.path.getsize(self.path + ".nonces"))
+
+
+class StoreReplayLog(HermeticCase):
+    """The append-only nonce log: what a crash may tear, and what it may not.
+
+    Only the last line can be half-written, so that tail is dropped and the
+    file truncated back to the last whole record; anything unreadable before
+    it is corruption, with the same copy-and-refuse rule as the snapshot.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.folder = tempfile.mkdtemp()
+        self.path = os.path.join(self.folder, "store.json")
+        self.log = self.path + ".nonces"
+        self.addCleanup(shutil.rmtree, self.folder, True)
+
+    def record(self, key=NONCE.hex(), stamp=1000):
+        return json.dumps({"k": key, "v": stamp}) + "\n"
+
+    def read(self, path):
+        with open(path, "rb") as handle:
+            return handle.read()
+
+    def quarantined(self):
+        return sorted(name for name in os.listdir(self.folder) if ".corrupt-" in name)
+
+    def test_an_accepted_nonce_survives_a_kill_without_a_snapshot(self):
+        store = server.Store(self.path, window=86400)
+        store.FLUSH_SECONDS = 3600                         # keep the snapshot owed
+        self.assertIsNone(store.accept(NONCE, HWID, 0, int(time.time())))
+        self.assertFalse(os.path.exists(self.path))        # no snapshot yet
+        self.assertIn(NONCE.hex(), self.read(self.log).decode())
+        del store
+        again = server.Store(self.path, window=86400)
+        self.assertIn(NONCE.hex(), again.nonces)
+        self.assertEqual(again.accept(NONCE, HWID, 0, int(time.time())),
+                         server.E_REPLAY)
+
+    def test_the_log_entry_is_made_durable_when_the_append_creates_it(self):
+        # A new file's *name* is a directory entry: fsyncing the file alone
+        # leaves a crash able to take the whole log with it, which is the one
+        # nonce loss this write exists to prevent. Pinned by watching the
+        # directory fsync itself -- there is no portable way to observe it.
+        calls = []
+        real = server._fsync_dir
+        server._fsync_dir = calls.append
+        self.addCleanup(setattr, server, "_fsync_dir", real)
+        store = server.Store(self.path, window=86400)
+        store.FLUSH_SECONDS = 3600              # keep the snapshot out of the way
+        folder = os.path.dirname(os.path.abspath(self.log))
+        self.assertIsNone(store.accept(NONCE, HWID, 0, int(time.time())))
+        self.assertEqual(calls, [folder])
+        # The entry exists now: further appends must not pay for it again.
+        self.assertIsNone(store.accept(b"\x05" * 8, HWID, 0, int(time.time())))
+        self.assertEqual(calls, [folder])
+
+    def test_a_snapshot_truncates_the_log_it_absorbed(self):
+        store = server.Store(self.path, window=86400)
+        store.accept(NONCE, HWID, 0, int(time.time()))
+        store.close()
+        self.assertEqual(self.read(self.log), b"")
+        again = server.Store(self.path, window=86400)
+        self.assertIn(NONCE.hex(), again.nonces)           # from the snapshot now
+
+    def test_a_torn_tail_is_dropped_and_truncated(self):
+        good = self.record(stamp=int(time.time())).encode()
+        with open(self.log, "wb") as handle:
+            handle.write(good + b'{"k": "0011')            # crash mid-append
+        store = server.Store(self.path, window=86400)
+        self.assertIn(NONCE.hex(), store.nonces)           # the whole record stands
+        self.assertEqual(self.read(self.log), good)        # the half one is gone
+        # ... and a later append now follows a whole record, not a torn one.
+        self.assertIsNone(store.accept(b"\x02" * 8, HWID, 0, int(time.time())))
+        again = server.Store(self.path, window=86400)
+        self.assertIn((b"\x02" * 8).hex(), again.nonces)
+
+    def test_an_unreadable_line_before_the_tail_refuses_to_start(self):
+        good = self.record(stamp=int(time.time())).encode()
+        broken = b"not json\n" + good
+        with open(self.log, "wb") as handle:
+            handle.write(broken)
+        with self.assertRaises(server.StoreCorrupt) as caught:
+            server.Store(self.path, window=86400)
+        self.assertIn("line 1", caught.exception.reason)
+        self.assertEqual(caught.exception.path, self.log)
+        self.assertTrue(caught.exception.hint and self.log in caught.exception.hint)
+        self.assertEqual(self.read(caught.exception.copy_path), broken)
+        self.assertEqual(self.read(self.log), broken)       # left where it is
+
+    def test_a_last_record_that_lost_its_newline_is_terminated(self):
+        # The write can tear between the JSON and the newline. The record
+        # itself is whole, so it is kept -- and the line is closed off, or the
+        # next append would land behind it (a log no start can read).
+        now = int(time.time())
+        with open(self.log, "w", encoding="utf-8") as handle:
+            handle.write(self.record(stamp=now).rstrip("\n"))
+        store = server.Store(self.path, window=86400)
+        self.assertEqual(store.nonces, {NONCE.hex(): now})
+        self.assertEqual(self.read(self.log), self.record(stamp=now).encode())
+        self.assertIsNone(store.accept(b"\x04" * 8, HWID, 0, now))
+        again = server.Store(self.path, window=86400)
+        self.assertIn((b"\x04" * 8).hex(), again.nonces)
+        self.assertIn(NONCE.hex(), again.nonces)
+
+    def test_a_complete_line_of_the_wrong_shape_is_corruption(self):
+        good = self.record(stamp=int(time.time())).encode()
+        with open(self.log, "wb") as handle:
+            handle.write(good + b'{"k": 5, "v": 1}\n')
+        with self.assertRaises(server.StoreCorrupt) as caught:
+            server.Store(self.path, window=86400)
+        self.assertIn("line 2", caught.exception.reason)
+        self.assertIn("not a nonce record", caught.exception.reason)
+
+    def test_a_corrupt_log_is_quarantined_once(self):
+        with open(self.log, "wb") as handle:
+            handle.write(b"junk\nmore junk\n")
+        with self.assertRaises(server.StoreCorrupt) as first:
+            server.Store(self.path, window=86400)
+        with self.assertRaises(server.StoreCorrupt) as again:
+            server.Store(self.path, window=86400)
+        self.assertEqual(first.exception.copy_path, again.exception.copy_path)
+        self.assertEqual(self.quarantined(),
+                         [os.path.basename(first.exception.copy_path)])
+
+    def test_records_older_than_the_window_are_not_replayed(self):
+        with open(self.log, "wb") as handle:
+            handle.write(self.record(stamp=int(time.time()) - 86400).encode())
+        store = server.Store(self.path, window=600)
+        self.assertEqual(store.nonces, {})
+
+    def test_replaying_a_record_the_snapshot_already_holds_is_harmless(self):
+        now = int(time.time())
+        store = server.Store(self.path, window=86400)
+        self.assertIsNone(store.accept(NONCE, HWID, 0, now))
+        store.close()                                # snapshot has it, log empty
+        with open(self.log, "w", encoding="utf-8") as handle:
+            handle.write(self.record(stamp=now))     # the truncation lagged a crash
+        again = server.Store(self.path, window=86400)
+        self.assertEqual(again.nonces, {NONCE.hex(): now})
+        self.assertEqual(again.machines[HWID.hex()], 1)   # not counted twice
+
+    def test_a_store_written_before_the_log_still_loads(self):
+        # Migration: the snapshot format did not change, so an old store is a
+        # snapshot with no log beside it. It loads, and the first accept starts
+        # the log.
+        old = {"nonces": {NONCE.hex(): 1000},
+               "machines": {HWID.hex(): 1},
+               "approvals": {HWID.hex(): 0},
+               "denied": [], "revoked": [FP.hex()],
+               "requests": {HWID.hex(): {"first": 900, "last": 1000, "count": 1,
+                                         "fp": FP.hex(), "tag": TAG.hex()}},
+               "honeypots": {}}
+        with open(self.path, "w", encoding="utf-8") as handle:
+            json.dump(old, handle)
+        store = server.Store(self.path, window=600)
+        self.assertEqual(store.machines[HWID.hex()], 1)
+        self.assertEqual(store.revoked, {FP.hex()})
+        self.assertFalse(os.path.exists(self.log))
+        self.assertIsNone(store.accept(b"\x03" * 8, HWID, 0, int(time.time())))
+        self.assertTrue(os.path.exists(self.log))
+        again = server.Store(self.path, window=600)
+        self.assertIn((b"\x03" * 8).hex(), again.nonces)
 
 
 class StoreStrictShapes(unittest.TestCase):
@@ -843,6 +1168,7 @@ class StoreStrictShapes(unittest.TestCase):
         store.approve(HWID.hex(), days=30, now=1000)
         store.revoke(FP.hex())
         self.assertIsNone(store.accept(NONCE, HWID, 0, 1000))
+        store.close()                       # batched: the clean stop writes it
         again = server.Store(self.path, window=600)
         for field in ("nonces", "machines", "approvals", "denied", "revoked",
                       "requests", "honeypot_hits"):

@@ -5,8 +5,9 @@
 #   chmod 600 server/secret.key
 #   docker compose -f server/docker-compose.yml up -d
 #
-# store.json is created on the first request and lives in the activate-data
-# volume, not in this directory.
+# store.json (and its .nonces log and .bak, see server/README.md, "What the
+# store keeps on disk") is created on the first request and lives in the
+# activate-data volume, not in this directory.
 #
 # The secret in server/secret.key must be the same 32 bytes the module was built
 # with (native/secret.key). Whoever holds it can mint leases, so it is a secret,

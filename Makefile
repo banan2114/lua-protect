@@ -105,6 +105,7 @@ test: ## Run smoke, VM, inline, unroll, mba, obfuscator, release-builder, decoy,
 	$(LUAJIT) tests/lifter.lua
 	$(LUAJIT) tests/corpus.lua
 	$(LUAJIT) tests/dialect.lua
+	$(LUAJIT) tests/hoststubs.lua
 
 server-init: ## Create server-data/: keys and config.env for the activation server
 	$(LUAJIT) tools/server.lua init

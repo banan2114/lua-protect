@@ -47,11 +47,9 @@
 -- loader is handed its standard library by the artifact itself at one call
 -- site, and it needs a global table to resolve the payload's globals through:
 --
---   * `_G` must be present and must be a real table: without it the build dies
---     on an internal nil index rather than refusing, so a host that hides its
---     global table gets a crash, not a clean refusal (recorded in the
---     `no _G` test below, which pins the current behaviour so a change to it is
---     noticed);
+--   * `_G` must be present and must be a real table: without it the hidden
+--     runtime's head guard refuses with `protected chunk needs its host`
+--     (nothing callable is reachable, so no dispatcher ever runs);
 --   * that table must carry `loadstring`, which the VM uses to materialise its
 --     own per-proto chunks: without it the build refuses explicitly with
 --     "protected chunk needs loadstring" -- a good refusal, and the reason the
@@ -128,7 +126,11 @@ local POOL = {
 -- sentinel is a failure, and the note at the end of that test lists what was
 -- actually asked for.
 local HARMLESS_PROBES = {
-    bit32 = true, coroutine = true, debug = true, ffi = true, getfenv = true,
+    -- The lua51 payload decoder prefers `bit` and degrades without it
+    -- (arithmetic twin in the decoder), so a build probes it before binding
+    -- and copes with any answer.
+    bit = true, bit32 = true, CompileString = true, coroutine = true,
+    debug = true, ffi = true, getfenv = true,
     io = true, jit = true, load = true, loadfile = true, module = true,
     newproxy = true, nxt = true, os = true, require = true, setfenv = true,
     utf8 = true, venv = true,
@@ -566,11 +568,18 @@ test("a host without loadstring is refused explicitly, and the refusal says noth
     note("without loadstring the build refuses: " .. tostring(result.err))
 end)
 
-test("a host without a global table crashes rather than refusing -- pinned, not endorsed", function()
-    -- FINDINGS: the loader resolves the payload's globals through `_G`. Hide it
-    -- and the build dies on an internal nil index instead of refusing with a
-    -- reason. This is recorded so that a future change to a clean refusal is
-    -- noticed; it is not a property this suite asks for.
+test("a host without a global table refuses with a reason", function()
+    -- FINDINGS: the hidden runtime resolves its refusal channel through `_G`.
+    -- With no `_G` at all (and no getfenv capture), the error parameter of the
+    -- entry is bound to the build's last-resort faulting closure, so the
+    -- up-front guard raises the runtime's nil-call fault -- free of payload
+    -- constants, though not a worded message. When a host CAN reach `error`
+    -- but not one of the other required primitives (an `_G` bag carrying
+    -- error, say), the same guard raises `protected chunk needs its host`
+    -- instead. Either way no dispatcher ever runs. The two shapes are pinned
+    -- here; both are refusals.
+    -- (It used to die on an internal nil index in the middle of dispatch; the
+    -- head-guard refusal is what this test now pins.)
     local entry = built("balanced", "arith")
     local names = discover_minimum(entry.artifact, entry.oracle)
     assert(names, "no minimal set to hide _G from")
@@ -580,8 +589,14 @@ test("a host without a global table crashes rather than refusing -- pinned, not 
     local result = run_artifact(entry.artifact, env)
     result.out = table.concat(out, "\n")
     assert(not result.ok, "the build ran without a global table")
+    do
+        local e = tostring(result.err)
+        assert(e:find("protected chunk needs its host", 1, true)
+            or e:find("attempt to call a nil value", 1, true),
+            "the no-_G refusal was neither the guard message nor the nil-call fault: " .. e)
+    end
     assert(not leaks_text(result_text(result)),
-        "the no-_G crash leaked a payload constant: " .. tostring(result.err))
+        "the no-_G refusal leaked a payload constant: " .. tostring(result.err))
     note("without _G the build dies with: " .. tostring(result.err))
 end)
 

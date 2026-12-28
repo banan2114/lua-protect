@@ -344,5 +344,55 @@ return plain_loop() + vm_side()
         "the NONE half reported no unrolled loop")
 end)
 
+test("pinning: VM-half stats describe the post-mutate/dirt program (seed 7)", function()
+    -- The builder's VM half compiles the author source AFTER numbers.mutate
+    -- expands every literal and dirt inserts its prelude, while the NONE
+    -- half is a plain source build (flow=false skips both steps). These
+    -- exact numbers pin that pipeline order; they are the truthful counts
+    -- for the program that ships, not a bug.
+    local src = [[
+local function target()
+    local s = 0
+    for i = 1, 1000000 do s = s + i % 7 end
+    return s
+end
+--@vm(none)
+local function lifted()
+    local s = 0
+    for i = 1, 100 do s = s + i end
+    return s
+end
+return target() + lifted()
+]]
+    local out, info = protect.protect(src, { preset = "balanced", seed = 7, unroll = true, anti_debug = false })
+    assert(type(info) == "table" and type(info.unroll_stats) == "table"
+        and type(info.plain_unroll_stats) == "table", "tiered build lost a half's stats")
+    -- VM half: 1 author loop (its bound is arithmetic after numbers.mutate,
+    -- so it is skipped, not unrolled) + 3 constant-trip dirt decoy loops.
+    assert(info.unroll_stats.loops == 4,
+        "VM loops: expected 4 (1 author + 3 dirt), got " .. tostring(info.unroll_stats.loops))
+    assert(info.unroll_stats.unrolled == 3,
+        "VM unrolled: expected 3 (the dirt helpers), got " .. tostring(info.unroll_stats.unrolled))
+    assert(info.unroll_stats.skipped_nonconstant == 1,
+        "VM skipped_nonconstant: expected 1 (the author loop), got " .. tostring(info.unroll_stats.skipped_nonconstant))
+    -- NONE half: a plain source build; the pass sees the author text.
+    assert(info.plain_unroll_stats.loops == 1,
+        "NONE loops: expected 1, got " .. tostring(info.plain_unroll_stats.loops))
+    assert(info.plain_unroll_stats.unrolled == 1,
+        "NONE unrolled: expected 1, got " .. tostring(info.plain_unroll_stats.unrolled))
+    assert(loadstring(out) ~= nil, "the pinning artifact does not load")
+    -- dirt off: the VM half sees the author loop alone; numbers.mutate has
+    -- already expanded its bound, so it is skipped -- still not unrolled.
+    local _, info2 = protect.protect(src, { preset = "balanced", seed = 7, unroll = true, anti_debug = false, dirt = "off" })
+    assert(type(info2) == "table" and type(info2.unroll_stats) == "table",
+        "dirt-off build lost VM stats")
+    assert(info2.unroll_stats.loops == 1,
+        "dirt-off VM loops: expected 1, got " .. tostring(info2.unroll_stats.loops))
+    assert(info2.unroll_stats.unrolled == 0,
+        "dirt-off VM unrolled: expected 0, got " .. tostring(info2.unroll_stats.unrolled))
+    assert(info2.unroll_stats.skipped_nonconstant == 1,
+        "dirt-off VM skipped_nonconstant: expected 1, got " .. tostring(info2.unroll_stats.skipped_nonconstant))
+end)
+
 print(string.format("\n%d/%d unroll tests passed", total - failed, total))
 if failed > 0 then os.exit(1) end

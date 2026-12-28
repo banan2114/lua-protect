@@ -59,8 +59,6 @@
 --
 -- `--inline` is off by default. Builds made without it are byte-identical
 -- to builds made without this code.
-local compiler = require("tools.luavm.compiler")
-
 local M = {}
 
 M.limits = { max_statements = 15, max_nodes = 60, max_copies = 4, max_fresh_locals = 24 }
@@ -144,13 +142,6 @@ end
 local function scope_lookup(w, name)
     for i = #w.scopes, 1, -1 do
         if w.scopes[i][name] then return w.scopes[i].id end
-    end
-    return nil
-end
-
-local function depth_of(w, name)
-    for i = #w.scopes, 1, -1 do
-        if w.scopes[i][name] then return i end
     end
     return nil
 end
@@ -902,8 +893,6 @@ local function decide_calls(stmt, w, by_key, limits, ctx, stats)
             multi_ok = LIST_MULTI_OK[tag] and true or false }
     end
 
-    local function visit_statement_body_placeholder() end -- (nested statements visit separately)
-
     visit_value = function(node, info)
         if type(node) ~= "table" then return end
         local tag = node.tag
@@ -1015,12 +1004,11 @@ local function decide_calls(stmt, w, by_key, limits, ctx, stats)
         -- Vararg, Literal, Var: no side effects
     end
 
+    -- LocalFunction: its body is its own statement world; nothing to decide here
     if stmt.tag == "Local" then
         for i, value in ipairs(stmt.values) do
             visit_value(value, list_info("Local", stmt.values, i))
         end
-    elseif stmt.tag == "LocalFunction" then
-        -- the body is its own statement world
     elseif stmt.tag == "Assign" then
         for _, target in ipairs(stmt.targets) do
             if target.tag ~= "Var" then
@@ -1123,7 +1111,7 @@ local function apply_expansion(d, ctx)
         site.capture_map[name] = fresh(used, "__lp_inl_u")
     end
 
-    
+
 -- Scan a forwarder return-tree for varargs. Exactly one vararg is allowed,
 -- in the last slot of a multi-value list (a Return value list or a Call's
 -- argument list); it is spliceable and its position is returned. Every
@@ -1131,29 +1119,29 @@ local function apply_expansion(d, ctx)
 -- refuses. Returns the target or nil; bad=true when a vararg is unspliceable.
 local function scan_forward_target(root_values)
     local target, bad = nil, false
-    local function scan(node, list, index, multi_slot)
-        if bad or type(node) ~= "table" then return end
-        local tag = node.tag
+    local function scan(child, list, index, multi_slot)
+        if bad or type(child) ~= "table" then return end
+        local tag = child.tag
         if tag == "Vararg" then
             if not multi_slot or target then bad = true
             else target = { list = list, index = index } end
             return
         end
         if tag == "Call" then
-            if node.self then scan(node.self, nil, nil, false) end
-            scan(node.fn, nil, nil, false)
-            for i, arg in ipairs(node.args) do
-                scan(arg, node.args, i, i == #node.args)
+            if child.self then scan(child.self, nil, nil, false) end
+            scan(child.fn, nil, nil, false)
+            for i, arg in ipairs(child.args) do
+                scan(arg, child.args, i, i == #child.args)
             end
             return
         end
         if tag == "Return" then
-            for i, value in ipairs(node.values) do
-                scan(value, node.values, i, i == #node.values)
+            for i, value in ipairs(child.values) do
+                scan(value, child.values, i, i == #child.values)
             end
             return
         end
-        for k, v in pairs(node) do
+        for k, v in pairs(child) do
             if type(v) == "table" and k ~= "line" and k ~= "col" then
                 scan(v, nil, nil, false)
             end
@@ -1333,15 +1321,14 @@ end
         line = node.line, col = node.col }
     out[#out + 1] = loop
 
-    if pos == "statement" then
-        -- the call vanishes with the statement; the block already ran
-    elseif pos == "multi" then
+    if pos == "multi" then
         local repl = {}
         for j = 1, cand.k do repl[j] = var_node(site.slot_fresh[j], node.line, node.col) end
         splice_tail(info.list, info.index, repl)
-    else
+    elseif pos == "single" then
         replace_in_info(info, { var_node(site.slot_fresh[1], node.line, node.col) })
     end
+    -- statement position: the call vanishes with the statement; the block already ran
     cand.copies = cand.copies + 1
     ctx.fresh_in_fn = ctx.fresh_in_fn + cand.est_fresh
     stats.inlined = stats.inlined + 1

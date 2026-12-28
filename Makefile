@@ -39,15 +39,29 @@ OX_RM ?= del /q
 else
 OX_RM ?= rm -f
 endif
+# Hardening, on top of the stripping above. The compiler side is portable
+# (`-fstack-protector-strong` canary, `-D_FORTIFY_SOURCE=2` where the libc
+# implements it: glibc, Apple's); the linker side is not -- `-z relro,-z now`
+# is an ELF request, ld64 has no -z at all, and MinGW links PE. The module
+# parses attacker-supplied payloads, so the canary and the __*_chk calls are
+# the cheap second line behind its own bounds checks. `-z noexecstack` is not
+# listed because the stack has been non-executable by default for years
+# (GNU_STACK is RW).
 ifeq ($(UNAME_S),Darwin)
-NATIVE_HARDEN ?= -fno-ident
+NATIVE_HARDEN ?= -fno-ident -fstack-protector-strong -D_FORTIFY_SOURCE=2
 # clang on macOS links a proper dylib only with -dynamiclib; -shared there
 # produces a file ffi.load refuses ("not a mach-o file"), and the extension is
 # how half the docs above name the module anyway.
 NATIVE_SHARED ?= -dynamiclib
 NATIVE_LIB ?= $(NATIVE_DIR)/libox.dylib
+else ifneq (,$(or $(findstring MINGW,$(UNAME_S)),$(findstring MSYS,$(UNAME_S))))
+# PE: the stack protector only -- msvcrt has no _FORTIFY_SOURCE machinery and
+# ld has no -z options (there is no PT_GNU_RELRO to ask for).
+NATIVE_HARDEN ?= -fno-ident -fno-asynchronous-unwind-tables -fno-unwind-tables -Wl,--build-id=none -fstack-protector-strong
+NATIVE_SHARED ?= -shared
+NATIVE_LIB ?= $(NATIVE_DIR)/libox.so
 else
-NATIVE_HARDEN ?= -fno-ident -fno-asynchronous-unwind-tables -fno-unwind-tables -Wl,--build-id=none
+NATIVE_HARDEN ?= -fno-ident -fno-asynchronous-unwind-tables -fno-unwind-tables -Wl,--build-id=none -fstack-protector-strong -D_FORTIFY_SOURCE=2 -Wl,-z,relro -Wl,-z,now
 NATIVE_SHARED ?= -shared
 NATIVE_LIB ?= $(NATIVE_DIR)/libox.so
 endif

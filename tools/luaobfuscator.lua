@@ -718,6 +718,7 @@ function M.obfuscate(source, options)
     end
 
     local emit_info
+    local inline_source_stats
     if options.flow then
         if options.dialect ~= "luau" and options.dialect ~= "lua52"
             and options.dialect ~= "lua53" and options.dialect ~= "cfxlua" then
@@ -727,7 +728,7 @@ function M.obfuscate(source, options)
             source = require("tools.luaobfuscator.dirt").apply(source, seed, options.dirt or "light")
         end
         local vm = require("tools.luavm")
-        local program = vm.compile(source, options.dialect)
+        local program = vm.compile(source, options.dialect, options.inline)
         source, emit_info = vm.emit(program, options.name or "=(obfuscated)", {
             seed = seed,
             max_steps = options.max_steps,
@@ -778,6 +779,17 @@ function M.obfuscate(source, options)
             -- secure tier. nil when --deser-vm was not passed.
             deser_vm = options.deser_vm,
         })
+    end
+
+    -- Phase 4a, source-level inline (NONE/plain halves and --vm off builds):
+    -- the pass runs on the compiler AST, then a minimal Lua 5.1 printer
+    -- writes the program back. dialect is lua51 here (luaprotect refuses the
+    -- combination otherwise). A parse failure is a loud build error: an
+    -- inline build that cannot run the pass inlines nothing, silently.
+    if options.inline and not options.flow then
+        local printed, stats = require("tools.inline").apply_to_source(source, options)
+        source = printed
+        inline_source_stats = stats
     end
 
     if options.cff and not options.flow then
@@ -1000,6 +1012,7 @@ function M.obfuscate(source, options)
     local info = {
         mode = options.flow and "vm" or "source",
         string_mode = names and string_mode or "off",
+        inline_stats = emit_info and emit_info.inline_stats or inline_source_stats or nil,
         seed = seed,
         reproducible = reproducible,
         strings = #values,

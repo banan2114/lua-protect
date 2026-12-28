@@ -5895,6 +5895,7 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         end)() or
             render_payload_blob(payload_texts, payload_sum)
     end
+    local inline_stats = program.inline_stats
     if native_inc or payload_inc or num_table or options.pure_online or payload_data then
         -- payload_digest is what the module has to hand back: the builder
         -- compares it after the compiler ran, so a module left over from an
@@ -5911,11 +5912,14 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
             num_masked = num_masked,
             num_inc = num_inc,
             meta = fuse.meta and fuse.meta.stats or nil,
+            inline_stats = inline_stats,
         }
     end
     -- Secure builds report what the meta pass did (count, density, victims);
-    -- other builds return exactly what they returned before.
-    if fuse.secure then return loader, { meta = fuse.meta.stats } end
+    -- other builds return exactly what they returned before. An inline build
+    -- reports what the inliner did; with the option off inline_stats is nil
+    -- and the return shape is exactly what it was.
+    if fuse.secure or inline_stats then return loader, { meta = fuse.meta and fuse.meta.stats or nil, inline_stats = inline_stats } end
     return loader
 end
 
@@ -5928,8 +5932,8 @@ end
 -- state table rides on the program the emitter is handed, which is the only
 -- channel that costs emit() no upvalue (see the note at pdb_entry).
 local compile_program = compiler.compile
-M.compile = function(source, dialect)
-    local program = compile_program(source, dialect)
+M.compile = function(source, dialect, inline)
+    local program = compile_program(source, dialect, inline)
     if M.__pdb and type(program) == "table" then program.__pdb = M.__pdb end
     return program
 end

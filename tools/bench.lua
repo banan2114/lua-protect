@@ -41,15 +41,17 @@ local runs = 3
 local only = nil
 local numeric = false
 local hide = false
+local with_inline = false
 local i = 1
 while i <= #arg do
     if arg[i] == "--runs" then runs = tonumber(arg[i + 1]) or runs; i = i + 2
     elseif arg[i] == "--only" then only = arg[i + 1]; i = i + 2
     elseif arg[i] == "--native-num" then numeric = true; i = i + 1
     elseif arg[i] == "--native-num-hide" then numeric, hide = true, true; i = i + 1
+    elseif arg[i] == "--inline" then with_inline = true; i = i + 1
     else
         io.stderr:write("usage: luajit tools/bench.lua [--runs N] [--only loop|calls|mixed]" ..
-            " [--native-num|--native-num-hide]\n")
+            " [--native-num|--native-num-hide] [--inline]\n")
         os.exit(2)
     end
 end
@@ -126,6 +128,21 @@ for _, case in ipairs(CASES) do
         local plain_chunk = assert(loadstring(case.source, "@plain-" .. case.name))
         check(case.name .. "/plain", plain_chunk, case.expected)
         local plain = best(function() plain_chunk() end)
+
+        if with_inline then
+            -- Phase 4a: small-function inlining, same seed and preset family
+            -- as the balanced row, one build each; the point is the delta a
+            -- candidate-heavy body sees (the calls case) and that the build
+            -- stays correct.
+            local started = os.clock()
+            local text = protect.protect(case.source, { preset = "balanced", seed = 7, anti_debug = false, inline = true })
+            local build_time = os.clock() - started
+            local chunk = assert(loadstring(text, "@bench-inline-" .. case.name))
+            check(case.name .. "/balanced+inline", chunk, case.expected)
+            local dt = best(function() chunk() end)
+            print(string.format("%-6s %-10s %10.1f %9.0fx %8.0f %8d",
+                case.name, "bal+inl", dt * 1000, dt / math.max(plain, 1e-9), build_time * 1000, #text))
+        end
 
         for _, preset in ipairs({ "fast", "balanced", "max" }) do
             if numeric and preset ~= "fast" then

@@ -34,6 +34,7 @@ local artifact, info = luaprotect.protect(source, {
 - `honeypot`: plant a break-glass canary tag in the decoy paperwork (`--honeypot` / `--no-honeypot`); the tag is reported back as `info.honeypot_tag` for registration as `ACTIVATION_HONEYPOT_TAGS` on the server (`docs/anti-ai.md`, `server/README.md`).
 - `provenance`: one printable ownership line (<=160 bytes) prepended to the artifact with its build record; `--provenance` on the CLI.
 - `live_decoys`: run decoy prototypes once after the chunk (default: on in `max` VM builds, off elsewhere; `--no-live-decoys` opts out).
+- `inline`: small-function inlining (`tools/inline.lua`), opt-in, off by default; `--inline` / `--no-inline` on the CLI. VM builds inline at compile time; `--vm off` builds and the NONE half of attributed builds inline the AST and print it back. See “Small-function inlining” below.
 - `pdb`: collect a debug map while the build runs and return it as `info.pdb` (see "Debug map" below). Off by default; the artifact is byte-for-byte the build without it. `entry`: the source path recorded in the map (the CLI sets it to the input it was given). `docs/pdb.md`.
 
 ## Lazy decryption (gated builds, phase 3a)
@@ -257,6 +258,63 @@ Builds whose source contains no `--@vm` are byte-identical to the pre-2a builder
 
 Attributed builds report `info.tiers`: a list of `{ line, tier, name }` for every recognized attribute, in file order of attachment. Attribute-free builds carry no `tiers` field.
 
+## Small-function inlining (`--inline`, phase 4a)
+
+`--inline` is an opt-in, off-by-default source-level pass (no preset implies
+it, and it never silently changes a build) that rewrites small local-function
+call sites to the callee's body before the backend sees them. In VM builds it
+runs inside the VM compiler on its AST; in `--vm off` builds and in the source
+half of tiered builds it parses the (Lua 5.1) program, rewrites, and prints
+it back. `protect()` reports what it did as `info.inline_stats`.
+
+What inlines. A candidate is a local function (or `local name = function`)
+whose body fits a budget (default 600 nodes / 120 statements), has no
+observable side channels, and whose returns are either uniform-arity value
+lists or a single `return e` arm ("forwarder"). Examples that inline:
+`local function add(a, b) return a + b end`, multi-return producers used in
+multi position, varargs forwarders (`return ...` and `return f(...)`), and
+nested candidates inside other candidates (outer-first capture is avoided by
+expanding innermost first).
+
+How it stays correct. Where the callee reads an upvalue, the write site's
+current binding is read once into a fresh local at the call site and the
+callee's reads are rewritten to that copy — a captured value is a value, not
+a re-read of an aliased local. Evaluation order is preserved by hoisting in
+front of the statement: the head binding, a discard binding for args past the
+parameters, then the capture reads, then the body. A call in the trailing
+slot of a varargs forwarder expands to the values of that call at run time.
+Multi-returning calls in single-value slots keep the first value; the rest
+are bound and discarded. Statements the expansion cannot express are never
+synthesized — the candidate is refused instead and counted.
+
+What refuses (correctness over coverage). Mixed return arities, dynamic
+returns, fall-through with values, a return inside a loop, `goto`/`label` at
+any depth, `<close>` at depth 0, `continue` at depth 0, a captured upvalue the
+candidate mutates, a body that calls `getfenv`/`setfenv`/`error` at its top level (they
+read or replace the calling frame, or throw past the expansion site), varargs
+in a non-final slot of the return list of a forwarder,
+varargs in any leading binding, method calls (`obj:m(...)`), calls through
+non-local callees, call sites whose argument list mentions a shadowed
+binding, and the per-call-site copy budget. Every refusal is counted in
+`info.inline_stats.skipped_*` and `info.inline_stats.refused_*`; the pass
+never miscompiles by refusing.
+
+Known limits. `apply_to_source` (the `--vm off` and NONE-half path) is Lua
+5.1 only — other dialects are refused with a build error naming the dialect;
+VM builds run the pass for every dialect but the pass is only tested on
+`lua51`, and an unknown shape is a loud error, not a silent pass-through.
+The expand-into-Table path covers the trailing array field only (the field
+Lua itself treats as multi-returning). Bench: `tools/bench.lua --inline`
+reports a `bal+inl` row next to the preset rows.
+
+### `info` fields
+
+Builds made with `inline = true` report `info.inline_stats`: a table with
+`candidates`, `inlined`, `removed_defs`, `refused` (plus `refused_*` per refusal
+reason), `skipped` (plus `skipped_*` per skip reason — `skipped_refused`,
+`skipped_vararg`, `skipped_forward`, …) and `copies`. Builds without the
+option carry no `inline_stats` field.
+
 ## Debug map (`--pdb`)
 
 `--pdb` is a second output of the build, never a field of the artifact
@@ -309,6 +367,8 @@ luajit tools/luaprotect.lua src/app.lua -o dist/app.lua --pdb
 ## `info` Fields
 
 Contains resolved build metadata: `preset`, `dialect`, `dialect_reason` (why auto-detection chose a non-`lua51` dialect; absent for the `lua51` default and for explicit choices), `seed`, `vm_used`, `size_in`, `size_out`, and optional payload/stage digests. Attributed builds report `info.tiers` (see the tiers section above).
+Builds made with `inline = true` report `info.inline_stats` (see the inlining
+section above).
 Builds made with `pdb = true` report `info.pdb`, the §2 document above (and
 `info.pdb_map` never survives: it is the collector's raw state and is removed
 by `protect()`).

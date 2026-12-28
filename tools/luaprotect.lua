@@ -105,6 +105,7 @@ for _, key in ipairs({
     "precheck",
     "tamper_probes",
     "deser_vm",
+    "inline",
     "bind_auto", "bind_roots", "bind_tolerate", "native_lib", "native_lib32", "native_secret",
     "native_embed", "native_embed_sign", "native_guard", "native_loader", "native_strings", "native", "native_key",
     "anti_reader",
@@ -577,6 +578,15 @@ local function resolve_options(options, source)
         end
     end
     require_boolean("live_decoys", resolved.live_decoys)
+    require_boolean("inline", resolved.inline)
+    -- vm off + inline parses the whole program with the Lua 5.1 compiler
+    -- front end (tools.inline); the token-level source passes then run on
+    -- the printed result. Non-5.1 syntax is a build error, not a silent
+    -- pass-through, and other dialects get no source-level path at all.
+    if resolved.inline and resolved.vm == "off"
+        and (resolved.dialect or "lua51") ~= "lua51" then
+        error("--inline with --vm off supports only --dialect lua51", 2)
+    end
     if resolved.live_decoys and resolved.vm == "off" then
         error("live_decoys needs VM mode: decoys are prototypes of the payload", 2)
     end
@@ -1467,6 +1477,9 @@ local function obfuscate_options(resolved, flow, dynamic_compiler, string_mode)
         -- --@vm attributes (innermost interval per line). Never accepted as a
         -- user option: OPTION_KEYS does not list it.
         tiers = resolved.tiers,
+        -- Phase 4a: small-function inlining at compile time. Opt-in, off by
+        -- default; the emitters and presets do not set it.
+        inline = resolved.inline,
     }
     return options
 end
@@ -3760,6 +3773,7 @@ local function protect_impl(source, options)
                 shape = shape_info,
                 cover = cover_info,
                 tiers = tier_note,
+                inline_stats = info.inline_stats,
                 dialect = resolved.dialect, dialect_reason = resolved.dialect_reason,
                 warnings = warnings,
             }
@@ -3884,6 +3898,7 @@ local function protect_impl(source, options)
         stego = resolved.stego,
         shape = shape_info,
         cover = cover_info,
+        inline_stats = info.inline_stats,
         dialect = resolved.dialect, dialect_reason = resolved.dialect_reason,
         warnings = warnings,
     }
@@ -4089,7 +4104,7 @@ function M.protect(source, options)
     return output, info
 end
 
--- A flat list of 124 flags is a wall. `--help` prints the group a first build
+-- A flat list of 126 flags is a wall. `--help` prints the group a first build
 -- needs plus an index, `--help GROUP` prints one group, `--help all` prints
 -- everything. The flags themselves never depend on the grouping.
 local USAGE_HEADER = [[
@@ -4213,6 +4228,21 @@ local USAGE_GROUPS = {
                              These four rewrite the source, so they need
                              --vm off: a VM build compiles the program itself
                              and never ships that text (refused, not ignored)
+  --inline                     small-function inlining: rewrite local-function
+                             call sites to the callee's body (opt-in, off by
+                             default; never implied by a preset). Any small
+                             pure-looking single-function candidate qualifies;
+                             the build inlines where semantics are preserved
+                             exactly: capture reads are snapshotted at the call
+                             site, assignments stay where they are, and a call
+                             whose expansion cannot be expressed safely is
+                             refused and counted in the build report
+                             (inline_stats on the info table). VM builds inline
+                             at compile time; --vm off builds inline the AST
+                             and print it back (lua51 dialect only); NONE-tier
+                             functions are inlined into their source half.
+                             The build report shows candidates / inlined / slots
+  --no-inline                  cancel --inline
   --no-dynamic-compiler       drop the embedded dynamic compiler (VM mode)
 ]],
     },
@@ -4994,6 +5024,8 @@ local function cli_main()
         elseif a == "--no-cff" then opts.cff = false
         elseif a == "--proxify" then opts.proxify = true
         elseif a == "--no-proxify" then opts.proxify = false
+        elseif a == "--inline" then opts.inline = true
+        elseif a == "--no-inline" then opts.inline = false
         elseif a == "--bind-auto" then opts.bind_auto = true
         elseif a == "--bind-roots" then
             opts.bind_roots = need_value(i, a); i = i + 1

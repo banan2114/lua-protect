@@ -1230,13 +1230,28 @@ local function compile_ast(chunk_body)
     return {protos=protos,entry=1,uses_bits=used_bits or nil,uses_idiv=used_idiv or nil,uses_close=used_close or nil}
 end
 
-function M.compile(source, dialect)
+-- Internal hooks for tools/inline.lua (phase 4a): the AST in, and a hook to
+-- rewrite it before codegen. Not part of the documented API; either may move.
+M.parse = parse
+
+function M.compile(source, dialect, inline)
     if type(source)~="string" then error("source must be a string",2) end
     if dialect ~= nil and dialect ~= "lua51" and dialect ~= "luau"
         and dialect ~= "lua52" and dialect ~= "lua53" and dialect ~= "cfxlua" then
         error("unknown dialect '" .. tostring(dialect) .. "' (want 'lua51', 'lua52', 'lua53', 'luau' or 'cfxlua')", 2)
     end
-    return compile_ast(parse(source, dialect))
+    local body = parse(source, dialect)
+    if inline then
+        -- Phase 4a: small-function inlining. The pass runs on the AST (never
+        -- on the emitted text), so the VM backend needs no special cases.
+        -- `inline` is either `true` or a table; both are optional. The pass
+        -- attaches its counters onto the returned program.
+        local stats = require("tools.inline").apply(body, type(inline) == "table" and inline or nil)
+        local program = compile_ast(body)
+        program.inline_stats = stats
+        return program
+    end
+    return compile_ast(body)
 end
 
 return M

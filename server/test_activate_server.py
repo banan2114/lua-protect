@@ -31,21 +31,42 @@ NONCE = bytes.fromhex("0011223344556677")
 SIGN_SEED = bytes(range(100, 132))
 
 
-def save_env(*names):
-    """Take these variables out of the environment and return what they were.
+# Everything `Config()` reads. A test that sets one of these has to put back
+# what it found -- an unset variable must end up unset again, not "" -- and a
+# test that sets none of them must not inherit somebody else's leftovers.
+CONFIG_ENV_PREFIXES = ("ACTIVATION_", "LP_MASTER_KEY_")
 
-    A test that sets ACTIVATION_* knobs has to put back what it found: an
-    unset variable must end up unset again, and a variable that was already
-    set must get its own value back, not the one the test installed.
+
+def config_env_names():
+    """The variables `Config()` reads that are set right now."""
+    return [name for name in os.environ if name.startswith(CONFIG_ENV_PREFIXES)]
+
+
+def take_env():
+    """Take every variable `Config()` reads out and return what was there."""
+    return {name: os.environ.pop(name) for name in config_env_names()}
+
+
+def put_env_back(saved):
+    """Undo `take_env()`: clear the prefixes, then restore exactly what it took."""
+    for name in config_env_names():
+        del os.environ[name]
+    os.environ.update(saved)
+
+
+class HermeticCase(unittest.TestCase):
+    """A test that reads configuration starts from an empty environment.
+
+    Anything a previous test leaves behind -- a store path in a tempdir that no
+    longer exists, a deny list, a secret -- decides the result of whatever runs
+    next. unittest's alphabetical order used to hide that; pytest's file order
+    exposed it as four `SystemExit: no directory for ACTIVATION_STORE` failures.
+    Inheriting this clears the prefixes before `setUp` and puts the exact prior
+    state back (absence included) after the last cleanup.
     """
-    return {name: os.environ.pop(name, None) for name in names}
 
-
-def restore_env(saved):
-    for name, value in saved.items():
-        os.environ.pop(name, None)
-        if value is not None:
-            os.environ[name] = value
+    def setUp(self):
+        self.addCleanup(put_env_back, take_env())
 
 
 def request_line(hwid=HWID, fp=FP, nonce=NONCE, tag=TAG, now=None):
@@ -495,13 +516,14 @@ class Store(unittest.TestCase):
             server.Store(path, window=600)
 
 
-class StoreDurability(unittest.TestCase):
+class StoreDurability(HermeticCase):
     """The store file is the one thing a restart cannot rebuild: deny/revoke
     decisions, approvals and the replay window live only there. So a file that
     exists but cannot be read must stop the server (with a copy kept for the
     operator), and every save must leave one usable previous generation."""
 
     def setUp(self):
+        super().setUp()
         self.folder = tempfile.mkdtemp()
         self.path = os.path.join(self.folder, "store.json")
         self.addCleanup(shutil.rmtree, self.folder, True)
@@ -668,18 +690,11 @@ class StoreDurability(unittest.TestCase):
         with open(secret, "wb") as handle:
             handle.write(bytes(range(32)))
         self.write(b'{"nonces":')
-        # Every ACTIVATION_* knob: earlier tests in this suite leave some of
-        # them set, and main() must be reached with only the ones this test
-        # means to set.
-        saved = {name: os.environ.pop(name) for name in list(os.environ)
-                 if name.startswith("ACTIVATION_")}
-
-        def restore():
-            for name, value in saved.items():
-                os.environ.pop(name, None)
-                if value is not None:
-                    os.environ[name] = value
-        self.addCleanup(restore)
+        # HermeticCase already took every knob out: main() is reached with
+        # only the ones this test means to set. (This used to snapshot the
+        # prefix itself, in a loop that walked the names it had saved -- an
+        # empty dict when nothing was set, so the six it installed stayed
+        # behind and the next pytest run died on a deleted store path.)
         os.environ["ACTIVATION_SECRET"] = secret
         os.environ["ACTIVATION_STORE"] = self.path
         # Ports that would fail loudly if the server got as far as binding.
@@ -905,26 +920,18 @@ class StoreStrictShapes(unittest.TestCase):
                 self.refuses(data, "honeypots[%s]" % TAG.hex())
 
 
-class NonceWindow(unittest.TestCase):
+class NonceWindow(HermeticCase):
     """A window shorter than the lease is a hole: each request is re-stamped
     with a fresh expiry, so a captured request line replayed after the window
     mints a new lease. The default has to cover the lease it protects."""
 
     def setUp(self):
-        self.saved = {k: os.environ.pop(k, None) for k in
-                      ("ACTIVATION_NONCE_WINDOW", "ACTIVATION_DAYS", "ACTIVATION_SECRET")}
-        self.addCleanup(self.restore)
+        super().setUp()          # ACTIVATION_NONCE_WINDOW/DAYS/STORE: all gone
         import tempfile
         with tempfile.NamedTemporaryFile(delete=False) as handle:
             handle.write(b"k" * 32)
         self.addCleanup(os.unlink, handle.name)
         os.environ["ACTIVATION_SECRET"] = handle.name
-
-    def restore(self):
-        for name, value in self.saved.items():
-            os.environ.pop(name, None)
-            if value is not None:
-                os.environ[name] = value
 
     def test_the_default_window_covers_the_lease(self):
         os.environ["ACTIVATION_DAYS"] = "1"
@@ -970,13 +977,10 @@ class Limiter(unittest.TestCase):
             self.assertTrue(limiter.allow("10.0.0.1", 1.0))
 
 
-class Revocation(unittest.TestCase):
+class Revocation(HermeticCase):
     def test_a_denied_fingerprint_is_refused_before_the_store(self):
         import contextlib
         import io as textio
-        saved = save_env("ACTIVATION_DENY_FP", "ACTIVATION_MAX_MACHINES",
-                         "ACTIVATION_SECRET")
-        self.addCleanup(restore_env, saved)
         import tempfile
         with tempfile.NamedTemporaryFile(delete=False) as handle:
             handle.write(b"k" * 32)
@@ -991,21 +995,18 @@ class Revocation(unittest.TestCase):
         self.assertIsNone(cfg.store.accept(NONCE, HWID, 0, int(time.time())))
 
     def test_a_malformed_deny_list_is_refused_at_start(self):
-        saved = save_env("ACTIVATION_DENY_FP", "ACTIVATION_SECRET")
-        self.addCleanup(restore_env, saved)
         import tempfile
-        if not saved["ACTIVATION_SECRET"]:   # unset or empty: make one
-            with tempfile.NamedTemporaryFile(delete=False) as handle:
-                handle.write(b"k" * 32)
-            os.environ["ACTIVATION_SECRET"] = handle.name
-            self.addCleanup(os.unlink, handle.name)
+        with tempfile.NamedTemporaryFile(delete=False) as handle:
+            handle.write(b"k" * 32)
+        os.environ["ACTIVATION_SECRET"] = handle.name
+        self.addCleanup(os.unlink, handle.name)
         for bad in ("abc", "zz" * 8, "0" * 17):
             os.environ["ACTIVATION_DENY_FP"] = bad
             with self.assertRaises(SystemExit):
                 server.Config()
 
 
-class SecureOnlineProbe(unittest.TestCase):
+class SecureOnlineProbe(HermeticCase):
     """LPACT2 over a real socket: activation, then one secure package fetch.
 
     These are the server halves of T4 (a tampered wrap/package is refused), T5
@@ -1018,6 +1019,7 @@ class SecureOnlineProbe(unittest.TestCase):
     MASTER = bytes.fromhex("11" * 32)
 
     def setUp(self):
+        super().setUp()
         import tempfile
         import threading
         import urllib.request  # noqa: F401 - used by _post below
@@ -1030,13 +1032,6 @@ class SecureOnlineProbe(unittest.TestCase):
             f.write(SECRET)
         with open(os.path.join(self.dir, "sign.key"), "wb") as f:
             f.write(SIGN_SEED)
-        names = ("ACTIVATION_SECRET", "ACTIVATION_STORE", "ACTIVATION_PAYLOADS",
-                 "ACTIVATION_HOST", "ACTIVATION_PORT", "ACTIVATION_ADMIN",
-                 "LP_MASTER_KEY_HEX", "LP_MASTER_KEY_FILE", "ACTIVATION_APPROVE",
-                 "ACTIVATION_SECURE", "ACTIVATION_SIGN_KEY", "ACTIVATION_DENY_FP",
-                 "ACTIVATION_HONEYPOT_TAGS", "ACTIVATION_REVOKE_FILE")
-        saved = {name: os.environ.pop(name, None) for name in names}
-        self.addCleanup(self._restore, saved)
         os.environ.update(
             ACTIVATION_SECRET=os.path.join(self.dir, "secret.key"),
             ACTIVATION_STORE=os.path.join(self.dir, "store.json"),
@@ -1052,12 +1047,6 @@ class SecureOnlineProbe(unittest.TestCase):
         self.addCleanup(self.httpd.server_close)
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
         self.addCleanup(self.httpd.shutdown)
-
-    def _restore(self, saved):
-        for name, value in saved.items():
-            os.environ.pop(name, None)
-            if value is not None:
-                os.environ[name] = value
 
     def _post(self, body, path="/activate"):
         import urllib.error
@@ -1262,25 +1251,16 @@ class SecureOnlineProbe(unittest.TestCase):
             "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7")
 
 
-class Listening(unittest.TestCase):
+class Listening(HermeticCase):
     """Binding is where a wrong setup fails first, so it gets a real socket."""
 
     def setUp(self):
+        super().setUp()          # SECRET/HOST/PORT/STORE and the rest: all gone
         import tempfile
-        self.names = ("ACTIVATION_SECRET", "ACTIVATION_HOST", "ACTIVATION_PORT",
-                      "ACTIVATION_STORE")
-        saved = {name: os.environ.pop(name, None) for name in self.names}
-        self.addCleanup(self._restore, saved)
         with tempfile.NamedTemporaryFile(delete=False) as handle:
             handle.write(b"k" * 32)
         os.environ["ACTIVATION_SECRET"] = handle.name
         self.addCleanup(os.unlink, handle.name)
-
-    def _restore(self, saved):
-        for name, value in saved.items():
-            os.environ.pop(name, None)
-            if value is not None:
-                os.environ[name] = value
 
     def test_a_missing_key_is_an_error_line_not_a_traceback(self):
         os.environ["ACTIVATION_SECRET"] = "/nonexistent/secret.key"

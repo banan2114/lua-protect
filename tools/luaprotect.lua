@@ -105,7 +105,7 @@ for _, key in ipairs({
     "precheck",
     "tamper_probes",
     "deser_vm",
-    "inline", "unroll",
+    "inline", "unroll", "mba",
     "bind_auto", "bind_roots", "bind_tolerate", "native_lib", "native_lib32", "native_secret",
     "native_embed", "native_embed_sign", "native_guard", "native_loader", "native_strings", "native", "native_key",
     "anti_reader",
@@ -580,13 +580,15 @@ local function resolve_options(options, source)
     require_boolean("live_decoys", resolved.live_decoys)
     require_boolean("inline", resolved.inline)
     require_boolean("unroll", resolved.unroll)
-    -- vm off + unroll parses the whole program with the Lua 5.1 compiler
-    -- front end (tools.unroll); the token-level source passes then run on
-    -- the printed result. Non-5.1 syntax is a build error, not a silent
-    -- pass-through, and other dialects get no source-level path at all.
-    if (resolved.inline or resolved.unroll) and resolved.vm == "off"
+    require_boolean("mba", resolved.mba)
+    -- vm off + unroll/mba parses the whole program with the Lua 5.1
+    -- compiler front end (tools.unroll / tools.mba); the token-level
+    -- source passes then run on the printed result. Non-5.1 syntax is a
+    -- build error, not a silent pass-through, and other dialects get no
+    -- source-level path at all.
+    if (resolved.inline or resolved.unroll or resolved.mba) and resolved.vm == "off"
         and (resolved.dialect or "lua51") ~= "lua51" then
-        error("--inline/--unroll with --vm off supports only --dialect lua51", 2)
+        error("--inline/--unroll/--mba with --vm off supports only --dialect lua51", 2)
     end
     if resolved.live_decoys and resolved.vm == "off" then
         error("live_decoys needs VM mode: decoys are prototypes of the payload", 2)
@@ -1485,6 +1487,10 @@ local function obfuscate_options(resolved, flow, dynamic_compiler, string_mode)
         -- default; the emitters and presets do not set it. Inline runs
         -- first, then unroll (fixed order, both paths).
         unroll = resolved.unroll,
+        -- Phase 4d: MBA rewriting at compile time. Opt-in, off by
+        -- default; the emitters and presets do not set it. Inline, then
+        -- unroll, then mba (fixed order, both paths).
+        mba = resolved.mba,
     }
     return options
 end
@@ -1721,8 +1727,10 @@ local function protect_tiers(source, resolved, dynamic_compiler, warnings, resol
         -- and the VM half are separate compile units; each reports its own.
         inline_stats = vm_info.inline_stats,
         unroll_stats = vm_info.unroll_stats,
+        mba_stats = vm_info.mba_stats,
         plain_inline_stats = plain_info.inline_stats,
         plain_unroll_stats = plain_info.unroll_stats,
+        plain_mba_stats = plain_info.mba_stats,
         dialect = resolved.dialect, dialect_reason = resolved.dialect_reason,
         warnings = warnings,
     }
@@ -3786,6 +3794,7 @@ local function protect_impl(source, options)
                 tiers = tier_note,
                 inline_stats = info.inline_stats,
                 unroll_stats = info.unroll_stats,
+                mba_stats = info.mba_stats,
                 dialect = resolved.dialect, dialect_reason = resolved.dialect_reason,
                 warnings = warnings,
             }
@@ -3912,6 +3921,7 @@ local function protect_impl(source, options)
         cover = cover_info,
         inline_stats = info.inline_stats,
         unroll_stats = info.unroll_stats,
+        mba_stats = info.mba_stats,
         dialect = resolved.dialect, dialect_reason = resolved.dialect_reason,
         warnings = warnings,
     }
@@ -4117,7 +4127,7 @@ function M.protect(source, options)
     return output, info
 end
 
--- A flat list of 128 flags is a wall. `--help` prints the group a first build
+-- A flat list of 130 flags is a wall. `--help` prints the group a first build
 -- needs plus an index, `--help GROUP` prints one group, `--help all` prints
 -- everything. The flags themselves never depend on the grouping.
 local USAGE_HEADER = [[
@@ -4276,6 +4286,27 @@ local USAGE_GROUPS = {
                              half. Inline runs before unroll; the order is
                              fixed. The build report shows loops / unrolled
   --no-unroll                  cancel --unroll
+  --mba                        mixed boolean-arithmetic rewriting: rewrite
+                             provably-integer subexpressions whose operands
+                             are int32-range (opt-in, off by default; never
+                             implied by a preset) using exact MBA identities
+                             so the emitted arithmetic no longer agrees with
+                             its inputs. Refusals (non-int32 operands,
+                             shifts, over-range constants, impure operands
+                             after an impurity in the same statement, and
+                             hosts that cannot spell bitwise operators --
+                             the plain lua51 source half) are counted and
+                             refused, never approximated. VM builds rewrite
+                             at compile time and the emitted operators map
+                             to the bitwise opcodes; --vm off builds rewrite
+                             the AST and print it back (lua51 dialect only;
+                             only the bnot identity is printable there, the
+                             rest are counted skipped_dialect); NONE-tier
+                             halves rewrite into their source half. Inline,
+                             then unroll, then mba; the order is fixed.
+                             The build report shows the rewrite counts
+                             (mba_stats on the info table).
+  --no-mba                    cancel --mba
   --no-dynamic-compiler       drop the embedded dynamic compiler (VM mode)
 ]],
     },
@@ -5061,6 +5092,8 @@ local function cli_main()
         elseif a == "--no-inline" then opts.inline = false
         elseif a == "--unroll" then opts.unroll = true
         elseif a == "--no-unroll" then opts.unroll = false
+        elseif a == "--mba" then opts.mba = true
+        elseif a == "--no-mba" then opts.mba = false
         elseif a == "--bind-auto" then opts.bind_auto = true
         elseif a == "--bind-roots" then
             opts.bind_roots = need_value(i, a); i = i + 1

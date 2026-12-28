@@ -1,6 +1,6 @@
 -- Bench: same program in plain LuaJIT / fast / balanced / max, best-of-N by os.clock.
 --   luajit tools/bench.lua [--runs N] [--only loop] [--native-num]
---        [--inline] [--unroll] [--check|--update]
+--        [--inline] [--unroll] [--mba] [--check|--update]
 -- (--native-num builds a module per preset, hence a separate process.)
 --
 -- --check loads the committed baseline (tools/bench-baseline.lua, written by
@@ -57,6 +57,7 @@ local numeric = false
 local hide = false
 local with_inline = false
 local with_unroll = false
+local with_mba = false
 local i = 1
 while i <= #arg do
     if arg[i] == "--runs" then runs = tonumber(arg[i + 1]) or runs; runs_explicit = true; i = i + 2
@@ -65,11 +66,12 @@ while i <= #arg do
     elseif arg[i] == "--native-num-hide" then numeric, hide = true, true; i = i + 1
     elseif arg[i] == "--inline" then with_inline = true; i = i + 1
     elseif arg[i] == "--unroll" then with_unroll = true; i = i + 1
+    elseif arg[i] == "--mba" then with_mba = true; i = i + 1
     elseif arg[i] == "--check" then mode = "check"; i = i + 1
     elseif arg[i] == "--update" then mode = "update"; i = i + 1
     else
         io.stderr:write("usage: luajit tools/bench.lua [--runs N] [--only loop|calls|mixed]" ..
-            " [--native-num|--native-num-hide] [--inline] [--unroll] [--check|--update]\n")
+            " [--native-num|--native-num-hide] [--inline] [--unroll] [--mba] [--check|--update]\n")
         os.exit(2)
     end
 end
@@ -401,8 +403,8 @@ local function gate_run()
 end
 
 if mode ~= "bench" then
-    if only or numeric or with_inline or with_unroll then
-        io.stderr:write("usage: --check/--update do not take --only/--native-num/--inline/--unroll\n")
+    if only or numeric or with_inline or with_unroll or with_mba then
+        io.stderr:write("usage: --check/--update do not take --only/--native-num/--inline/--unroll/--mba\n")
         os.exit(2)
     end
     os.exit(gate_run())
@@ -443,6 +445,25 @@ for _, case in ipairs(CASES) do
                 local build_time = os.clock() - started
                 local chunk = assert(loadstring(text, "@bench-unroll-" .. preset .. "-" .. case.name))
                 check(case.name .. "/" .. preset .. "+unroll", chunk, case.expected)
+                local dt = best(function() chunk() end)
+                print(string.format("%-6s %-10s %10.1f %9.0fx %8.0f %8d",
+                    case.name, label, dt * 1000, dt / math.max(plain, 1e-9), build_time * 1000, #text))
+            end
+        end
+
+        if with_mba then
+            -- Phase 4d: MBA rewriting, same seed and preset family. The
+            -- author text of all three cases carries no bitwise operators
+            -- the pass can trade on, so the honest expectation is parity
+            -- (any delta a wash); the rows exist to prove the opt-in build
+            -- is correct and cheap enough to ship, not to win.
+            for _, spec in ipairs({ { "balanced", "bal+mba" }, { "max", "max+mba" } }) do
+                local preset, label = spec[1], spec[2]
+                local started = os.clock()
+                local text = protect.protect(case.source, { preset = preset, seed = 7, anti_debug = false, mba = true })
+                local build_time = os.clock() - started
+                local chunk = assert(loadstring(text, "@bench-mba-" .. preset .. "-" .. case.name))
+                check(case.name .. "/" .. preset .. "+mba", chunk, case.expected)
                 local dt = best(function() chunk() end)
                 print(string.format("%-6s %-10s %10.1f %9.0fx %8.0f %8d",
                     case.name, label, dt * 1000, dt / math.max(plain, 1e-9), build_time * 1000, #text))

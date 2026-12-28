@@ -36,6 +36,7 @@ local artifact, info = luaprotect.protect(source, {
 - `live_decoys`: run decoy prototypes once after the chunk (default: on in `max` VM builds, off elsewhere; `--no-live-decoys` opts out).
 - `inline`: small-function inlining (`tools/inline.lua`), opt-in, off by default; `--inline` / `--no-inline` on the CLI. VM builds inline at compile time; `--vm off` builds and the NONE half of attributed builds inline the AST and print it back. See “Small-function inlining” below.
 - `unroll`: numeric-for unrolling (`tools/unroll.lua`), opt-in, off by default; `--unroll` / `--no-unroll` on the CLI. VM builds unroll at compile time; `--vm off` builds and the NONE half of attributed builds unroll the AST and print it back. See “Numeric-for unrolling” below.
+- `mba`: mixed boolean-arithmetic rewriting (`tools/mba.lua`), opt-in, off by default; `--mba` / `--no-mba` on the CLI. VM builds rewrite at compile time (after inline and unroll); `--vm off` builds and the NONE half of attributed builds rewrite the AST and print it back. See “Mixed boolean-arithmetic rewriting” below.
 - `pdb`: collect a debug map while the build runs and return it as `info.pdb` (see "Debug map" below). Off by default; the artifact is byte-for-byte the build without it. `entry`: the source path recorded in the map (the CLI sets it to the input it was given). `docs/pdb.md`.
 
 ## Lazy decryption (gated builds, phase 3a)
@@ -443,6 +444,142 @@ build (`flow = false`), which skips both steps, so
 reports `loops=1, unrolled=1`). At seed 7 (balanced, inline+unroll): the
 VM half of a `--@vm(none)` build reports `loops=4, unrolled=3,
 skipped_nonconstant=1`, the NONE half `loops=1, unrolled=1`.
+
+## Mixed boolean-arithmetic rewriting (`--mba`, phase 4d)
+
+`--mba` is an opt-in, off-by-default pass (no preset implies it, and it
+never silently changes a build) that rewrites arithmetic and bitwise
+expressions whose operands are provably integer-valued and in signed int32
+range into exact-double-safe mixed boolean-arithmetic (MBA) identities —
+bxors and bands multiplied into arithmetic — before the backend sees them.
+In VM builds it runs inside the VM compiler on its AST, after inline and
+unroll (the order is fixed, in both build paths, and mba never re-triggers
+either); in `--vm off` builds and in the source half of tiered builds it
+parses the (Lua 5.1) program, rewrites the AST and prints it back with the
+minimal printer (a shebang survives). `protect()` reports what it did as
+`info.mba_stats`.
+
+Which operands qualify (type I). An operand is provably int32 only if it is
+an integer-valued literal in `[-2^31, 2^31 - 1]` (numeric literal,
+optionally through parentheses or a leading unary `-`/`+`); a tree of
+`+,-,*,%,^,/` whose leaves are all such constants, folded with exact double
+arithmetic and re-checked against the range (used only to prove the
+operand; the folded tree stays in the output); a `bit.*` call
+(`bxor`/`bor`/`band`/`bnot`) or the dialect-native `& | ~` operator and
+unary `~` on type-I operands; `math.floor`/`math.ceil` applied to a type-I
+operand (only in passages where `math` cannot mean something else — see
+below); `Unary -`/`+` on a constant-valued type-I operand (non-constant
+negation is refused: `-(-2^31)` is not int32); or a parenthesis wrapper
+around any of those. Everything else is refused and counted, never guessed
+at.
+
+The identities (all exact for signed-int32 operands under two's-complement
+bit arithmetic, with every intermediate below 2^53, so the double assembly
+never rounds):
+
+    add:  a + b      ==  bxor(a, b) + 2 * band(a, b)
+    sub:  a - b      ==  bxor(a, b) - 2 * band(bnot(a), b)
+    bxor: bxor(a,b)  ==  a + b - 2 * band(a, b)
+    band: band(a,b)  ==  bor(a, b) - bxor(a, b)
+    bor:  bor(a,b)   ==  (a + b + bxor(a, b)) / 2
+    bnot: bnot(a)    ==  -a - 1
+
+All six were verified exhaustively on `[-512, 512]^2`, on a 51-point int32
+edge set crossed pairwise (the boundaries `0, ±1, ±2^k, ±(2^k - 1)`, int32
+min/max, negatives), and on 3,000,000 random int32 pairs, in doubles, with
+these exact expressions; the same sign-extension argument keeps them exact
+under 64-bit bitwise semantics (lua53/luau/cfxlua) at any width ≥ 32 for
+int32-range operands. They are sound *for the operand range admitted and
+for nothing else* — the pass admits nothing it cannot bound.
+
+Shadowing gates (admission, not emission). A chunk that binds or assigns
+`bit` anywhere could bind a table whose `band` returns floats, and one that
+binds or assigns `math` could bind a float-returning `floor`; a shadowed
+identity would corrupt the fold. When `bit` is bound or assigned anywhere in
+the chunk, bit-call candidates are refused outright (counted as
+`skipped_shadow`) and `bit.*` admission is silenced everywhere (those
+refusals land in `skipped_operand`); likewise `math.floor`/`math.ceil` when
+`math` is. Raw-operator and arithmetic candidates carry no such dependency
+and are unaffected. Emission never references either global. The bnot
+formula `-a - 1` needs no bit table and applies regardless.
+
+Evaluation order and side effects. Every non-literal admitted operand is
+hoisted, in left-to-right order, into a fresh `local __lp_mba_*` binding
+inserted before the enclosing statement (plain literal subtrees are left
+inline); function bodies are hoist arenas. Because the rewritten formulas
+mention their operands more than once, a candidate whose admitted operand is
+not a compile-time constant may only cross *pure* ground: once an impure
+event (a call, an index with a possible metamethod, a read or write of a
+global; locals and upvalues are raw) has been seen earlier in the statement,
+every candidate needing a hoist is refused (`skipped_order`). An operand
+that is a bare local read does *not* cross freely either — the impurity may
+write it through an upvalue. The bnot formula evaluates its operand exactly
+once, in place, so it is exempt from the order gate entirely.
+
+One rewrite per candidate, topmost first. The rewritten node's children are
+emitted atomically (hoisted once or left inline) and are never recursively
+rewritten; sibling subtrees outside a rewritten candidate are. Refusals are
+the soundness boundary and every refused candidate is counted:
+`skipped_operand` (not provably int32), `skipped_magnitude` (integer-valued
+const outside int32), `skipped_dialect` (the plain Lua 5.1 source half can
+spell no bitwise operator — everything except bnot is refused there),
+`skipped_shadow` (shadowed `bit` — see above), `skipped_order` (impurity
+precedes and an operand is not a compile-time constant), `skipped_unsupported`
+(an int32-range `<<`/`>>` shift has no exact identity here and is counted,
+never approximated) and `skipped_budget` (the per-`apply` rewrite budget ran
+out; `limits.max_rewrites`, default 512). `stats.targets` counts the
+candidates found and equals `applied` plus the `skipped_*` counters.
+
+Dialect support. The VM half emits the bitwise identities for every dialect
+(the operators become opcodes and the runtime carries the bit handlers;
+`uses_bits` is set when anything was rewritten). lua53/luau/cfxlua also own
+the operators natively, so the identities print fine natively. The plain
+Lua 5.1 source half can spell none of them, so every rewrite except bnot is
+refused there and counted as `skipped_dialect`; bnot (`-a - 1`) is pure
+arithmetic and prints fine. The plain path is Lua 5.1 only, like the rest of
+the source half (other dialects are a build error naming the dialect).
+
+Tier boundaries (2a/2b). The pass runs on one AST at a time, once per build
+half, so it can never rewrite across a `--@vm` boundary; the NONE half
+reports through `info.plain_mba_stats`, the VM half through `info.mba_stats`.
+Dirt-decoy loops inserted by the decoy pass are constant-bound and their
+constants are admitted on opt-in builds, so the stats describe the
+post-mutate/dirt program the VM compiles, exactly as for unroll.
+
+Bench. `tools/bench.lua --mba` reports `bal+mba` and `max+mba` rows next to
+the preset rows (seed 7, balanced/max, this tree); they are print-only, and
+the baseline is untouched. On this tree the `loop` row is parity with the
+preset rows (56 874 B / 63 788 B), the `calls` row prints 59 696 B / 61 461 B
+and the `mixed` row prints 61 784 B / 54 440 B — larger than plain `balanced`
+(47 401 B) and `max` (51 246 B), because the VM half rewrites the dirt
+program's constant arithmetic into bitwise form, which is larger by design.
+Times are single-shot wall clock on a shared machine and are noise at this
+magnitude; no row wins broadly, so no preset implies `--mba` and the default
+stays off. MBA is an opacity transform like the rest of the pass family: it
+is semantics-preserving, not a vulnerability claim, and stacks with inline
+and unroll rather than replacing either.
+
+Known limits. Nightly-of-note: the pass rewrites only what it can bound, so
+it fires rarely on author code without bit operations (most admitted
+candidates on the VM half are dirt-program constants); shifts are never
+rewritten; shadowing silences the whole admission class conservatively; the
+plain Lua 5.1 half re-prints what it parsed, which normalizes cosmetic
+spacing and parentheses even when it applies nothing.
+
+### `info` fields
+
+Builds made with `mba = true` report `info.mba_stats`: a table with
+`targets`, `applied` (plus `applied_add`, `applied_sub`, `applied_bxor`,
+`applied_band`, `applied_bor`, `applied_bnot`) and `skipped` (plus
+`skipped_operand`, `skipped_magnitude`, `skipped_dialect`, `skipped_shadow`,
+`skipped_order`, `skipped_unsupported`, `skipped_budget`);
+`targets == applied + applied-skip sum` holds by construction. Attributed
+(`--@vm`) builds additionally report `info.plain_mba_stats` with the same
+shape for the source half. Builds without the option carry no `mba_stats`
+field. Limits (defaults, overridable with `mba = { limits = { ... } }`):
+`max_rewrites` 512. `make test` runs `tests/mba.lua` (66 tests) through
+both pipelines, plus the differential suite with `--mba`
+(`luajit tests/differential.lua --mba`).
 
 ## Debug map (`--pdb`)
 

@@ -32,6 +32,87 @@ local function windows_exe()
     return path
 end
 
+-- Where the signer key for the tests below lives: a writable temp location,
+-- never the checkout.
+--
+-- The old helper probed TMP/TEMP/TMPDIR and fell back to ".", so a run with
+-- TMPDIR unset wrote luaprotect-test-signer.key into the repo root -- it rode
+-- into a commit once. Nothing here may answer the current directory: the temp
+-- hints are probed for real (on Windows TMPDIR under git-bash is "/tmp", a
+-- drive-relative path that usually does not exist), then os.tmpname(), and if
+-- neither gives a writable place the suite stops and names the problem rather
+-- than dirtying the tree.
+local function signer_key_path()
+    local tried = {}
+
+    local function is_absolute(path)
+        return path:sub(1, 1) == "/" or path:match("^%a:[/\\]") ~= nil
+    end
+
+    local function writable(root)
+        local probe = root .. "/.luaprotect-write-probe"
+        local handle = io.open(probe, "wb")
+
+        if not handle then return false end
+        handle:close()
+        os.remove(probe)
+
+        return true
+    end
+
+    local counter = 0
+
+    local function unique_key(root)
+        counter = counter + 1
+        -- Unique without touching the global RNG: the clock alone repeats
+        -- across runs on a fast machine, the counter covers this one.
+        return root .. "/luaprotect-test-signer-" .. tostring(os.time())
+            .. "-" .. tostring(math.floor(os.clock() * 1000000))
+            .. "-" .. counter .. ".key"
+    end
+
+    -- os.tmpname() names a file in the platform temp dir (absolute on POSIX,
+    -- which also creates it; a bare drive-relative name under MinGW, whose
+    -- directory cannot be derived).
+    local tmpname = os.tmpname()
+    os.remove(tmpname)
+    local absolute = is_absolute(tmpname)
+    local roots = {}
+
+    -- Iterate the *names*, not their values: ipairs stops at the first nil, so
+    -- `ipairs({ os.getenv("TMP"), ... })` silently dropped TEMP and TMPDIR
+    -- whenever an earlier one was unset (saved on POSIX by the os.tmpname()
+    -- fallback, but a MinGW box with TMP unset and TMPDIR set would have been
+    -- refused for no reason).
+    for _, name in ipairs({ "TMP", "TEMP", "TMPDIR" }) do
+        local hint = os.getenv(name)
+        local root = hint and hint:gsub("[/\\]+$", "") or ""
+
+        if root ~= "" then roots[#roots + 1] = root end
+    end
+
+    for _, root in ipairs(roots) do
+        -- A relative hint means "relative to whatever the cwd happens to be",
+        -- which is the directory this must never write to: skip it.
+        if is_absolute(root) and writable(root) then return unique_key(root) end
+        tried[#tried + 1] = is_absolute(root) and root or root .. " (relative)"
+    end
+
+    if absolute then
+        local folder = tmpname:match("^(.*)[/\\][^/\\]*$")
+
+        if folder and writable(folder) then return tmpname end
+        if folder then tried[#tried + 1] = folder end
+    end
+
+    error("luaprotect tests: no writable temp directory for the signer key ("
+        .. (tried[1] and "tried " .. table.concat(tried, ", ")
+            or "TMP, TEMP and TMPDIR are unset or empty, and os.tmpname() "
+            .. "gave no usable directory")
+        .. "); set TMPDIR to a writable directory -- the key is never written "
+        .. "into the checkout", 0)
+end
+
 -- Run the CLI in a subprocess and return its output.
 --
 -- On Windows io.popen goes through cmd.exe, which mishandles quoted paths.
@@ -1093,27 +1174,7 @@ test("activate_url off loopback: plain http needs the opt-in", function()
     -- that completes. Plain pure-Lua luau builds are used because they
     -- need no native module.
     local native = require("tools.native")
-    -- The seed lives in a directory we can actually write. Windows hands out
-    -- several temp hints and none of them is trustworthy on its own: TMPDIR
-    -- under git-bash is "/tmp" (a drive-relative path that usually does not
-    -- exist), and os.tmpname() returns a bare drive-relative name whose
-    -- directory cannot be derived portably. Probe each candidate for real.
-    local function writable_tmpdir()
-        for _, dir in ipairs({ os.getenv("TMP"), os.getenv("TEMP"), os.getenv("TMPDIR"), "." }) do
-            if dir and dir ~= "" then
-                local d = (dir:gsub("[/\\]+$", ""))
-                local probe = d .. "/.luaprotect-write-probe"
-                local f = io.open(probe, "wb")
-                if f then
-                    f:close()
-                    os.remove(probe)
-                    return d
-                end
-            end
-        end
-        return "."
-    end
-    local SEED = writable_tmpdir() .. "/luaprotect-test-signer.key"
+    local SEED = signer_key_path()
     if not native.read_signer(SEED) then assert(native.write_signer(SEED)) end
     local function insecure_warning(url)
         local _, info = protect.protect("return 1", {
@@ -1130,6 +1191,27 @@ test("activate_url off loopback: plain http needs the opt-in", function()
         "loopback with the flag set the insecure-http marker")
     assert(insecure_warning("http://[2001:db8::1]:8080/activate"),
         "off-loopback http+flag did not set the insecure-http marker")
+    os.remove(SEED)                    -- a throwaway key, not litter
+end)
+
+test("the test signer key is never written into the checkout", function()
+    -- Regression, from a run with TMPDIR unset: the old helper fell back to
+    -- ".", wrote luaprotect-test-signer.key into the repo root and it rode into
+    -- a commit. The chosen path is absolute, and the working directory -- the
+    -- repo root when make runs this -- holds no key file once the suite is done.
+    local path = signer_key_path()
+
+    assert(path:sub(1, 1) == "/" or path:match("^%a:[/\\]"),
+        "the signer key path is not absolute: " .. path)
+    assert(not path:find("^%.[/\\]") and path ~= "luaprotect-test-signer.key",
+        "the signer key was put at " .. path)
+
+    for _, name in ipairs({ "luaprotect-test-signer.key",
+                            "./luaprotect-test-signer.key" }) do
+        local handle = io.open(name, "rb")
+
+        assert(not handle, "the suite wrote " .. name .. " into the checkout")
+    end
 end)
 
 test("native strings need the module and a boolean flag", function()

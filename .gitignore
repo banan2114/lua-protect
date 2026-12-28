@@ -7,6 +7,12 @@ Thumbs.db
 # Shareable demo archive (generated, see examples/protected-app)
 examples/protected-app.zip
 
+# The throwaway signer key the luaprotect suite writes for itself. It belongs in
+# a temp directory (tests/luaprotect.lua never falls back to the checkout any
+# more), and this is the second line of defence: one of these rode into a commit
+# once, and a crashed run can still leave its unique name behind.
+luaprotect-test-signer*.key
+
 # Local builds of user scripts (do not commit)
 builds/
 

@@ -1573,13 +1573,19 @@ local function protect_selective(source, resolved, dynamic_compiler, warnings)
         end
         warnings[#warnings + 1] = "the VM half did not compile, so the whole program was built " ..
             "at source level: " .. tostring(vm_info)
-        local output = build(source, resolved, false, dynamic_compiler)
-        if not output then error("obfuscation failed: " .. tostring(output), 3) end
+        local output, fallback_info = build(source, resolved, false, dynamic_compiler)
+        if not output then error("obfuscation failed: " .. tostring(fallback_info), 3) end
         output = provenance_prefix(resolved, nil) .. output
         return output, {
             mode = "source", fallback = tostring(vm_info), string_mode = plain_info.string_mode,
             seed = plain_info.seed, bytes = #output, source_bytes = #source,
             selective = { mode = resolved.vm, functions = parts.names },
+            -- The fallback artifact is a source-level build, so its pass
+            -- stats are the build's own numbers: report them exactly as a
+            -- direct --vm off build would.
+            inline_stats = fallback_info.inline_stats,
+            unroll_stats = fallback_info.unroll_stats,
+            mba_stats = fallback_info.mba_stats,
             dialect = resolved.dialect, dialect_reason = resolved.dialect_reason,
             warnings = warnings,
         }
@@ -1683,12 +1689,18 @@ local function protect_tiers(source, resolved, dynamic_compiler, warnings, resol
         warnings[#warnings + 1] = "the VM half did not compile, so the whole program was built " ..
             "at source level and the --@vm tiers are inert: " .. tostring(vm_info)
         resolved.tiers = nil
-        local output = build(source, resolved, false, dynamic_compiler)
-        if not output then error("obfuscation failed: " .. tostring(output), 3) end
+        local output, fallback_info = build(source, resolved, false, dynamic_compiler)
+        if not output then error("obfuscation failed: " .. tostring(fallback_info), 3) end
         output = provenance_prefix(resolved, nil) .. output
         return output, {
             mode = "source", fallback = tostring(vm_info), string_mode = plain_info.string_mode,
             seed = plain_info.seed, bytes = #output, source_bytes = #source,
+            -- The fallback artifact is a source-level build, so its pass
+            -- stats are the build's own numbers: report them exactly as a
+            -- direct --vm off build would.
+            inline_stats = fallback_info.inline_stats,
+            unroll_stats = fallback_info.unroll_stats,
+            mba_stats = fallback_info.mba_stats,
             dialect = resolved.dialect, dialect_reason = resolved.dialect_reason,
             warnings = warnings,
         }

@@ -218,6 +218,20 @@ local function same_results(a, b)
     for i = 1, a.n do assert(a[i] == b[i], "result " .. i .. " changed") end
 end
 
+-- Deep equality over the stat tables the passes report (flat numerics
+-- plus nested counter tables like inline's refused_reasons).
+local function stats_equal(a, b)
+    if type(a) ~= "table" or type(b) ~= "table" then return a == b end
+    local count = 0
+    for key, value in pairs(a) do
+        if not stats_equal(value, b[key]) then return false end
+        count = count + 1
+    end
+    local count_b = 0
+    for _ in pairs(b) do count_b = count_b + 1 end
+    return count == count_b
+end
+
 local VM_SOURCE = [[
     local function classify(n)
         if n > 10 then return "big" elseif n > 3 then return "mid" end
@@ -306,6 +320,77 @@ test("a VM refusal fails the build unless the fallback is asked for", function()
     local compiled, built = protect.protect(UNSUPPORTED_SOURCE, { seed = 103 })
     assert(built.mode == "vm", "goto no longer compiles in the VM: " .. tostring(built.mode))
     assert(evaluate(compiled) == evaluate(UNSUPPORTED_SOURCE), "goto changed behavior")
+end)
+
+test("--@vm(none) fallback after a VM refusal carries the source build's pass stats", function()
+    -- The tiered fallback builds the whole program at source level with
+    -- the same options; the artifact it ships is a source build, so the
+    -- report must say what that build's passes did -- not nothing.
+    local source = [[
+        --@vm(none)
+        local function add(a, b) return a + b end
+        local total = 0
+        for i = 1, 10 do total = add(total, i) end
+        return total + bit.bnot(1)
+    ]]
+    local output, info
+    with_vm_refusal(function()
+        output, info = protect.protect(source,
+            { seed = 103, allow_fallback = true, inline = true, unroll = true, mba = true })
+    end)
+    assert(info.mode == "source", "expected source mode, got " .. tostring(info.mode))
+    assert(type(info.fallback) == "string", "fallback reason was not reported")
+    assert(type(info.inline_stats) == "table", "the fallback build's inline stats are missing")
+    assert(type(info.unroll_stats) == "table", "the fallback build's unroll stats are missing")
+    assert(type(info.mba_stats) == "table", "the fallback build's mba stats are missing")
+    assert(info.inline_stats.inlined >= 1, "inline did not fire in the fallback build")
+    assert(info.unroll_stats.unrolled >= 1, "unroll did not fire in the fallback build")
+    assert(info.mba_stats.applied_bnot >= 1, "mba did not fire in the fallback build")
+    -- All three passes fire on this source, and the counts are exactly
+    -- what a direct source build of the same text reports. (--vm off
+    -- cannot carry the attribute, so the comparison drops the comment;
+    -- comments are not AST.)
+    local plain_source = source:gsub("--@vm%(none%)\n", "")
+    local _, direct = protect.protect(plain_source,
+        { seed = 103, vm = "off", inline = true, unroll = true, mba = true })
+    for _, key in ipairs({ "inline_stats", "unroll_stats", "mba_stats" }) do
+        assert(stats_equal(info[key], direct[key]),
+            key .. " differ between the fallback and a direct source build")
+    end
+    assert(evaluate(output) == evaluate(plain_source), "the fallback changed the value")
+end)
+
+test("--vm selective fallback after a VM refusal carries the source build's pass stats", function()
+    local source = [[
+        -- luaprotect: vm
+        local function add(a, b) return a + b end
+        local total = 0
+        for i = 1, 10 do total = add(total, i) end
+        return total + bit.bnot(1)
+    ]]
+    local output, info
+    with_vm_refusal(function()
+        output, info = protect.protect(source,
+            { seed = 103, allow_fallback = true, vm = "selective",
+              inline = true, unroll = true, mba = true })
+    end)
+    assert(info.mode == "source", "expected source mode, got " .. tostring(info.mode))
+    assert(type(info.fallback) == "string", "fallback reason was not reported")
+    assert(type(info.inline_stats) == "table", "the fallback build's inline stats are missing")
+    assert(type(info.unroll_stats) == "table", "the fallback build's unroll stats are missing")
+    assert(type(info.mba_stats) == "table", "the fallback build's mba stats are missing")
+    assert(info.inline_stats.inlined >= 1, "inline did not fire in the fallback build")
+    assert(info.unroll_stats.unrolled >= 1, "unroll did not fire in the fallback build")
+    assert(info.mba_stats.applied_bnot >= 1, "mba did not fire in the fallback build")
+    -- The marker is a comment, so the direct source build sees the same
+    -- AST; the counts must match exactly.
+    local _, direct = protect.protect(source,
+        { seed = 103, vm = "off", inline = true, unroll = true, mba = true })
+    for _, key in ipairs({ "inline_stats", "unroll_stats", "mba_stats" }) do
+        assert(stats_equal(info[key], direct[key]),
+            key .. " differ between the fallback and a direct source build")
+    end
+    assert(evaluate(output) == evaluate(source), "the fallback changed the value")
 end)
 
 test("strict VM policy reports a VM refusal", function()

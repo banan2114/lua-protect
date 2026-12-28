@@ -129,6 +129,15 @@ jobs:
       - name: perf budget
         run: luajit tools/perf.lua
 
+      # The bench baseline is what a regression looks like before anyone
+      # bisects it: sizes at seed 7 are deterministic, so a grown preset
+      # fails here outright; the throughput gate is the VM-to-plain ratio
+      # (+50%, best-of-5, absolute ms printed never gated) and prints
+      # the measured-vs-baseline table either way. Sized for the linux leg
+      # only, on purpose, and it stays well under two minutes.
+      - name: bench baseline
+        run: luajit tools/bench.lua --check
+
       # The examples are documentation that runs: an example nobody executes is
       # a page that lies within a release or two. The committed dist/* are build
       # products of build.lua, so a rebuild has to reproduce them byte for byte.

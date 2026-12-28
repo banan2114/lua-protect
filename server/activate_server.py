@@ -214,7 +214,11 @@ def verify_signature(public: bytes, message: bytes, signature: bytes) -> bool:
 
 
 def parse_request(line: bytes):
-    """Parse one request line. Returns a dict, or raises ValueError."""
+    """Parse one LPACT1 request line. Returns a dict, or raises ValueError.
+
+    As strict as `parse_request2`: exactly these five fields, each once, each
+    at its length.
+    """
     try:
         text = line.decode("ascii").strip()
     except UnicodeDecodeError:
@@ -224,8 +228,12 @@ def parse_request(line: bytes):
         raise ValueError(E_MALFORMED)
     fields = {}
     for item in parts[1:]:
-        key, _, value = item.partition("=")
+        key, sep, value = item.partition("=")
+        if not sep or key in fields:
+            raise ValueError(E_MALFORMED)
         fields[key] = value
+    if set(fields) != {"hwid", "fp", "nonce", "tag", "now"}:
+        raise ValueError(E_MALFORMED)
 
     def raw(name, size):
         value = fields.get(name)

@@ -469,6 +469,51 @@ class RequestParsing(unittest.TestCase):
             with self.assertRaises(ValueError):
                 server.parse_request(bad)
 
+    # LPACT1 is held to the same three rules as LPACT2 (audit finding 6). With
+    # six tokens and five required fields a malformed key can only survive by
+    # displacing a required one, so each case below would have refused in
+    # raw() before; now it refuses at the rule it broke.
+    def line(self, *fields):
+        return ("LPACT1 " + " ".join(fields)).encode()
+
+    def hwid_field(self):
+        return "hwid=" + HWID.hex()
+
+    def test_a_well_formed_line_parses_to_the_same_dict(self):
+        got = server.parse_request(self.line(
+            self.hwid_field(), "fp=" + FP.hex(), "nonce=" + NONCE.hex(),
+            "tag=" + TAG.hex(), "now=1700000000"))
+        self.assertEqual(got, {"hwid": HWID, "fingerprint": FP, "nonce": NONCE,
+                               "tag": TAG, "now": 1700000000})
+
+    def test_rejects_a_key_without_a_separator(self):
+        with self.assertRaises(ValueError) as caught:
+            server.parse_request(self.line(
+                self.hwid_field(), "fp=" + FP.hex(), "nonce=" + NONCE.hex(),
+                "tag=" + TAG.hex(), "now"))
+        self.assertEqual(str(caught.exception), server.E_MALFORMED)
+
+    def test_rejects_a_duplicate_key(self):
+        with self.assertRaises(ValueError) as caught:
+            server.parse_request(self.line(
+                self.hwid_field(), self.hwid_field(), "nonce=" + NONCE.hex(),
+                "tag=" + TAG.hex(), "now=1"))
+        self.assertEqual(str(caught.exception), server.E_MALFORMED)
+
+    def test_rejects_an_unknown_key(self):
+        with self.assertRaises(ValueError) as caught:
+            server.parse_request(self.line(
+                self.hwid_field(), "fp=" + FP.hex(), "nonce=" + NONCE.hex(),
+                "tag=" + TAG.hex(), "fp2=" + FP.hex()))
+        self.assertEqual(str(caught.exception), server.E_MALFORMED)
+
+    def test_rejects_a_missing_required_field(self):
+        with self.assertRaises(ValueError) as caught:
+            server.parse_request(self.line(
+                self.hwid_field(), "fp=" + FP.hex(), "nonce=" + NONCE.hex(),
+                "echo=00", "now=1"))
+        self.assertEqual(str(caught.exception), server.E_MALFORMED)
+
 
 class Store(unittest.TestCase):
     def setUp(self):

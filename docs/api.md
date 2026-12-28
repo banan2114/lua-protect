@@ -35,6 +35,7 @@ local artifact, info = luaprotect.protect(source, {
 - `provenance`: one printable ownership line (<=160 bytes) prepended to the artifact with its build record; `--provenance` on the CLI.
 - `live_decoys`: run decoy prototypes once after the chunk (default: on in `max` VM builds, off elsewhere; `--no-live-decoys` opts out).
 - `inline`: small-function inlining (`tools/inline.lua`), opt-in, off by default; `--inline` / `--no-inline` on the CLI. VM builds inline at compile time; `--vm off` builds and the NONE half of attributed builds inline the AST and print it back. See “Small-function inlining” below.
+- `unroll`: numeric-for unrolling (`tools/unroll.lua`), opt-in, off by default; `--unroll` / `--no-unroll` on the CLI. VM builds unroll at compile time; `--vm off` builds and the NONE half of attributed builds unroll the AST and print it back. See “Numeric-for unrolling” below.
 - `pdb`: collect a debug map while the build runs and return it as `info.pdb` (see "Debug map" below). Off by default; the artifact is byte-for-byte the build without it. `entry`: the source path recorded in the map (the CLI sets it to the input it was given). `docs/pdb.md`.
 
 ## Lazy decryption (gated builds, phase 3a)
@@ -314,6 +315,108 @@ Builds made with `inline = true` report `info.inline_stats`: a table with
 reason), `skipped` (plus `skipped_*` per skip reason — `skipped_refused`,
 `skipped_vararg`, `skipped_forward`, …) and `copies`. Builds without the
 option carry no `inline_stats` field.
+
+## Numeric-for unrolling (`--unroll`, phase 4b)
+
+`--unroll` is an opt-in, off-by-default pass (no preset implies it, and it
+never silently changes a build) that rewrites Lua
+numeric `for` loops whose trip count is a compile-time constant, by a proven
+factor or entirely, before the backend sees them. In VM builds it runs inside
+the VM compiler on its AST; in `--vm off` builds and in the source half of
+tiered builds it parses the (Lua 5.1) program, rewrites, and prints it back.
+`protect()` reports what it did as `info.unroll_stats`.
+
+Which loops qualify. The initial value, the limit and the step must be
+compile-time constants the pass can prove: a numeric literal (optionally
+through parentheses or a leading unary `-`/`+`), or the exact sum the compiler
+produces for one of those. Bounds must be integer-valued numbers with an
+absolute value below 2^52, and the step must be nonzero (a zero step loops
+forever in Lua 5.1 — the loop is kept exactly as written, not rewritten).
+Everything else — named bounds, call results, float steps, out-of-range
+literals — is skipped and counted, not guessed at.
+
+How it rewrites. A trip count of zero does not run and is eliminated. Trip
+counts at or below `max_full_trip` (default 8, and N × body nodes ≤
+`max_full_nodes`, default 160) are eliminated outright: the body is emitted
+N times, once per iteration value, with no loop left behind. Larger trip
+counts keep a strided main loop — `for i = init, init + (q - 1)·factor·step,
+factor·step` — with `factor` (default 4) body copies inside, one fresh loop
+local per copy, and a short trailing epilogue loop (a plain numeric `for`,
+fewer than `factor` iterations) covering the remainder; negative steps unroll
+symmetrically, descending the same way the loop itself does. All trip
+arithmetic uses corrected floor division on exactly-representable integers,
+so the generated bounds are exact — including the `0 ≤ r < factor` epilogue.
+
+How it stays correct. Lua evaluates init/limit/step once, before the loop;
+they must be constants here, so dropping or duplicating that evaluation is
+unobservable. The loop variable is a fresh local per iteration in Lua, and
+every unrolled copy rebinds it the same way: a fresh `__lp_un_i_*` local
+inside the copy's own `do ... end` block, so (a) reads and writes of the loop
+variable inside the body — assignments included — only ever touch that
+copy's local, never the next copy's, and (b) a closure captured inside the
+body captures this copy's cell, exactly as Lua's per-iteration fresh cell
+behaves. Locals declared by the body do not leak past the copy (`do ...
+end` scope). `return` inside the body is unaffected by duplication. `break`
+is handled, not ignored: on the elimination path the whole region is wrapped
+in `repeat ... until true` only when the body contains a break, which
+re-homes copied depth-0 breaks to the nearest enclosing loop exactly as the
+original loop was (Lua 5.1 allows `break` only as the last statement of a
+block, and the copies keep that position). On the kept-loop (factor) path a
+break would bind to the strided main loop while the epilogue still ran —
+demonstrated, so ANY `break` in the body refuses the loop there (counted as
+`refused_break`) and the original loop is kept. `goto` or a label anywhere
+in the body is refused (a copied label duplicates a label); Luau `continue`
+anywhere is refused (it cannot be re-homed to the next unrolled copy).
+
+Tier boundaries (2a/2b). The pass runs on one AST at a time, once per build
+half, so it can never unroll across a `--@vm` boundary. The NONE (plain) half
+is unrolled at source level (`info.plain_unroll_stats` reports it); the VM
+half is unrolled inside the VM compile (`info.unroll_stats` reports it). A
+loop whose body calls a `--@vm`-attributed callee is NOT refused: at unroll
+time the callee is an ordinary call, and duplicating the call site preserves
+the order of every effect, so the attribution and the semantics are both
+kept. Attributed callees stay attributed. `--inline` (phase 4a) runs before
+`--unroll`; the order is fixed, in both build paths, and unroll never
+re-triggers inline.
+
+Bench. `tools/bench.lua --unroll` reports `bal+unr` and `max+unr` rows next
+to the preset rows (seed 7, balanced/max, this tree): on the 1e6-trip `loop`
+case the max artifact ran ≈2125 ms → ≈1416 ms (≈33% faster; the balanced one
+is parity within run-to-run noise) and the artifact shrank 63 788 B →
+57 608 B (max) and 56 874 B → 48 015 B (balanced, −15.6%); the 100k-call
+case is parity within a few percent in both presets, where dispatch cost,
+not loop branches, dominates. Where the pass does not pay, it does not win;
+default stays off. Dirt-decoy loops inserted by the source-level decoy pass
+are also unrolled on opt-in builds (they are constant-bound too; the
+transform is semantics-preserving and the stats report it).
+
+Limits (defaults, overridable with `unroll = { limits = { ... } }`).
+`max_full_trip` 8; `factor` 4; `max_body_nodes` 40 (factor path body cap);
+`max_full_nodes` 160 (total cap for elimination); `max_trip` 10 000 000
+(hard cap on the statically known trip count); `max_fresh_locals` 32 (the
+copies' rebinding locals). Candidates beyond the caps are refused and
+counted, never miscompiled.
+
+Known limits. The `--vm off` and NONE-half path is Lua 5.1 only — other
+dialects are refused with a build error naming the dialect; VM builds run
+the pass for every dialect but only `lua51` is tested. Bounds and step must
+be integer-valued below 2^52 in magnitude; fractional bounds keep their
+original loop. The epilogue is a small extra loop (fewer than `factor`
+iterations) rather than straight-line copies. `make test` runs
+`tests/unroll.lua` (62 tests) through both pipelines, plus the differential
+suite with `--unroll` (`luajit tests/differential.lua --unroll`).
+
+### `info` fields
+
+Builds made with `unroll = true` report `info.unroll_stats`: a table with
+`loops`, `candidates`, `unrolled`, `eliminated`, `refused` (plus
+`refused_trip`, `refused_size`, `refused_goto`, `refused_label`,
+`refused_continue`, `refused_break`), and `skipped` (plus
+`skipped_nonconstant`, `skipped_non_integer`, `skipped_bounds_too_large`,
+`skipped_zero_step`). Attributed (`--@vm`) builds additionally report
+`info.plain_unroll_stats` with the same shape for the source half and
+`info.plain_inline_stats` for its inline counterpart. Builds without the
+option carry no `unroll_stats` field.
 
 ## Debug map (`--pdb`)
 

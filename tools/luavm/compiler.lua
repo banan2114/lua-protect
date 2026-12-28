@@ -1235,20 +1235,22 @@ end
 -- part of the documented API; either may move.
 M.parse = parse
 
-function M.compile(source, dialect, inline, unroll)
+function M.compile(source, dialect, inline, unroll, mba)
     if type(source)~="string" then error("source must be a string",2) end
     if dialect ~= nil and dialect ~= "lua51" and dialect ~= "luau"
         and dialect ~= "lua52" and dialect ~= "lua53" and dialect ~= "cfxlua" then
         error("unknown dialect '" .. tostring(dialect) .. "' (want 'lua51', 'lua52', 'lua53', 'luau' or 'cfxlua')", 2)
     end
     local body = parse(source, dialect)
-    if inline or unroll then
-        -- Phase 4a runs before phase 4b; the order is fixed (inline first,
-        -- then unroll on the result). Unroll never re-triggers inline, so
-        -- expansion cannot feed back. Both passes run on the AST (never on
-        -- the emitted text), so the VM backend needs no special cases.
-        -- Either flag is either `true` or a table; both are optional. The
-        -- passes attach their counters onto the returned program.
+    if inline or unroll or mba then
+        -- Phase 4a runs before phase 4b before phase 4d; the order is
+        -- fixed (inline first, then unroll on the result, then mba on the
+        -- post-unroll program). Unroll never re-triggers inline, so
+        -- expansion cannot feed back; mba's output is never re-unrolled
+        -- and never re-inlined either. All three passes run on the AST
+        -- (never on the emitted text), so the VM backend needs no special
+        -- cases. Each flag is either `true` or a table; all are optional.
+        -- The passes attach their counters onto the returned program.
         local inline_stats
         if inline then
             inline_stats = require("tools.inline").apply(body, type(inline) == "table" and inline or nil)
@@ -1257,9 +1259,24 @@ function M.compile(source, dialect, inline, unroll)
         if unroll then
             unroll_stats = require("tools.unroll").apply(body, type(unroll) == "table" and unroll or nil)
         end
+        local mba_stats
+        if mba then
+            -- The VM half always emits raw bitwise operators (they map to
+            -- opcodes and the runtime then carries the bit handlers), so
+            -- native_bits is forced on; a table argument may carry
+            -- .limits and .dialect but not native_bits.
+            local mba_opts = { native_bits = true, dialect = dialect }
+            if type(mba) == "table" then
+                for key, value in pairs(mba) do
+                    if key ~= "native_bits" then mba_opts[key] = value end
+                end
+            end
+            mba_stats = require("tools.mba").apply(body, mba_opts)
+        end
         local program = compile_ast(body)
         if inline_stats then program.inline_stats = inline_stats end
         if unroll_stats then program.unroll_stats = unroll_stats end
+        if mba_stats then program.mba_stats = mba_stats end
         return program
     end
     return compile_ast(body)

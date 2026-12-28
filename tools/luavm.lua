@@ -2090,14 +2090,16 @@ local function mask_entry_args(loader, rand)
     -- unconditionally and calls the refusal channel with the documented
     -- message. Names whose absence the body itself tolerates (bit32/bit,
     -- debug, the compile-related loaders, _G, getfenv/setfenv) are excluded;
-    -- `unpack` is accepted from either global `unpack` or `table.unpack`,
-    -- mirroring the body's own fallback. The guard string carries only
-    -- parameter names and constants, so it lexes and rewrites like ordinary
-    -- tokens.
+    -- `io` is excluded too -- the body only mentions it in the opt-in canary
+    -- preamble, which guards every read, and a stock Luau CLI (a supported
+    -- host) carries none. `unpack` is accepted from either global `unpack`
+    -- or `table.unpack`, mirroring the body's own fallback. The guard string
+    -- carries only parameter names and constants, so it lexes and rewrites
+    -- like ordinary tokens.
     local soft = {
         debug = true, bit = true, bit32 = true, getfenv = true, setfenv = true,
         _G = true, loadstring = true, load = true, loadfile = true, dofile = true,
-        CompileString = true, jit = true, error = true,
+        CompileString = true, jit = true, error = true, io = true,
     }
     local required, required_names = {}, {}
     for _, entry in ipairs(entries) do

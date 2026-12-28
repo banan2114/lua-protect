@@ -233,6 +233,201 @@ local function pack_payload(constants, prototypes, compiler_source, append_sourc
     return table.concat(out)
 end
 
+-- Phase 3d, --deser-vm: the secure tier can carry its program description
+-- as a serialized DESER program instead of the legacy direct-read binary.
+-- What the loader materializes is identical in both paths: constants,
+-- prototypes, the opcode map, the virtualised pool. What differs is who
+-- builds the tables: a static, shape-specialised parser embedded as runtime
+-- text (unchanged, byte-identical when this option is off), or a tiny,
+-- generic stack machine (__unpack_payload in the deser text) that executes
+-- the program carried inside the payload itself. The program is data like
+-- any other frame content: it is covered by the frame digests, opened only
+-- in-order after the key folds, and says nothing on its own.
+--
+-- Wire layout (LPD): [varint npool][pool strings (varint len + bytes)...]
+-- [program ops...], where the program ops are:
+--   1  PUSHI    varint                 push a number
+--   2  PUSHSTR  varint pool_id         push pool[id]
+--   4  PUSHT                           push true
+--   5  PUSHF                           push false
+--   6  NEWT                            open a table frame (table stack)
+--   7  SETK     varint pool_id         t=top frame; v=pop value; t[pool[id]]=v
+--   8  SETI                            t=top frame; i=pop; v=pop; t[i]=v
+--   9  ENDT                            seal the top frame; push it as a value
+--   12 END                             halt; the value stack holds the 7 roots
+--   13 MKC                             pop index (number), pop raw (string);
+--                                      push __mkconst(raw, index)
+-- Fields are addressed by index: the bodies are unrolled with explicit
+-- positions, so no loop counter is needed. Table fields carry the same
+-- __F_* names as the direct path, so every downstream consumer is untouched.
+-- Root order at END: constants, protos, compiler_source, append_source,
+-- opcode_map, vpool, vdesc -- then one trailing seed per prototype, in id
+-- order (the shuffles' LCG seeds; the loader rebuilds the chains).
+local function pack_deser(constants, prototypes, compiler_source, append_source, opcode_pairs, seed, vpool, vdesc, exact_lines, lazy, field_alias)
+    -- The program is packed before substitute_fields runs, so the field
+    -- names it interns must already be the per-build aliases the emitted
+    -- loader text reads -- otherwise the machine stores tables keyed by
+    -- names nothing looks up. The caller passes the same map the emitter
+    -- aliases with. Never falls back to the raw names.
+    assert(type(field_alias) == 'table', "deser pack needs the field aliases")
+    local A = function(field) return assert(field_alias[field], "deser pack: unknown field " .. tostring(field)) end
+    local prog = {}
+    local pool, pool_ids = {}, {}
+    local function pbyte(b) prog[#prog + 1] = string.char(b) end
+    local function pvar(n) put_u(prog, n) end
+    local function intern(s)
+        local id = pool_ids[s]
+        if not id then
+            id = #pool + 1
+            pool[id] = s
+            pool_ids[s] = id
+        end
+        return id
+    end
+    local function push_i(v) pbyte(1); pvar(v) end
+    local function push_str(s) pbyte(2); pvar(intern(s)) end
+    local function push_t() pbyte(4) end
+    local function push_f() pbyte(5) end
+    local function newt() pbyte(6) end
+    local function setk(key) pbyte(7); pvar(intern(key)) end
+    local function setf(field) pbyte(7); pvar(intern(A(field))) end
+    local function seti() pbyte(8) end
+    local function endt() pbyte(9) end
+    local function end_prog() pbyte(12) end
+    local function mkc() pbyte(13) end
+
+    -- constants
+    newt()
+    for i = 1, #constants do
+        local v = constants[i]
+        local vt = type(v)
+        if vt == "number" then
+            newt(); push_str(mask_number(string.format("%.17g", v), i, seed or 0)); setf("nummask"); endt()
+        elseif vt == "table" and v.__num ~= nil then
+            -- Lua 5.4 number spelling (lua53/cfxlua builds): rides the same
+            -- masked-string channel the direct format uses.
+            newt(); push_str(mask_number(v.__num, i, seed or 0)); setf("nummask"); endt()
+        elseif vt == "string" then
+            -- {__mkconst(raw, i)}: the masked-constant table the lazy
+            -- readers unmask on first read (phase 3a).
+            newt(); push_str(v); push_i(i); mkc(); push_i(1); seti(); endt()
+        elseif vt == "table" and v.__i64 then
+            newt(); push_str(v.__i64); setf("bigint"); if v.unsigned then push_t() else push_f() end; setf("unsigned"); endt()
+        elseif vt == "boolean" then
+            if v then push_t() else push_f() end
+        else
+            error("luavm: cannot pack constant of type " .. vt)
+        end
+        push_i(i); seti()
+    end
+    endt()
+
+    -- prototypes
+    newt()
+    for i = 1, #prototypes do
+        local proto = prototypes[i]
+        newt()
+        push_str(proto.name or ""); setf("name")
+        -- One record per instruction; the masks differ per record, as in
+        -- the direct format.
+        local code = proto.code or {}
+        newt()
+        for k = 1, #code do push_str(code[k]); push_i(k); seti() end
+        endt()
+        setf("code")
+        -- Line info, absolute positions (the direct format stores gaps and
+        -- accumulates at load; the table that results is identical).
+        local line_pairs = {}
+        if exact_lines then
+            for k = 1, #proto.lines do
+                local line = proto.lines[k]
+                if line and line ~= 0 then line_pairs[#line_pairs + 1] = { k, line } end
+            end
+        end
+        newt()
+        for _, pair in ipairs(line_pairs) do push_i(pair[2]); push_i(pair[1]); seti() end
+        endt()
+        setf("lines")
+        -- Upvalues: {kind, index, name}, positional.
+        local up = proto.up
+        newt()
+        for k = 1, #up do
+            local rec = up[k]
+            newt()
+            push_i(rec[1]); push_i(1); seti()
+            push_i(rec[2]); push_i(2); seti()
+            push_str(rec[3]); push_i(3); seti()
+            endt()
+            push_i(k); seti()
+        end
+        endt()
+        setf("up")
+        local params = proto.params
+        newt()
+        for k = 1, #params do push_i(params[k]); push_i(k); seti() end
+        endt()
+        setf("params")
+        local local_names = proto.local_names
+        newt()
+        for k = 1, #local_names do push_str(local_names[k]); push_i(k); seti() end
+        endt()
+        setf("local_names")
+        -- The successor chain is not stored: the length is the code length
+        -- and the seed reproduces the builder's shuffle. The seeds travel as
+        -- trailing values after the seven roots (see END); the loader
+        -- rebuilds the chain in a static post-pass, identical math to the
+        -- direct path.
+        push_i(proto.delta or 0); setf("delta")
+        push_i(proto.linedefined or 0); setf("linedefined")
+        push_i(proto.lastlinedefined or 0); setf("lastlinedefined")
+        if proto.vararg then push_t() else push_f() end; setf("vararg")
+        push_i(proto.varslot or 0); setf("varslot")
+        push_i(proto.slots or 0); setf("slots")
+        -- Gated (secure-preset) builds carry the factory mix, as in the
+        -- direct path; absent otherwise.
+        if lazy then push_i(proto.mix or 0); setf("mix") end
+        push_i(i); setf("id")
+        endt()
+        push_i(i); seti()
+    end
+    endt()
+
+    -- compiler and append sources are plain strings on the value stack
+    push_str(compiler_source or "")
+    push_str(append_source or "")
+    -- opcode map: alias -> opcode id
+    newt()
+    for i = 1, #opcode_pairs do
+        push_i(opcode_pairs[i][2])
+        setk(opcode_pairs[i][1])
+    end
+    endt()
+    -- virtualised strings: the masked pool and its descriptors
+    push_str(vpool or "")
+    newt()
+    if vdesc then
+        for i = 1, #vdesc do
+            push_i(vdesc[i][2])
+            push_i(vdesc[i][1])
+            seti()
+        end
+    end
+    endt()
+    -- Trailing seeds: one per prototype, in id order. The deser loader reads
+    -- them positionally off the value stack after the roots.
+    for i = 1, #prototypes do push_i(prototypes[i].next_seed or 0) end
+    end_prog()
+
+    -- Wire layout: [varint npool][pool strings...][program ops...]. The
+    -- machine reads the pool first, then runs the program until END, so the
+    -- frames decrypt and execute in one pass with nothing staged elsewhere.
+    local out = {}
+    put_u(out, #pool)
+    for i = 1, #pool do put_str(out, pool[i]) end
+    for i = 1, #prog do out[#out + 1] = prog[i] end
+    return table.concat(out)
+end
+
 local function b64_encode(s, alpha, sep, gap)
     local out = {}
     for i = 1, #s, 3 do
@@ -979,6 +1174,10 @@ local GETCONST_NATIVE = "local function __getconst(i) local v=__constants[i]; if
 
 -- emit() is at LuaJIT's 60-upvalue ceiling; the lazy machinery rides the
 -- superops table (one existing upvalue), not a new file-scope local.
+-- emit() is at the 60-upvalue ceiling, so the deser packer rides the
+-- superops table like the lazy machinery above.
+superops.deser_pack = pack_deser
+
 superops.lazy = {
     getconst_lua = GETCONST_LUA_LAZY,
     getconst_native = GETCONST_NATIVE_LAZY,
@@ -3898,7 +4097,114 @@ local function __copy_i64(c)
   if not ok then __host_error('int64 constant needs the LuaJIT ffi library', 0) end
   return ffi.new(ffi.typeof(c), c)
 end
+]],
+        options.deser_vm and [[local function __deser_vm(s, p)
+  local pool = {}
+  local npool
+  npool, p = __u(s, p)
+  for i = 1, npool do
+    local t
+    t, p = __str(s, p)
+    pool[i] = t
+  end
+  local sp, tables = {}, {}
+  local spn, tn = 0, 0
+  while true do
+    local op = s:byte(p)
+    if not op then error('bad payload') end
+    p = p + 1
+    if op == 1 then
+      local v
+      v, p = __u(s, p)
+      spn = spn + 1
+      sp[spn] = v
+    elseif op == 2 then
+      local id
+      id, p = __u(s, p)
+      local t = pool[id]
+      if t == nil then error('bad payload') end
+      spn = spn + 1
+      sp[spn] = t
+    elseif op == 4 then
+      spn = spn + 1
+      sp[spn] = true
+    elseif op == 5 then
+      spn = spn + 1
+      sp[spn] = false
+    elseif op == 6 then
+      tn = tn + 1
+      tables[tn] = {}
+    elseif op == 7 then
+      local id
+      id, p = __u(s, p)
+      local t = tables[tn]
+      local k = pool[id]
+      if not t or k == nil then error('bad payload') end
+      local v = sp[spn]
+      spn = spn - 1
+      t[k] = v
+    elseif op == 8 then
+      local t = tables[tn]
+      if not t then error('bad payload') end
+      local i2 = sp[spn]
+      spn = spn - 1
+      local v = sp[spn]
+      spn = spn - 1
+      if i2 == nil then error('bad payload') end
+      t[i2] = v
+    elseif op == 9 then
+      local t = tables[tn]
+      if not t then error('bad payload') end
+      tables[tn] = nil
+      tn = tn - 1
+      spn = spn + 1
+      sp[spn] = t
+    elseif op == 12 then
+      return sp, spn
+    elseif op == 13 then
+      local n = sp[spn]
+      local raw = sp[spn - 1]
+      if type(n) ~= 'number' or type(raw) ~= 'string' then error('bad payload') end
+      spn = spn - 1
+      sp[spn] = __mkconst(raw, n)
+    else
+      error('bad payload')
+    end
+  end
+end
 local function __unpack_payload()
+  local s=__win(__frames(__NF))
+  local sp, spn=__deser_vm(s, 1)
+  local constants, protos, compiler_source, append_source, opcode_map, vpool, vdesc = sp[1], sp[2], sp[3], sp[4], sp[5], sp[6], sp[7]
+  if type(constants) ~= 'table' or type(protos) ~= 'table'
+     or type(opcode_map) ~= 'table' then error('damaged payload') end
+  local seed_count = spn - 7
+  if seed_count ~= #protos then error('damaged payload') end
+  -- The successor chain is not stored: its length is the code length, the
+  -- seed reproduces the builder's shuffle, and one pass turns that into the
+  -- chain the dispatch loop follows. Identical arithmetic to the direct
+  -- path; the fold happens here instead of inline because the program
+  -- description carries the seeds, not the chains.
+  for i = 1, #protos do
+    local proto = protos[i]
+    if type(proto) ~= 'table' or type(proto.__F_code) ~= 'table' then error('damaged payload') end
+    local nxt = {}
+    local cnt = #proto.__F_code
+    for k = 1, cnt do nxt[k] = k end
+    do local st = sp[7 + i] or 0
+      for j = cnt, 3, -1 do st=(st*48271)%2147483647 local j2 = st % (j - 1) + 2 nxt[j], nxt[j2] = nxt[j2], nxt[j] end
+    end
+    do local chain = {} for pc = 1, cnt do local nx = nxt[pc]; chain[nx] = pc < cnt and nxt[pc + 1] or 0 end nxt = chain end
+    proto.__F_next = nxt
+  end
+  __deser_vm = nil
+  return protos, constants, compiler_source, append_source, opcode_map, vpool, vdesc
+end
+local __protos,__constants,__compiler_source,__append_source,__opcodes,__vpool,__vdesc=__unpack_payload()
+__alpha,__blob_key,__G,__L=nil,nil,nil,nil
+]]
+            or table.concat({
+        [[local function __unpack_payload()
   local s=__win(__frames(__NF))
   local p=1
   local cn; cn,p=__u(s,p)
@@ -3961,7 +4267,8 @@ local function __unpack_payload()
 end
 local __protos,__constants,__compiler_source,__append_source,__opcodes,__vpool,__vdesc=__unpack_payload()
 __alpha,__blob_key,__G,__L=nil,nil,nil,nil
-]],
+]]
+        }),
         "local __unpack=unpack\nlocal function __pack(...) return {n=select('#',...),...} end\n",
         getconst_src,
         (layout.vord == 1)
@@ -4326,7 +4633,7 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
     if options.hide_runtime == false then
         -- Compatibility escape hatch: hosts without loadstring get the VM as
         -- plain source (the packed payload still hides the program itself).
-        local payload_texts, payload_digests, payload_lens = frame_payload(pack_payload(constants, prototypes, compiler_payload, append_payload, opcode_pairs, seed, vpool, vdesc, line_mode == "exact", fuse.secure), payload_key_base, payload_digest_key, payload_frames, b64_alphabet, b64_sep, b64_gap)
+        local payload_texts, payload_digests, payload_lens = frame_payload((options.deser_vm and superops.deser_pack or pack_payload)(constants, prototypes, compiler_payload, append_payload, opcode_pairs, seed, vpool, vdesc, line_mode == "exact", fuse.secure, proto_alias), payload_key_base, payload_digest_key, payload_frames, b64_alphabet, b64_sep, b64_gap)
         local literals = {}
         for i = 1, #payload_texts do literals[i] = quote(payload_texts[i]) end
         local body = runtime:gsub("^return ", "", 1)
@@ -4453,7 +4760,7 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
     -- without the other produces garbage instead of a working script.
     local payload_key = (payload_key_base + runtime_sum + bind_offset + emu_offset + (options.precheck and options.precheck.offset or 0) + (options.tamper_probes and options.tamper_probes.offset or 0)) % 2147483647
     if payload_key == 0 then payload_key = 1 end
-    local payload_texts, payload_digests, payload_lens = frame_payload(pack_payload(constants, prototypes, compiler_payload, append_payload, opcode_pairs, seed, vpool, vdesc, line_mode == "exact", fuse.secure), payload_key, payload_digest_key, payload_frames, b64_alphabet, b64_sep, b64_gap)
+    local payload_texts, payload_digests, payload_lens = frame_payload((options.deser_vm and superops.deser_pack or pack_payload)(constants, prototypes, compiler_payload, append_payload, opcode_pairs, seed, vpool, vdesc, line_mode == "exact", fuse.secure, proto_alias), payload_key, payload_digest_key, payload_frames, b64_alphabet, b64_sep, b64_gap)
     -- One text per frame in the artifact; the concatenation exists only for
     -- the two consumers that cannot slice by frame: the module header
     -- (--native-payload) and the pairing digest the artifact keeps.

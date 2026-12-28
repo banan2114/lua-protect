@@ -554,6 +554,7 @@ end</code></pre>
           <li><code>--anti-emulator</code>: rejects foreign Lua runtimes and instrumented sandboxes.</li>
           <li><code>--precheck name,name...</code>: like <code>--bind-probe</code>, but the marked functions are inlined and re-evaluated at startup — their return values fold into the payload key (secure tier, VM only; see the Precheck section in <code>docs/api.md</code>).</li>
           <li><code>--tamper-probes name,name...</code>: host-behaviour probes (islclosure, debug-info, getfenv-roundtrip, identity, clock) evaluated at startup; their observed answers fold into the payload key — unavailable probes for a dialect are refused at build time (secure tier, VM only; see the Anti-tamper probes section in <code>docs/api.md</code>).</li>
+          <li><code>--deser-vm</code>: the loader materializes its tables by executing a small serialized program carried inside the payload instead of the direct byte parser (secure tier, VM only; see the Deserializer VM section in <code>docs/api.md</code>).</li>
         </ul>
         <p>Run <code>luajit tools/hostcheck.lua</code> on the target host to see what it would bind to before shipping.</p>
       </article>
@@ -645,7 +646,7 @@ local artifact, info = luaprotect.protect(source, {
   dialect = "lua51",     -- "lua51" | "lua52" | "lua53" | "luau" | "cfxlua"
   seed = 42,
 })</code></pre>
-        <p>Run <code>luajit tools/luaprotect.lua --help all</code> for all 123 CLI flags. Exit codes: <code>0</code> success, <code>1</code> build error, <code>2</code> invalid CLI arguments.</p>
+        <p>Run <code>luajit tools/luaprotect.lua --help all</code> for all 124 CLI flags. Exit codes: <code>0</code> success, <code>1</code> build error, <code>2</code> invalid CLI arguments.</p>
       </article>
 
       <article class="doc-page" id="page-oracle">

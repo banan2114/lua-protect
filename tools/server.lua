@@ -351,7 +351,8 @@ ACTIVATION_SIGN_KEY=signer.key
 
 # Who may activate, and for how long. DAYS is the lease length: the artifact
 # re-activates when it lapses, if it can reach you. MAX_MACHINES bounds how
-# many distinct machines one build fingerprint may activate on (0 = no bound).
+# many distinct machines the store leases to over its lifetime (0 = no bound;
+# an admin `deny` gives a slot back).
 ACTIVATION_DAYS=%s
 ACTIVATION_MAX_MACHINES=3
 

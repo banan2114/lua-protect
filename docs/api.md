@@ -316,6 +316,15 @@ reason), `skipped` (plus `skipped_*` per skip reason — `skipped_refused`,
 `skipped_vararg`, `skipped_forward`, …) and `copies`. Builds without the
 option carry no `inline_stats` field.
 
+The same pipeline note as the unroll section applies: on the VM path the
+inliner compiles the post-mutate/dirt program (see Numeric-for unrolling,
+`info` fields), so author bodies whose literals the number mangler
+expanded often exceed the default 60-node budget and are refused (*too
+many AST nodes*), and the calls that do inline are typically the dirt
+helper calls — the NONE half reports the author text instead (at seed 7,
+balanced: the VM half of a `--@vm(none)` build reports
+`candidates=5, inlined=3, refused=2`, the NONE half `candidates=0`).
+
 ## Numeric-for unrolling (`--unroll`, phase 4b)
 
 `--unroll` is an opt-in, off-by-default pass (no preset implies it, and it
@@ -403,7 +412,7 @@ the pass for every dialect but only `lua51` is tested. Bounds and step must
 be integer-valued below 2^52 in magnitude; fractional bounds keep their
 original loop. The epilogue is a small extra loop (fewer than `factor`
 iterations) rather than straight-line copies. `make test` runs
-`tests/unroll.lua` (62 tests) through both pipelines, plus the differential
+`tests/unroll.lua` (63 tests) through both pipelines, plus the differential
 suite with `--unroll` (`luajit tests/differential.lua --unroll`).
 
 ### `info` fields
@@ -417,6 +426,23 @@ Builds made with `unroll = true` report `info.unroll_stats`: a table with
 `info.plain_unroll_stats` with the same shape for the source half and
 `info.plain_inline_stats` for its inline counterpart. Builds without the
 option carry no `unroll_stats` field.
+
+One thing to know before reading those numbers: on the VM path the pass
+does not compile your text. Every integer literal in the author source is
+expanded into an arithmetic expression by the number mangler before the
+pass runs (`numbers.mutate`, `tools/luaobfuscator.lua:716`), and then the
+dirt prelude is inserted (constant-trip decoy loops; `light` = 3), so by
+the time the unroller sees the program, author bounds like
+`for i = 1, 1000000` are no longer provable constants — they land in
+`skipped_nonconstant` — and the loops that do unroll are typically the
+dirt decoy helpers. The stats are truthful for the post-mutate/dirt
+program that actually enters the VM, which is what ships in the artifact;
+nothing is swapped, dropped or doubled. The plain (NONE) half is a source
+build (`flow = false`), which skips both steps, so
+`info.plain_unroll_stats` describes the author text (at defaults it
+reports `loops=1, unrolled=1`). At seed 7 (balanced, inline+unroll): the
+VM half of a `--@vm(none)` build reports `loops=4, unrolled=3,
+skipped_nonconstant=1`, the NONE half `loops=1, unrolled=1`.
 
 ## Debug map (`--pdb`)
 

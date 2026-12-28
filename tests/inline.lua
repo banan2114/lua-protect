@@ -160,5 +160,43 @@ test("vm off + inline build runs and reports stats", function()
         tostring(info.inline_stats and info.inline_stats.inlined))
 end)
 
+test("pinning: VM-half inline stats describe the post-mutate/dirt program (seed 7)", function()
+    -- Same pipeline order as the unroll pinning test: on the VM path, the
+    -- inliner compiles what the builder produced (numbers.mutate expands
+    -- every author literal first, then dirt inserts its decoy helpers),
+    -- so it inlines the decoy helper calls and refuses the author body,
+    -- whose literals the mangler expanded past the 60-node default budget.
+    -- The NONE half is a plain source build and reports the author text.
+    local src = [[
+local function target()
+    local s = 0
+    for i = 1, 1000000 do s = s + i % 7 end
+    return s
+end
+--@vm(none)
+local function lifted()
+    local s = 0
+    for i = 1, 100 do s = s + i end
+    return s
+end
+return target() + lifted()
+]]
+    local out, info = protect.protect(src, { preset = "balanced", seed = 7, inline = true, anti_debug = false })
+    assert(type(info) == "table" and type(info.inline_stats) == "table"
+        and type(info.plain_inline_stats) == "table", "tiered build lost a half's stats")
+    -- VM half: 4 dirt functions + the author's target; __drift33 refuses
+    -- (dynamic-arity return), target refuses (too many AST nodes, post-mutate).
+    assert(info.inline_stats.candidates == 5,
+        "VM candidates: expected 5, got " .. tostring(info.inline_stats.candidates))
+    assert(info.inline_stats.inlined == 3,
+        "VM inlined: expected 3 (dirt helpers), got " .. tostring(info.inline_stats.inlined))
+    assert(info.inline_stats.refused == 2,
+        "VM refused: expected 2, got " .. tostring(info.inline_stats.refused))
+    -- NONE half: plain source build, no candidates.
+    assert(info.plain_inline_stats.candidates == 0,
+        "NONE candidates: expected 0, got " .. tostring(info.plain_inline_stats.candidates))
+    assert(loadstring(out) ~= nil, "the pinning artifact does not load")
+end)
+
 print(string.format("\n%d/%d inline tests passed", total - failed, total))
 if failed > 0 then os.exit(1) end

@@ -1230,25 +1230,36 @@ local function compile_ast(chunk_body)
     return {protos=protos,entry=1,uses_bits=used_bits or nil,uses_idiv=used_idiv or nil,uses_close=used_close or nil}
 end
 
--- Internal hooks for tools/inline.lua (phase 4a): the AST in, and a hook to
--- rewrite it before codegen. Not part of the documented API; either may move.
+-- Internal hooks for tools/inline.lua (phase 4a) and tools/unroll.lua
+-- (phase 4b): the AST in, and a hook to rewrite it before codegen. Not
+-- part of the documented API; either may move.
 M.parse = parse
 
-function M.compile(source, dialect, inline)
+function M.compile(source, dialect, inline, unroll)
     if type(source)~="string" then error("source must be a string",2) end
     if dialect ~= nil and dialect ~= "lua51" and dialect ~= "luau"
         and dialect ~= "lua52" and dialect ~= "lua53" and dialect ~= "cfxlua" then
         error("unknown dialect '" .. tostring(dialect) .. "' (want 'lua51', 'lua52', 'lua53', 'luau' or 'cfxlua')", 2)
     end
     local body = parse(source, dialect)
-    if inline then
-        -- Phase 4a: small-function inlining. The pass runs on the AST (never
-        -- on the emitted text), so the VM backend needs no special cases.
-        -- `inline` is either `true` or a table; both are optional. The pass
-        -- attaches its counters onto the returned program.
-        local stats = require("tools.inline").apply(body, type(inline) == "table" and inline or nil)
+    if inline or unroll then
+        -- Phase 4a runs before phase 4b; the order is fixed (inline first,
+        -- then unroll on the result). Unroll never re-triggers inline, so
+        -- expansion cannot feed back. Both passes run on the AST (never on
+        -- the emitted text), so the VM backend needs no special cases.
+        -- Either flag is either `true` or a table; both are optional. The
+        -- passes attach their counters onto the returned program.
+        local inline_stats
+        if inline then
+            inline_stats = require("tools.inline").apply(body, type(inline) == "table" and inline or nil)
+        end
+        local unroll_stats
+        if unroll then
+            unroll_stats = require("tools.unroll").apply(body, type(unroll) == "table" and unroll or nil)
+        end
         local program = compile_ast(body)
-        program.inline_stats = stats
+        if inline_stats then program.inline_stats = inline_stats end
+        if unroll_stats then program.unroll_stats = unroll_stats end
         return program
     end
     return compile_ast(body)

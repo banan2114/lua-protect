@@ -105,7 +105,7 @@ for _, key in ipairs({
     "precheck",
     "tamper_probes",
     "deser_vm",
-    "inline",
+    "inline", "unroll",
     "bind_auto", "bind_roots", "bind_tolerate", "native_lib", "native_lib32", "native_secret",
     "native_embed", "native_embed_sign", "native_guard", "native_loader", "native_strings", "native", "native_key",
     "anti_reader",
@@ -579,13 +579,14 @@ local function resolve_options(options, source)
     end
     require_boolean("live_decoys", resolved.live_decoys)
     require_boolean("inline", resolved.inline)
-    -- vm off + inline parses the whole program with the Lua 5.1 compiler
-    -- front end (tools.inline); the token-level source passes then run on
+    require_boolean("unroll", resolved.unroll)
+    -- vm off + unroll parses the whole program with the Lua 5.1 compiler
+    -- front end (tools.unroll); the token-level source passes then run on
     -- the printed result. Non-5.1 syntax is a build error, not a silent
     -- pass-through, and other dialects get no source-level path at all.
-    if resolved.inline and resolved.vm == "off"
+    if (resolved.inline or resolved.unroll) and resolved.vm == "off"
         and (resolved.dialect or "lua51") ~= "lua51" then
-        error("--inline with --vm off supports only --dialect lua51", 2)
+        error("--inline/--unroll with --vm off supports only --dialect lua51", 2)
     end
     if resolved.live_decoys and resolved.vm == "off" then
         error("live_decoys needs VM mode: decoys are prototypes of the payload", 2)
@@ -1480,6 +1481,10 @@ local function obfuscate_options(resolved, flow, dynamic_compiler, string_mode)
         -- Phase 4a: small-function inlining at compile time. Opt-in, off by
         -- default; the emitters and presets do not set it.
         inline = resolved.inline,
+        -- Phase 4b: numeric-for unrolling at compile time. Opt-in, off by
+        -- default; the emitters and presets do not set it. Inline runs
+        -- first, then unroll (fixed order, both paths).
+        unroll = resolved.unroll,
     }
     return options
 end
@@ -1712,6 +1717,12 @@ local function protect_tiers(source, resolved, dynamic_compiler, warnings, resol
             vm_bytes = #vm_output,
         },
         tiers = attributes,
+        -- Phase 4a/4b: per-half pass stats. The plain half (source build)
+        -- and the VM half are separate compile units; each reports its own.
+        inline_stats = vm_info.inline_stats,
+        unroll_stats = vm_info.unroll_stats,
+        plain_inline_stats = plain_info.inline_stats,
+        plain_unroll_stats = plain_info.unroll_stats,
         dialect = resolved.dialect, dialect_reason = resolved.dialect_reason,
         warnings = warnings,
     }
@@ -3774,6 +3785,7 @@ local function protect_impl(source, options)
                 cover = cover_info,
                 tiers = tier_note,
                 inline_stats = info.inline_stats,
+                unroll_stats = info.unroll_stats,
                 dialect = resolved.dialect, dialect_reason = resolved.dialect_reason,
                 warnings = warnings,
             }
@@ -3899,6 +3911,7 @@ local function protect_impl(source, options)
         shape = shape_info,
         cover = cover_info,
         inline_stats = info.inline_stats,
+        unroll_stats = info.unroll_stats,
         dialect = resolved.dialect, dialect_reason = resolved.dialect_reason,
         warnings = warnings,
     }
@@ -4104,7 +4117,7 @@ function M.protect(source, options)
     return output, info
 end
 
--- A flat list of 126 flags is a wall. `--help` prints the group a first build
+-- A flat list of 128 flags is a wall. `--help` prints the group a first build
 -- needs plus an index, `--help GROUP` prints one group, `--help all` prints
 -- everything. The flags themselves never depend on the grouping.
 local USAGE_HEADER = [[
@@ -4243,6 +4256,26 @@ local USAGE_GROUPS = {
                              functions are inlined into their source half.
                              The build report shows candidates / inlined / slots
   --no-inline                  cancel --inline
+  --unroll                     numeric-for unrolling: rewrite numeric for
+                             loops whose trip count is a compile-time
+                             constant (opt-in, off by default; never implied
+                             by a preset). Trip counts <= 8 are eliminated;
+                             larger ones keep a strided main loop and a
+                             short epilogue. Bounds must be integer literals
+                             (or -/+ of one); the loop variable is rebound to
+                             a fresh local per copy, so assignments and
+                             closures capture exactly as before; `return` is
+                             always safe; `break` is re-homed by wrapping the
+                             region in a block. Bodies with `goto`, a label
+                             or `continue`, oversized bodies and trip counts
+                             over 10^7 are refused and counted in the build
+                             report (unroll_stats on the info table). VM
+                             builds unroll at compile time; --vm off builds
+                             unroll the AST and print it back (lua51 dialect
+                             only); NONE-tier halves unroll into their source
+                             half. Inline runs before unroll; the order is
+                             fixed. The build report shows loops / unrolled
+  --no-unroll                  cancel --unroll
   --no-dynamic-compiler       drop the embedded dynamic compiler (VM mode)
 ]],
     },
@@ -5026,6 +5059,8 @@ local function cli_main()
         elseif a == "--no-proxify" then opts.proxify = false
         elseif a == "--inline" then opts.inline = true
         elseif a == "--no-inline" then opts.inline = false
+        elseif a == "--unroll" then opts.unroll = true
+        elseif a == "--no-unroll" then opts.unroll = false
         elseif a == "--bind-auto" then opts.bind_auto = true
         elseif a == "--bind-roots" then
             opts.bind_roots = need_value(i, a); i = i + 1

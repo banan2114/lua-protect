@@ -9,12 +9,18 @@
 --
 --   luajit tests/differential.lua                 # fast + balanced
 --   luajit tests/differential.lua --presets max   # one preset
+--   luajit tests/differential.lua --unroll        # same corpus with --unroll on
 --
 -- Chunk names and line numbers are the one thing the two paths cannot share (the
 -- VM counts its own lines), so they are stripped before comparing. Anything else
 -- that differs is a real difference.
 package.path = "./?.lua;" .. package.path
 local protect = require("tools.luaprotect")
+
+local unroll_on = false
+for _, arg in ipairs(arg) do
+    if arg == "--unroll" then unroll_on = true end
+end
 
 local total, failed, checks = 0, 0, 0
 local function test(name, fn)
@@ -229,7 +235,9 @@ local function run_plain(source)
 end
 
 local function run_built(source, preset)
-    local ok, artifact = pcall(protect.protect, source, { preset = preset, seed = 11 })
+    local options = { preset = preset, seed = 11 }
+    if unroll_on then options.unroll = true end
+    local ok, artifact = pcall(protect.protect, source, options)
     if not ok then return "compile", tostring(artifact) end
     local chunk, err = loadstring(artifact, "@case")
     if not chunk then return "compile", tostring(err) end
@@ -248,7 +256,8 @@ do
     end
 
     for _, preset in ipairs(presets) do
-        test("plain LuaJIT and --preset " .. preset .. " agree on " .. #CASES .. " programs", function()
+        test("plain LuaJIT and --preset " .. preset .. (unroll_on and " (+unroll)" or "")
+            .. " agree on " .. #CASES .. " programs", function()
             local differences = {}
             for _, case in ipairs(CASES) do
                 checks = checks + 1

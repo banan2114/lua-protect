@@ -719,6 +719,7 @@ function M.obfuscate(source, options)
 
     local emit_info
     local inline_source_stats
+    local unroll_source_stats
     if options.flow then
         if options.dialect ~= "luau" and options.dialect ~= "lua52"
             and options.dialect ~= "lua53" and options.dialect ~= "cfxlua" then
@@ -728,7 +729,7 @@ function M.obfuscate(source, options)
             source = require("tools.luaobfuscator.dirt").apply(source, seed, options.dirt or "light")
         end
         local vm = require("tools.luavm")
-        local program = vm.compile(source, options.dialect, options.inline)
+        local program = vm.compile(source, options.dialect, options.inline, options.unroll)
         source, emit_info = vm.emit(program, options.name or "=(obfuscated)", {
             seed = seed,
             max_steps = options.max_steps,
@@ -790,6 +791,14 @@ function M.obfuscate(source, options)
         local printed, stats = require("tools.inline").apply_to_source(source, options)
         source = printed
         inline_source_stats = stats
+    end
+
+    -- Phase 4b, source-level unroll: same pipeline position, and inline
+    -- runs first, unroll second (matching the VM path's fixed order).
+    if options.unroll and not options.flow then
+        local printed, stats = require("tools.unroll").apply_to_source(source, options)
+        source = printed
+        unroll_source_stats = stats
     end
 
     if options.cff and not options.flow then
@@ -1013,6 +1022,7 @@ function M.obfuscate(source, options)
         mode = options.flow and "vm" or "source",
         string_mode = names and string_mode or "off",
         inline_stats = emit_info and emit_info.inline_stats or inline_source_stats or nil,
+        unroll_stats = emit_info and emit_info.unroll_stats or unroll_source_stats or nil,
         seed = seed,
         reproducible = reproducible,
         strings = #values,

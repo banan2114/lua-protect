@@ -42,6 +42,7 @@ local only = nil
 local numeric = false
 local hide = false
 local with_inline = false
+local with_unroll = false
 local i = 1
 while i <= #arg do
     if arg[i] == "--runs" then runs = tonumber(arg[i + 1]) or runs; i = i + 2
@@ -49,9 +50,10 @@ while i <= #arg do
     elseif arg[i] == "--native-num" then numeric = true; i = i + 1
     elseif arg[i] == "--native-num-hide" then numeric, hide = true, true; i = i + 1
     elseif arg[i] == "--inline" then with_inline = true; i = i + 1
+    elseif arg[i] == "--unroll" then with_unroll = true; i = i + 1
     else
         io.stderr:write("usage: luajit tools/bench.lua [--runs N] [--only loop|calls|mixed]" ..
-            " [--native-num|--native-num-hide] [--inline]\n")
+            " [--native-num|--native-num-hide] [--inline] [--unroll]\n")
         os.exit(2)
     end
 end
@@ -142,6 +144,25 @@ for _, case in ipairs(CASES) do
             local dt = best(function() chunk() end)
             print(string.format("%-6s %-10s %10.1f %9.0fx %8.0f %8d",
                 case.name, "bal+inl", dt * 1000, dt / math.max(plain, 1e-9), build_time * 1000, #text))
+        end
+
+        if with_unroll then
+            -- Phase 4b: numeric-for unrolling, same seed and preset family.
+            -- All three cases carry constant-bound loops; the loop case is
+            -- the hot one (1e6 trips), the calls case nests an inlined-
+            -- looking body under the same stride, and mixed unrolls its
+            -- 200-iteration outer loop.
+            for _, spec in ipairs({ { "balanced", "bal+unr" }, { "max", "max+unr" } }) do
+                local preset, label = spec[1], spec[2]
+                local started = os.clock()
+                local text = protect.protect(case.source, { preset = preset, seed = 7, anti_debug = false, unroll = true })
+                local build_time = os.clock() - started
+                local chunk = assert(loadstring(text, "@bench-unroll-" .. preset .. "-" .. case.name))
+                check(case.name .. "/" .. preset .. "+unroll", chunk, case.expected)
+                local dt = best(function() chunk() end)
+                print(string.format("%-6s %-10s %10.1f %9.0fx %8.0f %8d",
+                    case.name, label, dt * 1000, dt / math.max(plain, 1e-9), build_time * 1000, #text))
+            end
         end
 
         for _, preset in ipairs({ "fast", "balanced", "max" }) do

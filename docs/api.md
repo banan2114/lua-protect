@@ -672,6 +672,53 @@ a restricted environment -- is a different question, measured by
 other, and neither is a claim about a determined reader with a debugger attached
 to a real host.
 
+## The corpus, and what the world said (phase 5, item 16)
+
+`tests/corpus.lua` is the build-side half of the dialect corpus: sample programs
+shaped like the code each surface actually runs, built with the dialect that
+surface needs, and -- when the reference interpreter is installed -- *run*, with
+the artifact's output compared against the plain run of the same source. A sample
+that only builds proves nothing about semantics; the differential is the test.
+Samples carry the expected numbers too, so an edit that silently changes what a
+sample computes fails by name instead of moving both sides of the comparison
+together.
+
+| sample | surface | what it exercises |
+| --- | --- | --- |
+| `cfx.vector.guarded` | CfxLua / FiveM client | `vector3` and `Citizen.CreateThread` guarded, so the sample also runs where the host is absent |
+| `cfx.hash.dispatch` | CfxLua / FiveM command table | backtick joaat hashes as table keys, `` `ABC` `` case folding, `math.type` on a hash |
+| `cfx.resource.consts` | CfxLua / FiveM resource | `<const>` limits, a `<close>` value whose `__close` fires, `//`, `%`, `&`, `\|`, `>>` |
+| `luau.module.typed` | Luau / Roblox module | a typed module API, compound assignment, `continue`, interpolation |
+| `luau.loop.tasks` | Luau / Roblox task loop | `continue`, if-expressions, interpolation, `ipairs` iteration |
+
+`export type` (what a Roblox module opens with) is covered build-side, so it does
+not need an interpreter to be checked. `LUA54_BIN` / `LUAU_BIN` point the suite at
+the reference binaries; a missing binary skips its cases with a printed reason,
+the same rule the dialect suites follow -- except on Linux CI, where the workflow
+installs both in hard steps and a missing one is a failure by name, so the corpus
+cannot go green with its differentials skipped.
+
+The corpus is also a ledger. Results from outside this checkout are recorded with
+their date, outcome and one line of lesson, so the next reader inherits the
+finding instead of re-deriving it:
+
+| id | surface | outcome | lesson |
+| --- | --- | --- | --- |
+| `live-gmod-2026-12-28` | GLua / Garry's Mod | blocked | the VM loader needs `loadstring`, which GMod's sandbox does not expose; the host compiles through `CompileString`, so routing the loader through it is a loader change, not a build option (ticket in flight) |
+| `live-roblox-2026-12-28` | Luau / Roblox | pending | a Luau interpreter is not a Roblox host: "verified on Roblox" means something ran it there |
+
+And it catalogues what the builder cannot honour, per surface, with today's
+outcome rather than a shrug -- GMod has no dialect at all (`&&`, `||`, `!`, `!=`,
+`/* */`, `//` comments and `#pragma` are refused loudly; `continue` builds, but as
+the **Luau** dialect, because it is one of the Luau signs auto-detection looks
+for, so such a file becomes a Luau artifact that wants `bit32` and a Luau host --
+the reason a `glua` dialect has to exist instead of being approximated by
+detection). The catalogue also holds the gap the corpus found on its first run:
+Luau **generalized iteration** (`for _, v in t do`) builds and then dies at run
+time with `attempt to call a table value`, and real Roblox code writes it
+constantly. Use `ipairs`/`pairs` until the compiler lowers it; the pinned
+expectation in the suite flips in the PR that fixes it.
+
 ## `info` Fields
 
 Contains resolved build metadata: `preset`, `dialect`, `dialect_reason` (why auto-detection chose a non-`lua51` dialect; absent for the `lua51` default and for explicit choices), `seed`, `vm_used`, `size_in`, `size_out`, and optional payload/stage digests. Attributed builds report `info.tiers` (see the tiers section above).

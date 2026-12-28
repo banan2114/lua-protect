@@ -15,6 +15,9 @@
 -- original location. Inputs it understands (see M.parse):
 --
 --   luajit: app.lua:34: attempt to index a nil value
+--   /usr/bin/luajit: app.lua:34: attempt to index a nil value
+--   C:\LuaJIT\luajit.exe: app.lua:34: attempt to index a nil value
+--   ERROR: app.lua:34: attempt to index a nil value
 --   app.lua:34: attempt to index a nil value (field 'config')
 --   ... plus a traceback, which is skipped
 --   LP7 1cb3a8adee74 - a762f7d3 - -              <- LP_BUILD_MARK=1
@@ -205,11 +208,29 @@ function M.build_mark(text)
     return nil
 end
 
--- `luajit: …`, `lua5.1: …`, `ERROR: …`: the interpreter's name in front of the
--- error line, which is not part of the file name. It cannot swallow a real
--- path: `app.lua:34:` has the line number, not a space, after its second colon.
+-- The interpreter's own name in front of the error line, which is not part of
+-- the file. Interpreter paths are the most common paste shape there is, because
+-- that is what a shell script's stderr looks like:
+--
+--   luajit: app.lua:5: ...                    lua5.1: app.lua:5: ...
+--   /usr/bin/luajit: app.lua:5: ...           /opt/homebrew/bin/lua5.4: app.lua:5: ...
+--   C:\LuaJIT\luajit.exe: app.lua:5: ...       C:\tools\lua: app.lua:5: ...
+--   "C:\Program Files\LuaJIT\luajit.exe": app.lua:5: ...
+--   ERROR: app.lua:5: ...
+--
+-- The rule that keeps a real `app.lua:34: message` intact: a program prefix ends
+-- at a colon followed by whitespace and never itself ends in `:number`, while a
+-- source line's colon is followed by the line number. What may sit in front of
+-- that colon is a path (either separator, a drive letter, a quoted Windows path
+-- with spaces) and a program name -- letters, digits, `._-` -- never a
+-- `:number` tail, and never a stray byte that a path cannot hold.
 local function strip_prefix(line)
-    return (line:gsub("^[%a][%w_%.%-]*:%s+", "", 1))
+    local prefix = line:match("^(.-):%s")
+    if not prefix or prefix == "" then return line end
+    if prefix:match(":%d+$") then return line end
+    if not prefix:find('^["%a/\\%.~]') then return line end
+    if prefix:find("[^%w_%.%-/\\:~\"%s]") then return line end
+    return trim(line:sub(#prefix + 2))
 end
 
 -- One crash report, as people paste it. Returns the fields the map can be

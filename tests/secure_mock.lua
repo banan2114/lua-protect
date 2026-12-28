@@ -62,6 +62,15 @@ local jit_ok = jit ~= nil
 local POSIX = jit_ok and (jit.os == "Linux" or jit.os == "OSX")
 local DIR = (os.tmpname()):gsub("[/\\][^/\\]*$", "") .. "/lua-protect-secure-mock"
 local work = DIR .. "/work"
+
+-- How long the python backend gets to come up, and how often the health check
+-- asks. 15 s was a laptop number: macOS arm64 CI runners have taken longer than
+-- that while merely being busy, which made this suite flake on unrelated
+-- branches. 60 s is bounded -- a backend that is actually broken still fails,
+-- and it fails with the log tails below.
+local BACKEND_WAIT_SECONDS = 60
+local BACKEND_POLL_SECONDS = 0.25
+local LOG_TAIL_LINES = 50
 local cap = DIR .. "/cap"
 
 local function sh(command)
@@ -75,6 +84,21 @@ local function read_file(path)
     local data = file:read("*a")
     file:close()
     return data
+end
+
+-- The last `lines` lines of a log this suite captured, for the failure message.
+-- A CI annotation is capped and a full log is unreadable there; the tail is
+-- where a server that refused to bind or to import its keys says so.
+local function log_tail(path, lines)
+    local text = read_file(path)
+    local name = path:match("[^/]+$") or path
+    if not text or text == "" then return "(no " .. name .. " captured)" end
+    local kept = {}
+    for line in (text .. "\n"):gmatch("([^\n]*)\n") do kept[#kept + 1] = line end
+    if kept[#kept] == "" then kept[#kept] = nil end
+    local out = {}
+    for i = math.max(1, #kept - lines + 1), #kept do out[#out + 1] = kept[i] end
+    return table.concat(out, "\n")
 end
 
 local function write_file(path, data)
@@ -365,7 +389,11 @@ local function free_port()
     return port
 end
 
-local function wait_for(url, seconds)
+-- Poll `url` until it answers "ok", or `seconds` run out. The budget and the
+-- interval are the caller's: a loaded CI runner (macOS arm64 especially) takes
+-- far longer than a quiet laptop to import python3, bind, and load the keys,
+-- and a short budget only ever proved that the runner was busy.
+local function wait_for(url, seconds, interval)
     local script = string.format([[
 import sys, time, urllib.request
 deadline = time.time() + %f
@@ -376,8 +404,10 @@ while time.time() < deadline:
             sys.exit(0)
     except Exception:
         pass
-    time.sleep(0.1)
-]], seconds, url)
+    remaining = deadline - time.time()
+    if remaining > 0:
+        time.sleep(min(%f, remaining))
+]], seconds, url, interval or 0.1)
     local pipe = io.popen("python3 -c '" .. script .. "' 2>&1")
     local out = pipe and pipe:read("*a") or ""
     if pipe then pipe:close() end
@@ -474,11 +504,19 @@ local function start_backend(config)
     if proxy_pipe then proxy_pipe:close() end
     assert(proxy_pid, "cannot start the capture proxy")
     pids[#pids + 1] = proxy_pid
-    -- Through the proxy: proves both hops, not just the backend.
-    local ok = wait_for("http://127.0.0.1:" .. config.proxy_port .. "/health", 15)
+    -- Through the proxy: proves both hops, not just the backend. 60 s is the
+    -- budget a loaded runner needs; the failure carries both logs' tails, so an
+    -- annotation nobody can open a log viewer for still says why.
+    local health = "http://127.0.0.1:" .. config.proxy_port .. "/health"
+    local ok = wait_for(health, BACKEND_WAIT_SECONDS, BACKEND_POLL_SECONDS)
     if not ok then
-        local server_log = read_file(work .. "/server.log") or ""
-        error("backend did not come up:\n" .. server_log)
+        error(string.format(
+            "backend did not come up within %d s (polling %s every %.2f s):\n"
+                .. "--- server.log (last %d lines) ---\n%s\n"
+                .. "--- proxy.log (last %d lines) ---\n%s",
+            BACKEND_WAIT_SECONDS, health, BACKEND_POLL_SECONDS,
+            LOG_TAIL_LINES, log_tail(work .. "/server.log", LOG_TAIL_LINES),
+            LOG_TAIL_LINES, log_tail(work .. "/proxy.log", LOG_TAIL_LINES)))
     end
 end
 

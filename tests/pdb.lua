@@ -21,6 +21,18 @@ local function test(name, fn)
 end
 
 local INTERP = (arg and arg[-1]) or "luajit"
+-- A crash report from a shell script starts with the interpreter's *path*
+-- (`/usr/bin/luajit: app.lua:5: ...`), the shape a customer actually pastes and
+-- the one the parser used to trip over. Resolve the binary here so the
+-- end-to-end cases always exercise that shape, however `make test` invokes this
+-- file (a bare `luajit` on PATH would only cover the bare-name form).
+do
+    local pipe = io.popen("command -v '" .. INTERP .. "' 2>/dev/null")
+    local resolved = pipe and pipe:read("*a") or ""
+    if pipe then pipe:close() end
+    resolved = resolved:gsub("%s+$", "")
+    if resolved ~= "" then INTERP = resolved end
+end
 local DIR = (os.tmpname()):gsub("[/\\][^/\\]*$", "") .. "/lua-protect-pdb"
 os.execute("rm -rf '" .. DIR .. "' && mkdir -p '" .. DIR .. "'")
 
@@ -93,6 +105,42 @@ test("parse: the error shapes people paste", function()
         { name = "no interpreter prefix (copied from a log)",
           text = "app.lua:34: attempt to call a nil value",
           file = "app.lua", line = 34, msg = "attempt to call a nil value" },
+        -- The prefix is whatever the shell printed in front of the message:
+        -- bare name, either path flavour, or ERROR:. All of them are the same
+        -- paste to a customer, and none of them is part of the file name.
+        { name = "unix path prefix",
+          text = "/usr/bin/luajit: app.lua:34: attempt to index a nil value",
+          file = "app.lua", line = 34 },
+        { name = "unix path prefix, versioned interpreter",
+          text = "/opt/homebrew/bin/lua5.4: app.lua:34: attempt to index a nil value",
+          file = "app.lua", line = 34 },
+        { name = "relative path prefix",
+          text = "./build/bin/luajit: app.lua:34: attempt to index a nil value",
+          file = "app.lua", line = 34 },
+        { name = "home-relative path prefix",
+          text = "~/.luarocks/bin/luajit: app.lua:34: attempt to index a nil value",
+          file = "app.lua", line = 34 },
+        { name = "windows path prefix",
+          text = [[C:\LuaJIT\luajit.exe: app.lua:34: attempt to index a nil value]],
+          file = "app.lua", line = 34 },
+        { name = "windows path prefix, drive root",
+          text = [[C:\tools\lua: app.lua:34: attempt to index a nil value]],
+          file = "app.lua", line = 34 },
+        { name = "quoted windows prefix with a space",
+          text = [["C:\Program Files\LuaJIT\luajit.exe": app.lua:34: attempt to index a nil value]],
+          file = "app.lua", line = 34 },
+        { name = "ERROR: prefix",
+          text = "ERROR: app.lua:34: attempt to call a nil value",
+          file = "app.lua", line = 34 },
+        { name = "path prefix in front of a source path",
+          text = "/usr/bin/luajit: /srv/app/src/app.lua:34: attempt to index a nil value",
+          file = "/srv/app/src/app.lua", line = 34 },
+        { name = "windows source path in the error line (not a prefix)",
+          text = [[C:\work\app.lua:34: attempt to index a nil value]],
+          file = [[C:\work\app.lua]], line = 34 },
+        { name = "source path with a space is not a prefix",
+          text = "my app/app.lua:34: attempt to index a nil value",
+          file = "my app/app.lua", line = 34 },
         { name = "named local",
           text = "luajit: app.lua:34: attempt to index a nil value (local 'config')",
           kind = "local", name_of_value = "config" },
@@ -425,6 +473,11 @@ test("a crashed debug build explains to its own source line and variable", funct
     local map = artifact .. ".pdb.json"
     assert(read_file(map), "the build wrote no map")
     local report = crash(artifact)
+    -- The reproduction: a shell script's stderr starts with the interpreter's
+    -- *path*, which the parser used to glue onto the file name. Assert the
+    -- shape is really there, so this stays the case that failed.
+    local first = report:match("^[^\n]*")
+    assert(first:find("[/\\]"), "the fixture's stderr carries no interpreter path: " .. first)
     -- The runtime names the chunk and the function's definition line; the map
     -- is what turns that into the function and its locals.
     assert(report:find("app.lua:%d+: attempt to index a nil value"),

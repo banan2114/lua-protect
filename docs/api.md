@@ -630,6 +630,48 @@ luajit tools/luaprotect.lua src/app.lua -o dist/app.lua --pdb
   deliverable, the map stays at `<out>.pdb.json`, and re-running `pdb-post` is
   the retry. Without the opt-in no map is written and nothing is sent.
 
+## Static recoverability, measured (phase 5, item 17)
+
+`tests/lifter.lua` takes a build apart with nothing but the artifact's bytes and
+the published format -- no host, no `loadstring`, no execution of the artifact --
+and records what comes back, per preset at seed 7. The numbers are a committed
+baseline, and the suite fails by name when one of them grows: more of a build
+must not become statically readable without the PR that moved the number saying
+why (`luajit tests/lifter.lua --update` rewrites the baseline in place; never
+bump it to turn a red gate green).
+
+| what a static reader gets (seed 7) | `balanced` | `max` |
+| --- | --- | --- |
+| payload instructions recovered | 0 of 336 | 0 of 336 |
+| payload constants recovered | 0 of 5 | 0 of 5 |
+| payload identifiers / opcode names recovered | 0 / 0 | 0 / 0 |
+| frames opened | 0 of 2 | 0 of 2 |
+| base64 alphabet readable in the text | no -- 9 alphabet-sized pieces, best unmasking 0 of 65 symbols in 6 156 tries | no -- 9 pieces, best 0 of 65 in 6 543 tries |
+| frame texts located | 2, 31 720 base64 symbols | 2, 30 515 base64 symbols |
+| distinct arithmetic literals located | 388 | 431 |
+
+Structure leaks, content does not. A reader can state the artifact's size, that
+the payload travels in frames, how many, and how big each frame's text is; it can
+evaluate every arithmetic literal the emitter spells its numbers with; it can see
+that the base64 alphabet is present as nine 8-symbol pieces, and it can attack
+them with the same transforms the format documents (every visible number as a
+xorshift key, every single-byte key, the index mask): the best any transform
+does is 0 of the 65 symbols an alphabet needs, where a real alphabet lands above
+56. It cannot read the alphabet, and therefore cannot decode a single frame byte -- and the frame keys
+fold a runtime digest on top of a per-build base, so a readable alphabet alone
+would still not open a frame. Both barriers are measured separately: the suite
+writes its own artifact in the same documented format, and that one -- plaintext
+alphabet, key as a literal -- is lifted to 100% of its instructions, constants,
+names and opcode names; with the key folded into an unknown runtime digest, the
+same artifact opens 0 frames while the alphabet stage still succeeds.
+
+Scope, stated rather than implied: this measures **static** recoverability only.
+What a *runtime* attacker gets -- a fake or lying host, a payload asked to run in
+a restricted environment -- is a different question, measured by
+`tests/mockenv.lua` (see `docs/activation.md`). Neither number predicts the
+other, and neither is a claim about a determined reader with a debugger attached
+to a real host.
+
 ## `info` Fields
 
 Contains resolved build metadata: `preset`, `dialect`, `dialect_reason` (why auto-detection chose a non-`lua51` dialect; absent for the `lua51` default and for explicit choices), `seed`, `vm_used`, `size_in`, `size_out`, and optional payload/stage digests. Attributed builds report `info.tiers` (see the tiers section above).

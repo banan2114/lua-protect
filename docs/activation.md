@@ -172,7 +172,7 @@ request and drops it, so a dump of the server process opens nothing.
   watching `os` be a table there and nil here. Two engine facts are recorded
   rather than hidden: a VM build needs its global table and `loadstring` --
   without `loadstring` it refuses with `protected chunk needs loadstring`,
-  without `_G` it dies on an internal nil index, and the suite pins both -- and
+  without `_G` it refuses with `protected chunk needs its host` at the head guard, and the suite pins both -- and
   it writes `__b64`/`__desc`/`__dig`/`__unblob` into that table, which the
   lying-host test checks leaves everything else alone. Source-mode builds are
   out of scope by design: `fast` leaves numbers as digits, and a test pins that

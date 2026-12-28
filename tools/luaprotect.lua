@@ -2195,11 +2195,60 @@ local function stamp_prefix(resolved, marks)
     -- No comment above the block: a fixed line of prose would be the longest
     -- run two builds share, and the signature tests draw that line at 100 bytes.
     -- The behaviour is documented in docs/attribution.md instead.
+    -- Short-circuited truthy references only (no `type` calls, no wrapped
+    -- bodies): a host whose `os` table carries no `getenv` (Roblox Luau's
+    -- does not), whose `io` has no `stderr`, or whose `stderr` has no
+    -- `write` never indexes a missing member -- the mark just never prints.
+    -- Kept as short as the safety allows: this prologue is verbatim in every
+    -- release, so every additional fixed byte is shared by two builds.
     return table.concat({
         "if os and os.getenv and os.getenv(\"" .. encoded_name .. "\")==\"1\" then",
-        "io.stderr:write(\"" .. encoded_payload .. "\")os.exit(0)end",
+        "if os.exit and io and io.stderr and io.stderr.write then io.stderr:write(\"" .. encoded_payload .. "\") os.exit(0) end end",
         "", "",
     }, "\n")
+end
+
+-- Fixed file-scope names inside the hidden loader/decoder (__b64, __desc,
+-- __dig, __unblob, __lz when the LZSS pair is emitted) would otherwise be the
+-- one fingerprint every release shares: `local function __b64` in plain
+-- text. Spelled per build: five names drawn from a build-seeded Park-Miller
+-- stream and renamed on the whole artifact on exact-token boundaries -- the
+-- frontier classes refuse a word char or underscore on either side, so a
+-- neighbour like `__digests` is not a match, an escape byte `\\066` is not
+-- a match, and an absent token is a no-op. Applied last, after the decoys
+-- and the stamp, so the renamed text is exactly what reaches disk.
+local LOADER_INTERN = { "__b64", "__desc", "__dig", "__unblob", "__lz" }
+local function rename_loader_internals(output, seed, source, mode)
+    local marks = build_marks(seed or 0, source, mode)
+    local state = (tonumber(marks.batch, 16) or 1) % 2147483646 + 1
+    local function draw()
+        state = (state * 48271) % 2147483647
+        return state
+    end
+    local alphabet = "abcdefghijklmnopqrstuvwxyz0123456789"
+    local used = {}
+    local function fresh()
+        for _ = 1, 200 do
+            local len = 5 + draw() % 4
+            local chars = {}
+            for i = 1, len do local at = draw() % 36 + 1; chars[i] = alphabet:sub(at, at) end
+            -- Front letter so the name can never be a Lua keyword, and one
+            -- upper-case position so the file scope stays unremarkable.
+            local first = draw() % 26 + 1
+            chars[1] = ("abcdefghijklmnopqrstuvwxyz"):sub(first, first)
+            local case_at = 2 + draw() % (len - 1)
+            chars[case_at] = chars[case_at]:upper()
+            local name = table.concat(chars)
+            if not used[name] then used[name] = true; return name end
+        end
+        error("loader internals: could not draw a fresh name")
+    end
+    for _, old in ipairs(LOADER_INTERN) do
+        local new = fresh()
+        local pattern = "%f[%w_]" .. old .. "%f[^%w_]"
+        output = (output:gsub(pattern, new))
+    end
+    return output
 end
 
 -- Names the artifact itself already shows -- its runtime locals -- for the
@@ -3764,6 +3813,7 @@ local function protect_impl(source, options)
             local marks = marks_for(resolved, source, "vm")
             output = decoy_prefix(output, resolved, source, "vm", marks)
             output = provenance_prefix(resolved, marks) .. stamp_prefix(resolved, marks) .. output
+            output = rename_loader_internals(output, resolved.seed, source, "vm")
             local decoys = decoys_info(resolved, source, "vm", marks)
             local tier_note
             if tier_resolution then
@@ -3910,6 +3960,7 @@ local function protect_impl(source, options)
     local marks = marks_for(resolved, source, "source")
     output = decoy_prefix(output, resolved, source, "source", marks)
     output = provenance_prefix(resolved, marks) .. stamp_prefix(resolved, marks) .. output
+    output = rename_loader_internals(output, resolved.seed, source, "source")
     local decoys = decoys_info(resolved, source, "source", marks)
     return output, {
         mode = "source",

@@ -367,26 +367,121 @@ local function string_decoder(names, key, seed, cipher, native_key, guard, diale
     local function add(text) out[#out + 1] = text end
 
     add("local " .. c .. "," .. names.concat .. "=string.char,table.concat" .. stop() .. gap())
+    -- Arithmetic mod-2^32 twin, shared by the dialects with no builtin bit
+    -- library (CfxLua, Lua 5.2/5.3) and by the Lua 5.1 branch on hosts without
+    -- LuaJIT's `bit`. The cipher only ever sees unsigned 32-bit words, where
+    -- every field below is exact. Every structural choice is drawn per build --
+    -- the loop skeleton, the table construction, the member order, the
+    -- fallback order (5.1), the constant spellings -- on top of the per-build
+    -- local names, so two releases built from different programs share no
+    -- skeleton text either (the release gate measures byte runs).
+    local ws = function() return pick({ " ", "  ", "\n ", "\n  " }) end
+    local u32 = function() return pick({ "4294967296", "2^32", "0x100000000" }) end
+    local u32m1 = function() return pick({ "4294967295", "2^32-1", "0xFFFFFFFF" }) end
+    local ta, tc, tr, ts2, tx, ty, ti =
+        names.twin_a, names.twin_c, names.twin_r, names.twin_s2,
+        names.twin_x, names.twin_y, names.twin_i
+    local function word_scan(kind)
+        local cmp = kind == "band"
+            and pick({ tx .. "==1 and " .. ty .. "==1", "1==" .. tx .. " and 1==" .. ty })
+            or pick({ tx .. "~=" .. ty, ty .. "~=" .. tx })
+        local inner = table.concat({
+            "local ", tx, ",", ty, "=", ta, "%2,", tc, "%2 if ", cmp,
+            " then ", tr, "=", tr, "+", ts2, " end ",
+            ta, "=(", ta, "-", tx, ")/2 ", tc, "=(", tc, "-", ty, ")/2 ", ts2, "=", ts2,
+            pick({ "*2", "* 2" }),
+        })
+        local skeletons = {
+            table.concat({ "local ", tr, ",", ts2, "=0,1 for ", ti, "=1,32 do ", inner,
+                " end return ", tr, " end" }),
+            table.concat({ "local ", tr, ",", ts2, "=0,1 local ", ti, "=32 while ", ti, ">0 do ", ti, "=", ti, "-1 ", inner,
+                " end return ", tr, " end" }),
+            table.concat({ "local ", tr, ",", ts2, "=0,1 local ", ti, "=0 repeat ", inner, " ", ti, "=", ti, "+1",
+                " until ", ti, "==32 return ", tr, " end" }),
+        }
+        return { kind, "function(" .. ta .. "," .. tc .. ") " .. pick(skeletons) }
+    end
+    local rp = pick({ "a", "c", "x" })
+    local np = pick({ "n", "k", "s" })
+    local function rol_text()
+        local p1, n32 = u32(), pick({ "32-" .. np, "32 - " .. np })
+        local body = pick({
+            table.concat({ "((", rp, "*2^", np, ")%", p1, ")+math.floor(", rp, "/2^(", n32, "))" }),
+            table.concat({ "math.floor(", rp, "/2^(", n32, "))+((", rp, "*2^", np, ")%", p1, ")" }),
+        })
+        return { "rol", "function(" .. rp .. "," .. np .. ") return " .. body .. " end" }
+    end
+    local function rshift_text()
+        return { "rshift", "function(" .. rp .. "," .. np .. ") return math.floor(" .. rp .. "/2^" .. np .. ") end" }
+    end
+    local function lshift_text()
+        return { "lshift", "function(" .. rp .. "," .. np .. ") return (" .. rp .. "*2^" .. np .. ")%" .. u32() .. " end" }
+    end
+    local function tobit_text()
+        return { "tobit", "function(" .. rp .. ") return " .. rp .. "%" .. u32() .. " end" }
+    end
+    -- One of two constructions: a constructor literal with shuffled member
+    -- order, or an IIFE that binds members to a table local and returns it.
+    local function twin_table()
+        local members = { word_scan("band"), word_scan("bxor"), rol_text(), rshift_text(), lshift_text(), tobit_text() }
+        if pick({ 1, 2 }) == 1 then
+            local parts = {}
+            for _, m in ipairs(shuffled(members)) do parts[#parts + 1] = m[1] .. "=" .. m[2] end
+            return "{" .. table.concat(parts, ws() .. "," .. ws()) .. ws() .. "}"
+        end
+        local tbl = names.twin_t
+        local lines = { "(function() local ", tbl, "={} " }
+        for _, m in ipairs(shuffled(members)) do
+            lines[#lines + 1] = tbl .. "." .. m[1] .. "=" .. m[2] .. ws() .. " "
+        end
+        local return_pairs = {}
+        for _, m in ipairs(members) do return_pairs[#return_pairs + 1] = m[1] .. "=" .. tbl .. "." .. m[1] end
+        lines[#lines + 1] = "return {" .. table.concat(shuffled(return_pairs), ws() .. "," .. ws()) .. ws() .. "} end)()"
+        return table.concat(lines)
+    end
+    -- A builtin-library shim table (LuaJIT `bit` or Lua 5.2's `bit32`): the
+    -- rotation member is spelled for the library in play, the mask constant is
+    -- picked per build, and the member order is shuffled per build.
+    local function shim_table(lib)
+        local rot = lib == "bit32" and "lrotate" or "rol"
+        local members = {
+            "band=" .. lib .. ".band", "bxor=" .. lib .. ".bxor",
+            "rol=" .. lib .. "." .. rot,
+            "rshift=" .. lib .. ".rshift", "lshift=" .. lib .. ".lshift",
+            "tobit=function(v)return " .. lib .. ".band(v," .. u32m1() .. ")end",
+        }
+        return "{" .. table.concat(shuffled(members), ws() .. "," .. ws()) .. "}"
+    end
     if dialect_mode == "luau" then
         -- A Luau host has bit32, not LuaJIT's bit: same mod-2^32 arithmetic
         -- (both rshift are logical), spelled through a small shim table so
-        -- the cipher text below stays exactly as generated.
-        add("local " .. b .. "={band=bit32.band,bxor=bit32.bxor,rol=bit32.lrotate," ..
-            "rshift=bit32.rshift,lshift=bit32.lshift," ..
-            "tobit=function(v)return bit32.band(v,4294967295)end}" .. stop() .. gap())
+        -- the cipher text below stays exactly as generated. A host without
+        -- bit32 (a Lua 5.1 host running this dialect) degrades to `bit`, and
+        -- a host with neither to the arithmetic twin below -- the cipher
+        -- works everywhere instead of dying on a missing member.
+        add("local " .. b .. "=(bit32 and " .. ws() .. shim_table("bit32")
+            .. ws() .. "or" .. ws()
+            .. "(bit and " .. ws() .. shim_table("bit") .. ws()
+            .. "or" .. ws() .. twin_table() .. ")" .. ws() .. ")" .. stop() .. gap())
     elseif dialect_mode == "lua52" or dialect_mode == "lua53" or dialect_mode == "cfxlua" then
-        -- CfxLua has neither bit nor bit32: the same mod-2^32 arithmetic
-        -- spelled arithmetically. The cipher only ever sees unsigned
-        -- 32-bit words, where every field below is exact.
-        add("local " .. b .. "={band=function(a,c) local r,s2=0,1 for i=1,32 do local x,y=a%2,c%2 if x==1 and y==1 then r=r+s2 end a=(a-x)/2 c=(c-y)/2 s2=s2*2 end return r end," ..
-            "bxor=function(a,c) local r,s2=0,1 for i=1,32 do local x,y=a%2,c%2 if x~=y then r=r+s2 end a=(a-x)/2 c=(c-y)/2 s2=s2*2 end return r end," ..
-            "rol=function(a,n) return ((a*2^n)%4294967296)+math.floor(a/2^(32-n)) end," ..
-            "rshift=function(a,n) return math.floor(a/2^n) end," ..
-            "lshift=function(a,n) return (a*2^n)%4294967296 end," ..
-            "tobit=function(v) return v%4294967296 end}" .. stop() .. gap())
+        add("local " .. b .. "=" .. twin_table() .. stop() .. gap())
     else
-        add("local " .. b .. "=bit" .. stop() .. gap())
+        -- Lua 5.1 hosts are expected to carry LuaJIT's `bit`; a host without
+        -- it (a GLua-shaped host that never got the library, a 5.1 with no
+        -- bit shim) falls back to bit32 and then to the arithmetic twin --
+        -- the cipher must run everywhere a hidden build is expected to. The
+        -- fallback order is drawn per build.
+        local order = pick({ 1, 2 }) == 1 and { "bit", "bit32" } or { "bit32", "bit" }
+        local function chain(slot)
+            local lib = order[slot]
+            if lib then
+                return "(" .. lib .. " and " .. ws() .. shim_table(lib) .. ws() .. "or" .. ws() .. chain(slot + 1) .. ")"
+            end
+            return twin_table()
+        end
+        add("local " .. b .. "=" .. chain(1) .. stop() .. gap())
     end
+
     add("local " .. names.band .. "," .. names.bxor .. "," .. names.rol .. "," .. names.rshift ..
         "=" .. b .. ".band," .. b .. ".bxor," .. b .. ".rol," .. b .. ".rshift" .. stop() .. gap())
     -- The XTEA variant shifts left; bind it only when that cipher is in play so
@@ -965,6 +1060,11 @@ function M.obfuscate(source, options)
             qb = short_name(), qc = short_name(), qd = short_name(),
             b0 = short_name(), b1 = short_name(), b2 = short_name(),
             bctr = short_name(), perm = short_name(),
+            -- the arithmetic bit twin (hosts with no bit/bit32): its locals
+            -- are per-build names like every other decoder local, so the twin
+            -- is exceptional text like the rest of the cipher.
+            twin_a = short_name(), twin_c = short_name(), twin_r = short_name(),
+            twin_s2 = short_name(), twin_x = short_name(), twin_y = short_name(), twin_i = short_name(), twin_t = short_name(),
             -- XTEA variant (the cipher is chosen per build)
             lshift = new_name(), k1 = short_name(), k2 = short_name(),
             k3 = short_name(), k4 = short_name(), v0 = short_name(),
@@ -984,7 +1084,12 @@ function M.obfuscate(source, options)
         for id, value in ipairs(values) do
             local nonce
             if reproducible then
-                nonce = make_nonce(seed, id)
+                -- The nonces carry the source digest (cosmetic_seed), not the
+                -- bare build seed: two programs built with the same seed would
+                -- otherwise encrypt their fixed wrapper strings to identical
+                -- header words (seed + id determines the nonce). Same source
+                -- and same seed still reproduce byte for byte.
+                nonce = make_nonce(cosmetic_seed, id)
             else
                 local first = (id - 1) * 12 + 1
                 nonce = nonce_from_bytes(random_nonces:sub(first, first + 11))

@@ -2,6 +2,9 @@
 
 Common build and runtime errors:
 
+- **`protected chunk needs its host`**: the build could reach nothing callable at startup. On the VM path a hidden runtime resolves every builtin at the call site (see [`docs/api.md`](api.md), "Hosts a built artifact needs"); the usual cause is a host whose `_G` is a bag with no `getfenv` reachable (Roblox Luau's `_G` is a shared bag detached from the script environment). No payload executed; rebuilding cannot fix the host — it cannot run the hidden tier. On `--vm off` builds the same message means the base library itself is unreachable.
+- **`attempt to call a nil value` at the artifact header, hidden build**: the same refusal on a host where even `error` is unresolvable — the entry faults its last-resort error channel at the guard rather than dereferencing nil inside the dispatcher. Same cause, same answer: the hidden tier cannot serve that host.
+- **`protected chunk needs loadstring`**: raised only on paths that compile at run time (payload stages, `--dynamic-compiler`, run-time mounts), never on the plain bytecode VM path — a host with no string compiler runs ordinary VM artifacts fine. On `--vm off` builds the check is at startup.
 - **`damaged payload` / `bad payload`**: Artifact was modified, run with a mismatched `native/libox.so` secret, or loaded with a gated native module without a valid lease. Rebuild with `make native-force` if you removed an activation header.
 - **`unsupported platform`**: `libs.antidebug` was invoked off Windows x64. This is expected on Linux/macOS.
 - **`dialect ... rejects ...`**: Non-LuaJIT dialects (`lua52`, `lua53`, `luau`, `cfxlua`) only support pure-Lua VM builds; remove `native_*`, `payload_stages > 1`, `selective`, or `dynamic_compiler`. `--online-payload` is the exception: on a dialect host it runs in pure Lua, but then it needs `--activate-sign-key` (the lease signature is verified against the issuer public key; there is no module secret for the HMAC).

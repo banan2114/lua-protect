@@ -49,9 +49,29 @@ local function quote(s) return string.format("%q", s) end
 -- A global whose name a text rule looks for is read from the environment by a
 -- name assembled from bytes, so the identifier never appears in the artifact:
 -- `getfenv(1)[string.char(108,111,97,100,...)]` reads the same function.
-local function name_expression(name)
+-- Every byte draws its own decimal-or-hex spelling from the emit stream,
+-- passed down by the call sites (emit() is at the 60-upvalue ceiling, so no
+-- extra upvalue may be added there). The very same builtin ("pcall",
+-- "loadstring", ...) is spelled differently in two builds of two different
+-- programs; the fixed decimal operand used to be the one fixed figure in
+-- the invocation text.
+local name_fallback = 1
+local function name_expression(name, rand)
     local numbers = {}
-    for i = 1, #name do numbers[i] = tostring(name:byte(i)) end
+    for i = 1, #name do
+        local flip
+        if rand then
+            flip = rand(2) == 1
+        else
+            name_fallback = (name_fallback * 48271) % 2147483647
+            flip = name_fallback % 2 == 0
+        end
+        if flip then
+            numbers[i] = tostring(name:byte(i))
+        else
+            numbers[i] = string.format("0x%x", name:byte(i))
+        end
+    end
     return "string.char(" .. table.concat(numbers, ",") .. ")"
 end
 
@@ -530,7 +550,11 @@ end
     -- per-proto encryption text are shared verbatim with the runtime (ox_step keys).
 local STEP_XOR_SOURCE = [==[
 local function __xor_stream(s,k)
-  local bxor,lshift,rshift=(bit or bit32).bxor,(bit or bit32).lshift,(bit or bit32).rshift
+  local bxor,lshift,rshift
+  local __xo=bit or bit32
+  if __xo and type(__xo.bxor)=='function' then bxor,lshift,rshift=__xo.bxor,__xo.lshift,__xo.rshift
+  else local function bx(a,b) local r,m=0,1 for i=1,32 do local x,y=a%2,b%2 if x~=y then r=r+m end a=(a-x)/2 b=(b-y)/2 m=m*2 end return r end
+   bxor=bx lshift=function(a,n) return (a*2^n)%4294967296 end rshift=function(a,n) return math.floor(a/2^n) end end
   local out,n={},0
   local x=k%4294967296
   for i=1,#s do
@@ -742,7 +766,11 @@ end
 
 local DESC_SOURCE = [==[
 local function __desc(s,key)
-  local bxor,lshift,rshift=(bit or bit32).bxor,(bit or bit32).lshift,(bit or bit32).rshift
+  local bxor,lshift,rshift
+  local __xo=bit or bit32
+  if __xo and type(__xo.bxor)=='function' then bxor,lshift,rshift=__xo.bxor,__xo.lshift,__xo.rshift
+  else local function bx(a,b) local r,m=0,1 for i=1,32 do local x,y=a%2,b%2 if x~=y then r=r+m end a=(a-x)/2 b=(b-y)/2 m=m*2 end return r end
+   bxor=bx lshift=function(a,n) return (a*2^n)%4294967296 end rshift=function(a,n) return math.floor(a/2^n) end end
   local out,n,block,bn={},0,{},0
   local x=key%4294967296
   if x==0 then x=1 end
@@ -1998,6 +2026,7 @@ local function mask_entry_args(loader, rand)
         local i = rand(#pool)
         return pool:sub(i, i)
     end
+    local env_name
     local function fresh_name()
         while true do
             local parts = { random_char(alphabet) }
@@ -2016,11 +2045,33 @@ local function mask_entry_args(loader, rand)
     for _ = 1, 1 + rand(3) do
         entries[#entries + 1] = { decoy = true, param = fresh_name() }
     end
+    -- A global whose name a text rule looks for is read from the environment
+    -- by a name assembled from bytes. The entry tail has no string library to
+    -- call (the host may not carry one under that name), so the bytes travel
+    -- as fixed-width decimal escapes inside the key literal instead: a string
+    -- value, never an identifier.
+    -- Two spellings per byte (padded decimal, unpadded decimal) are both
+    -- valid in Lua 5.1 and later (and an escape is always followed by a
+    -- backslash), so the key literal carries the same bytes under different
+    -- text in every build instead of a fixed decimal-escape run. Hex
+    -- (\xNN) spellings are deliberately not used: they are rejected by
+    -- strict PUC Lua 5.1, which the default lua51 dialect targets.
+    local function escape_literal(text)
+        local parts = {}
+        for i = 1, #text do
+            local byte = text:byte(i)
+            if rand(2) == 1 then parts[#parts + 1] = string.format("\\%03d", byte)
+            else parts[#parts + 1] = "\\" .. tostring(byte) end
+        end
+        return '"' .. table.concat(parts) .. '"'
+    end
+
     -- Fisher-Yates from the same seed stream (rand), never a new one.
     for i = #entries, 2, -1 do
         local j = rand(i)
         entries[i], entries[j] = entries[j], entries[i]
     end
+    env_name = fresh_name()
     local binding = {}
     for _, entry in ipairs(entries) do
         if entry.global then binding[entry.global] = entry.param end
@@ -2030,13 +2081,112 @@ local function mask_entry_args(loader, rand)
             token.raw = binding[token.raw]
         end
     end
+    -- Up-front refusal guard. The body may only see its host through the
+    -- entry parameters; on a host with no route to the stdlib (an `_G` bag
+    -- with no `getfenv` in it, on which neither argument route resolves)
+    -- every required parameter would be nil and the body would fault at its
+    -- first dereference with no context at all. Refuse deterministically
+    -- instead: the first statement checks every binding the body needs
+    -- unconditionally and calls the refusal channel with the documented
+    -- message. Names whose absence the body itself tolerates (bit32/bit,
+    -- debug, the compile-related loaders, _G, getfenv/setfenv) are excluded;
+    -- `unpack` is accepted from either global `unpack` or `table.unpack`,
+    -- mirroring the body's own fallback. The guard string carries only
+    -- parameter names and constants, so it lexes and rewrites like ordinary
+    -- tokens.
+    local soft = {
+        debug = true, bit = true, bit32 = true, getfenv = true, setfenv = true,
+        _G = true, loadstring = true, load = true, loadfile = true, dofile = true,
+        CompileString = true, jit = true, error = true,
+    }
+    local required, required_names = {}, {}
+    for _, entry in ipairs(entries) do
+        if entry.global and not soft[entry.global] then
+            required[#required + 1] = entry
+            required_names[entry.global] = true
+        end
+    end
+    if #required > 0 then
+        local conditions = {}
+        for _, entry in ipairs(required) do
+            if entry.global == "unpack" and required_names["table"] then
+                conditions[#conditions + 1] = "(" .. entry.param .. "==nil and ("
+                    .. binding["table"] .. "==nil or " .. binding["table"] .. ".unpack==nil))"
+            else
+                conditions[#conditions + 1] = entry.param .. "==nil"
+            end
+        end
+        local err_param = binding["error"] or required[1].param
+        local guard = "if " .. table.concat(conditions, " or ")
+            .. " then " .. err_param .. "('protected chunk needs its host') end "
+        local guard_tokens = lexer.lex(guard)
+        local new_tokens = {}
+        for _, token in ipairs(guard_tokens) do new_tokens[#new_tokens + 1] = token end
+        for _, token in ipairs(tokens) do new_tokens[#new_tokens + 1] = token end
+        tokens = new_tokens
+    end
     local signature, arguments = {}, {}
+    local gf_name = fresh_name()
     for _, entry in ipairs(entries) do
         signature[#signature + 1] = entry.param
-        arguments[#arguments + 1] = entry.global or "nil"
+        if entry.global then
+            -- A hidden artifact carries no plain builtin name anywhere: the
+            -- entry is handed the environment entry under a byte-assembled key
+            -- instead of the bare word. Two routes, in the order a host is
+            -- most likely to answer them:
+            --   1. `_G` directly -- the global table on 5.1 hosts, and the
+            --      shared bag Luau hosts carry (fresh Luau CLI).
+            --   2. the chunk's own environment, captured before the entry is
+            --      defined with the getfenv carried by the `_G` route --
+            --      where the stdlib actually lives on hosts whose `_G` is a
+            --      bag, if the bag carries getfenv. On a bag with no getfenv
+            --      there is no route from the artifact to the stdlib at all:
+            --      the arguments come out nil, the up-front guard at the top
+            --      of the body refuses, and the build fails with the
+            --      documented message instead of faulting at a random deref.
+            -- `error` additionally gets a faulting closure as its last route:
+            -- it is the refusal channel, and a nil one would fault with
+            -- "attempt to call a nil value" deep in the dispatcher.
+            -- The lookup is written with per-build spacing picks so the
+            -- assembly is exceptional text like the rest of the entry tail:
+            -- every fixed byte in the invocation is a byte two releases would
+            -- share (the release gate measures the longest common run).
+            local function wsp() return ({ " ", "  ", "\n" })[rand(3)] end
+            local lookup = "((_G and" .. wsp() .. "_G[" .. escape_literal(entry.global) .. "])" .. wsp() .. "or" .. wsp() .. "(" .. env_name .. wsp() .. "and" .. wsp() .. env_name .. "[" .. escape_literal(entry.global) .. "])"
+            if entry.global == "error" then
+                -- The faulting closure that stands in for a missing `error`:
+                -- built per build from per-axis spacing and spelling picks, so
+                -- the fallback is exceptional text too instead of one of three
+                -- fixed strings (the release gate counts shared 32-byte
+                -- windows anywhere in the file). Every axis varies: the
+                -- parameter list spelling, the space after `function`, the
+                -- spacing around `return`, around the call, and before `end`.
+                local sp = wsp
+                local fparam = ({ "function(...)", "function (...)" })[rand(2)]
+                local dots = ({ "...", " ...", "... ", " ... " })[rand(4)]
+                local mid = sp() .. "return" .. sp()
+                local call_open = ({ "(nil)(", "(nil) (" })[rand(2)]
+                local call_close = ({ ")", " )" })[rand(2)]
+                lookup = lookup .. sp() .. "or" .. sp() .. fparam .. mid .. call_open .. dots .. call_close .. sp() .. "end"
+            else
+                lookup = lookup .. wsp() .. "or" .. wsp() .. "nil"
+            end
+            arguments[#arguments + 1] = lookup .. ")"
+        else
+            arguments[#arguments + 1] = "nil"
+        end
     end
     local entry_name = fresh_name()
-    return "local " .. entry_name .. "=function(" .. table.concat(signature, ",") .. ") "
+    -- Capture the chunk environment once, before the entry is defined: the
+    -- invocation hands every builtin to the entry from these two, so no plain
+    -- builtin word ever names a global at the call site. `_G` is tried alone
+    -- first (a host that carries nothing else still works), then whatever
+    -- `getfenv` it does carry -- looked up under a byte-assembled key in
+    -- both `_G` and the chunk environment -- and only then `_G` again.
+    local prelude = "local " .. env_name .. "\nlocal " .. gf_name .. "=((_G and _G[" .. escape_literal("getfenv") .. "]) or nil)\n"
+        .. env_name .. "=((" .. gf_name .. " and " .. gf_name .. "(0)) or ((_G and _G[" .. escape_literal("getfenv") .. "] and _G[" .. escape_literal("getfenv") .. "](0)) or _G))\n"
+    return prelude
+        .. "local " .. entry_name .. "=function(" .. table.concat(signature, ",") .. ") "
         .. lexer.to_source(tokens, { compact = true }) .. " end\n"
         .. "return " .. entry_name .. "(" .. table.concat(arguments, ",") .. ")(...)\n"
 end
@@ -3835,13 +3985,13 @@ local function emit(program, source_name, options)
             -- installed by the artifact and removed at once, so a foreign
             -- reader firing on those very lines, or racing the restore, taints.
             "local function __verify() if __tainted~=0 then return end for __i=1,#__watch do local __w=__watch[__i] if __w[1]()~=__w[2] then __taint(9) return end end\n" ..
-            " local __dt=string local __dn=" .. name_expression("dump") .. " local __cur=__dt[__dn]\n" ..
+            " local __dt=string local __dn=" .. name_expression("dump", rand) .. " local __cur=__dt[__dn]\n" ..
             " if type(__cur)=='function' then local __fired=0 __dt[__dn]=function(...) __fired=__fired+1 return __cur(...) end __dt[__dn]=__cur if __fired~=0 or __dt[__dn]~=__cur then __taint(10) return end end\n" ..
             " if __host_debug then local __g=__host_debug.getupvalue if type(__g)=='function' then local __f2=0 __host_debug.getupvalue=function(...) __f2=__f2+1 return __g(...) end __host_debug.getupvalue=__g if __f2~=0 or __host_debug.getupvalue~=__g then __taint(10) return end end end end\n",
             -- Layer 2: the wrappers themselves.
-            "local __sd=string[" .. name_expression("dump") .. "]\n",
-            "if type(__sd)=='function' then string[" .. name_expression("dump") .. "]=function(f) if __ours[f] then __deny(2) end return __sd(f) end\n",
-            " __watch[#__watch+1]={function() return string[" .. name_expression("dump") .. "] end,string[" .. name_expression("dump") .. "]} end\n",
+            "local __sd=string[" .. name_expression("dump", rand) .. "]\n",
+            "if type(__sd)=='function' then string[" .. name_expression("dump", rand) .. "]=function(f) if __ours[f] then __deny(2) end return __sd(f) end\n",
+            " __watch[#__watch+1]={function() return string[" .. name_expression("dump", rand) .. "] end,string[" .. name_expression("dump", rand) .. "]} end\n",
             "if __host_debug then\n",
             " local function __w(name,why) local o=__host_debug[name] if type(o)~='function' then return end\n",
             "  local w=function(x,...) if __ours[x] then __deny(why) end return o(x,...) end\n",
@@ -4269,7 +4419,7 @@ local __protos,__constants,__compiler_source,__append_source,__opcodes,__vpool,_
 __alpha,__blob_key,__G,__L=nil,nil,nil,nil
 ]]
         }),
-        "local __unpack=unpack\nlocal function __pack(...) return {n=select('#',...),...} end\n",
+        "local __unpack=table.unpack or unpack\nlocal function __pack(...) return {n=select('#',...),...} end\n",
         getconst_src,
         (layout.vord == 1)
             and ("local function __readu(s,p) local v,n=0,0; " .. __u_open .. " local b=string.byte(s,p); if not b then error('truncated bytecode') end; p=p+1; n=n+1; if n>8 then error('bad bytecode integer') end; v=v*128+(b%128); if b<128 then return v,p end" .. __u_close .. " end\n")
@@ -4307,11 +4457,11 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         "local __ins_cache=setmetatable({}, {__mode='k'}); local __INS_LIMIT=64\n",
         "local __vcache={} local __vq={} local __VLIMIT=" .. tostring(string_cache_limit) .. "\n",
         "local function __ename(err, name, src) err=tostring(err) local head,rest=err:match('^([^:\\n]*):(.*)$') if head and (head=='luavm' or head:sub(1,1)=='!') then if name then return name..':'..rest end local shown=src and src:sub(1,40) or '' return '[string \\''..shown:gsub('[\\n\\r]',' ')..'\\']:'..rest end return err end\n" ..
-        "local __global_env=_G local __main_frames,__frame_map,__vm_functions={},setmetatable({}, {__mode='k'}),setmetatable({}, {__mode='k'}); local __host_pcall,__host_error=__global_env[" .. name_expression("pcall") .. "],__global_env[" .. name_expression("error") .. "]; local __self_name=",quote(runtime_chunk_name:sub(2)),"; local __host_getfenv,__host_setfenv=__global_env[" .. name_expression("getfenv") .. "],__global_env[" .. name_expression("setfenv") .. "]; local __host_loadfile=loadfile; local __max_frames=1000; local __vm_loadstring,__vm_load,__vm_loadfile,__debug_proxy; local __host_debug=debug; local __host_loadstring,__host_load=__global_env[" .. name_expression("loadstring") .. "],__global_env[" .. name_expression("load") .. "]\n",
+        "local __global_env=_G local __main_frames,__frame_map,__vm_functions={},setmetatable({}, {__mode='k'}),setmetatable({}, {__mode='k'}); local __host_pcall,__host_error=" ..("((__global_env and __global_env[" .. name_expression("pcall", rand) .. "]) or pcall)").."," ..("((__global_env and __global_env[" .. name_expression("error", rand) .. "]) or error)").."; local __self_name=",quote(runtime_chunk_name:sub(2)),"; local __host_getfenv,__host_setfenv=" ..("((__global_env and __global_env[" .. name_expression("getfenv", rand) .. "]) or getfenv)").."," ..("((__global_env and __global_env[" .. name_expression("setfenv", rand) .. "]) or setfenv)").."; local __host_loadfile=loadfile; local __max_frames=1000; local __vm_loadstring,__vm_load,__vm_loadfile,__debug_proxy; local __host_debug=debug; local __host_loadstring,__host_load=" ..("((__global_env and __global_env[" .. name_expression("loadstring", rand) .. "]) or loadstring)").."," ..("((__global_env and __global_env[" .. name_expression("load", rand) .. "]) or load)").."\n",
         sliced and "local __getglobal,__shared,__s1done,__s2done,__run,__make_closure,__dynamic_compiler,__append_program\n" or "",
                 -- Lua 5.4's coroutine.running() returns the main thread (plus true), so
         -- the nil test that means "main" on 5.1 needs the second value there.
-        ((options.dialect == "lua52" or options.dialect == "lua53" or options.dialect == "cfxlua") and "local function __getframes() local co,__ismain=coroutine.running(); if not co or __ismain then return __main_frames end; local frames=__frame_map[co]; if not frames then frames={}; __frame_map[co]=frames end; return frames end\n" or "local function __getframes() local co=coroutine.running(); if not co then return __main_frames end; local frames=__frame_map[co]; if not frames then frames={}; __frame_map[co]=frames end; return frames end\n"),
+        ((options.dialect == "lua52" or options.dialect == "lua53" or options.dialect == "cfxlua") and "local function __getframes() local co,__ismain if coroutine then co,__ismain=coroutine.running() end if not co or __ismain then return __main_frames end; local frames=__frame_map[co]; if not frames then frames={}; __frame_map[co]=frames end; return frames end\n" or "local function __getframes() local co=coroutine and coroutine.running(); if not co then return __main_frames end; local frames=__frame_map[co]; if not frames then frames={}; __frame_map[co]=frames end; return frames end\n"),
         sliced and inst1_piece or table.concat(chunk1_pieces),
         program.uses_bits and ((options.dialect == "lua53" or options.dialect == "cfxlua") and BITOPS_SRC_CFX or BITOPS_SRC) or "",
         program.uses_close and CLOSE_SRC_CFX or "",
@@ -4324,7 +4474,7 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         -- table.concat (the usual way to harvest decrypted literals) shows up
         -- as dumpable. If the host has no string.dump at all the signal is
         -- skipped instead of turning into a false positive.
-        "local __host_dump=string[" .. name_expression("dump") .. "]\n",
+        "local __host_dump=string[" .. name_expression("dump", rand) .. "]\n",
         "local function __wrapped() if type(__host_dump)~='function' then return false end if not __host_pcall(__host_dump,function() end) then return false end if __host_pcall(__host_dump,string.char) then return true end if __host_pcall(__host_dump,table.concat) then return true end if __host_pcall(__host_dump,__host_pcall) then return true end if __host_pcall(__host_dump,__host_error) then return true end if type(bit)=='table' and __host_pcall(__host_dump,bit.band) then return true end return false end\n",
         "local function __guard() if __host_debug and __host_debug.gethook then local ok,h=__host_pcall(__host_debug.gethook); if ok and h~=nil then error(__guard_msg,0) end end end\n",
         -- A debug hook stays installed until it is removed, so checking on
@@ -4639,7 +4789,7 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         local body = runtime:gsub("^return ", "", 1)
         return table.concat({
             ((options.dialect == "luau" or options.dialect == "lua52" or options.dialect == "lua53" or options.dialect == "cfxlua") and "local unpack = table.unpack or unpack local getfenv = getfenv or function() return _G end local setfenv = setfenv or function(f) return f end\n" or ""),
-            "local __env=_G\n",
+            "local __env=((type(getfenv)=='function' and getfenv(0)) or _G) if __env==nil then error('protected chunk needs its host') end\n",
             "local __cfn; if type(debug)=='table' and type(debug.getinfo)=='function' then local __i=debug.getinfo(1,'f'); if __i then __cfn=__i.func end end\n",
             -- The same frame contract the loader uses: hand out one text, drop
             -- it, never assemble the payload.
@@ -4859,9 +5009,52 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
     -- bytes, before any other statement runs: a wrapper installed by the host
     -- replaces what the loader would otherwise call by its literal name, and a
     -- text rule for the identifier finds nothing either.
-    table.insert(loader_stmts, 1,
-        "__pc=_G[" .. name_expression("pcall") .. "] __er=_G[" .. name_expression("error") ..
-        "] if type(__pc)~='function' or type(__er)~='function' then error('protected chunk needs its host') end")
+    -- `pcall` and `error` are read from the environment under names built from
+    -- bytes, before any other statement runs: a wrapper installed by the host
+    -- replaces what the loader would otherwise call by its literal name, and a
+    -- text rule for the identifier finds nothing either. A host whose `_G`
+    -- carries neither -- a Luau-shaped environment, where the stdlib is the
+    -- script's own lexical global and not an entry in `_G` -- falls back to the
+    -- environment captured by `getfenv(0)`, spelled the same way. The visible
+    -- runtime keeps the lexical fallback spelled as the global (plain words
+    -- are what a readable build is for); the hidden runtime gets the whole
+    -- chain spelled with byte-assembled names and nil-`_G` guards, because a
+    -- hidden build binds every free builtin word to a per-build parameter
+    -- and the invocation would carry the word to disk. The reference lua51
+    -- dialect keeps the original byte-assembled lookup alone when the runtime
+    -- is visible (its artifact stays as it was).
+    -- The hidden branch assigns __gf/__tp/__env0/__pc/__er without `local`:
+    -- after the dispatcher shuffle each loader statement is a sibling branch,
+    -- so a local declared here would not be in scope for the branches that
+    -- read them. __gf/__tp/__env0 are file-locals of the loader itself
+    -- (declared below); __pc/__er always were.
+    if options.hide_runtime == false and options.dialect == "lua51" then
+        table.insert(loader_stmts, 1,
+            "__pc=_G[" .. name_expression("pcall", rand) .. "] __er=_G[" .. name_expression("error", rand) ..
+            "] if type(__pc)~='function' or type(__er)~='function' then error('protected chunk needs its host') end")
+    elseif options.hide_runtime == false then
+        table.insert(loader_stmts, 1,
+            "__pc=((_G and _G[" .. name_expression("pcall", rand) .. "]) or pcall) __er=((_G and _G[" .. name_expression("error", rand) ..
+            "]) or error) if type(__pc)~='function' or type(__er)~='function' then error('protected chunk needs its host') end")
+    else
+        table.insert(loader_stmts, 1,
+            -- A lying host answers a truthy getfenv: binding the run to it
+            -- hands the payload's globals to the lie (mockenv's lying-host
+            -- case). When _G carries `type`, veto a getfenv that is not a
+            -- function and fall back to the _G route; when _G does not carry
+            -- `type` (a bag with only getfenv, the shape this route exists
+            -- for) nothing can be disproven, so __gf is trusted as before.
+            "__gf=(_G and _G[" .. name_expression("getfenv", rand) .. "]) " ..
+            "__tp=(_G and _G[" .. name_expression("type", rand) .. "]) " ..
+            "if __gf and __tp and __tp(__gf)~='function' then __gf=nil end " ..
+            "__env0=((__gf and __gf(0)) or _G) " ..
+            "__pc=((_G and _G[" .. name_expression("pcall", rand) .. "]) or (__env0 and __env0[" .. name_expression("pcall", rand) .. "])) " ..
+            "__er=((_G and _G[" .. name_expression("error", rand) .. "]) or (__env0 and __env0[" .. name_expression("error", rand) .. "])) " ..
+            -- On an _G-bag host where the stdlib is captured, `type` may not
+            -- be reachable yet, so the guard must not call it: raw nil
+            -- compares reach the documented refusal without any builtin.
+            "if __pc==nil or __er==nil then error('protected chunk needs its host') end")
+    end
     -- With the interpreter in the module there is nothing left to decode in
     -- Lua; only an embedded module still needs the base64 reader for its bytes.
     local need_decoders = true
@@ -4896,9 +5089,34 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
     -- `loadstring` is read from the environment under a name built from bytes,
     -- with `load` as the 5.2+ fallback: a text rule for the identifier finds
     -- nothing, and the read does not look like a plain global access either.
-    loader_stmts[#loader_stmts + 1] =
-        "__ld=(_G[" .. name_expression("loadstring") .. "] or _G[" ..
-        name_expression("load") .. "]) if type(__ld)~='function' then error('protected chunk needs loadstring') end"
+    -- `loadstring` is read from the environment under a name built from bytes,
+    -- with `load` as the 5.2+ fallback and, after those, Garry's Mod's
+    -- `CompileString(src, identifier, handleErrors)` -- the one string compiler
+    -- GLua exposes (loadstring/load do not exist there). Every candidate is
+    -- tried as a `_G` entry under a byte-assembled name first, then as a
+    -- lexical global (the Luau-shaped environment); the CompileString adapter
+    -- matches the GLua contract (a function, or nil plus the compiler's
+    -- message) so the rest of the loader cannot tell the shapes apart. Hosts
+    -- with no compiler at all keep the loud refusal.
+    if options.hide_runtime == false then
+        loader_stmts[#loader_stmts + 1] =
+            "__ld=((_G and _G[" .. name_expression("loadstring", rand) .. "]) or (_G and _G[" ..
+            name_expression("load", rand) .. "]) or loadstring or load" ..
+            " or (function() local __cs=(_G and _G[" .. name_expression("CompileString", rand) .. "]) or CompileString" ..
+            " if type(__cs)=='function' then return function(__s,__n) return __cs(__s,__n or 'chunk',false) end end end)()" ..
+            ") if type(__ld)~='function' then error('protected chunk needs loadstring') end"
+    else
+        -- Hidden builds: every name is byte-assembled and nil-`_G` guarded; a
+        -- host without any string compiler gets the documented refusal. The
+        -- `getfenv`-captured environment from the first statement is the
+        -- fallback for hosts whose stdlib lives there instead of in `_G`.
+        loader_stmts[#loader_stmts + 1] =
+            "local __csf=(function() local __cs=((_G and _G[" .. name_expression("CompileString", rand) .. "]) or (__env0 and __env0[" .. name_expression("CompileString", rand) .. "]))" ..
+            " if type(__cs)=='function' then return function(__s,__n) return __cs(__s,__n or 'chunk',false) end end end)() " ..
+            "__ld=((_G and _G[" .. name_expression("loadstring", rand) .. "]) or (_G and _G[" .. name_expression("load", rand) .. "])" ..
+            " or (__env0 and __env0[" .. name_expression("loadstring", rand) .. "]) or (__env0 and __env0[" .. name_expression("load", rand) .. "]) or __csf)" ..
+            " if type(__ld)~='function' then error('protected chunk needs loadstring') end"
+    end
 
     if options.anti_debug then
         -- A host that wraps `pcall` or `error` in Lua sees every message the
@@ -4906,7 +5124,7 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         -- on Lua functions, so a wrapper is visible: the key is shifted and the
         -- payload reads as damaged, with no message naming the reason.
         table.insert(loader_stmts, 4,
-            "do local __wf=string[" .. name_expression("dump") .. "] if type(__wf)=='function' then"
+            "do local __wf=string[" .. name_expression("dump", rand) .. "] if type(__wf)=='function' then"
             .. " if __pc(__wf,__pc) or __pc(__wf,__er) then __d=" .. mba_add("__d", "1") .. " end end end")
     end
 
@@ -5539,10 +5757,10 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
                 -- installed before the artifact started -- the usual way to record
                 -- what a loaded chunk does. Caught here, the payload never opens.
                 " do local function __c(f) if type(f)~='function' then return true end",
-                "  local __ok,__i=__pc(function() return debug[" .. name_expression("getinfo") .. "](f,'S') end)",
+                "  local __ok,__i=__pc(function() return debug[" .. name_expression("getinfo", rand) .. "](f,'S') end)",
                 "  return not (__ok and __i) or __i.what=='C' end",
                 "  if type(debug)=='table' then",
-                "   if not __c(string[" .. name_expression("dump") .. "]) or not __c(debug[" .. name_expression("getupvalue") .. "]) or not __c(debug[" .. name_expression("sethook") .. "]) or not __c(debug[" .. name_expression("getinfo") .. "]) then __taint(1) end",
+                "   if not __c(string[" .. name_expression("dump", rand) .. "]) or not __c(debug[" .. name_expression("getupvalue", rand) .. "]) or not __c(debug[" .. name_expression("sethook", rand) .. "]) or not __c(debug[" .. name_expression("getinfo", rand) .. "]) then __taint(1) end",
                 "  end",
                 "  if type(jit)=='table' and type(jit.util)=='table' then",
                 "   if not __c(jit.util.funcbc) or not __c(jit.util.funcinfo) then __taint(1) end",
@@ -5613,7 +5831,7 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         -- on Lua closures, so a Lua wrapper on a C primitive used by the
         -- decoder (string.char, table.concat, bit.*) is dumpable and refused.
         loader_stmts[#loader_stmts + 1] = table.concat({
-            "local __dp=string[" .. name_expression("dump") .. "] if type(__dp)=='function' and pcall(__dp,function() end) then if pcall(__dp,string.char) or pcall(__dp,table.concat) or pcall(__dp,__ld) or pcall(__dp,pcall) or (type(bit)=='table' and pcall(__dp,bit.band)) then error(",
+            "local __dp=string[" .. name_expression("dump", rand) .. "] if type(__dp)=='function' and pcall(__dp,function() end) then if pcall(__dp,string.char) or pcall(__dp,table.concat) or pcall(__dp,__ld) or pcall(__dp,pcall) or (type(bit)=='table' and pcall(__dp,bit.band)) then error(",
             guard_msg, ",0) end end",
         })
     end
@@ -5669,7 +5887,13 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         end
         loader_stmts[#loader_stmts + 1] = frames
     end
-    loader_stmts[#loader_stmts + 1] = "__env=_G"
+    if options.hide_runtime == false then
+        loader_stmts[#loader_stmts + 1] =
+            "__env=((type(getfenv)=='function' and getfenv(0)) or _G) if __env==nil then error('protected chunk needs its host') end"
+    else
+        loader_stmts[#loader_stmts + 1] =
+            "__env=((__gf and __gf(0)) or _G) if __env==nil then error('protected chunk needs its host') end"
+    end
     loader_stmts[#loader_stmts + 1] =
         "if type(debug)=='table' and type(debug.getinfo)=='function' then __t=debug.getinfo(1,'f') if __t then __cfn=__t.func end end"
     if native and native.activate then
@@ -5816,6 +6040,7 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         "local __r,__a,__k,__n,__g,__p,__dk,__d,__rd,__ld,__mk,__env,__cfn,__t,__s,__pc,__er,__ex,__pkg," ..
         "__ff,__nx,__ns,__nk,__np,__nb,__nt,__ne,__tk,__tg,__beat,__st," ..
         "__nf,__pg,__plen,__ptl,__pt,__po,__pn" ..
+        (options.hide_runtime ~= false and ",__gf,__tp,__env0" or "") ..
         ((options.native and options.native.key_base) and ",__nq" or "") ..
         ((native and (native.payload or native.online)) and ",__pl,__ps" or "") ..
         ((native and native.online) and ",__pom,__pcc,__mount" or "") ..

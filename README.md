@@ -124,6 +124,14 @@ make examples # verify demo dist/ artifacts match byte-for-byte
 make lint     # luacheck
 ```
 
+`tests/corpus.lua` is the dialect corpus: sample programs per surface, built with
+their dialect and -- when the reference interpreter is on the box -- run, with the
+artifact's output compared against the plain run. Point it at the interpreters
+with `LUA54_BIN` / `LUAU_BIN` (`LUA54_BIN=/path/to/lua5.4 make test`); without one
+its cases skip with a printed reason, and CI installs both. The suite's header and
+`docs/api.md` carry the ledger of live-host results (Garry's Mod, Roblox) and the
+catalogue of constructs the builder cannot honour yet.
+
 CI runs on Linux, macOS, and Windows (LuaJIT 2.1). Pushing a `v*` tag builds
 release archives and notes from `CHANGELOG.md`.
 
@@ -131,6 +139,9 @@ release archives and notes from `CHANGELOG.md`.
 
 - The VM is hundreds of times slower than LuaJIT on hot loops: use `balanced`/`max`
   for initialization and handlers, not per-frame loops. Non-tail recursion is capped at 1000 calls.
+- Luau **generalized iteration** (`for _, v in t do`) is not lowered yet: it
+  builds and then fails at run time. Write `for _, v in ipairs(t) do` (or `pairs`)
+  until it is fixed -- `tests/corpus.lua` pins the gap so it cannot be forgotten.
 - A native module key can still be invoked by anyone who loads the module: it
   protects against static file reading, not a live attacker inside the process.
 - Anti-emulator and host binding block foreign runtimes, not running the file as-is.

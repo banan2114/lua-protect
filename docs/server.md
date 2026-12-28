@@ -379,7 +379,9 @@ instance only with its own `--dir` and its own store. Scaling past one
 process is a shared store with the same two operations, not a second writer:
 see the `Store` docstring in `server/activate_server.py` for the contract
 (`seen(nonce)` answers "this nonce was accepted before", `machines(hwid)`
-answers "how many live leases has this machine").
+answers "how many leases has this machine ever had" -- the quota counts
+distinct machines for the life of the store, and only an admin `deny` takes
+one back).
 
 On Windows, `server\start-windows.bat` runs the same server and
 `server\smoke.ps1` verifies it signs leases with the expected key.

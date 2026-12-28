@@ -423,7 +423,9 @@ class Store:
     enough for one process; a deployment with several replicas wants a shared
     store (Redis, a table) with the same two operations, not a different
     contract: `seen(nonce)` must answer "this nonce was accepted before", and
-    `machines(hwid)` must answer "how many live leases has this machine".
+    `machines(hwid)` must answer "how many leases has this machine ever had"
+    -- the quota counts distinct machines over the store's lifetime, and only
+    an admin `deny` takes one back.
 
     Two rules keep that file from costing you a release:
 

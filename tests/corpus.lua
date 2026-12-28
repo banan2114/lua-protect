@@ -41,8 +41,10 @@
 --
 -- Interpreter policy, the same as `tests/luau.lua` and `tests/cfxlua.lua`: a
 -- missing reference binary skips its cases with a printed reason, and CI installs
--- both (a hard step in `.github/workflows/ci.yml`), so a skip there is a failing
--- setup, not a silent green. Locally, set `LUA54_BIN` / `LUAU_BIN` to run them.
+-- both in hard steps (`.github/workflows/ci.yml`). On Linux CI that skip is
+-- enforced as a *failure* by name (`missing_interpreter`), because there it can
+-- only mean the setup broke -- a corpus whose differentials all skipped would
+-- otherwise be green and prove nothing. Locally, set `LUA54_BIN` / `LUAU_BIN`.
 --
 -- macOS follows the dialect suites: the corpus is Linux-only in CI (the
 -- interpreter setup lives there), and the binary-free validation cases still run
@@ -114,6 +116,25 @@ local LUAU_BIN = find_binary({ os.getenv("LUAU_BIN"), "luau" },
 local INTERP = { cfxlua = LUA54_BIN, luau = LUAU_BIN }
 local INTERP_NAME = { cfxlua = "lua5.4", luau = "luau" }
 local INTERP_ENV = { cfxlua = "LUA54_BIN", luau = "LUAU_BIN" }
+
+-- On Linux CI the workflow installs both interpreters in hard steps, precisely so
+-- that a suite cannot skip its differentials and go green. A skip there means the
+-- setup broke, so it is reported as a failure by name; everywhere else a missing
+-- binary is a skip with a reason, the dialect suites' rule.
+local have_jit, jit = pcall(require, "jit")
+local CI_HARD = os.getenv("CI") ~= nil and have_jit and jit.os == "Linux"
+
+local function missing_interpreter(name, dialect)
+    if CI_HARD then
+        test(name, function()
+            error("a missing " .. INTERP_NAME[dialect] .. " interpreter is a failing setup on "
+                .. "Linux CI, not a skip: the workflow installs it in a hard step ("
+                .. INTERP_ENV[dialect] .. ")", 0)
+        end)
+    else
+        skip(name, "no " .. INTERP_NAME[dialect] .. " interpreter (set " .. INTERP_ENV[dialect] .. ")")
+    end
+end
 
 local function run_with(bin, path)
     local pipe = io.popen("'" .. bin .. "' '" .. path .. "' 2>&1")
@@ -378,8 +399,7 @@ for _, sample in ipairs(SAMPLES) do
     -- dialect's host to run the artifact, only its expectation is recorded.
     local bin = INTERP[sample.dialect]
     if not bin then
-        skip(name, "no " .. INTERP_NAME[sample.dialect] .. " interpreter (set "
-            .. INTERP_ENV[sample.dialect] .. ")")
+        missing_interpreter(name, sample.dialect)
     else
         test(name, function()
             local expected
@@ -549,6 +569,8 @@ test("the catalogue records today's outcome for every construct", function()
                         "%s: the artifact was expected to fail with %q and did not:\n%s",
                         label, entry.runtime, output))
                 else
+                    -- The samples above fail by name in this situation on Linux CI,
+                    -- so this stays a note rather than a second complaint.
                     note(label .. ": run-time half not checked here (no "
                         .. INTERP_NAME[entry.dialect] .. " interpreter)")
                 end

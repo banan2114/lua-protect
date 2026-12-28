@@ -694,8 +694,9 @@ together.
 `export type` (what a Roblox module opens with) is covered build-side, so it does
 not need an interpreter to be checked. `LUA54_BIN` / `LUAU_BIN` point the suite at
 the reference binaries; a missing binary skips its cases with a printed reason,
-the same rule the dialect suites follow, and CI installs both, where a skip is a
-failing setup rather than a quiet green.
+the same rule the dialect suites follow -- except on Linux CI, where the workflow
+installs both in hard steps and a missing one is a failure by name, so the corpus
+cannot go green with its differentials skipped.
 
 The corpus is also a ledger. Results from outside this checkout are recorded with
 their date, outcome and one line of lesson, so the next reader inherits the

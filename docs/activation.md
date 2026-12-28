@@ -159,6 +159,25 @@ request and drops it, so a dump of the server process opens nothing.
   and both CI jobs (Linux and macOS). POSIX-only harness (cc/clang, python3
   on loopback, `cp`/`rm`/`nohup`/`kill`); anywhere else it skips with the
   reason printed -- there is no silent green on an unsupported platform.
+- `tests/mockenv.lua` -- the VM against a host that is not the machine, and the
+  plaintext question that goes with it. A small corpus of canary payloads (a
+  sealed string and number that are used but never printed or returned, an
+  observable one that is, as the positive control) is built with the real
+  builder and run three ways: on a minimal host holding only a harmless base
+  library as its own `_G`, on a lying host whose missing names come back from an
+  `__index` as recording sentinels, and on a broken one. Nothing the payload
+  prints, returns or fails with may carry a sealed constant, and neither may the
+  artifact text; the payload must still produce exactly what the same source
+  produces on a real host, and the suite proves the substitution is real by
+  watching `os` be a table there and nil here. Two engine facts are recorded
+  rather than hidden: a VM build needs its global table and `loadstring` --
+  without `loadstring` it refuses with `protected chunk needs loadstring`,
+  without `_G` it dies on an internal nil index, and the suite pins both -- and
+  it writes `__b64`/`__desc`/`__dig`/`__unblob` into that table, which the
+  lying-host test checks leaves everything else alone. Source-mode builds are
+  out of scope by design: `fast` leaves numbers as digits, and a test pins that
+  limitation so the claim cannot be read as covering every preset. Wired into
+  `make test` and both CI jobs (Linux and macOS); ~4 s, pure Lua.
 - `server/test_activate_server.py` -- `SecureOnlineProbe`: live HTTP checks
   for `/activate` and `/payload` (issuance of a wrapped lease and no blob on
   `/activate`, `/payload` refusing an activation body, the package fetch,

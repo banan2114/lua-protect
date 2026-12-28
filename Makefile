@@ -101,6 +101,7 @@ test: ## Run smoke, VM, inline, unroll, mba, obfuscator, release-builder, decoy,
 	$(LUAJIT) tests/online-pure.lua
 	$(LUAJIT) tests/secure_online.lua
 	$(LUAJIT) tests/secure_mock.lua
+	$(LUAJIT) tests/mockenv.lua
 	$(LUAJIT) tests/dialect.lua
 
 server-init: ## Create server-data/: keys and config.env for the activation server

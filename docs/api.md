@@ -698,8 +698,9 @@ together.
 | `cfx.vector.guarded` | CfxLua / FiveM client | `vector3` and `Citizen.CreateThread` guarded, so the sample also runs where the host is absent |
 | `cfx.hash.dispatch` | CfxLua / FiveM command table | backtick joaat hashes as table keys, `` `ABC` `` case folding, `math.type` on a hash |
 | `cfx.resource.consts` | CfxLua / FiveM resource | `<const>` limits, a `<close>` value whose `__close` fires, `//`, `%`, `&`, `\|`, `>>` |
-| `luau.module.typed` | Luau / Roblox module | a typed module API, compound assignment, `continue`, interpolation |
-| `luau.loop.tasks` | Luau / Roblox task loop | `continue`, if-expressions, interpolation, `ipairs` iteration |
+| `luau.module.typed` | Luau / Roblox module | a typed module API, compound assignment, `continue`, generalized iteration over a typed record list |
+| `luau.loop.tasks` | Luau / Roblox task loop | `continue`, if-expressions, interpolation, generalized iteration over a bare list |
+| `luau.iter.generalized` | Luau / Roblox iteration | generalized iteration in every form the surface uses: bare list, keyed table (aggregated, so key order cannot matter), bare member, iterator function, `__iter`, and the refusal a non-iterable gets |
 
 `export type` (what a Roblox module opens with) is covered build-side, so it does
 not need an interpreter to be checked. `LUA54_BIN` / `LUAU_BIN` point the suite at
@@ -723,17 +724,22 @@ outcome rather than a shrug -- GMod has no dialect at all (`&&`, `||`, `!`, `!=`
 the **Luau** dialect, because it is one of the Luau signs auto-detection looks
 for, so such a file becomes a Luau artifact that wants `bit32` and a Luau host --
 the reason a `glua` dialect has to exist instead of being approximated by
-detection). The catalogue also holds the gap the corpus found on its first run:
-Luau **generalized iteration** (`for _, v in t do`) is lowered: a single bare
-expression that is not a call gets a run-time normalization -- a table iterates
-pairs-equivalently (`next`-based), honoring a `__iter` metatable when one is
-present; a function keeps the generic-for triple protocol; any other value
-refuses with `attempt to iterate over a X value`. Calls and multi-expression
-iterator triples keep the generic-for path exactly as before (the discriminator
-is syntactic, at compile time: single `Call` expression = generic-for, any other
-single expression = normalized). lua51/lua52/lua53/cfxlua do not carry
-Luau's generalized-iteration semantics and keep the PUC generic-for protocol: a
-bare table there faults at the iterator call, exactly as PUC/CfxLua do.
+detection). A catalogue entry is not permanent: the one gap the corpus itself
+found -- Luau **generalized iteration** (`for _, v in t do`), pinned on
+2026-12-28 as "builds, then dies with `attempt to call a table value`" -- left the
+table when the compiler learned to lower it (2026-12-29) and became
+`luau.iter.generalized`, a value-exact differential: the plain run and the
+artifact are compared line for line, so the fix is what is being held in place.
+The lowering itself: a single bare expression that is not a call gets a run-time
+normalization -- a table iterates pairs-equivalently (`next`-based), honoring a
+`__iter` metatable when one is present; a function keeps the generic-for triple
+protocol; any other value refuses with `attempt to iterate over a X value`. Calls
+and multi-expression iterator triples keep the generic-for path exactly as before
+(the discriminator is syntactic, at compile time: single `Call` expression =
+generic-for, any other single expression = normalized). lua51/lua52/lua53/cfxlua
+do not carry Luau's generalized-iteration semantics and keep the PUC generic-for
+protocol: a bare table there faults at the iterator call, exactly as PUC/CfxLua
+do.
 
 ## `info` Fields
 

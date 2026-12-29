@@ -144,7 +144,8 @@ release archives and notes from `CHANGELOG.md`.
   bare function keeps the generic-for protocol, anything else refuses with an
   iterate-over message. `pairs`/`ipairs` work as always. Other dialects keep the
   PUC generic-for protocol (a bare table faults at the iterator call, as PUC
-  does). `tests/corpus.lua` carries the pre-fix pin and flips with it.
+  does). `tests/corpus.lua` runs the generalized forms plain-against-artifact, so
+  a regression in the lowering fails a differential rather than a note.
 - A native module key can still be invoked by anyone who loads the module: it
   protects against static file reading, not a live attacker inside the process.
 - Anti-emulator and host binding block foreign runtimes, not running the file as-is.

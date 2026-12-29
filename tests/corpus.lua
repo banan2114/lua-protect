@@ -29,15 +29,16 @@
 --        actually ran it there -- a Luau interpreter is not a Roblox host.
 --
 -- 2. THE CATALOGUE. Syntax the builder cannot honour is *not* silently dropped:
---    each construct is built here and its current outcome is pinned -- refusal,
---    a build, or a build that breaks at run time. GMod has no dialect at all, so
---    everything GLua-shaped is catalogued (`&&` is refused, `continue` builds but
---    as the Luau dialect); the Luau surface has a dialect, so its catalogue holds
---    the gap the corpus found on its first run -- generalized iteration over a
---    table, which compiles and then fails at run time (see the entry, and use
---    `ipairs`/`pairs` in samples that must run). When either gap is fixed, these
---    expectations move in the PR that fixes it -- that is what makes them a
---    ledger rather than a shrug.
+--    each construct is built here and its current outcome is pinned, refusal or
+--    build. GMod has no dialect at all, so everything GLua-shaped is catalogued
+--    (`&&` is refused, `continue` builds but as the Luau dialect). A gap that
+--    stops being a gap leaves this table and becomes a sample that runs: the
+--    Luau generalized-iteration entry -- the first thing this corpus found --
+--    was pinned here from 2026-12-28 and graduated on 2026-12-29, when the
+--    compiler learned to lower a bare iterator expression, into
+--    `luau.iter.generalized` plus the generalized forms of the two Roblox
+--    samples. The pin was what made the fix checkable; the differential is what
+--    keeps it fixed.
 --
 -- Interpreter policy, the same as `tests/luau.lua` and `tests/cfxlua.lua`: a
 -- missing reference binary skips its cases with a printed reason, and CI installs
@@ -255,12 +256,14 @@ print("slots", MAX_SLOTS // 2, MAX_SLOTS % 5, (MAX_SLOTS & 0x0F) | 1, MAX_SLOTS 
         dialect = "luau",
         reference = "luau",
         auto = "luau",
-        title = "a typed module API with compound assignment and continue",
-        expect = { "stats\t4\t3", "hits 4 of 7" },
+        title = "a typed module API with compound assignment, continue and generalized iteration",
+        expect = { "stats\t4\t3", "hits 7 of 11" },
         variants = { { preset = "balanced" }, { preset = "max" } },
         source = [==[
--- Roblox-shaped module: a typed table API, compound assignment, `continue`.
+-- Roblox-shaped module: a typed table API, compound assignment, `continue`,
+-- and generalized iteration over a list of records.
 type Stats = { hits: number, misses: number }
+type Round = { scored: boolean }
 
 local Stats = {}
 
@@ -286,6 +289,16 @@ for i = 1, 10 do
     Stats.record(stats, i % 2 == 0)
 end
 print("stats", stats.hits, stats.misses)
+
+local rounds: { Round } = {
+    { scored = true },
+    { scored = false },
+    { scored = true },
+    { scored = true },
+}
+for _, round in rounds do
+    Stats.record(stats, round.scored)
+end
 print(Stats.summary(stats))
 ]==],
     },
@@ -301,14 +314,12 @@ print(Stats.summary(stats))
         variants = { { preset = "balanced" }, { preset = "max" } },
         source = [==[
 -- Roblox-shaped loop: skip finished work with `continue`, pick a label with an
--- if-expression, format with interpolation. Iteration goes through `ipairs`
--- rather than Luau's generalized `for _, v in items do`: the dialect compiles
--- the generalized form and then fails at run time, and that gap is catalogued
--- below instead of being stepped around without a record.
+-- if-expression, format with interpolation -- over the generalized form the
+-- dialect lowers (`for _, v in items do`, a bare expression, not a call).
 local function summary(items: { number }, label: string): string
     local total = 0
     local kept = 0
-    for _, value in ipairs(items) do
+    for _, value in items do
         if value <= 0 then continue end
         total += value
         kept += 1
@@ -319,6 +330,82 @@ end
 
 print(summary({ 3, -1, 4, 0, 5 }, "items"))
 print(table.concat({ "a", "b" }, "-"))
+]==],
+    },
+
+    {
+        id = "luau.iter.generalized",
+        surface = "Luau / Roblox iteration",
+        dialect = "luau",
+        reference = "luau",
+        auto = "luau",
+        title = "generalized iteration: bare list, keyed table, member, iterator, __iter",
+        expect = { "list\t12\t3", "inventory\t3 kinds, 10 items", "member\t42",
+                   "iterator\t1:5,2:10,3:15", "__iter\t324",
+                   "refuses number\tfalse\tattempt to iterate over a number value" },
+        variants = { { preset = "balanced" }, { preset = "max" } },
+        source = [==[
+-- Roblox-shaped iteration, written the way game code writes it: a bare list with
+-- `continue`, a keyed table summed so the printed value cannot depend on key
+-- order, a bare member expression, an iterator function held in a local, a
+-- `__iter` table, and the refusal a non-iterable gets.
+local function processed_total(list: { number }): number
+    local total = 0
+    local kept = 0
+    for _, value in list do
+        if value <= 0 then continue end
+        total += value
+        kept += 1
+    end
+    return total, kept
+end
+
+local function inventory(counts: { [string]: number }): string
+    local kinds = 0
+    local items = 0
+    for _, count in counts do
+        kinds += 1
+        items += count
+    end
+    return `{kinds} kinds, {items} items`
+end
+
+local player = { items = { 40, 2 } }
+local carried = 0
+for _, weight in player.items do carried += weight end
+
+local function tick_source()
+    local i = 0
+    return function()
+        i += 1
+        if i > 3 then return nil end
+        return i, i * 5
+    end
+end
+local next_tick = tick_source()
+local seen = {}
+for k, v in next_tick do seen[#seen + 1] = k .. ":" .. v end
+
+local boosted = setmetatable({ 7, 8, 9 }, { __iter = function(self)
+    local i = 0
+    return function()
+        i += 1
+        local value = self[i]
+        if value == nil then return nil end
+        return i, value + 100
+    end
+end })
+local boosted_total = 0
+for _, value in boosted do boosted_total += value end
+
+print("list", processed_total({ 3, -1, 4, 0, 5 }))
+print("inventory", inventory({ apples = 2, pears = 3, plums = 5 }))
+print("member", carried)
+print("iterator", table.concat(seen, ","))
+print("__iter", boosted_total)
+
+local ok_number, err_number = pcall(function() for _, value in 42 do end end)
+print("refuses number", ok_number, tostring(err_number):match("attempt to iterate over a %a+ value"))
 ]==],
     },
 }
@@ -444,14 +531,19 @@ end
 
 -- -------------------------------------------------------------- catalogue --
 -- Syntax the builder cannot honour, per surface, with the outcome it has *today*.
--- GMod has no builder dialect at all; Luau has one, and it has a gap. Either way
--- the construct is built, its outcome pinned and its reason written down, so
--- nothing here is dropped just because it does not work.
+-- GMod has no builder dialect at all, so everything GLua-shaped is catalogued
+-- here; the construct is built, its outcome pinned and its reason written down,
+-- so nothing is dropped just because it does not work.
 --
 --   build = false   the build refuses (the note says which stage refused it)
---   build = true    the build succeeds; `runtime` names the error the artifact
---                   then hits, which is a gap worth more than a refusal because
---                   it is the quiet kind (see the Luau entry)
+--   build = true    the build succeeds, for the dialect the note names -- which
+--                   is not necessarily the one the code was written for
+--
+-- This table is also how an entry *leaves*: the Luau gap the corpus found on its
+-- first run -- generalized iteration, which built and then died at run time -- was
+-- pinned here until the compiler lowered it (2026-12-29), and then moved out into
+-- `luau.iter.generalized` as a value-exact differential. A gap that stops being a
+-- gap becomes a sample that runs; it does not linger as a note.
 --
 -- The interesting GLua entry is `continue`: it builds -- as the Luau dialect,
 -- because `continue` is one of the Luau signs the detector looks for -- so a GMod
@@ -459,18 +551,6 @@ end
 -- Luau-shaped host. On GMod that is the wrong world, and it is the reason a
 -- `glua` dialect has to exist rather than be approximated by auto-detection.
 local CATALOGUE = {
-    {
-        surface = "Luau / Roblox",
-        construct = "generalized iteration (for _, v in t do)",
-        build = true,
-        dialect = "luau",
-        runtime = "attempt to call a table value",
-        note = "builds into a generic-for that calls the table: real Roblox code writes "
-            .. "`for _, v in t do` constantly, and the artifact dies there. Use "
-            .. "ipairs/pairs until the compiler lowers it -- found by this corpus on "
-            .. "its first run",
-        source = "local t = {3, 4}\nlocal s = 0\nfor _, v in t do s += v end\nprint(s)\n",
-    },
     {
         surface = "GLua / Garry's Mod",
         construct = "continue",
@@ -556,27 +636,7 @@ test("the catalogue records today's outcome for every construct", function()
             assert(info.dialect == entry.dialect, string.format(
                 "%s: catalogued as building for dialect %s, built as %s",
                 label, entry.dialect, tostring(info.dialect)))
-            if entry.runtime then
-                -- A build that breaks at run time is the dangerous half of the
-                -- catalogue: pin the failure, so a fix flips this assertion.
-                rows[#rows + 1] = string.format("%s -> builds (%s), breaks at run time",
-                    entry.construct, info.dialect)
-                if INTERP[entry.dialect] then
-                    local path = DIR .. "/catalogue-runtime.lua"
-                    write_file(path, artifact)
-                    local output = run_with(INTERP[entry.dialect], path)
-                    assert(output:find(entry.runtime, 1, true), string.format(
-                        "%s: the artifact was expected to fail with %q and did not:\n%s",
-                        label, entry.runtime, output))
-                else
-                    -- The samples above fail by name in this situation on Linux CI,
-                    -- so this stays a note rather than a second complaint.
-                    note(label .. ": run-time half not checked here (no "
-                        .. INTERP_NAME[entry.dialect] .. " interpreter)")
-                end
-            else
-                rows[#rows + 1] = string.format("%s -> builds (%s)", entry.construct, info.dialect)
-            end
+            rows[#rows + 1] = string.format("%s -> builds (%s)", entry.construct, info.dialect)
         else
             assert(not ok, label .. " is catalogued as refused but built")
             local message = tostring(artifact):gsub("\n.*", "")

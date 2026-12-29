@@ -145,6 +145,22 @@ end
 hash_case("backtick hashes are joaat", { "abc", "ABC", "test", "WEAPON_PISTOL", "shape", "" })
 
 -- Bitwise ops and floor division with true 5.4 semantics, precedence,
+-- The grammar accepts a bare table in a generic-for, and PUC semantics fault at
+-- the iterator call (Luau's generalized-iteration lowering is luau-only).
+differential("bare table in generic-for keeps PUC semantics", [==[
+local t = { 10, 20 }
+local ok, err = pcall(function()
+    for k, v in t do print("unreachable", k, v) end
+end)
+print("bare table", ok, tostring(err):match("attempt to call a %a+"))
+local seq = {}
+for k, v in next, t do seq[#seq + 1] = k .. v end
+print("triple form", table.concat(seq, ","))
+]==], {
+    { preset = "balanced" },
+    { preset = "max" },
+})
+
 -- integer/float typing through the VM, closures, tables.
 differential("bitwise and integer division", [==[
 local function fib(n) if n < 2 then return n end return fib(n-1) + fib(n-2) end

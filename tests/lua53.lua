@@ -190,6 +190,22 @@ print("global", unpack == nil)
     { preset = "balanced" },
 })
 
+-- The grammar accepts a bare table in a generic-for, and PUC semantics fault at
+-- the iterator call (Luau's generalized-iteration lowering is luau-only).
+differential("bare table in generic-for keeps PUC semantics", [==[
+local t = { 10, 20 }
+local ok, err = pcall(function()
+    for k, v in t do print("unreachable", k, v) end
+end)
+print("bare table", ok, tostring(err):match("attempt to call a %a+"))
+local seq = {}
+for k, v in next, t do seq[#seq + 1] = k .. v end
+print("triple form", table.concat(seq, ","))
+]==], {
+    { preset = "balanced" },
+    { preset = "max" },
+})
+
 -- coroutine.running() returns one value on the main thread in 5.3.
 differential("coroutine.running on main", [==[
 print("count", select("#", coroutine.running()))

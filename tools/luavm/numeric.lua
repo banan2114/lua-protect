@@ -374,6 +374,9 @@ local EFFECT = {
     EQ = { 2, 1 }, NE = { 2, 1 }, LT = { 2, 1 }, GT = { 2, 1 }, LE = { 2, 1 }, GE = { 2, 1 },
     FORINIT = { 3, 0 }, FORINC = { 0, 0 }, FORTEST = { 0, 0 }, NEWCELL = { 0, 0 },
     INITLOCALS = { 0, 0 },
+    -- ITERNORM pops the iterated value and pushes the triple marker; one
+    -- stack slot out, one in.
+    ITERNORM = { 1, 1 },
     -- Fused forms that push a number, and the ones that only move it aside.
     LDCR = { 0, 0 }, LDCRU = { 0, 0 },
 }

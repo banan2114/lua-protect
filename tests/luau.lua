@@ -264,6 +264,72 @@ local v = Vec.new(3, 4):scale(2)
 print("len2", v:len2(), v.x, v.y)
 ]==], { { preset = "balanced" } })
 
+-- Generalized iteration: a single bare expression that is not a call
+-- normalizes at run time -- a function keeps the generic-for protocol, a
+-- table iterates pairs-equivalently (next-based) honoring a __iter
+-- metamethod, anything else refuses with an iterate-over message. Calls and
+-- multi-expression triples keep the generic-for path.
+differential("generalized iteration", [==[
+local t = { 3, -1, 4, 0, 5 }
+local total, kept = 0, 0
+for _, v in t do
+    if v <= 0 then continue end
+    total += v
+    kept += 1
+end
+print("bare table", total, kept)
+
+local seq = {}
+for k, v in ipairs({ "a", "b", "c" }) do seq[#seq + 1] = k .. v end
+print("call path", table.concat(seq, ","))
+
+local make_gen = function()
+    local i = 0
+    return function()
+        i += 1
+        if i > 2 then return nil end
+        return i, i * 10
+    end
+end
+local barefn = make_gen()
+local fnout = {}
+for k, v in barefn do fnout[#fnout + 1] = k .. v end
+print("bare function", table.concat(fnout, ","))
+
+local iter_t = setmetatable({ 7, 8, 9 }, { __iter = function(self)
+    local i = 0
+    local function it(state, ctrl)
+        i += 1
+        local v = state[i]
+        if v == nil then return nil end
+        return i, v + 100
+    end
+    return it, self, nil
+end })
+local iter_out = {}
+for _, v in iter_t do iter_out[#iter_out + 1] = tostring(v) end
+print("__iter honoured", table.concat(iter_out, ","))
+
+local idx_t = { items = { 40, 2 } }
+local idx_total = 0
+for _, v in idx_t.items do idx_total += v end
+print("bare member", idx_total)
+
+local oknum, errnum = pcall(function() for _, v in 42 do end end)
+local okstr, errstr = pcall(function() for _, v in "abc" do end end)
+print("bare number", oknum, tostring(errnum):match("attempt to iterate over a %a+ value"))
+print("bare string", okstr, tostring(errstr):match("attempt to iterate over a %a+ value"))
+
+local closure_t = { 10, 20, 30 }
+local make = {}
+for _, v in closure_t do make[#make + 1] = function() return v end end
+print("fresh cells", make[1](), make[2](), make[3]())
+
+local multi = {}
+for k, v in next, { 5, 6 } do multi[#multi + 1] = k .. v end
+print("triple form", table.concat(multi, ","))
+]==], { { preset = "balanced" }, { preset = "max" } })
+
 -- Validation: shapes a Luau host cannot run are refused at build time.
 local function expect_error(name, source, opts)
     test(name, function()

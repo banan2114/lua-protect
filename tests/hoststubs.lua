@@ -210,5 +210,161 @@ for name, artifact in pairs(builds) do
     end
 end
 
+
+-- Anti-debug builds under hook-shaped hosts.
+-- A stock GMod install runs with an AMBIENT debug hook (engine or addon); a
+-- guard that refuses on any non-nil debug.gethook() would refuse every honest
+-- host. The discriminator pins shape, not host: an engine hook is a C
+-- function (what debug.getinfo reports as 'C'), a debugger hook (mobdebug &
+-- friends) is a Lua closure. These shapes pin that matrix. Two build layouts
+-- are covered:
+--   hidden (the max-preset layout) -- the loader's own hook check runs first,
+--     before any payload is decoded; the inner runtime chunk compiles with the
+--     host's global environment (Lua 5.1 default), so the stubbed env sees only
+--     the loader's call. That is the boundary between what embedding games can
+--     stub and what they cannot, and it is pinned here on purpose.
+--   visible single chunk -- the runtime guard code is in the same chunk, so
+--     the stubbed env sees both the entry check (first gethook call) and the
+--     in-loop sampled guard (second gethook call), and they are pinned apart.
+local anti_hidden = vm.emit(
+    vm.compile("return 40 + 2"), "anti-hidden.lua",
+    { seed = 79, dialect = "lua51", anti_debug = true })
+local anti_visible = vm.emit(
+    vm.compile("return 40 + 2"), "anti-visible.lua",
+    { seed = 79, dialect = "lua51", anti_debug = true,
+      hide_runtime = false, rename_runtime = false })
+
+local real_getinfo = debug.getinfo
+local c_hook = tostring -- a C function; the engine shape (lua_sethook)
+local lua_hook = function() end -- a Lua closure; the mobdebug shape
+
+local function hook_env(make_debug)
+    local env = base_env({
+        os = { clock = os.clock, time = os.time },
+        getfenv = getfenv, setfenv = setfenv,
+        debug = make_debug(),
+    })
+    env._G = env
+    return env
+end
+
+-- Hidden (max-preset) layout: the loader's hook check is the first thing a
+-- foreign hook trips over, before the payload is decoded or the runtime chunk
+-- is compiled.
+check("anti-debug hidden build / no hook runs clean", function()
+    local ok, err = run_in(anti_hidden, function()
+        return hook_env(function()
+            return { gethook = function() return nil end, getinfo = real_getinfo }
+        end)
+    end)
+    assert(ok and err == 42, "no hook should run, got: " .. tostring(err))
+end)
+
+check("anti-debug hidden build / C hook (engine shape) runs clean", function()
+    local ok, err = run_in(anti_hidden, function()
+        return hook_env(function()
+            return { gethook = function() return c_hook end, getinfo = real_getinfo }
+        end)
+    end)
+    assert(ok and err == 42, "a C hook must be tolerated, got: " .. tostring(err))
+end)
+
+check("anti-debug hidden build / Lua hook (mobdebug shape) is refused before any payload runs", function()
+    local calls = 0
+    local ok, err = run_in(anti_hidden, function()
+        return hook_env(function()
+            return { gethook = function() calls = calls + 1 return lua_hook end, getinfo = real_getinfo }
+        end)
+    end)
+    assert(not ok and tostring(err):find("instrumentation detected", 1, true),
+        "a Lua hook must be refused, got: " .. tostring(err))
+    assert(calls == 1, "the loader's check must trip on the first gethook call, got " .. calls)
+end)
+
+-- Visible single-chunk layout: no loader in between, so both the entry check
+-- and the in-loop sampled guard are observable from the stubbed env.
+check("anti-debug single chunk / no hook runs clean", function()
+    local ok, err = run_in(anti_visible, function()
+        return hook_env(function()
+            return { gethook = function() return nil end, getinfo = real_getinfo }
+        end)
+    end)
+    assert(ok and err == 42, "no hook should run, got: " .. tostring(err))
+end)
+
+check("anti-debug single chunk / C hook (engine shape) runs clean", function()
+    local calls = 0
+    local ok, err = run_in(anti_visible, function()
+        return hook_env(function()
+            return { gethook = function() calls = calls + 1 return c_hook end, getinfo = real_getinfo }
+        end)
+    end)
+    assert(ok and err == 42, "a C hook must be tolerated, got: " .. tostring(err))
+    assert(calls >= 2, "both the entry check and the sampled guard must have run, got " .. calls)
+end)
+
+check("anti-debug single chunk / Lua hook is refused at entry", function()
+    local calls = 0
+    local ok, err = run_in(anti_visible, function()
+        return hook_env(function()
+            return { gethook = function() calls = calls + 1 return lua_hook end, getinfo = real_getinfo }
+        end)
+    end)
+    assert(not ok and tostring(err):find("instrumentation detected", 1, true),
+        "a Lua hook must be refused, got: " .. tostring(err))
+    assert(calls == 1, "the entry guard must trip on the first gethook call, got " .. calls)
+end)
+
+-- The entry check sees nil; the hook is a Lua closure from the second call
+-- on. Only the in-loop sampled guard (the second gethook call) can refuse.
+check("anti-debug single chunk / Lua hook installed after entry is caught by the sampled guard", function()
+    local calls = 0
+    local ok, err = run_in(anti_visible, function()
+        return hook_env(function()
+            return { gethook = function()
+                calls = calls + 1
+                if calls == 1 then return nil end
+                return lua_hook
+            end, getinfo = real_getinfo }
+        end)
+    end)
+    assert(not ok and tostring(err):find("instrumentation detected", 1, true),
+        "a hook installed after entry must still be refused, got: " .. tostring(err))
+    assert(calls == 2, "the sampled guard must refuse, got " .. calls .. " gethook call(s)")
+end)
+
+-- Unclassifiable: no debug.getinfo to say what the hook is. Refused,
+-- exactly as before the discriminator existed -- the guard never fails open.
+check("anti-debug single chunk / hook with no getinfo to classify it is refused", function()
+    local ok, err = run_in(anti_visible, function()
+        return hook_env(function()
+            return { gethook = function() return c_hook end } -- no getinfo at all
+        end)
+    end)
+    assert(not ok and tostring(err):find("instrumentation detected", 1, true),
+        "an unclassifiable hook must be refused, got: " .. tostring(err))
+end)
+
+check("anti-debug loader / hook with no getinfo to classify it is refused", function()
+    local ok, err = run_in(anti_hidden, function()
+        return hook_env(function()
+            return { gethook = function() return c_hook end } -- no getinfo at all
+        end)
+    end)
+    assert(not ok and tostring(err):find("instrumentation detected", 1, true),
+        "an unclassifiable hook must be refused, got: " .. tostring(err))
+end)
+
+-- A broken debug library reports no hook rather than a foreign one: the
+-- pre-fix behavior, kept on purpose.
+check("anti-debug single chunk / gethook that errors is not detected", function()
+    local ok, err = run_in(anti_visible, function()
+        return hook_env(function()
+            return { gethook = function() error("boom") end, getinfo = real_getinfo }
+        end)
+    end)
+    assert(ok and err == 42, "an erroring gethook must not refuse, got: " .. tostring(err))
+end)
+
 print(string.format("\n%d/%d host-stub checks passed", total - failed, total))
 os.exit(failed == 0 and 0 or 1)

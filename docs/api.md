@@ -25,6 +25,7 @@ local artifact, info = luaprotect.protect(source, {
 - `native_lib`: path to built `libox.so` / `ox.dll` (LuaJIT only).
 - `native_guard`, `native_embed`, `native_sealed`: native module hardening flags.
 - `anti_emulator`, `bind_auto`: host environment checks.
+- `anti_debug`: refuse an installed **Lua debugger hook**, tolerate an engine's **C hook** (see "Anti-debug" below); on by default in `max`, off elsewhere. `--anti-debug` / `--no-anti-debug`.
 - `stego`: `"shape"` to format the artifact as ordinary-looking Lua.
 - `cover`: `"off"` | `"light"` | `"full"` (client cover module before loader).
 - `ai_decoys`: number of decoy build manifests/marks (0..128; the head manifest's symbol map is built from the artifact's own runtime names).
@@ -48,6 +49,20 @@ A built artifact is data to Lua: it is loaded by a host-provided loader and it r
 - If neither route resolves anything there is no host to bind to — typically an `_G` that is a plain shared bag table carrying nothing (a `setfenv`'d custom environment; Luau hosts where `_G` is disjoint from the script environment) with no `getfenv` reachable anywhere. The build then refuses at the up-front guard — the first statement of the entry body — with `protected chunk needs its host` (or faults with `attempt to call a nil value` when even `error` is unresolvable). No half-initialized VM ever runs. This is deliberate, and it is the one host shape the hidden tier cannot serve.
 - **Visible builds** resolve builtins by their plain names against the chunk environment, so they run wherever the base library is reachable under its usual names.
 - Verify on the target before shipping: `luajit tools/hostcheck.lua` for the live environment, and `tests/hoststubs.lua` for the matrix this repository builds against — GLua (with and without `CompileString`/`bit`), `_G` bags carrying only `getfenv`, `_G` bags carrying the whole stdlib, GLua-shaped `_G`-is-the-globals-table, Roblox-shaped empty-bag `_G`, absent `_G`, and bare hosts. Hidden builds pass the first five and refuse deterministically on the last three; visible builds pass everywhere except the bare host, where they report the same documented message.
+
+## Anti-debug: `--anti-debug` (the hook guard)
+
+The guard exists to stop a Lua debugger from watching the payload run. A stock GLua install, however, carries its own **ambient debug hook** (engine, or an addon that was born a C function) — and on 2026-12-29 that shape made every `max` build refuse on exactly the hosts they are meant for: the guard refused on any non-nil `debug.gethook()`, ambient hook or mobdebug alike.
+
+- **What it checks.** When `--anti-debug` is on, a foreign hook trips the build. The check runs in the loader (before the payload decodes), and in the runtime both at entry and on a sampled path (every 32 VM calls, plus the 8192-instruction step guard); an undetected hook is never fatal to honest hosts because the check discriminates by **shape, not host**.
+- **The discriminator.** `debug.gethook()` answers `(hook, mask, count)`. The hook is classified with `debug.getinfo(hook, "S").what`:
+  - `'C'` — a C function set with `lua_sethook`-style machinery: **tolerated**. This is the engine shape (GLua's ambient hook, and any C/C++ hook a host installs). The artifact runs clean.
+  - `'Lua'` (or anything else) — a Lua closure, the mobdebug family (`mobdebug`, ZeroBrane, Decoda, GMod lua-debugger addons): **refused** with `instrumentation detected`, in the loader before the payload is decoded, at entry, and on the sampled in-loop guard.
+  - **unclassifiable** — no `debug.getinfo` reachable, or it cannot answer: **refused**, exactly as before the discriminator existed. The guard never fails open: what cannot be classified is treated as instrumentation, never waved through.
+- **No host-specific allowlists.** The shape check (`debug.getinfo(hook, "S").what == "C"`) is the same discrimination the build already uses for `pcall`/`loadstring`/`error` (a C builtin is not a Lua wrapper). Nothing names GLua, an engine, or a host family; the test suite pins the shapes, not a host (`tests/hoststubs.lua`: hook shaped nil / C / Lua-at-entry / Lua-installed-after-entry / unclassifiable / erroring, on both the hidden loader layout and the visible single-chunk layout — 10 shapes).
+- **What it does not see.** A native debugger (x64dbg/gdb, a LuaJIT FFI hook installed from C, a DLL patched into the process) installs nothing in Lua and trips nothing here; a C hook that is really a debugger wearing a C implementation also passes — the guard cannot tell a debugging engine hook from an ambient engine hook, and does not pretend to. A *Lua* hook an addon installs for reasons unrelated to debugging also refuses, by design: from inside the VM a Lua hook is indistinguishable from a Lua debugger's hook, and that is the honest limit of the signal. `--anti-debug` is not an anti-native-tamper story; see `native_guard`/`--native-sealed` for that tier.
+- **Refusal shape.** The guard raises `instrumentation detected` with level 0 through the build's normal error channel; on the entry path the message carries the build's error prefix. Nothing names the mechanism inside the payload.
+- Off by default outside `max`; `--no-anti-debug` opts out everywhere. Composes with `--payload-stages`, `--secure-online`/`--pure-online` (the loader check runs there too) and `--native-*` (the reader taint path is separate and unchanged).
 
 ## Lazy decryption (gated builds, phase 3a)
 

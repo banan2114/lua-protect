@@ -912,6 +912,16 @@ test("anti-debug builds refuse to run under an installed hook", function()
         "installed hook should be refused: " .. tostring(err))
 end)
 
+test("anti-debug builds tolerate an engine-shaped C debug hook", function()
+    local source = "local n=0 for i=1,100 do n=n+i end return n"
+    local output = vm.emit(vm.compile(source), "c-hooked.lua", { seed = 502, anti_debug = true })
+    -- the engine shape: a C function installed as the host's hook
+    debug.sethook(tostring, "", 1000)
+    local ok, err = pcall(assert(loadstring(output, "@c-hooked")))
+    debug.sethook()
+    assert(ok and err == 5050, "a C hook must be tolerated: " .. tostring(err))
+end)
+
 test("instruction decoding is lazy and evicted, not cached whole", function()
     local body = {}
     for i = 1, 200 do body[i] = ("x = x + %d"):format(i) end

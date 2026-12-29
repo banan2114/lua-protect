@@ -4477,6 +4477,7 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         reader_block,
         id_table,
         "local __guard_msg=",quote("instrumentation detected"),"\n",
+        "local __prefix=",quote(error_prefix),"\n",
         "local function __bad(o) error('invalid VM opcode ' .. tostring(o)) end\n",
         -- Cheap second signal, independent of debug.getinfo: only Lua closures
         -- can be dumped, C functions cannot. A Lua wrapper on string.char or
@@ -4485,7 +4486,16 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         -- skipped instead of turning into a false positive.
         "local __host_dump=string[" .. name_expression("dump", rand) .. "]\n",
         "local function __wrapped() if type(__host_dump)~='function' then return false end if not __host_pcall(__host_dump,function() end) then return false end if __host_pcall(__host_dump,string.char) then return true end if __host_pcall(__host_dump,table.concat) then return true end if __host_pcall(__host_dump,__host_pcall) then return true end if __host_pcall(__host_dump,__host_error) then return true end if type(bit)=='table' and __host_pcall(__host_dump,bit.band) then return true end return false end\n",
-        "local function __guard() if __host_debug and __host_debug.gethook then local ok,h=__host_pcall(__host_debug.gethook); if ok and h~=nil then error(__guard_msg,0) end end end\n",
+        -- debug.gethook is ambient on some hosts (GLua installs one, from the
+        -- engine or from an addon). Two families exist: an engine hook, a C
+        -- function set with lua_sethook (what debug.getinfo reports as
+        -- 'C'), and a debugger hook, a Lua closure a Lua debugger installs
+        -- (mobdebug & friends -- 'Lua'). Only the second is instrumentation.
+        -- A hook we cannot classify (no getinfo, or it cannot answer) is
+        -- refused, exactly as before: silent tolerance would hand every
+        -- odd host a free pass around the guard.
+        "local function __foreign_hook() if not (__host_debug and __host_debug.gethook) then return false end local ok,h=__host_pcall(__host_debug.gethook); if not ok or h==nil then return false end local gi=__host_debug.getinfo if type(gi)~='function' then return true end local ok2,d=__host_pcall(gi,h,'S'); if ok2 and type(d)=='table' and d.what=='C' then return false end return true end\n",
+        "local function __guard() if __foreign_hook() then error(__guard_msg,0) end end\n",
         -- A debug hook stays installed until it is removed, so checking on
         -- every call only burns time: sample it, always including the first
         -- call, and let the instruction counter (every 8192 steps) cover the
@@ -4622,7 +4632,6 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         -- one iteration must not see the next iteration's value.
         " local function __iternf(n,f,s,c,slots) local fn,state,ctrl=__locals[f].v,__locals[s].v,__locals[c].v; local r=__pack(fn(state,ctrl)); if r[1]==nil then return false end; __locals[c].v=r[1]; for i=1,n do __locals[slots[i]]={v=r[i]} end; return true end\n",
         " local function __return(n) local r=values(n); return __unpack(r,1,r.n) end\n",
-        " local __prefix=",quote(error_prefix),"\n",
         -- Declared first and assigned second: `local f = function() ... f ... end`
         -- would not see `f` inside the body (its scope starts after the
         -- statement), and the self-hash would dump a nil.
@@ -4690,7 +4699,7 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
             " __ours[__vm_load]=true __ours[__vm_loadfile]=true __ours[__decode_core]=true end\n" ..
             "__verify()\n" or "",
         "local __argv={n=select('#',...)}\nfor __i=1,__argv.n do __argv[__i]=select(__i,...) end\n",
-        "if __anti and __host_debug and __host_debug.gethook then local __hok,__hook=__host_pcall(__host_debug.gethook); if __hok and __hook~=nil then error(__prefix..'instrumentation detected',0) end end; if __anti and __host_debug and __host_debug.getinfo then local __gi=__host_debug.getinfo; if __host_loadstring then local __ok,__d=__host_pcall(__gi,__host_loadstring,'S'); if __ok and __d and __d.what~='C' then error(__prefix..'instrumentation detected',0) end end; if __host_load and __host_load~=__host_loadstring then local __ok,__d=__host_pcall(__gi,__host_load,'S'); if __ok and __d and __d.what~='C' then error(__prefix..'instrumentation detected',0) end end; local __pok,__pd=__host_pcall(__gi,pcall,'S'); if __pok and __pd and __pd.what~='C' then error(__prefix..'instrumentation detected',0) end end; local __env=__ENV or __global_env; local __chunk_fn=__CHUNK; local __budget={steps=0}; local __result=__pack(__host_pcall(__run,1,__env,{}, __argv,__budget,__chunk_fn)); if not __result[1] then __host_error(__result[2],0) end; " .. (live_decoys and "__decoy_pass(); " or "") .. "return __unpack(__result,2,__result.n)\n",
+        "if __anti and __foreign_hook() then error(__prefix..'instrumentation detected',0) end; if __anti and __host_debug and __host_debug.getinfo then local __gi=__host_debug.getinfo; if __host_loadstring then local __ok,__d=__host_pcall(__gi,__host_loadstring,'S'); if __ok and __d and __d.what~='C' then error(__prefix..'instrumentation detected',0) end end; if __host_load and __host_load~=__host_loadstring then local __ok,__d=__host_pcall(__gi,__host_load,'S'); if __ok and __d and __d.what~='C' then error(__prefix..'instrumentation detected',0) end end; local __pok,__pd=__host_pcall(__gi,pcall,'S'); if __pok and __pd and __pd.what~='C' then error(__prefix..'instrumentation detected',0) end end; local __env=__ENV or __global_env; local __chunk_fn=__CHUNK; local __budget={steps=0}; local __result=__pack(__host_pcall(__run,1,__env,{}, __argv,__budget,__chunk_fn)); if not __result[1] then __host_error(__result[2],0) end; " .. (live_decoys and "__decoy_pass(); " or "") .. "return __unpack(__result,2,__result.n)\n",
         "end\nend\n",
     })
 
@@ -5831,8 +5840,11 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
     if options.anti_debug then
         local guard_msg = quote("instrumentation detected")
         loader_stmts[#loader_stmts + 1] = table.concat({
-            "if type(debug)=='table' then local __hk=debug.gethook; if __hk then local __ok,__h=pcall(__hk); if __ok and __h~=nil then error(",
-            guard_msg, ",0) end end; local __gi=debug.getinfo; if __gi then local __ok,__d2=pcall(__gi,__ld,'S'); if __ok and __d2 and __d2.what~='C' then error(",
+            -- Same discriminator as the runtime guard: tolerate an engine's
+            -- C hook, refuse a Lua debugger's closure, refuse what cannot be
+            -- classified.
+            "if type(debug)=='table' then local __hk=debug.gethook; if __hk then local __ok,__h=pcall(__hk); if __ok and __h~=nil then local __tripped=true; local __gi2=debug.getinfo; if __gi2 then local __gok,__gd=pcall(__gi2,__h,'S'); if __gok and type(__gd)=='table' and __gd.what=='C' then __tripped=false end end; if __tripped then error(",
+            guard_msg, ",0) end end end; local __gi=debug.getinfo; if __gi then local __ok,__d2=pcall(__gi,__ld,'S'); if __ok and __d2 and __d2.what~='C' then error(",
             guard_msg, ",0) end; local __ok,__p2=pcall(__gi,pcall,'S'); if __ok and __p2 and __p2.what~='C' then error(",
             guard_msg, ",0) end end end",
         })

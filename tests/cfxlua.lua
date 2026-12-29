@@ -355,6 +355,8 @@ end
 
 expect_error("cfxlua rejects source mode (fast preset)",
     "print(1)", { preset = "fast", dialect = "cfxlua", seed = 1 })
+expect_error("cfxlua rejects native_lib",
+    "print(1)", { preset = "balanced", dialect = "cfxlua", seed = 1, native_lib = "native/libox.so" })
 expect_error("cfxlua rejects native_runtime",
     "print(1)", { preset = "balanced", dialect = "cfxlua", seed = 1, native_runtime = true })
 expect_error("cfxlua rejects dynamic_compiler",

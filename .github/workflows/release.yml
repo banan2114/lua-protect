@@ -58,6 +58,15 @@ jobs:
           luaprotect --version
           luajit examples/protected-app/check.lua
 
+      # `luaprotect --version` from the repo root proves the rock builds; it
+      # does not prove the installed CLI works from anywhere else -- the
+      # checkout is on LuaJIT's default path, so a missing module in the
+      # rockspec is invisible there. The smoke installs the rock into a clean
+      # temp tree and builds+runs a tiny script at fast, balanced and max
+      # from an empty directory outside the checkout.
+      - name: installed package smoke
+        run: sh tests/installed-smoke.sh
+
       - name: archive
         run: |
           version="${GITHUB_REF_NAME#v}"

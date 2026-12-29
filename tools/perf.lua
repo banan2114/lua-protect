@@ -13,7 +13,7 @@ local BUDGET_SIZE = 160000
 
 -- The max preset (threaded handler-table dispatch, the old `ret`):
 -- extra work per instruction, measured at ~460x on the reference machine at
--- v0.5.0 (the 120-statement max artifact there is ~94 KB, so the same size
+-- v1.0.0 (the 120-statement max artifact there is ~94 KB, so the same size
 -- cap keeps the usual ~1.7x of headroom).
 local BUDGET_RATIO_MAXRET = 600
 

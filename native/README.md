@@ -10,6 +10,9 @@ Linux / macOS:
 make native-secret   # generate native/secret.key
 make native          # build native/libox.so (or .dylib on macOS) for LuaJIT FFI
 make native-lua      # build native/ox.so (luaopen_ox) for Lua 5.2/5.3/5.4 (set LUA_INC)
+                       # note: the builder refuses --native-lib on every non-lua51
+                       # dialect (the emitted native path is FFI-only), so the
+                       # adapter is not wired to artifacts today
 make native-force    # rebuild without regenerating secret.key
 ```
 

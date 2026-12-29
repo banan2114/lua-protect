@@ -189,9 +189,14 @@ if module_bytes then
         local embedded = build({ native_embed = true })
         -- Flip one character of the blob: the LZSS stream stops making sense and
         -- the artifact has to say so instead of loading garbage.
-        local head = embedded:find("__b64", 1, true)
+        local head = embedded:find("__emb=", 1, true)
+        -- Anchor on the blob statement, not on the decoder: the loader
+        -- locals (__b64 & co.) are renamed per build by the hidden runtime,
+        -- so a name anchor cannot survive in the emitted text. The blob
+        -- statement carries `__emb="<text>"` unrenamed (tools/luavm.lua,
+        -- the loader statement that emits " __emb=").
         assert(head, "the blob statement is gone")
-        local at = embedded:find("\"", head)
+        local at = embedded:find("\"", head, true)
         -- A run in the middle of the first literal, not one character at a fixed
         -- offset: a single flip can land in a separator or in the padding tail the
         -- decoder drops by design, and then the test proves nothing. This used to
@@ -220,9 +225,14 @@ if module_bytes then
         assert(code == 0, "the signed embedded build failed: " .. out)
         assert(out:find("embedded%s+1,4,9,16"), "signed printed: " .. out)
 
-        local head = embedded:find("__b64", 1, true)
+        local head = embedded:find("__emb=", 1, true)
+        -- Anchor on the blob statement, not on the decoder: the loader
+        -- locals (__b64 & co.) are renamed per build by the hidden runtime,
+        -- so a name anchor cannot survive in the emitted text. The blob
+        -- statement carries `__emb="<text>"` unrenamed (tools/luavm.lua,
+        -- the loader statement that emits " __emb=").
         assert(head, "the blob statement is gone")
-        local at = embedded:find("\"", head)
+        local at = embedded:find("\"", head, true)
         local close = embedded:find("\"", at + 1) or (#embedded + 1)
         local pos = at + math.floor((close - at) / 2)
         local damaged = embedded:sub(1, pos - 1) ..

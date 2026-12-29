@@ -255,6 +255,8 @@ end
 
 expect_error("lua53 rejects source mode (fast preset)",
     { preset = "fast", dialect = "lua53", seed = 1 })
+expect_error("lua53 rejects native_lib",
+    { preset = "balanced", dialect = "lua53", seed = 1, native_lib = "native/libox.so" })
 expect_error("lua53 rejects native_runtime",
     { preset = "balanced", dialect = "lua53", seed = 1, native_runtime = true })
 expect_error("lua53 rejects dynamic_compiler",

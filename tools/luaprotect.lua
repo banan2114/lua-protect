@@ -396,19 +396,18 @@ local function resolve_options(options, source)
         for _, key in ipairs({ "native", "native_lib", "native_runtime", "native_payload",
                 "native_loader", "native_embed", "native_strings",
                 "dynamic_compiler", "bind_probe", "bind_expect" }) do
-            if resolved[key] and (key ~= "native_lib" or resolved.dialect == "luau") then
+            if resolved[key] then
                 error("dialect '" .. resolved.dialect .. "' cannot use " .. key ..
                     ": unavailable on a dialect host (ffi/loadstring paths)", 2)
             end
         end
-        -- online_payload is the exception: on a dialect host with the
-        -- native module (luau + native_lib) it mounts through the module
-        -- exactly like lua51, and without one it takes the pure-Lua path
-        -- (lease signature verified against the issuer public key in the
-        -- artifact). The pure path needs that key -- an HMAC-only lease
-        -- has no secret to check against -- which the online_payload
-        -- validation below enforces; here it is only refused when neither
-        -- path can run.
+        -- online_payload is the exception: a dialect host has no native
+        -- module path (native_lib is refused above), so it takes the
+        -- pure-Lua path -- the lease signature is verified against the issuer
+        -- public key in the artifact. The pure path needs that key -- an
+        -- HMAC-only lease has no secret to check against -- which the
+        -- online_payload validation below enforces; here it is only
+        -- refused when neither path can run.
         if resolved.online_payload and resolved.native_lib == nil
             and resolved.activate_sign_key == nil then
             error("dialect '" .. resolved.dialect .. "' cannot use online_payload " ..

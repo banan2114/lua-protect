@@ -236,7 +236,8 @@ function L.frames(literals)
                 if not seen[ch] then seen[ch] = true; unique = unique + 1 end
             end
             if unique >= 32 and unique <= 70 then
-                frames[#frames + 1] = { text = value, symbols = unique, at = literal.at }
+                frames[#frames + 1] = { text = value, symbols = unique,
+                                        at = literal.at, stop = literal.stop }
             end
         end
     end
@@ -938,6 +939,51 @@ local function artifact_of(preset)
     return cache[preset]
 end
 
+-- The canary scan targets PLAINTEXT leaks: a handler table or a string key
+-- would appear in the artifact's code text. An encrypted frame blob can spell
+-- any three-letter opcode by chance (its symbols include `=` and `+`, both
+-- word boundaries), so the located frame spans are masked with spaces before
+-- the scans run; everything outside the frames is scanned byte-identically.
+local function mask_frame_spans(source)
+    local literals = L.literals(source)
+    local frames = L.frames(literals)
+    if #frames == 0 then return source end
+    local spans = {}
+    for _, frame in ipairs(frames) do spans[#spans + 1] = { frame.at, frame.stop } end
+    table.sort(spans, function(a, b) return a[1] < b[1] end)
+    local parts, cursor = {}, 1
+    for _, span in ipairs(spans) do
+        parts[#parts + 1] = source:sub(cursor, span[1] - 1)
+        -- blank the whole literal (quotes included), keeping length and newlines
+        parts[#parts + 1] = (source:sub(span[1], span[2] - 1):gsub("[^\n]", " "))
+        cursor = span[2]
+    end
+    parts[#parts + 1] = source:sub(cursor)
+    return table.concat(parts)
+end
+
+-- The canary scan over one artifact: returns the kind and name of the first
+-- leak it finds ("constant", "identifier", "opcode name"), or nil when clean.
+local function canary_scan(artifact)
+    local masked = mask_frame_spans(artifact)
+    for _, constant in ipairs(CONSTANTS) do
+        if masked:find(tostring(constant), 1, true) then
+            return "constant", tostring(constant)
+        end
+    end
+    for _, name in ipairs(NAMES) do
+        if masked:find("%f[%w_]" .. name .. "%f[^%w_]") then
+            return "identifier", name
+        end
+    end
+    for _, opcode in ipairs(OPCODES) do
+        if masked:find("%f[%w_]" .. opcode .. "%f[^%w_]") then
+            return "opcode name", opcode
+        end
+    end
+    return nil
+end
+
 local function percent(part, whole)
     if whole == 0 then return 0 end
     return math.floor(part * 1000 / whole + 0.5) / 10
@@ -1147,20 +1193,42 @@ end
 test("no payload canary, identifier or opcode name appears in either artifact", function()
     for _, preset in ipairs(PRESETS) do
         local artifact = artifact_of(preset).artifact
-        for _, constant in ipairs(CONSTANTS) do
-            assert(not artifact:find(tostring(constant), 1, true),
-                preset .. ": constant " .. tostring(constant) .. " is in the artifact text")
-        end
-        for _, name in ipairs(NAMES) do
-            assert(not artifact:find("%f[%w_]" .. name .. "%f[^%w_]"),
-                preset .. ": identifier " .. name .. " is in the artifact text")
-        end
-        for _, opcode in ipairs(OPCODES) do
-            assert(not artifact:find("%f[%w_]" .. opcode .. "%f[^%w_]"),
-                preset .. ": opcode name " .. opcode .. " is in the artifact text")
-        end
+        local kind, name = canary_scan(artifact)
+        assert(kind == nil, preset .. ": " .. tostring(kind) .. " " .. tostring(name) .. " is in the artifact text")
     end
-    note("canary/identifier/opcode scan: clean in balanced and max")
+    note("canary/identifier/opcode scan: clean in balanced and max (payload frames masked; code text scanned byte-identically)")
+end)
+
+test("the canary scan ignores a coincidence inside a payload frame", function()
+    local syms = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=_"
+    local parts = {}
+    for i = 1, 500 do
+        parts[#parts + 1] = syms:sub((i * 2654435761) % #syms + 1, (i * 2654435761) % #syms + 1)
+    end
+    local blob = table.concat(parts)
+    local mid = 250
+    blob = blob:sub(1, mid) .. "=MOD=" .. blob:sub(mid + 6) -- the exact max seed-7 coincidence
+    assert(blob:find("%f[%w_]MOD%f[^%w_]"), "the test blob does not even contain the coincidence")
+    local frame_literal = 'local __frame = "' .. blob .. '"'
+    assert(L.frames(L.literals(frame_literal))[1] ~= nil, "the synthetic blob is not located as a frame")
+    local code_tail = "\nreturn 40 + 2\n"
+    local artifact = frame_literal .. code_tail
+    local kind, name = canary_scan(artifact)
+    assert(kind == nil, "an =MOD= inside a frame blob was read as a leak: " .. tostring(name))
+end)
+
+test("the canary scan still trips on plaintext leaks in code text", function()
+    local base = 'local __frame = "fnord"\nlocal x = 1\n'
+    local cases = {
+        { text = base .. 'local s = "MOD"\n', expect = "opcode name", name = "MOD" },
+        { text = base .. "local helper_step = 1\n", expect = "identifier", name = "helper_step" },
+        { text = base .. 'local s = "LIFTER-SEALED-7a1c93d5e0c28b"\n', expect = "constant", name = "LIFTER-SEALED-7a1c93d5e0c28b" },
+    }
+    for _, case in ipairs(cases) do
+        local kind, name = canary_scan(case.text)
+        assert(kind == case.expect and name == case.name,
+            "expected a " .. case.expect .. " hit for " .. case.name .. ", got " .. tostring(kind) .. " " .. tostring(name))
+    end
 end)
 
 test("the gate would bite: a leaked alphabet or a weak build fails the comparison by name", function()

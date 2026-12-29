@@ -1282,6 +1282,13 @@ local base_handlers={
     JMP="__pc=a", JMPF="if not pop() then __pc=a end", JMPF_KEEP="if not __stack[__top] then __pc=a else pop() end", JMPTRUE_KEEP="if __stack[__top] then __pc=a else pop() end",
     FORINIT="__forinit(a,b,c)", FORTEST="if not __fortest(a,b,c) then __pc=d end", FORINC="__locals[a].v=__locals[a].v+__locals[b].v",
     ITERN="if not __itern(a,b,c,d,f) then __pc=e end", ITERNF="if not __iternf(a,b,c,d,f) then __pc=e end",
+    -- Luau generalized iteration, `for k, v in <bare expression>`: a function
+    -- keeps the generic-for triple, a table iterates pairs-equivalently
+    -- (next-based) honoring a raw __iter metatable, anything else refuses
+    -- loudly the way Luau does. Emitted only in luau-dialect programs that
+    -- use the form (program.uses_iternorm), so builds without it carry the
+    -- handler not at all.
+    ITERNORM="local v=pop(); local tv=type(v); if tv=='function' then push({tag=__multi_tag,v={v,nil,nil},n=3}); elseif tv=='table' then local mt=getmetatable(v); local it=nil; if type(mt)=='table' then it=rawget(mt,'__iter') end; if it==nil then push({tag=__multi_tag,v={next,v,nil},n=3}) else local r=__pack(it(v)); push({tag=__multi_tag,v={r[1],r[2],r[3]},n=3}) end; else error('attempt to iterate over a '..tv..' value',0) end",
     RETURN="return __return(a)",
     -- Give a slot a new cell, keeping its value: a loop iteration is a new
     -- variable, so closures made in different iterations must not share one.
@@ -2554,7 +2561,7 @@ local function emit(program, source_name, options)
     -- signature compares. A program that never shifts or ands pays nothing.
     local bit_names = { BAND=true, BOR=true, BXOR=true, SHL=true, SHR=true, BNOT=true }
     for name, body in pairs(base_handlers) do
-        if not (bit_names[name] and not program.uses_bits) and not (name == "IDIV" and not program.uses_idiv) and not (name == "CLOSE" and not program.uses_close) then
+        if not (bit_names[name] and not program.uses_bits) and not (name == "IDIV" and not program.uses_idiv) and not (name == "CLOSE" and not program.uses_close) and not (name == "ITERNORM" and not program.uses_iternorm) then
             handlers[name] = (name == "STR") and str_body or body
         end
     end

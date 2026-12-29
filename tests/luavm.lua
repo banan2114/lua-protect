@@ -1511,6 +1511,134 @@ test("a closure made in one iteration keeps its own loop variable", function()
     assert(generic == "abc", "generic-for variables are shared: " .. tostring(generic))
 end)
 
+test("luau generalized iteration: a bare single expression normalizes at run time", function()
+    local function run_luau(source, options)
+        local program = vm.compile(source, "luau")
+        local chunk, err = loadstring(vm.emit(program, "test.lua", options or { seed = 91 }))
+        assert(chunk, err)
+        return chunk()
+    end
+
+    local sum = run_luau([[
+        local t = { 10, 20, 30 }
+        local s = 0
+        for k, v in t do s = s + k + v end
+        return s
+    ]])
+    assert(sum == 66, "bare-table iteration computed " .. tostring(sum))
+
+    local iter = run_luau([[
+        local t = setmetatable({ 7, 8 }, { __iter = function(self)
+            local i = 0
+            local function it(state)
+                i = i + 1
+                local v = state[i]
+                if v == nil then return nil end
+                return i, v + 100
+            end
+            return it, self
+        end })
+        local acc = {}
+        for k, v in t do acc[#acc + 1] = k .. v end
+        return table.concat(acc, ",")
+    ]])
+    assert(iter == "1107,2108", "__iter was not honoured: " .. tostring(iter))
+
+    local barefn = run_luau([[
+        local function make()
+            local i = 0
+            return function()
+                i = i + 1
+                if i > 2 then return nil end
+                return i, i * i
+            end
+        end
+        local gen = make()
+        local acc = {}
+        for k, v in gen do acc[#acc + 1] = k .. ":" .. v end
+        return table.concat(acc, ",")
+    ]])
+    assert(barefn == "1:1,2:4", "bare function kept the wrong protocol: " .. tostring(barefn))
+
+    local call_path = run_luau([[
+        local acc = 0
+        for _, v in ipairs({ 5, 6, 7 }) do acc = acc + v end
+        return acc
+    ]])
+    assert(call_path == 18, "call expression broke: " .. tostring(call_path))
+
+    local triple = run_luau([[
+        local acc = {}
+        for k, v in next, { 9, 8 } do acc[#acc + 1] = k .. v end
+        return table.concat(acc, ",")
+    ]])
+    assert(triple == "19,28", "multi-expression form broke: " .. tostring(triple))
+
+    local member = run_luau([[
+        local ns = { items = { 40, 2 } }
+        local s = 0
+        for _, v in ns.items do s = s + v end
+        return s
+    ]])
+    assert(member == 42, "bare member expression broke: " .. tostring(member))
+
+    -- A bare number/string refuses with the iterate-over message, not an
+    -- iterator-call fault.
+    local ok_num, err_num = pcall(run_luau, [[ for _, v in 42 do end ]])
+    assert(not ok_num, "a bare number iterated")
+    assert(tostring(err_num):find("attempt to iterate over a number value", 1, true),
+        "wrong refusal: " .. tostring(err_num))
+    local ok_str, err_str = pcall(run_luau, [[ for _, v in "abc" do end ]])
+    assert(not ok_str, "a bare string iterated")
+    assert(tostring(err_str):find("attempt to iterate over a string value", 1, true),
+        "wrong refusal: " .. tostring(err_str))
+
+    -- Fresh cells: a closure made in a bare-table iteration keeps its value.
+    local fresh = run_luau([[
+        local t = { 10, 20, 30 }
+        local fs = {}
+        for _, v in t do fs[#fs + 1] = function() return v end end
+        return fs[1]() + fs[2]() + fs[3]()
+    ]])
+    assert(fresh == 60, "bare-table loop variables are shared: " .. tostring(fresh))
+end)
+
+test("luau generalized iteration: ITERNORM only in the luau dialect, only for bare forms", function()
+    local function ops(source, dialect)
+        local program = vm.compile(source, dialect)
+        local found = {}
+        for _, proto in ipairs(program.protos) do
+            for _, ins in ipairs(proto.code) do
+                if ins[1] == "ITERNORM" then found[#found + 1] = true end
+            end
+        end
+        return #found
+    end
+
+    assert(ops("for k, v in t do end", "luau") == 1,
+        "bare form did not emit ITERNORM in the luau dialect")
+    assert(ops("for k, v in pairs(t) do end", "luau") == 0,
+        "call form emitted ITERNORM")
+    assert(ops("for k, v in next, t do end", "luau") == 0,
+        "multi-expression form emitted ITERNORM")
+    for _, dialect in ipairs({ "lua51", "lua52", "lua53", "cfxlua" }) do
+        assert(ops("for k, v in t do end", dialect) == 0,
+            "dialect " .. dialect .. " normalized a bare table (PUC semantics changed)")
+    end
+end)
+
+test("lua52/lua53/cfxlua keep the PUC generic-for: a bare table faults at the iterator call", function()
+    for _, dialect in ipairs({ "lua51", "lua52", "lua53", "cfxlua" }) do
+        local program = vm.compile("local t = { 10, 20 } for k, v in t do end", dialect)
+        local chunk, err = loadstring(vm.emit(program, "test.lua", { seed = 3, dialect = dialect }))
+        assert(chunk, err)
+        local ok, run_err = pcall(chunk)
+        assert(not ok, dialect .. ": a bare table iterated silently")
+        assert(tostring(run_err):find("attempt to call a table value", 1, true),
+            dialect .. ": wrong failure: " .. tostring(run_err))
+    end
+end)
+
 test("writing the loop variable does not steer the loop", function()
     local digits = run([[
         local out = {}

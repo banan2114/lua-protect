@@ -763,13 +763,14 @@ local function block_assigns(block, name)
     end)
 end
 
-local function compile_ast(chunk_body)
+local function compile_ast(chunk_body, dialect)
     local protos={}
     -- Set by any prototype that touches a bitwise operator: the runtime carries
     -- the helpers for them only when the program needs them.
     local used_bits=false
     local used_idiv=false
     local used_close=false
+    local used_iternorm=false
     local emit_expr, emit_block, compile_function, emit_tail
     local function new_proto()
         local p={code={},lines={},cols={},upvalues={},upvalue_map={},params={},local_names={},vararg=false,vararg_slot=nil}
@@ -1130,7 +1131,28 @@ local function compile_ast(chunk_body)
                 for _,j in ipairs(loop.continues) do ctx.proto.code[j][2]=contpc end; scope_pop(ctx)
             elseif tag=="ForIn" then
                 scope_push(ctx)
-                emit_values(ctx,s.values,true)
+                -- Luau's generalized iteration: `for k, v in <bare expression>`
+                -- (an expression that is not a call) iterates the table it
+                -- evaluates to: a __iter metatable if one is present, the
+                -- pairs-equivalent next protocol otherwise; a bare function
+                -- keeps the generic-for triple protocol as if it were called.
+                -- Only the luau dialect carries that semantics, so the
+                -- discriminator is dialect + syntax, resolved here and never at
+                -- run time; lua51/lua52/lua53/cfxlua keep the plain generic-for
+                -- form (a bare table there is an iterator call on a table,
+                -- exactly what PUC/CfxLua do).
+                local bare = dialect=="luau" and #s.values==1 and s.values[1].tag~="Call"
+                if bare then
+                    -- ITERNORM pops the single value and pushes the
+                    -- (iterator, state, control) triple as a multi marker, so
+                    -- INITLOCALS below binds it exactly as it binds a call's
+                    -- results.
+                    emit_expr(ctx,s.values[1],false)
+                    emit_at(ctx,s.line,s.col,"ITERNORM")
+                    used_iternorm=true
+                else
+                    emit_values(ctx,s.values,true)
+                end
                 local f,st,ctrl=define(ctx,"(iter-fn)"),define(ctx,"(iter-state)"),define(ctx,"(iter-control)")
                 emit(ctx,"INITLOCALS",{f,st,ctrl},#s.values)
                 local vars={}; for _,name in ipairs(s.names) do vars[#vars+1]=define(ctx,name) end
@@ -1227,7 +1249,7 @@ local function compile_ast(chunk_body)
     root.vararg = true
     root.vararg_slot = define(rootctx, "...")
     emit_block(rootctx,chunk_body,false); emit(rootctx,"RETURN",0); root.slots=rootctx.next_slot
-    return {protos=protos,entry=1,uses_bits=used_bits or nil,uses_idiv=used_idiv or nil,uses_close=used_close or nil}
+    return {protos=protos,entry=1,uses_bits=used_bits or nil,uses_idiv=used_idiv or nil,uses_close=used_close or nil,uses_iternorm=used_iternorm or nil}
 end
 
 -- Internal hooks for tools/inline.lua (phase 4a) and tools/unroll.lua
@@ -1273,13 +1295,13 @@ function M.compile(source, dialect, inline, unroll, mba)
             end
             mba_stats = require("tools.mba").apply(body, mba_opts)
         end
-        local program = compile_ast(body)
+        local program = compile_ast(body, dialect)
         if inline_stats then program.inline_stats = inline_stats end
         if unroll_stats then program.unroll_stats = unroll_stats end
         if mba_stats then program.mba_stats = mba_stats end
         return program
     end
-    return compile_ast(body)
+    return compile_ast(body, dialect)
 end
 
 return M

@@ -139,9 +139,12 @@ release archives and notes from `CHANGELOG.md`.
 
 - The VM is hundreds of times slower than LuaJIT on hot loops: use `balanced`/`max`
   for initialization and handlers, not per-frame loops. Non-tail recursion is capped at 1000 calls.
-- Luau **generalized iteration** (`for _, v in t do`) is not lowered yet: it
-  builds and then fails at run time. Write `for _, v in ipairs(t) do` (or `pairs`)
-  until it is fixed -- `tests/corpus.lua` pins the gap so it cannot be forgotten.
+- Luau **generalized iteration** (`for _, v in t do`) is lowered: a bare table
+  iterates pairs-equivalently (`next`-based, honoring a `__iter` metatable), a
+  bare function keeps the generic-for protocol, anything else refuses with an
+  iterate-over message. `pairs`/`ipairs` work as always. Other dialects keep the
+  PUC generic-for protocol (a bare table faults at the iterator call, as PUC
+  does). `tests/corpus.lua` carries the pre-fix pin and flips with it.
 - A native module key can still be invoked by anyone who loads the module: it
   protects against static file reading, not a live attacker inside the process.
 - Anti-emulator and host binding block foreign runtimes, not running the file as-is.

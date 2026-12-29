@@ -724,10 +724,16 @@ the **Luau** dialect, because it is one of the Luau signs auto-detection looks
 for, so such a file becomes a Luau artifact that wants `bit32` and a Luau host --
 the reason a `glua` dialect has to exist instead of being approximated by
 detection). The catalogue also holds the gap the corpus found on its first run:
-Luau **generalized iteration** (`for _, v in t do`) builds and then dies at run
-time with `attempt to call a table value`, and real Roblox code writes it
-constantly. Use `ipairs`/`pairs` until the compiler lowers it; the pinned
-expectation in the suite flips in the PR that fixes it.
+Luau **generalized iteration** (`for _, v in t do`) is lowered: a single bare
+expression that is not a call gets a run-time normalization -- a table iterates
+pairs-equivalently (`next`-based), honoring a `__iter` metatable when one is
+present; a function keeps the generic-for triple protocol; any other value
+refuses with `attempt to iterate over a X value`. Calls and multi-expression
+iterator triples keep the generic-for path exactly as before (the discriminator
+is syntactic, at compile time: single `Call` expression = generic-for, any other
+single expression = normalized). lua51/lua52/lua53/cfxlua do not carry
+Luau's generalized-iteration semantics and keep the PUC generic-for protocol: a
+bare table there faults at the iterator call, exactly as PUC/CfxLua do.
 
 ## `info` Fields
 

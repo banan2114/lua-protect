@@ -28,6 +28,33 @@
 --        Lesson: an artifact is only "verified on Roblox" when something
 --        actually ran it there -- a Luau interpreter is not a Roblox host.
 --
+--      live-gmod-2026-12-29   GLua / Garry's Mod   pass, with a known false positive
+--        The loader fix landed live, so the v1 blocker is gone. balanced: all
+--        nine [LPTEST] lines exact on the server realm and on the client realm,
+--        no errors. max: the same nine lines exact on both realms, and then
+--        `[ERROR] instrumentation detected` at gmod-canary-max.lua:147 -- the
+--        anti-debug hook guard tripping on the ambient GLua debug hook, ticketed
+--        to the guard. Recorded as a known false positive, not as a pass: the
+--        payload was right, the guard was wrong, and "9/9 so it passed" would
+--        hide exactly the thing worth knowing.
+--        Lesson: a guard that inspects debug hooks has to expect the host to have
+--        one installed already; matching every marker line does not make a run
+--        clean.
+--
+--      live-roblox-2026-12-29  Luau / Roblox       pass
+--        Visible builds, both presets: all nine lines exact, no errors (sources
+--        roblox-canary-balanced:143 and roblox-canary-max:159). Hidden builds
+--        refuse on Roblox by design, per the hoststubs matrix, and Luau has no
+--        debug.gethook, so the max guard is inert there rather than armed.
+--        Lesson: on that host a hidden build is refused outright instead of being
+--        half-guarded -- the honest answer, and the one worth keeping.
+--
+--    Entries are appended, never rewritten: v1 stays under v2, and the suite fails
+--    if a later entry is dated before an earlier one. The nine [LPTEST] lines are
+--    recorded verbatim in `CANARY_LINES` below ("9/9 exact" means those nine
+--    strings in that order); an entry that claims them has to point at them, and
+--    the suite fails if a copy is used instead.
+--
 -- 2. THE CATALOGUE. Syntax the builder cannot honour is *not* silently dropped:
 --    each construct is built here and its current outcome is pinned, refusal or
 --    build. GMod has no dialect at all, so everything GLua-shaped is catalogued
@@ -664,6 +691,21 @@ test("the Luau parser erases `export type`, which Roblox modules use", function(
 end)
 
 -- ------------------------------------------------------------- the ledger --
+-- The transcript every canary run is measured against, verbatim from the tester
+-- (each realm produced the same nine lines). Recording it here is the point: a
+-- verdict of "9/9 exact" means these nine strings, in this order, nothing else.
+local CANARY_LINES = {
+    "[LPTEST] start",
+    "[LPTEST] sum=5050",
+    "[LPTEST] fib=55",
+    "[LPTEST] str=ALPHA-BETA-GAMMA",
+    "[LPTEST] counter=4",
+    "[LPTEST] tbl=3:42",
+    "[LPTEST] pcall=false:string",
+    "[LPTEST] floor=3",
+    "[LPTEST] done",
+}
+
 local LEDGER = {
     {
         id = "live-gmod-2026-12-28",
@@ -686,30 +728,127 @@ local LEDGER = {
         lesson = "a Luau interpreter is not a Roblox host: an artifact is only verified "
             .. "on Roblox when a Roblox runner actually ran it",
     },
+
+    -- v2: the same two hosts, re-run after the loader fix, measured against the
+    -- transcript above. The v1 entries stay where they are -- a ledger that
+    -- overwrote its own history would be a status page.
+    {
+        id = "live-gmod-2026-12-29",
+        surface = "GLua / Garry's Mod",
+        date = "2026-12-29",
+        outcome = "pass-with-finding",
+        lines = CANARY_LINES,
+        detail = "the loader fix landed and the v1 blocker is gone: balanced printed all "
+            .. "nine lines exact on the server realm and on the client realm, no errors; "
+            .. "max printed the same nine lines exact on both realms and then raised "
+            .. "`[ERROR] instrumentation detected` at gmod-canary-max.lua:147",
+        finding = "the max guard's anti-debug check trips on GLua's ambient debug hook "
+            .. "-- a known false positive, ticketed to the guard's owner. The nine lines "
+            .. "matched, so this is not a payload failure; the guard spoke, so it is not a "
+            .. "pass either",
+        lesson = "on GLua a guard that inspects debug hooks has to expect the host to have "
+            .. "one installed already; matching every marker line does not make a run clean",
+    },
+    {
+        id = "live-roblox-2026-12-29",
+        surface = "Luau / Roblox",
+        date = "2026-12-29",
+        outcome = "pass",
+        lines = CANARY_LINES,
+        detail = "visible builds, both presets: all nine lines exact with no errors "
+            .. "(sources roblox-canary-balanced:143 and roblox-canary-max:159); hidden "
+            .. "builds refuse on Roblox by design, per the hoststubs matrix",
+        lesson = "Luau has no debug.gethook, so the max guard cannot arm there -- a hidden "
+            .. "build is refused outright rather than half-guarded, which is the honest "
+            .. "answer on that host",
+    },
 }
 
-test("the live ledger is a ledger: dated, attributed, with a lesson", function()
+test("the canary transcript is recorded verbatim, and that is what `lines` means", function()
+    -- The verdicts below say "9/9 exact"; this is the nine. If the tester's
+    -- transcript ever changes shape, the entries that claim it silently stop
+    -- meaning anything, so the transcript itself is pinned here.
+    assert(#CANARY_LINES == 9, "the canary transcript is not nine lines")
+    assert(CANARY_LINES[1] == "[LPTEST] start", "the transcript does not open with start")
+    assert(CANARY_LINES[9] == "[LPTEST] done", "the transcript does not close with done")
+    local wanted = {
+        "[LPTEST] sum=5050", "[LPTEST] fib=55", "[LPTEST] str=ALPHA-BETA-GAMMA",
+        "[LPTEST] counter=4", "[LPTEST] tbl=3:42", "[LPTEST] pcall=false:string",
+        "[LPTEST] floor=3",
+    }
+    local seen, duplicates = {}, 0
+    for _, line in ipairs(CANARY_LINES) do
+        assert(line:match("^%[LPTEST%] %S"), "a transcript line is not an [LPTEST] marker: " .. line)
+        if seen[line] then duplicates = duplicates + 1 end
+        seen[line] = true
+    end
+    assert(duplicates == 0, "the transcript repeats a line")
+    for _, line in ipairs(wanted) do
+        assert(seen[line], "the transcript has lost the line " .. line)
+    end
+    note("canary transcript: " .. table.concat(CANARY_LINES, " | "))
+end)
+
+test("the live ledger is a ledger: dated, attributed, with a lesson, and never rewritten", function()
     assert(#LEDGER > 0, "the ledger is empty")
-    local outcomes, ids = { blocked = true, pending = true, ok = true }, {}
-    for _, entry in ipairs(LEDGER) do
+    -- Outcomes are a closed vocabulary, and each one carries its own obligations:
+    -- a run that matched its lines is a `pass`; a run that matched them and still
+    -- produced a complaint is a `pass-with-finding` and must say what the complaint
+    -- was. The dangerous shape -- "9/9, so call it a pass" while an error sits in
+    -- the log -- is the one this pair of rules refuses.
+    local outcomes = { blocked = true, pending = true, ok = true, pass = true,
+                       ["pass-with-finding"] = true }
+    local ids, order = {}, {}
+    for index, entry in ipairs(LEDGER) do
         for _, field in ipairs({ "id", "surface", "date", "outcome", "detail", "lesson" }) do
             assert(entry[field] and entry[field] ~= "", entry.id .. " has no " .. field)
         end
         assert(not ids[entry.id], "duplicate ledger id " .. entry.id)
         ids[entry.id] = true
-        assert(entry.date:match("^%d%d%d%d%-%d%d%-%d%d$"),
-            entry.id .. " has no ISO date")
+        assert(entry.date:match("^%d%d%d%d%-%d%d%-%d%d$"), entry.id .. " has no ISO date")
         assert(outcomes[entry.outcome], entry.id .. " has an unknown outcome " .. entry.outcome)
         assert(#entry.lesson > 20, entry.id .. " has no lesson worth recording")
+        assert(#entry.detail > 40, entry.id .. " does not say what was run")
+        if entry.outcome == "pass" then
+            assert(not entry.finding,
+                entry.id .. " is a pass and carries a finding: one of the two is wrong")
+        elseif entry.outcome == "pass-with-finding" then
+            assert(entry.finding and #entry.finding > 40,
+                entry.id .. " matched its lines but does not say what complained")
+        end
+        if entry.outcome == "pass" or entry.outcome == "pass-with-finding" then
+            -- A verdict of "n of n exact" has to name the transcript it is exact
+            -- against, or the number means nothing.
+            assert(entry.lines == CANARY_LINES,
+                entry.id .. " keeps its own copy of the transcript instead of the recorded one")
+        end
+        order[entry.surface] = order[entry.surface] or {}
+        table.insert(order[entry.surface], { index = index, entry = entry })
     end
-    -- The two entries this item was asked to record, by surface.
-    local surfaces = {}
-    for _, entry in ipairs(LEDGER) do surfaces[entry.surface] = entry end
-    assert(surfaces["GLua / Garry's Mod"], "the GLua live result is not in the ledger")
-    assert(surfaces["Luau / Roblox"], "the Roblox live result is not in the ledger")
+
+    -- Every surface the item was asked to record is present, and its history is
+    -- still there: v1 first, v2 after it, dates never going backwards. A later
+    -- entry may not be slotted in above an earlier one.
+    for _, surface in ipairs({ "GLua / Garry's Mod", "Luau / Roblox" }) do
+        local history = order[surface]
+        assert(history, "the ledger has no entry for " .. surface)
+        assert(#history >= 2, surface .. " has no v1 entry left under its v2 result")
+        for i = 2, #history do
+            local previous, current = history[i - 1].entry, history[i].entry
+            assert(previous.date <= current.date, string.format(
+                "%s: %s is dated before %s -- the ledger was rewritten, not appended",
+                surface, current.id, previous.id))
+        end
+        assert(history[#history].entry.date > history[1].entry.date,
+            surface .. " has no later entry than its first: nothing was ever re-run")
+    end
+
     for _, entry in ipairs(LEDGER) do
         note(string.format("ledger %s [%s]: %s -- %s", entry.id, entry.outcome,
             entry.surface, entry.lesson))
+        if entry.finding then
+            note(string.format("ledger %s finding: %s", entry.id, entry.finding))
+        end
     end
 end)
 

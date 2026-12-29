@@ -715,8 +715,17 @@ finding instead of re-deriving it:
 
 | id | surface | outcome | lesson |
 | --- | --- | --- | --- |
-| `live-gmod-2026-12-28` | GLua / Garry's Mod | blocked | the VM loader needs `loadstring`, which GMod's sandbox does not expose; the host compiles through `CompileString`, so routing the loader through it is a loader change, not a build option (ticket in flight) |
+| `live-gmod-2026-12-28` | GLua / Garry's Mod | blocked | the VM loader needs `loadstring`, which GMod's sandbox does not expose; the host compiles through `CompileString`, so routing the loader through it is a loader change, not a build option |
 | `live-roblox-2026-12-28` | Luau / Roblox | pending | a Luau interpreter is not a Roblox host: "verified on Roblox" means something ran it there |
+| `live-gmod-2026-12-29` | GLua / Garry's Mod | pass, with a known false positive | the loader fix landed live: `balanced` printed all nine `[LPTEST]` lines exact on the server *and* client realms with no errors, and `max` printed the same nine on both realms and then raised `[ERROR] instrumentation detected` at `gmod-canary-max.lua:147` -- the anti-debug hook guard tripping on the ambient GLua debug hook, ticketed to the guard. The payload was right and the guard was wrong, so it is recorded as a known false positive rather than a pass; a guard that inspects debug hooks has to expect the host to have one installed already |
+| `live-roblox-2026-12-29` | Luau / Roblox | pass | visible builds, both presets: all nine lines exact with no errors (`roblox-canary-balanced:143`, `roblox-canary-max:159`). Hidden builds refuse on Roblox by design (the hoststubs matrix), and Luau has no `debug.gethook`, so the `max` guard is inert there rather than armed -- a hidden build is refused outright instead of being half-guarded |
+
+The nine `[LPTEST]` lines those verdicts are measured against are recorded verbatim
+in the suite (`CANARY_LINES`), so "9/9 exact" means those nine strings in that
+order and nothing else; an entry that claims them has to point at them. Entries are
+appended, never rewritten -- v1 stays under v2 -- and the ledger test fails if a
+later entry is dated before an earlier one, if a `pass` carries a finding, or if a
+match is claimed against a transcript of its own.
 
 And it catalogues what the builder cannot honour, per surface, with today's
 outcome rather than a shrug -- GMod has no dialect at all (`&&`, `||`, `!`, `!=`,

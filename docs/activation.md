@@ -48,7 +48,7 @@ A `--dialect luau|lua52|lua53|cfxlua` build with `--online-payload` and no `--na
 - **Transport** follows the same `--activate-transport` choice as the module path (see *Transport* above, and the per-host bootstraps in [Host wiring recipes](#host-wiring-recipes) below): on the sandboxed dialects this is the host callback `_G.__lp_activate(url, body)`, with the in-process FFI POST available to LuaJIT hosts. The machine binding is the host's `_G.__lp_hwid` (16 bytes) when the host provides one; otherwise a per-build id derived from the build fingerprint — every copy of the build then activates as the same "machine", and the fingerprint does the binding.
 - **Hosts without `io`/`os`** simply never cache: every start is an online one, and a refused machine gets `damaged payload` before any frame is handed over.
 
-`tests/online-pure.lua` covers serve, offline-cached, deny, forged-blob, bad-signature and unsigned-lease cases per dialect.
+`tests/online-pure.lua` covers serve, offline-cached, deny, forged-blob, bad-signature and unsigned-lease cases per dialect — except the offline-cached case on Luau, where the host has no `io` and therefore never caches: there the suite asserts the **cold refusal** on the second start instead, which is the same rule stated from the other side.
 
 See [`server.md`](server.md) and [`getting-started.md`](getting-started.md) to run the reference server.
 

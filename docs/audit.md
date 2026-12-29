@@ -12,6 +12,6 @@ This document summarizes the key architectural decisions, honest limits, and ver
 ## Known Limits
 
 - Pure-Lua builds without `--native-lib` carry their own decoder key; a hostile host can run the decoder directly.
-- Non-LuaJIT dialects do not support `native_*`, `online-payload`, `payload_stages > 1`, `selective`, or `dynamic_compiler`.
+- Non-LuaJIT dialects run the pure-Lua VM: `native_*`, `payload_stages > 1`, `selective` (`--vm selective`/`except`), `--vm off`, and `dynamic_compiler` are refused at build time. `online-payload` is not in that list — without a module the artifact fetches, verifies and mounts the blob itself, which requires `--activate-sign-key` (see [`activation.md`](activation.md), "Pure-Lua online delivery").
 - VM execution on tight loops is hundreds of times slower than native LuaJIT; use `--preset fast` or `--vm selective` for hot code.
 - `libs.antidebug` targets Windows x64 only.

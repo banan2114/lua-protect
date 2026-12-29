@@ -18,6 +18,16 @@ As documented in `README.md` and `docs/audit.md`:
 - `libs.*` targets Windows x64; returning `unsupported platform` on other OSes is expected behavior.
 - An artifact can still be analyzed by a human with a debugger. The goal is to protect time and enable attribution, not to make code mathematically unreadable.
 
+## What is not a security report
+
+A build that did not run on a particular engine, interpreter version or executor
+is a compatibility question: use the *Compatibility / host report* template, and
+check [`docs/support.md`](docs/support.md) for what is already known about that
+host. The same goes for a feature that does not exist yet.
+
+A guard that fires on a **clean** process is different — that is a false positive
+and belongs here.
+
 ## Reporting a vulnerability
 
 Report privately via **Security → Advisories → Report a vulnerability** in this repository. Do not open a public issue before receiving a reply.

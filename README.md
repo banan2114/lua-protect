@@ -158,7 +158,9 @@ release archives and notes from `CHANGELOG.md`.
   (`--secure-online`, LPACT2) is the only one that keeps keys off the machine:
   see [`docs/activation.md`](docs/activation.md).
 
-See [`docs/audit.md`](docs/audit.md) for measurements and rationale.
+See [`docs/audit.md`](docs/audit.md) for measurements and rationale, and
+[`docs/support.md`](docs/support.md) for which hosts and dialects run what —
+including the combinations that build but cannot run.
 
 ## Documentation
 
@@ -172,10 +174,12 @@ See [`docs/audit.md`](docs/audit.md) for measurements and rationale.
 - [`docs/anti-reader.md`](docs/anti-reader.md), [`docs/anti-ai.md`](docs/anti-ai.md), [`docs/attribution.md`](docs/attribution.md) — anti-reader, anti-AI, signed build marks.
 - [`docs/shape.md`](docs/shape.md), [`docs/signatures.md`](docs/signatures.md), [`docs/cover.md`](docs/cover.md) — output shape, static signatures, cover module.
 - [`docs/troubleshooting.md`](docs/troubleshooting.md) — troubleshooting error messages.
+- [`docs/support.md`](docs/support.md) — support matrix: hosts, dialects, features, and what is only contract-tested.
 - [`docs/sensors.md`](docs/sensors.md) — sensors that perturb keys.
 - [`tools/luavm/README.md`](tools/luavm/README.md) — supported Lua dialect subsets.
 - [`examples/protected-app/`](examples/protected-app/README.md) — demo artifacts and `check.lua`.
 - [`docs/audit.md`](docs/audit.md) — measurements, defects, dead ends.
+- [`docs/comparison.md`](docs/comparison.md) — v4 evaluation scores beside other Lua protectors, with the rubric that produced them and what the numbers do not say.
 - [`roadmap.md`](roadmap.md) — remaining work.
 - [`SECURITY.md`](SECURITY.md), [`CONTRIBUTING.md`](CONTRIBUTING.md), [`LICENSE`](LICENSE).
 

@@ -1,0 +1,100 @@
+name: Compatibility / host report
+description: An artifact built fine but ran (or did not run) on a specific host
+labels: ["compatibility"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this when the build succeeded and the question is the **host**: a game
+        engine, an interpreter version, an executor, or an OS.
+
+        Before filing, [`docs/support.md`](https://github.com/banan2114/lua-protect/blob/main/docs/support.md)
+        says what is already known for each host class. A row marked *contract only*
+        is exactly what your run would replace.
+
+        If the artifact was tampered with, refused a valid lease, or a guard accused a
+        clean process of debugging, that is a **security** report — see
+        [SECURITY.md](https://github.com/banan2114/lua-protect/blob/main/SECURITY.md).
+  - type: input
+    id: host
+    attributes:
+      label: Host and version
+      description: The exact host, with the version string it reports.
+      placeholder: Garry's Mod 2023.11 client, Roblox player, Lua 5.4.7, Luau 0.6xx, executor name+version
+    validations:
+      required: true
+  - type: dropdown
+    id: dialect
+    attributes:
+      label: Build dialect
+      options:
+        - lua51 (LuaJIT)
+        - lua52
+        - lua53
+        - luau
+        - cfxlua
+        - auto (not pinned)
+    validations:
+      required: true
+  - type: dropdown
+    id: tier
+    attributes:
+      label: Which build ran
+      description: The tier decides whether the host's global table is involved at all.
+      options:
+        - visible runtime (standard build)
+        - hidden runtime (the default on the VM path)
+        - "`--online-payload` (activation / remote payload)"
+        - not sure
+    validations:
+      required: true
+  - type: textarea
+    id: build
+    attributes:
+      label: Build command
+      description: The full command, flags and `--seed` included, plus the printed size.
+      render: shell
+      placeholder: luajit tools/luaprotect.lua game.lua -o dist/game.lua --dialect luau --preset balanced
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: What happened on the host
+      description: |
+        Ran or not, the exact error text with the file and line, and whether the
+        artifact was loaded by the host's own loader. "Prints 42" is a useful result;
+        say which prints and which do not.
+      placeholder: |
+        Ran: prints the first three lines, then "protected chunk needs its host" at chunk load.
+    validations:
+      required: true
+  - type: dropdown
+    id: works
+    attributes:
+      label: Does anything work on this host?
+      description: A visible build is the control — if it also fails, the problem is the host, not the tier.
+      options:
+        - visible build works, hidden build does not
+        - neither runs
+        - hidden runs but the output differs from plain Lua
+        - did not test the other build
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproducer
+      description: The smallest script that shows it, inline. Not the whole project.
+      render: lua
+    validations:
+      required: true
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checklist
+      options:
+        - label: I read the matching row in `docs/support.md` and this is not already covered
+        - label: I checked whether a visible build runs on the same host
+        - label: This is not a bypass or a false positive (those go to SECURITY.md)
+        - label: I am not attaching third-party code I am trying to unpack

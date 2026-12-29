@@ -1,0 +1,74 @@
+name: Feature request
+description: A capability the builder or the runtime does not have yet
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Two rules shape what gets accepted here: a protection change without a
+        measurement is not considered an improvement, and a technique that is
+        bypassed in a minute is documented rather than sold. If your request is
+        already in [`roadmap.md`](https://github.com/banan2114/lua-protect/blob/main/roadmap.md),
+        say so and add what is missing.
+
+        If instead something is broken, use the **Bug report** or
+        **Compatibility / host report** template.
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: |
+        What are you protecting, on which host, and what fails or costs too much
+        today? A concrete artifact and flag set beats a general wish.
+      placeholder: |
+        A 4000-line FiveM resource on FXServer: `balanced` is fine, but the hot
+        money loop is 40x slower and `selective` is refused for cfxlua.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What you propose
+      description: The behaviour you want, as a flag or API call and its output. Keep the shape of the existing builder.
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - builder option (`tools/luaprotect.lua`)
+        - VM / compiler (`tools/luavm/*`)
+        - host layer (`libs/*`, anti-debug)
+        - native module (`native/ox.c`)
+        - dialect support (`lua52`, `lua53`, `luau`, `cfxlua`)
+        - activation / online payload
+        - docs, tests, tooling
+    validations:
+      required: true
+  - type: textarea
+    id: measure
+    attributes:
+      label: How it could be measured
+      description: |
+        What number would show it works, and what the control is. Sizes and speeds
+        are gated against a pinned baseline; a claim that cannot be measured needs a
+        reason.
+      placeholder: |
+        `balanced` on the 4000-line resource: VM/plain ratio on the hot loop before
+        and after, plus artifact size in bytes.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: What you do instead today, and why it is not enough.
+  - type: checkboxes
+    id: scope
+    attributes:
+      label: Checklist
+      options:
+        - label: I read the Honest Limits in `README.md` and `docs/support.md`
+        - label: This is not already listed in `roadmap.md`, or I added what is missing
+        - label: I understand a protection change without a measurement is not accepted

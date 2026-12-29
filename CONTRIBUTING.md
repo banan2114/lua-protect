@@ -2,6 +2,19 @@
 
 This repository is small and follows three rules: test, measure, and state limits honestly.
 
+## Where a report goes
+
+| what happened | where |
+| --- | --- |
+| the build produced an artifact that is wrong, crashes, or a guard fires on a clean process | *Bug report* issue |
+| the build was fine and the host is the question — engine, interpreter version, executor | *Compatibility / host report* issue; [`docs/support.md`](docs/support.md) lists what is already known per host |
+| a bypass, a false positive, a key leak, or a builder bug on untrusted input | [`SECURITY.md`](SECURITY.md) — private advisory, not a public issue |
+| a capability that does not exist yet | *Feature request* issue, measured against [`roadmap.md`](roadmap.md) |
+
+Pull requests start from `.github/pull_request_template.md`: the gates you ran,
+the before/after numbers if anything measured moved, and the honesty checks (no
+relaxed expectation, no regenerated baseline that only turns a gate green).
+
 ## Before opening a pull request
 
 ```sh

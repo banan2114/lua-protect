@@ -7,7 +7,14 @@ body:
       value: |
         Thanks for reporting. A minimal reproducer saves a ton of time.
 
-        If this is a **protection bypass**, do not post it here — see [SECURITY.md](../blob/main/SECURITY.md).
+        If this is a **protection bypass**, do not post it here — see
+        [SECURITY.md](https://github.com/banan2114/lua-protect/blob/main/SECURITY.md).
+
+        If the build succeeded and the problem is the *host* — a game engine, an
+        interpreter version, an executor — use the **Compatibility / host report**
+        template instead, and check
+        [docs/support.md](https://github.com/banan2114/lua-protect/blob/main/docs/support.md)
+        for what is already known about that host.
   - type: textarea
     id: what
     attributes:

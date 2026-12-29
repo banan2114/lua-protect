@@ -30,6 +30,10 @@ same choice on the module path and in pure Lua:
   command line, the hwid rides in a file), which is why the build refuses
   shell-significant characters in `--activate-url` for this transport only.
 
+Where the callback has to be installed on a given host, how the machine id is
+provided next to it, and the one host where this contract cannot be met at all,
+are in [Host wiring recipes](#host-wiring-recipes) below (Roblox, executors, GMod).
+
 ## Offline Cache
 
 Leases and online blobs are cached locally and verified against the embedded build digest and optional offline budget (`--activate-offline`).
@@ -41,12 +45,225 @@ A `--dialect luau|lua52|lua53|cfxlua` build with `--online-payload` and no `--na
 - **Verification is signature-only.** There is no module secret to check the lease HMAC against, so the artifact verifies the Ed25519ph signature against the issuer public key baked in at build time instead; `--activate-sign-key` is required and an unsigned (76-byte) lease is refused. Knowing one build's secret mints nothing.
 - **The blob mount is a Lua mirror of `ox_payload_mount`** — same LPP1 layout, same checks (magic, pairing digest against the build's `__ps`, contiguous offsets, exact length), then frames are sliced from the blob string instead of copied into a C buffer.
 - **No sealed offline counter.** The cache is the same pair of files (lease hex, blob beside it), but nothing seals them; integrity comes from re-verifying the lease signature on every cached start. `--activate-offline` (the run budget) only exists in the module path and is not applied here; lease expiry still is. Lease expiry is a compare against the host clock, and it has one named corner: `lease_verify` (`native/ox.c`) gates the not-before and expiry checks on `now != 0`, and `ox_now_seconds()` answers 0 when `clock_gettime` fails or the clock reads at the epoch, so a host forced to 1970 skips both — and the `last_seen` rollback guard in the module's cached entry points (`ox_activate_cached`, `ox_activate_cached2`) is gated the same way. A rollback to a non-zero past is the weaker version: the module path refuses a jump of more than five seconds behind `last_seen` (`-9`), while this cache keeps no `last_seen` at all, so here the expiry compare is all there is and the lease simply lands later than its term. Both need a hostile local clock and sit inside the threat model; `--secure-online` keeps no cache and mints a lease per start, so there is no stored lease for a clock change to extend.
-- **Transport** follows the same `--activate-transport` choice as the module path (see *Transport* above): on the sandboxed dialects this is the host callback `_G.__lp_activate(url, body)`, with the in-process FFI POST available to LuaJIT hosts. The machine binding is the host's `_G.__lp_hwid` (16 bytes) when the host provides one; otherwise a per-build id derived from the build fingerprint — every copy of the build then activates as the same "machine", and the fingerprint does the binding.
+- **Transport** follows the same `--activate-transport` choice as the module path (see *Transport* above, and the per-host bootstraps in [Host wiring recipes](#host-wiring-recipes) below): on the sandboxed dialects this is the host callback `_G.__lp_activate(url, body)`, with the in-process FFI POST available to LuaJIT hosts. The machine binding is the host's `_G.__lp_hwid` (16 bytes) when the host provides one; otherwise a per-build id derived from the build fingerprint — every copy of the build then activates as the same "machine", and the fingerprint does the binding.
 - **Hosts without `io`/`os`** simply never cache: every start is an online one, and a refused machine gets `damaged payload` before any frame is handed over.
 
 `tests/online-pure.lua` covers serve, offline-cached, deny, forged-blob, bad-signature and unsigned-lease cases per dialect.
 
 See [`server.md`](server.md) and [`getting-started.md`](getting-started.md) to run the reference server.
+
+## Host wiring recipes
+
+The whole contract is one function and one string. The artifact calls
+
+```lua
+transport(url, body)   -- returns the reply body as a string
+```
+
+through `pcall`, and takes the call's **return value** as the reply: a string is the
+reply, `nil` or a raised error is "no reply" and the cache path decides. It looks
+the function up as `rawget(_G, "__lp_activate")` first and falls back to a bare
+global read of `__lp_activate`; the machine id is read the same way, `rawget(_G,
+"__lp_hwid")` for a **16-byte** string first, then a bare global read, then a
+per-build id (the build fingerprint twice), which makes every copy of that build
+activate as one machine. Both lookups are the emitted block in `tools/luavm.lua`
+(`rawget(_G,'__lp_activate')` / `rawget(_G,'__lp_hwid')`); nothing else is
+consulted, and there is no callback slot anywhere in the contract.
+
+That is small enough to mis-wire, and where it is mis-wired the failure is silent:
+the artifact simply acts as if the network said nothing. Three hosts, and three
+different answers:
+
+| host | wiring below | does the artifact run there today? |
+| --- | --- | --- |
+| Roblox (game server) | `HttpService:PostAsync` on `_G` | **no** -- the build an online path needs is refused on that host (see the recipe) |
+| Executors (UNC `request`) | `request()` on `_G` *and* `getgenv()` | **unverified** -- the shape fits the contract, nothing here has been run on an executor |
+| GMod (GLua) | `http.Fetch` | **no** -- asynchronous callback against a synchronous contract |
+
+### Roblox (`HttpService`)
+
+**Server Script only.** `HttpService` is a server-side service: a `LocalScript`
+cannot make these calls at all, so there is no client-side variant of this recipe
+-- that is a Roblox restriction, not ours. "Allow HTTP Requests" must be enabled
+in Game Settings -> Security, otherwise `PostAsync` raises.
+
+The bootstrap goes in the same script as the artifact, **before** the protected
+chunk runs, so the assignment is in place when activation does its lookup:
+
+```lua
+-- Server Script (a Script, not a LocalScript).
+local HttpService = game:GetService("HttpService")
+
+-- The artifact asks rawget(_G, "__lp_activate") first, so _G is where it looks.
+_G.__lp_activate = function(url, body)
+    local ok, reply = pcall(HttpService.PostAsync, HttpService, url, body)
+    if ok and type(reply) == "string" then
+        return reply
+    end
+    return nil -- no reply, not an error: the cache path decides
+end
+
+-- ... then the protected artifact runs here, in this same script and env.
+```
+
+No `__lp_hwid` is set here, which means the machine id is the build fingerprint
+twice over, and every copy of the build activates as one machine; see the executor
+recipe for what providing one looks like.
+
+The build this wiring is for (no `--native-lib`: the module cannot run on Roblox,
+so this is the pure-Lua path, which means it must carry `--activate-sign-key` and
+is signature-only):
+
+```sh
+luajit tools/luaprotect.lua game.lua -o dist/game.lua \
+  --dialect luau --online-payload \
+  --activate-url https://lic.example.com/payload \
+  --activate-sign-key server-data/signer.key \
+  --activate-transport host
+```
+
+`--activate-url` requires the hidden runtime: a build with `--no-hide-runtime`
+is refused at build time with `activate_url needs the hidden runtime (drop
+--no-hide-runtime)`. That is the whole problem with this recipe.
+
+**Status: the wiring matches the contract; the artifact cannot start on Roblox
+today, so this is not a working path.** The contract itself is covered by
+`tests/online-pure.lua` under a stub transport plus the Luau CLI. But a hidden
+build resolves every builtin at the call site instead of naming it in the body, so
+it needs a route to the standard library through the host's global table -- and on
+Roblox `_G` is a shared bag that carries neither the library nor `getfenv`. So the
+artifact refuses at its up-front guard, before it executes a single instruction and
+before it could call the transport. `tests/hoststubs.lua` pins exactly that split
+(hidden refuses on the Roblox-shaped hosts, visible builds run), and the live v2
+canary recorded the same refusal on a real Roblox host (`tests/corpus.lua`,
+`live-roblox-2026-12-29`: "hidden builds refuse on Roblox by design"). It was
+reproduced locally for this document: this exact online build, with a correctly
+wired `_G.__lp_activate`, dies at the guard and the transport is never called. No
+network round-trip has ever been attempted, because there is nothing to attempt it
+from.
+
+Making it true needs a code change, not a better snippet -- a hidden build that can
+reach a standard library on a host whose `_G` is a bare bag, or an online path that
+does not require the hidden runtime. Neither exists, and nothing in this document
+claims one does.
+
+### Executors with a UNC `request()` (Potassium, Velocity, ...)
+
+Executor environments differ in *which table* the artifact's two lookups can see:
+`rawget(_G, ...)` reads the real `_G`, while the bare fallback resolves through the
+chunk's environment, which some executors point at `getgenv()`. Writing both
+removes the guess:
+
+```lua
+-- Executor bootstrap. UNC's request() returns a table whose Body is the reply
+-- string (nil or an empty string on failure); other executors spell the same
+-- call syn.request / http_request / http.request, same shape.
+local function lp_transport(url, body)
+    local ok, response = pcall(function()
+        return request({ Url = url, Method = "POST", Body = body })
+    end)
+    if not ok or type(response) ~= "table" then return nil end
+    if type(response.Body) ~= "string" or response.Body == "" then return nil end
+    return response.Body
+end
+
+_G.__lp_activate = lp_transport
+if type(getgenv) == "function" then
+    local shared = getgenv()
+    if type(shared) == "table" then shared.__lp_activate = lp_transport end
+end
+```
+
+The machine id is the same story, plus a decision: without one the artifact falls
+back to the build fingerprint, so **every copy of the build activates as the same
+"machine"** and the fingerprint does the binding. To give one install its own
+identity, persist 16 bytes and export them the same dual way. Stored as 32 hex
+characters, because executor text-mode `readfile`/`writefile` are not a byte-safe
+channel:
+
+```lua
+local HWID_PATH = "lua-protect.hwid" -- 32 hex characters on disk
+
+local function hex_to_bytes16(text)
+    if type(text) ~= "string" or #text ~= 32 or text:find("%X") then return nil end
+    local bytes = {}
+    for i = 1, 32, 2 do
+        bytes[#bytes + 1] = string.char(tonumber(text:sub(i, i + 1), 16))
+    end
+    return table.concat(bytes)
+end
+
+local function read_hwid(path)
+    if type(isfile) ~= "function" or type(readfile) ~= "function" then return nil end
+    if not isfile(path) then return nil end
+    local ok, text = pcall(readfile, path)
+    if not ok then return nil end
+    return hex_to_bytes16(text)
+end
+
+local function write_hwid(path, bytes)
+    if type(writefile) ~= "function" or #bytes ~= 16 then return false end
+    local hex = bytes:gsub(".", function(c) return string.format("%02x", c:byte()) end)
+    return pcall(writefile, path, hex)
+end
+
+local hwid = read_hwid(HWID_PATH)          -- only missing or wrong-length regenerates
+if not hwid then
+    local bytes = {}
+    for i = 1, 16 do bytes[i] = string.char(math.random(0, 255)) end
+    hwid = table.concat(bytes)
+    write_hwid(HWID_PATH, hwid)
+end
+
+_G.__lp_hwid = hwid
+if type(getgenv) == "function" then
+    local shared = getgenv()
+    if type(shared) == "table" then shared.__lp_hwid = hwid end
+end
+```
+
+The artifact has to be loaded in the **same environment, after** this bootstrap --
+`loadstring(artifact)()` in the executor, or the artifact pasted below the
+bootstrap in the same script. Loading it in a different script or a different env
+means the lookup finds nothing and the build behaves as if the host were offline.
+
+**Status: contract-compatible by shape, and that is the whole of the evidence.**
+`request()` returns a table whose `Body` is the reply string and both `LPACT1` and
+`LPREP1` replies are plain text, so nothing in the contract is out of reach here.
+It has **not** been run on any executor: the tester's Potassium run was broken on
+the executor side, so there is no live result -- not a passing one, not a failing
+one. The hidden runtime's host requirement from the Roblox recipe applies here
+too, and is equally unverified: the artifact needs the standard library or
+`getfenv` reachable through `_G`, and whether a given executor's global table
+provides either is exactly what nobody has measured yet.
+
+### GMod (GLua): `http.Fetch` cannot satisfy this contract
+
+**Status: unsupported. There is no snippet here that works, so none is given.**
+
+`http.Fetch(url, onSuccess, onFailure)` is asynchronous: it starts the request,
+returns nothing, and hands the body to `onSuccess` later. The transport contract is
+synchronous -- the artifact calls the function and reads its return value. Assign
+the Fetch call to `__lp_activate` and the artifact gets a function that returns
+`nil` immediately, which under the `host` transport means "no reply"; the cache
+path then decides, and an online build never activates. GMod's `http.Post` is
+callback-based in the same way.
+
+The obvious host-side fix -- run the artifact in a coroutine the host owns, let the
+transport yield, and resume it from the Fetch callback with the body -- runs into a
+second wall inside the artifact: the transport is invoked through `pcall` (see the
+emitted block), and on a 5.1-style host like GLua a yield cannot cross a C-call
+boundary, so the resume fails with `attempt to yield across C-call boundary`. So
+the change is not purely host-side. It needs one of: the transport call site
+stopping being a plain `pcall` (a `tools/luavm.lua` change, which would need its own
+guard story), or the protocol gaining a two-phase form -- start a request, poll for
+the reply -- which does not exist. Until one of those lands, a GMod build cannot use
+`--activate-url`.
+
+What does work on GMod today is a **local** build, online mode off: the loader goes
+through `CompileString` (the v1 blocker, fixed -- `tests/corpus.lua` records the fix
+and the canary run, `live-gmod-2026-12-29`), and a GLua-shaped host is the first
+family `tests/hoststubs.lua` covers.
 
 ## Secure online (LPACT2): status and migration
 

@@ -875,6 +875,10 @@ function M.obfuscate(source, options)
             -- materializes the serialized loader program only for the
             -- secure tier. nil when --deser-vm was not passed.
             deser_vm = options.deser_vm,
+            -- PR-A: bind string decryption to the per-run word. On by
+            -- default in the max preset; with it unset the emitted bytes
+            -- are exactly what they were before the flag existed.
+            bind_strings = options.bind_strings,
         })
     end
 

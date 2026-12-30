@@ -100,7 +100,7 @@ for _, key in ipairs({
     "encrypt_strings", "rename_locals", "superops", "hide_runtime", "string_cipher",
     "string_literal", "ai_decoys", "ai_plain", "ai_mark", "provenance", "ai_game", "ai_flood", "ai_vm", "honeypot",
     "pdb", "entry",
-    "obfuscate_loader", "debug_symbols", "anti_debug", "anti_emulator", "anti_tamper", "split_strings", "opaque_predicates", "cff", "proxify",
+    "obfuscate_loader", "debug_symbols", "anti_debug", "anti_emulator", "anti_tamper", "split_strings", "opaque_predicates", "cff", "proxify", "bind_strings",
     "seed", "max_steps", "dynamic_compiler", "bind_probe", "bind_expect",
     "precheck",
     "tamper_probes",
@@ -1254,9 +1254,21 @@ local function resolve_options(options, source)
             error("string_literal must be 'auto', 'esc', 'raw', 'split' or 'mixed'", 2)
         end
     end
+    -- --bind-strings defaults on in the max preset only (explicitly set wins,
+    -- either way): the flag rebinds every string the VM hands out to a per-run
+    -- word, and production builds are what that is for. fast and balanced
+    -- stay off unless --bind-strings is passed. Defaulted here rather than in
+    -- the preset table, like live_decoys, so the preset contents stay honest.
+    if resolved.bind_strings == nil and resolved.preset == "max" then
+        resolved.bind_strings = true
+    end
     require_boolean("native_strings", resolved.native_strings)
+    require_boolean("bind_strings", resolved.bind_strings)
     if resolved.native_strings and resolved.native_lib == nil then
         error("native_strings needs native_lib: ox_vstr() lives in the module", 2)
+    end
+    if resolved.bind_strings and resolved.native_strings == true then
+        io.stderr:write("luaprotect: note: --bind-strings does not cover the native (C) string reader; the Lua-side decode is bound\n")
     end
     if resolved.encrypt_strings == nil then resolved.encrypt_strings = true end
     if resolved.rename_locals == nil then resolved.rename_locals = true end
@@ -1472,6 +1484,10 @@ local function obfuscate_options(resolved, flow, dynamic_compiler, string_mode)
         native_key = resolved.native_key,
         name = resolved.name,
         entropy_keys = resolved.entropy_keys,
+        -- PR-A: bind string decryption to a per-run word drawn at startup
+        -- (--bind-strings). On by default in the max preset; fast and
+        -- balanced stay off unless --bind-strings is passed.
+        bind_strings = resolved.bind_strings,
         -- Resolved-flag plumbing for the VM's secure-tier gate (VM 1c):
         -- preset max (or secure_online/pure_online) enables meta-instructions.
         preset = resolved.preset,
@@ -4189,7 +4205,7 @@ function M.protect(source, options)
     return output, info
 end
 
--- A flat list of 130 flags is a wall. `--help` prints the group a first build
+-- A flat list of 132 flags is a wall. `--help` prints the group a first build
 -- needs plus an index, `--help GROUP` prints one group, `--help all` prints
 -- everything. The flags themselves never depend on the grouping.
 local USAGE_HEADER = [[
@@ -4275,6 +4291,14 @@ local USAGE_GROUPS = {
                              (default) or plain constants -- debug only, literals
                              travel unpooled
   --string-cache N            decoded literals kept in memory, 0 = none (default 64)
+  --bind-strings              bind VM string decryption to a per-run word drawn
+                             at startup: the decoder machinery and the packed
+                             bytes are useless to a static carve replay and the
+                             strings come out as garbage. Lua-side decoder only;
+                             the --native-strings C reader is not covered.
+                             On by default in the max preset; off in fast and
+                             balanced unless requested
+  --no-bind-strings           opt out of the max preset's --bind-strings default
   --string-cipher NAME       stream cipher for the artifact's string decoder:
                              auto (default, drawn per build), chacha or xtea
   --string-literal NAME      how ciphertext is written as a Lua literal:
@@ -4983,6 +5007,8 @@ local function cli_main()
             opts.vm_strings = need_value(i, a); i = i + 1
         elseif a == "--string-cache" then
             opts.string_cache = need_number(i, a); i = i + 1
+        elseif a == "--bind-strings" then opts.bind_strings = true
+        elseif a == "--no-bind-strings" then opts.bind_strings = false
         elseif a == "--name" then
             opts.name = need_value(i, a); i = i + 1
         elseif a == "--pdb" then

@@ -48,16 +48,20 @@ M.TRANSPARENT = {
 
 -- Rebuild a virtualised literal from its pool descriptor. The STR handler and
 -- every key-carrying superinstruction go through this one generator, so the
--- descriptor format cannot drift between them.
-function M.literal_stmt(idx, target, cache, tag)
+-- descriptor format cannot drift between them. `bind` (PR-A --bind-strings)
+-- subtracts the per-run pad, byte-identical to STR_BODY_BIND's expression:
+-- the pool bytes carry it after the load-time re-key, so every pool reader
+-- has to take it off.
+function M.literal_stmt(idx, target, cache, tag, bind)
     tag = tag or ""
     local d, sel, ln, off, s, t, j =
         "d" .. tag, "sel" .. tag, "ln" .. tag, "off" .. tag,
         "s" .. tag, "t" .. tag, "j" .. tag
+    local pad = bind and ("-((((__EK or 1)*2654435761+(" .. off .. "+" .. j .. ")*97+104729)%2147483647)%256)") or ""
     local sel_stmts = "local " .. sel .. "=math.floor(" .. d .. "/__DSS)%256 local " .. ln .. "=math.floor(" .. d .. "/__DLN)%8192 local " .. off .. "=math.floor(" .. d .. "/__DOFF)%4294967296 " ..
         "local " .. s .. "=__vpool:sub(" .. off .. "+1," .. off .. "+" .. ln .. ") local " .. t .. "={} " ..
         "for " .. j .. "=1," .. ln .. " do " .. t .. "[" .. j .. "]=string.char((" .. s .. ":byte(" .. j ..
-        ")-" .. sel .. "-((" .. off .. "+" .. j .. ")*11)%256)%256) end " ..
+        ")-" .. sel .. "-((" .. off .. "+" .. j .. ")*11)%256" .. pad .. ")%256) end " ..
         "local v" .. tag .. "=table.concat(" .. t .. ") "
     local unfold = "local " .. d .. "=__vdesc[" .. idx .. "] " .. sel_stmts
     if not cache then
@@ -380,7 +384,7 @@ function M.catalogue(opts)
 
     local capture = {}
     local function lit(idx, tag)
-        return M.literal_stmt(idx, "k" .. tag, opts.cache ~= false, tostring(tag))
+        return M.literal_stmt(idx, "k" .. tag, opts.cache ~= false, tostring(tag), opts.bind)
     end
     for name, body in pairs(handler_bodies(lit)) do capture[name] = body end
 

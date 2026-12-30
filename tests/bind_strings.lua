@@ -1,0 +1,196 @@
+-- Regression test for --bind-strings: the load-time re-key adds a per-run pad
+-- to the pool bytes and to the constant-table strings; every reader has to
+-- subtract it again or the build decodes mojibake.
+--
+-- Background: the STR handler (and the constant-table reader) were bound from
+-- the start, but the inline pool decoder used by key-carrying
+-- superinstructions (GTABKS and friends, tools/luavm/superops.lua) was not,
+-- so pooled-superinstruction handlers read re-keyed bytes straight through.
+-- The visible symptom was a run-dependent crash: with the drawn __EK such
+-- that the pad was zero on the bytes of one particular pool entry, every
+-- string decoded fine; otherwise the lookup returned nil and the call
+-- crashed -- about 1 run in 8 on the sample build. The fixed-__EK sweep
+-- (0..39 all failing, 2147483646 passing) is reproduced here as fixed
+-- values, so the test does not depend on the draw.
+--
+-- What is asserted:
+--   * literal_stmt(bind) round-trips the literal for fixed __EK values,
+--     including the former failures (16777216, 123456789, 210403328, 65536)
+--     and the extremes (0, 1, 2147483646 = modulus - 1, 2147483647);
+--   * the STR bind decoders (the twin the superinstruction body must match)
+--     round-trip the same pool for the same values;
+--   * the pad expression is byte-identical to STR_BODY_BIND's modulo the
+--     descriptor-local variable names (constants, grouping and operand
+--     order included);
+--   * the unbound path emits no __EK at all (base builds stay
+--     byte-identical);
+--   * end-to-end VM builds with --bind-strings (hidden and visible)
+--     produce the right result, for several seeds.
+local vm = require("tools.luavm")
+local superops = require("tools.luavm.superops")
+local total, failed = 0, 0
+
+local function test(name, fn)
+    total = total + 1
+    local ok, err = pcall(fn)
+    if ok then print("ok   - " .. name)
+    else failed = failed + 1; print("FAIL - " .. name .. ": " .. tostring(err)) end
+end
+
+-- Pool packing twin of the emitter's pack (masked with sel + position*11).
+-- `offset` counts gap bytes before this entry, like the emitter does.
+local function pack_pool(text, sel, offset)
+    local bytes = {}
+    for j = 1, #text do
+        offset = offset + 1
+        bytes[j] = string.char((text:byte(j) + sel + (offset * 11) % 256) % 256)
+    end
+    return table.concat(bytes), offset
+end
+
+-- Load-time re-key twin (pool half of superops.bind.rekey), fixed __EK.
+local function rekey_pool(pool, ek)
+    local bytes = {}
+    for j = 1, #pool do
+        bytes[j] = string.char(
+            (pool:byte(j) + (ek * 2654435761 + j * 97 + 104729) % 2147483647 % 256) % 256)
+    end
+    return table.concat(bytes)
+end
+
+-- (sel, ln, off) bit positions, from DESC_PERMS.
+local LAYOUT_A = { sel = 0, ln = 8, off = 21 }
+local LAYOUT_B = { sel = 45, ln = 0, off = 13 }
+local DSS, DLN, DOFF = 2 ^ LAYOUT_A.sel, 2 ^ LAYOUT_A.ln, 2 ^ LAYOUT_A.off
+local DSS_B, DLN_B, DOFF_B = 2 ^ LAYOUT_B.sel, 2 ^ LAYOUT_B.ln, 2 ^ LAYOUT_B.off
+
+local function descriptor(off_before, length, sel, layout)
+    return off_before * 2 ^ layout.off + length * 2 ^ layout.ln + sel * 2 ^ layout.sel
+end
+
+local function eval_env(snippet, env)
+    local chunk, err = loadstring(snippet)
+    assert(chunk, err)
+    env.math, env.string, env.table = math, string, table
+    setfenv(chunk, env)
+    return chunk()
+end
+
+local EK_VALUES = { 0, 1, 255, 256, 65536, 16777216, 123456789, 210403328, 2000000000, 2147483646, 2147483647 }
+local LITERAL = "pool-probe-content-7432"
+
+local function roundtrip_case(layout, dss, dln, doff, literal, sel, gap, ek)
+    local pool = pack_pool(literal, sel, gap)
+    -- gap filler bytes ahead of the string, exactly like the emitter leaves
+    local padded = ("A"):rep(gap) .. pool
+    local rekeyed = rekey_pool(padded, ek)
+    local desc = descriptor(gap, #literal, sel, layout)
+    local env = {
+        __DSS = dss, __DLN = dln, __DOFF = doff,
+        __vpool = rekeyed, __vdesc = { desc },
+        __EK = ek, a = 1,
+        __vcache = {}, __vq = {}, __VLIMIT = 64,
+    }
+    -- superinstruction inline decoder (bind), cache and no-cache forms
+    for _, cache in ipairs({ false, true }) do
+        local snippet = superops.literal_stmt(1, "k1", cache, "1", true)
+        local out = eval_env(snippet .. " return k1", env)
+        assert(out == literal,
+            string.format("literal_stmt (cache=%s) ek=%d: got %q, expected %q",
+                tostring(cache), ek, tostring(out), literal))
+    end
+    -- STR bind twins (cached and transient), same harness, same expectation
+    for _, variant in ipairs({ superops.bind.str_body, superops.bind.str_body_transient }) do
+        local captured
+        env.push = function(v) captured = v end
+        eval_env(variant, env)
+        assert(captured == literal,
+            string.format("STR twin ek=%d: got %q, expected %q", ek, tostring(captured), literal))
+    end
+end
+
+for _, ek in ipairs(EK_VALUES) do
+    test(("literal_stmt + STR bind round-trip for __EK=%d (layout A)"):format(ek), function()
+        roundtrip_case(LAYOUT_A, DSS, DLN, DOFF, LITERAL, 42, 0, ek)
+    end)
+    test(("literal_stmt + STR bind round-trip for __EK=%d (layout B, 7 leading bytes)"):format(ek), function()
+        roundtrip_case(LAYOUT_B, DSS_B, DLN_B, DOFF_B, LITERAL, 42, 7, ek)
+    end)
+end
+test("pad expression is byte-identical to STR_BODY_BIND's, modulo descriptor-local names", function()
+    local str_body = superops.bind.str_body
+    local anchor = "((((__EK or 1)*2654435761+(off+j)*97+104729)%2147483647)%256)"
+    assert(str_body:find(anchor, 1, true), "STR bind pad anchor not found")
+    local snippet = superops.literal_stmt(1, "k1", false, "1", true)
+    local tagged = "((((__EK or 1)*2654435761+(off1+j1)*97+104729)%2147483647)%256)"
+    assert(snippet:find(tagged, 1, true), "literal_stmt pad is not the STR bind pad, modulo local names")
+end)
+test("unbound literal_stmt emits no __EK at all (base builds stay byte-identical)", function()
+    local snippet = superops.literal_stmt(1, "k1", false, "", false)
+    assert(snippet:find("__EK", 1, true) == nil, "unbound literal_stmt speaks __EK")
+    snippet = superops.literal_stmt(1, "k1", true, "")
+    assert(snippet:find("__EK", 1, true) == nil, "bind-less literal_stmt speaks __EK")
+end)
+
+-- End-to-end: the emitted VM build runs with the per-run draw (both loader
+-- modes) and produces the right value; several seeds.
+local E2E = [[
+local function greet(name) return "hello " .. name end
+local values = {}
+for i = 1, 8 do values[i] = (i * 7) % 13 end
+local t = {concat = table.concat}
+return greet("world") .. "|" .. t.concat(values, ",") .. "|" .. #"pool-probe-content-7432"
+]]
+for _, seed in ipairs({ 11, 29, 101 }) do
+    test(("end-to-end --bind-strings, hidden loader, seed %d"):format(seed), function()
+        local program = vm.compile(E2E)
+        local chunk = assert(loadstring(vm.emit(program, "e2e.lua", { seed = seed, bind_strings = true })))
+        local result = chunk()
+        assert(result == "hello world|7,1,8,2,9,3,10,4|23",
+            "unexpected result: " .. tostring(result))
+    end)
+    test(("end-to-end --bind-strings, visible runtime, seed %d"):format(seed), function()
+        local program = vm.compile(E2E)
+        local chunk = assert(loadstring(vm.emit(program, "e2e.lua", { seed = seed, bind_strings = true, hide_runtime = false })))
+        local result = chunk()
+        assert(result == "hello world|7,1,8,2,9,3,10,4|23",
+            "unexpected result: " .. tostring(result))
+    end)
+end
+
+-- Dynamic-compiler path: a program that calls loadstring routes to the VM's
+-- internal dynamic compiler, whose output prototypes mount through the
+-- append source (APPEND_SOURCE_BIND). The appended constant is re-encoded at
+-- mount time and read back through __spdecode, so this exercises the one
+-- path where the per-run word crosses an extra chunk boundary. A standalone
+-- replay gets it wrong (the fetch fallback is nonzero, the mount fallback
+-- zero); the loader binds both. Regression for the scope bug where the
+-- runtime passed a chunk-local `__ek` (a global read inside the loaded
+-- runtime, i.e. nil) instead of its `__EK` parameter -- the hidden build
+-- printed mojibake while the visible one happened to work through upvalue
+-- capture.
+local DYNE2E = [[
+local f = loadstring("return 'mk-appended-marker-xxyyzz-99'")
+return f()
+]]
+for _, seed in ipairs({ 11, 29 }) do
+    test(("end-to-end --bind-strings, dynamic compiler, hidden, seed %d"):format(seed), function()
+        local program = vm.compile(DYNE2E)
+        local chunk = assert(loadstring(vm.emit(program, "dyne2e.lua",
+            { seed = seed, bind_strings = true, dynamic_compiler = true })))
+        local result = chunk()
+        assert(result == "mk-appended-marker-xxyyzz-99",
+            "unexpected result: " .. tostring(result))
+    end)
+    test(("end-to-end --bind-strings, dynamic compiler, visible, seed %d"):format(seed), function()
+        local program = vm.compile(DYNE2E)
+        local chunk = assert(loadstring(vm.emit(program, "dyne2e.lua",
+            { seed = seed, bind_strings = true, hide_runtime = false, dynamic_compiler = true })))
+        local result = chunk()
+        assert(result == "mk-appended-marker-xxyyzz-99",
+            "unexpected result: " .. tostring(result))
+    end)
+end
+
+print(("%d passed, %d failed"):format(total - failed, failed))
+if failed > 0 then os.exit(1) end

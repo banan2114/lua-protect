@@ -99,12 +99,17 @@
     /* Hero: a decorative grunge banner behind the real HTML headline. The
        raster carries no text -- the wordmark and the h1 stay in HTML, so
        nothing is duplicated -- and it is a background, not an <img>, so it
-       cannot swallow a click. The subject sits right of centre, which is why
-       the photo is positioned 72% (68% on narrow screens) and the left stays
-       dark: two overlays above the image and below the content, a left-to-right
-       shade that keeps the headline and the eyebrow readable, and a bottom fade
-       into --bg so the section ends with no seam. No border under the hero any
-       more: the fade is the boundary. */
+       cannot swallow a click. The raster is sized by its height (auto 100%),
+       so the whole figure is in frame and anchored to the right edge instead
+       of being cropped top and bottom by `cover`; the width then follows the
+       art's own 16:9-ish ratio and whatever the hero does not reach stays
+       --bg, which is the colour the left shade already darkens over. Two
+       overlays sit above the image and below the content: a left-to-right
+       shade that keeps the headline and the eyebrow readable, and a bottom
+       fade into --bg so the section ends with no seam. Narrow screens cap the
+       height at 46% and pin the art to the top right so a tall phone hero
+       cannot stretch one grunge wall across the whole section. No border under
+       the hero any more: the fade is the boundary. */
     .hero {
       padding: 76px 0 60px;
       background-color: var(--bg);
@@ -112,12 +117,16 @@
         linear-gradient(90deg, rgba(10, 10, 12, 0.82) 0%, rgba(10, 10, 12, 0.35) 55%, rgba(10, 10, 12, 0.05) 100%),
         linear-gradient(180deg, rgba(15, 16, 18, 0) 58%, var(--bg) 100%),
         url("assets/lua-protect-grunge-banner.jpg");
-      background-size: cover;
-      background-position: center, center, 72% 50%;
+      background-size: auto 100%;
+      background-position: center, center, right center;
       background-repeat: no-repeat;
     }
     @media (max-width: 820px) {
-      .hero { background-position: center, center, 68% center; }
+      /* per layer on purpose: a single `auto 46%` would size the two gradient
+         layers to 46% of the height as well (gradients have no intrinsic size,
+         so `auto` is 100%), which would paint the shade and the fade as a
+         centred 46% band and leave the headline unshaded. */
+      .hero { background-size: 100% 100%, 100% 100%, auto 46%; background-position: center, center, right top; }
     }
     .eyebrow {
       font-family: var(--mono);

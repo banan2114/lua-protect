@@ -60,7 +60,7 @@ luajit tools/luaprotect.lua game/script.lua -o dist/script.lua --preset max \
     --native-lib native/libox.so --native-guard
 ```
 
-Flag reference by group: `--help`, `--help native`, `--help all` (all 133 flags).
+Flag reference by group: `--help`, `--help native`, `--help all` (all 134 flags).
 CLI exit codes: 0 — built, 1 — build failed, 2 — invalid command line.
 
 ## Presets
@@ -94,6 +94,7 @@ See [`docs/vm-select.md`](docs/vm-select.md) for boundary rules and measurements
 ## Commonly Used Flags
 
 - `--bind-strings` — per-run word (heap address + wall clock) threaded through the VM string decode; on by default in `max` (`--no-bind-strings` opts out), off in `fast`/`balanced`. A consistency link / speed bump, **not** a secret: the word is `r+t` (predictable-ish; the effective space is small enough that an offline sweep is feasible). Lua-side decoder only (`--native-strings` is not covered). See [`docs/api.md`](docs/api.md).
+- `--stateful-decode` — opt-in chain pad over the load-time strings (pool + load-time constants): the decode pad is a position-indexed chain folded from the same per-run word, so a replay that reimplements the position pad alone gets garbage. Off by default everywhere; composes with `--bind-strings` (chained, bind first). Lua-side decoder only (`--native-strings` is not covered); dynamically mounted (dynamic-compiler) constants are outside the chain. A consistency link / replay barrier, **not** a secret. See [`docs/api.md`](docs/api.md).
 - `--bind-auto` / `--bind-probe EXPR --bind-expect V` — bind payload opening to the host environment; `--precheck name,name...` re-evaluates marked functions at startup and folds their returns into the payload key; `--tamper-probes name,name...` folds observed host-behaviour probes into the same key; `--deser-vm` ships the payload's program description as a serialized program a tiny stack machine executes at load (all secure tier, VM only; see [`docs/api.md`](docs/api.md)). `--bind-digest` opts into a per-slice fingerprint of the runtime's own compiled functions, so a foreign LuaJIT (or a patched host) either runs as the target host it was built on or refuses loudly / dies as `damaged payload` — never a clean run on the wrong host (lua51, hidden runtime, VM mode only; off by default; rebuild on each target host).
 - `--anti-emulator` — checks against foreign Lua runtimes and sandboxes; run `luajit tools/hostcheck.lua` before shipping.
 - `--native-lib PATH` — keep keys inside `.so`/`.dll`; `--native-embed` packs it into one file, `--native-guard` adds tracer/DR/hook/HMAC checks, `--native-sealed` seals the code digest.

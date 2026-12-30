@@ -51,13 +51,17 @@ M.TRANSPARENT = {
 -- descriptor format cannot drift between them. `bind` (PR-A --bind-strings)
 -- subtracts the per-run pad, byte-identical to STR_BODY_BIND's expression:
 -- the pool bytes carry it after the load-time re-key, so every pool reader
--- has to take it off.
-function M.literal_stmt(idx, target, cache, tag, bind)
+-- has to take it off. `sd` (PR-C --stateful-decode) subtracts the chain pad
+-- the same way: the pool bytes carry it after the load-time chain pass, so
+-- every pool reader has to take it off too. The two pads chain.
+function M.literal_stmt(idx, target, cache, tag, bind, sd)
     tag = tag or ""
     local d, sel, ln, off, s, t, j =
         "d" .. tag, "sel" .. tag, "ln" .. tag, "off" .. tag,
         "s" .. tag, "t" .. tag, "j" .. tag
     local pad = bind and ("-((((__EK or 1)%2147483647*48271+(" .. off .. "+" .. j .. ")*97+104729)%2147483647)%256)") or ""
+    local pad_sd = sd and ("-__sdp(" .. off .. "+" .. j .. ")") or ""
+    pad = pad .. pad_sd
     local sel_stmts = "local " .. sel .. "=math.floor(" .. d .. "/__DSS)%256 local " .. ln .. "=math.floor(" .. d .. "/__DLN)%8192 local " .. off .. "=math.floor(" .. d .. "/__DOFF)%4294967296 " ..
         "local " .. s .. "=__vpool:sub(" .. off .. "+1," .. off .. "+" .. ln .. ") local " .. t .. "={} " ..
         "for " .. j .. "=1," .. ln .. " do " .. t .. "[" .. j .. "]=string.char((" .. s .. ":byte(" .. j ..
@@ -384,7 +388,7 @@ function M.catalogue(opts)
 
     local capture = {}
     local function lit(idx, tag)
-        return M.literal_stmt(idx, "k" .. tag, opts.cache ~= false, tostring(tag), opts.bind)
+        return M.literal_stmt(idx, "k" .. tag, opts.cache ~= false, tostring(tag), opts.bind, opts.sd)
     end
     for name, body in pairs(handler_bodies(lit)) do capture[name] = body end
 

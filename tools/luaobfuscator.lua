@@ -882,6 +882,9 @@ function M.obfuscate(source, options)
             -- --bind-digest: the slice fingerprints, the canaries and the
             -- fetch-time check all live in the VM emission; see luavm.lua.
             bind_digest = options.bind_digest,
+            -- PR-C: --stateful-decode, chain pad for the load-time strings
+            -- (pool + load-time constants). Opt-in; off by default.
+            stateful_decode = options.stateful_decode,
         })
     end
 

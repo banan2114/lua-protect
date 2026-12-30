@@ -359,6 +359,8 @@
         <button class="nav-item" data-page="cli">CLI &amp; API</button>
         <button class="nav-item" data-page="oracle">Oracle Tool</button>
         <button class="nav-item" data-page="signatures">Static Signatures</button>
+        <button class="nav-item" data-page="support">Support Matrix</button>
+        <button class="nav-item" data-page="comparison">Comparison</button>
         <button class="nav-item" data-page="limits">Honest Limits</button>
         <button class="nav-item" data-page="troubleshooting">Troubleshooting</button>
       </div>
@@ -659,6 +661,21 @@ local artifact, info = luaprotect.protect(source, {
         <div class="doc-kicker">Reference</div>
         <h1>Static Signatures (<code>tools/signatures.lua</code>)</h1>
         <p>Checks generated artifacts for accidental signature leaks — such as the long contiguous alphanumeric runs that form when base64 runtime blocks are concatenated without a separator. Verified by <code>tests/signatures.lua</code>.</p>
+      </article>
+
+      <article class="doc-page" id="page-support">
+        <div class="doc-kicker">Reference</div>
+        <h1>Support Matrix</h1>
+        <p>What runs where, and what this repository actually checks: hosts by dialect, features by evidence level &mdash; <strong>verified in CI</strong>, <strong>recorded live</strong>, <strong>contract only</strong> (the shape is documented and tested, nothing was run there), or <strong>refused</strong> with the error quoted. A green CI leg says the shape is right on that class of host; it is not a claim about a specific game engine or executor.</p>
+        <p>The tables live in <a href="https://github.com/banan2114/lua-protect/blob/main/docs/support.md">docs/support.md on GitHub &rarr;</a> and are not copied here, so there is one place to keep them right.</p>
+      </article>
+
+      <article class="doc-page" id="page-comparison">
+        <div class="doc-kicker">Reference</div>
+        <h1>Comparison</h1>
+        <p>How the v4 rubric scores this project against three closed tools, in two labelled columns: <strong>Core /80</strong> (protection, compatibility, maturity, performance and control, ecosystem) and <strong>Total /100</strong> (those five plus open / local and activation, 10 each). A pair is never printed bare.</p>
+        <p>The headline is the gap: <code>lua-protect</code> ties Prometheus on Total (58.0) and trails it by 7.0 on Core (41.0 vs 48.0), because the tie comes from being open and self-hostable rather than from what the artifact resists. Its own score is self-assessed, so it is marked &dagger; and is not the same measurement as the other three.</p>
+        <p>The scores, the rubric weights and the caveats are in <a href="https://github.com/banan2114/lua-protect/blob/main/docs/comparison.md">docs/comparison.md on GitHub &rarr;</a>.</p>
       </article>
 
       <article class="doc-page" id="page-limits">

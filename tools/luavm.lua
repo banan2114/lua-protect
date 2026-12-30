@@ -6068,7 +6068,7 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
             " end" ..
             " return __h end"
         loader_stmts[#loader_stmts + 1] =
-            "__bdc=function(__fn,__i);" ..
+            "__bdc=function(__fn,__i)" ..
             " local __hd=string[" .. dump_name .. "];" ..
             " if __cdl==-1 then" ..                                 -- classifier in progress
             "  if type(__hd)~='function' then __ldd=nil; return end;" ..

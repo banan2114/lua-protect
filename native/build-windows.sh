@@ -25,12 +25,16 @@ fi
 # describe a different module than the artifact that was built beside it (the
 # builder passes the same file to --native-names-from). Delete it, or set
 # OX_NAMES=new, to draw a fresh map -- then rebuild the artifact in the same run.
-NAMES_DEFINE=""
+#
+# The define travels as a positional parameter rather than a variable spliced
+# into the compile line: `"$@"` expands one word per entry, so the flag is
+# neither re-split nor quoted into an empty argument when names are off.
+set -- -DOX_BUILD_EXPIRES="$EXPIRES"
 if [ -n "${OX_NAMES:-}" ]; then
     if [ ! -f ox_names.h ] || [ "${OX_NAMES}" = "new" ]; then
         "$LUAJIT" ../tools/native.lua names --out ox_names.h
     fi
-    NAMES_DEFINE="-DOX_HAS_NAMES"
+    set -- -DOX_HAS_NAMES "$@"
     echo "export names: ox_names.h"
 fi
 
@@ -80,7 +84,7 @@ fi
 "$CC" -shared -O2 -fvisibility=hidden -static-libgcc -fno-ident -Wno-multichar \
     -fno-asynchronous-unwind-tables -fno-unwind-tables -Wl,--build-id=none \
     -Wl,--dynamicbase,--nxcompat,--high-entropy-va \
-    $NAMES_DEFINE -DOX_BUILD_EXPIRES="$EXPIRES" -o ox.dll ox.c -ladvapi32 -lbcrypt
+    "$@" -o ox.dll ox.c -ladvapi32 -lbcrypt
 
 # Best effort, like the .bat (strip ... 2>nul): a missing strip must not fail
 # a build whose DLL is already good.
@@ -107,7 +111,7 @@ if [ -n "$CC32" ]; then
     # with binutils 2.47, i386pe ld fails the whole link with "unrecognized
     # option '--high-entropy-va'" -- the 32-bit PE target has no such field.
     # shellcheck disable=SC2086
-    if $CC32 -shared -O2 -fvisibility=hidden -static-libgcc -fno-ident -Wno-multichar -fno-asynchronous-unwind-tables -fno-unwind-tables -Wl,--build-id=none -Wl,--dynamicbase,--nxcompat $NAMES_DEFINE -DOX_BUILD_EXPIRES="$EXPIRES" -o ox32.dll ox.c -ladvapi32 -lbcrypt; then # nosemgrep: bash.lang.correctness.unquoted-variable-expansion-in-command -- intentional word splitting of $CC32, see the comment above (shellcheck SC2086 disabled too)
+    if $CC32 -shared -O2 -fvisibility=hidden -static-libgcc -fno-ident -Wno-multichar -fno-asynchronous-unwind-tables -fno-unwind-tables -Wl,--build-id=none -Wl,--dynamicbase,--nxcompat "$@" -o ox32.dll ox.c -ladvapi32 -lbcrypt; then # nosemgrep: bash.lang.correctness.unquoted-variable-expansion-in-command -- intentional word splitting of $CC32, see the comment above (shellcheck SC2086 disabled too)
         _strip32=$(printf '%s' "$CC32" | cut -d' ' -f1)
         _strip32=${_strip32%gcc}strip
         command -v "$_strip32" >/dev/null 2>&1 && "$_strip32" --remove-section=.comment ox32.dll 2>/dev/null || true

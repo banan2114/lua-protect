@@ -155,6 +155,35 @@ test("init creates keys and a config the server can run from", function()
         "the summary does not point at the next command:\n" .. out)
 end)
 
+test("init leaves config.env 0600 and server-data 0700", function()
+    -- The admin token lives in config.env, so it is a secret like the keys:
+    -- 0600 on the file and 0700 on the directory that holds it. Windows has
+    -- no chmod (init is best effort there), so this is a POSIX assertion.
+    if package.config:sub(1, 1) == "\\" then
+        skip("init leaves config.env 0600 and server-data 0700", "no chmod on Windows")
+        return
+    end
+    local data = DIR .. "/basic"
+    local function mode_of(path)
+        -- %a: the permission bits as octal, e.g. 600 / 700.
+        local out = capture("test -e " .. string.format("%q", path)
+            .. " && stat -c '%a' " .. string.format("%q", path) .. " 2>/dev/null")
+        return (out or ""):match("(%d+)")
+    end
+    local dir_mode = mode_of(data)
+    local config_mode = mode_of(data .. "/config.env")
+    assert(dir_mode, "stat found neither " .. data)
+    assert(config_mode, "stat found no config.env")
+    assert(dir_mode == "700", "server-data is " .. dir_mode .. ", want 700")
+    assert(config_mode == "600", "config.env is " .. config_mode .. ", want 600")
+    -- The keys were already 0600 before this change: keep them pinned too, so
+    -- a later refactor that drops chmod600 cannot pass by fixing the new one.
+    for _, name in ipairs({ "secret.key", "signer.key", "master.key" }) do
+        local mode = mode_of(data .. "/" .. name)
+        assert(mode == "600", name .. " is " .. tostring(mode) .. ", want 600")
+    end
+end)
+
 test("init refuses to overwrite a live directory without --force", function()
     local data = DIR .. "/basic"
     local first = read_file(data .. "/signer.key")

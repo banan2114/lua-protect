@@ -307,7 +307,7 @@ curl -X POST -H "Authorization: Bearer $ACTIVATION_ADMIN_TOKEN" \
 
 | method | path | what |
 |---|---|---|
-| GET | `/admin/status` | counters, pending ids, revoked builds, mode, subscriptions + expired |
+| GET | `/admin/status` | counters, pending ids, revoked builds, mode, subscriptions + expired, `max_connections` and `shed_connections` (how many connections the cap turned away) |
 | GET | `/admin/requests` | every machine that ever asked, with first/last time |
 | POST | `/admin/approve` | `{"hwid": …, "force": false, "days": 30}` — let the machine in; `days` makes it a subscription (answer: `expires`) |
 | POST | `/admin/deny` | `{"hwid": …}` — refuse it from now on |
@@ -477,6 +477,7 @@ artifact loads.
 | `ACTIVATION_NONCE_WINDOW` | lease length | seconds a used nonce is remembered; shorter than the lease is raised to it |
 | `ACTIVATION_RATE` | `5` | accepted requests per second per client address (`0` = off) |
 | `ACTIVATION_BURST` | `20` | how many may arrive at once |
+| `ACTIVATION_MAX_CONNECTIONS` | `128` | live sockets at once; past the cap a connection is answered `503` and closed without a thread. A socket also has a 10-second header timeout, so a client that opens one and stalls cannot hold a slot |
 | `ACTIVATION_DENY_FP` | — | revoked build fingerprints, comma separated 16-hex; their requests get `error=revoked` |
 | `ACTIVATION_HONEYPOT_TAGS` | — | canary tags planted by `--honeypot` builds (16-hex, comma separated); presenting one is logged under `honeypots` in `/admin/status` and refused like a denial, never leased |
 | `ACTIVATION_STORE` | — | JSON file for nonces and machines; unset = memory only. Two files live beside it: `.nonces` (the fsynced append log) and `.bak` (the previous snapshot) -- see "What the store keeps on disk" |

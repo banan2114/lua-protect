@@ -815,16 +815,41 @@ class StoreBatching(HermeticCase):
         self.assertIn(HWID.hex(), data["approvals"])
         self.assertIn(HWID.hex(), data["requests"])
 
-    def test_a_kill_keeps_the_nonce_and_loses_the_bookkeeping(self):
-        # The defined loss window: the accepted nonce is on disk (fsynced
-        # append before the reply), the request-log entry is not (batched).
+    def test_a_kill_keeps_the_nonce_and_loses_later_bookkeeping(self):
+        # The defined loss window, narrowed on 2026-12-30: a kill keeps the
+        # accepted nonce (fsynced append before the reply) and loses everything
+        # the batch still owes. It used to lose the request-log entry too; a NEW
+        # machine now forces a snapshot (the quota is counted in distinct
+        # machines, and a forgotten one registers again for free), so the window
+        # only covers bookkeeping written after that machine was already known.
+        # This test holds the machine known first, which is what isolates the
+        # part that is still batched.
         store = self.store(FLUSH_SECONDS=3600, FLUSH_EVENTS=1000)
-        store.note_request(HWID, FP, TAG, 1000)
+        store.machines[HWID.hex()] = 1            # known: no snapshot on accept
         self.assertIsNone(store.accept(NONCE, HWID, 0, int(time.time())))
+        store.note_request(HWID, FP, TAG, 1000)   # after the accept: batched
         del store                            # no close(): a kill, not a stop
         again = server.Store(self.path, window=600)
         self.assertIn(NONCE.hex(), again.nonces)
         self.assertEqual(again.requests, {})
+
+    def test_a_new_machine_is_in_the_snapshot_before_the_reply(self):
+        # A crash right after the reply, with no close() and no batch flush,
+        # must not forget the machine: the quota would let it register again
+        # and the cap would be a suggestion.
+        store = self.store(FLUSH_SECONDS=3600, FLUSH_EVENTS=1000)
+        self.assertIsNone(store.accept(NONCE, HWID, 0, int(time.time())))
+        del store                            # no close(): a kill, not a stop
+        again = server.Store(self.path, window=600)
+        self.assertEqual(again.machines.get(HWID.hex()), 1)
+        self.assertIn(NONCE.hex(), again.nonces)
+        # ... and the count keeps counting: a second lease for the same machine
+        # is a number, not a new machine.
+        self.assertIsNone(again.accept(b"\x07" * 8, HWID, 0, int(time.time())))
+        again.close()
+        third = server.Store(self.path, window=600)
+        self.assertEqual(third.machines.get(HWID.hex()), 2)
+        self.assertEqual(len(third.machines), 1)
 
     def test_a_clean_stop_makes_the_bookkeeping_durable(self):
         store = self.store(FLUSH_SECONDS=3600, FLUSH_EVENTS=1000)
@@ -950,6 +975,9 @@ class StoreReplayLog(HermeticCase):
     def test_an_accepted_nonce_survives_a_kill_without_a_snapshot(self):
         store = server.Store(self.path, window=86400)
         store.FLUSH_SECONDS = 3600                         # keep the snapshot owed
+        # A known machine, so accept() does not force the new-machine snapshot
+        # and the log alone is what carries the nonce across the kill.
+        store.machines[HWID.hex()] = 1
         self.assertIsNone(store.accept(NONCE, HWID, 0, int(time.time())))
         self.assertFalse(os.path.exists(self.path))        # no snapshot yet
         self.assertIn(NONCE.hex(), self.read(self.log).decode())
@@ -970,6 +998,7 @@ class StoreReplayLog(HermeticCase):
         self.addCleanup(setattr, server, "_fsync_dir", real)
         store = server.Store(self.path, window=86400)
         store.FLUSH_SECONDS = 3600              # keep the snapshot out of the way
+        store.machines[HWID.hex()] = 1          # known: no new-machine snapshot
         folder = os.path.dirname(os.path.abspath(self.log))
         self.assertIsNone(store.accept(NONCE, HWID, 0, int(time.time())))
         self.assertEqual(calls, [folder])
@@ -1816,6 +1845,18 @@ class LiveFlow(unittest.TestCase):
     def admin_headers(self):
         return {"Authorization": "Bearer " + "t" * 32}
 
+    def test_status_reports_the_connection_cap(self):
+        # The front end sheds with a 503 once ACTIVATION_MAX_CONNECTIONS is
+        # reached; the operator needs to be able to see that it happened, and
+        # the status payload is the only place it can come from. The counter is
+        # per-server, so a quiet server reports zero.
+        port = self.admin.server_address[1]
+        status, body = self.call("GET", "/admin/status",
+                                 port=port, headers=self.admin_headers())
+        self.assertEqual(status, 200, body)
+        self.assertIn('"shed_connections": 0', body)
+        self.assertIn('"max_connections": %d' % self.config.max_connections, body)
+
     def test_the_whole_approval_flow(self):
         hwid = bytes.fromhex("aa" * 16)
         line = request_line(hwid=hwid, nonce=bytes.fromhex("01" * 8))
@@ -2293,6 +2334,97 @@ class PayloadApproveGate(unittest.TestCase):
         self.assertIn(b"error=pending", body)
         self.assertNotIn(PayloadEndpoint.BLOB, body)
 
+
+
+
+class HttpBounds(HermeticCase):
+    """A connection that never finishes its header must not hold a thread for
+    ever, and live connections are capped.
+
+    Both are the same denial of service seen from two ends: every connection
+    costs a thread, and the rate limiter counts *requests*, so a client that
+    opens sockets and sends nothing is invisible to it. `Handler.timeout` ends
+    the wait; `BoundedThreadingHTTPServer` sheds past the cap with a 503, which
+    costs no thread at all.
+    """
+
+    def setUp(self):
+        super().setUp()
+        import tempfile
+        import threading
+        self.dir = tempfile.mkdtemp(prefix="lp-bounds-")
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        secret = os.path.join(self.dir, "secret.key")
+        with open(secret, "wb") as handle:
+            handle.write(SECRET)
+        os.chmod(secret, 0o600)
+        os.environ.update(ACTIVATION_SECRET=secret,
+                          ACTIVATION_STORE=os.path.join(self.dir, "store.json"),
+                          ACTIVATION_HOST="127.0.0.1", ACTIVATION_PORT="0",
+                          ACTIVATION_MAX_CONNECTIONS="2")
+        server.Handler.config = server.Config()
+        self.saved_timeout = server.Handler.timeout
+        self.addCleanup(setattr, server.Handler, "timeout", self.saved_timeout)
+        self.httpd = server.BoundedThreadingHTTPServer(
+            ("127.0.0.1", 0), server.Handler, max_connections=2)
+        self.addCleanup(self.httpd.server_close)
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        self.addCleanup(self.httpd.shutdown)
+
+    def _health(self):
+        import urllib.request
+        port = self.httpd.server_address[1]
+        with urllib.request.urlopen("http://127.0.0.1:%d/health" % port,
+                                    timeout=5) as reply:
+            return reply.status, reply.read()
+
+    def _idle(self):
+        """A socket the server has accepted and is waiting on: no blank line."""
+        import socket
+        port = self.httpd.server_address[1]
+        sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+        self.addCleanup(sock.close)
+        sock.sendall(b"POST /activate HTTP/1.1\r\nHost: slow\r\n")
+        return sock
+
+    def test_a_partial_header_is_dropped_at_the_socket_timeout(self):
+        import socket
+        server.Handler.timeout = 0.4          # the test's clock, not the product's
+        slow = self._idle()
+        slow.settimeout(5)
+        started = time.monotonic()
+        self.assertEqual(slow.recv(1), b"", "the server did not close the slow client")
+        waited = time.monotonic() - started
+        self.assertGreaterEqual(waited, 0.3, "closed before the timeout: %.2fs" % waited)
+        self.assertLess(waited, 4.0, "closed late: %.2fs" % waited)
+        # The slot the slow client held is back, and a real request is served.
+        self.assertEqual(self._health()[0], 200)
+
+    def test_connections_past_the_cap_are_shed_and_traffic_resumes(self):
+        import socket
+        server.Handler.timeout = 3.0          # keep the slots held long enough
+        first, second = self._idle(), self._idle()
+        time.sleep(0.2)                       # let the accept loop dispatch both
+        self.assertEqual(self.httpd.shed, 0)
+        extra = socket.create_connection(
+            ("127.0.0.1", self.httpd.server_address[1]), timeout=5)
+        self.addCleanup(extra.close)
+        extra.settimeout(5)
+        reply = extra.recv(4096)
+        self.assertIn(b"503", reply, "a connection past the cap was served: %r" % reply)
+        self.assertEqual(self.httpd.shed, 1)
+        # Legitimate traffic is unaffected once the rooms are free again.
+        first.close()
+        second.close()
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                self.assertEqual(self._health()[0], 200)
+                break
+            except OSError:
+                if time.monotonic() > deadline:
+                    raise
+                time.sleep(0.05)
 
 
 if __name__ == "__main__":

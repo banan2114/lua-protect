@@ -120,6 +120,14 @@ local function chmod600(path)
     sh_ok("chmod 600 " .. shell_quote(path) .. " 2>/dev/null")
 end
 
+local function chmod700(path)
+    -- The directory is the other half of the secret: a 0755 server-data/ lets
+    -- any local user list it and read whatever inside is not itself 0600
+    -- (config.env carries ACTIVATION_ADMIN_TOKEN, so it is). Best effort for
+    -- the same reason as chmod600: Windows has no chmod.
+    sh_ok("chmod 700 " .. shell_quote(path) .. " 2>/dev/null")
+end
+
 local function mkdir_p(path)
     return sh_ok("mkdir -p " .. shell_quote(path))
 end
@@ -244,6 +252,7 @@ local function cmd_init(argv)
             .. "running server may be using (pass --force to rewrite)")
     end
     if not mkdir_p(dir) then die("cannot create directory " .. dir) end
+    chmod700(dir)
 
     -- The module secret: the server can only mint leases for modules built
     -- with the same secret, so take the repo's native/secret.key when there
@@ -395,6 +404,10 @@ ACTIVATION_ADMIN_PORT=%s
 ]], days, approve, secure_block, port, token, admin_port)
     ok, err = write_all(config_path, config_text, false)
     if not ok then die(err) end
+    -- config.env is not just knobs: ACTIVATION_ADMIN_TOKEN lives here, and an
+    -- admin token that any local user can read is the admin API. init wrote the
+    -- keys 0600 but left this one to the umask; do it like the keys.
+    chmod600(config_path)
 
     io.write("activation server data created in " .. dir .. "/\n")
     io.write("  secret.key   module secret (" .. secret_note .. ")\n")

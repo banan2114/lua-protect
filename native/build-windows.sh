@@ -43,11 +43,18 @@ fi
 # ox_os_random (BCryptGenRandom) -- without it the link dies at
 # "undefined symbol: BCryptGenRandom". -fno-ident and the rest drop the build-id note and the
 # section that names the compiler, so a byte scan of the DLL says nothing
-# about how it was built. Same line as build-windows.bat. -Wno-multichar
+# about how it was built. Same line as build-windows.bat. -Wl,--dynamicbase,
+# --nxcompat and --high-entropy-va are the PE hardening an MSVC build gets by
+# default: ASLR (+ high-entropy for 64-bit), DEP, and a stack that stays
+# non-executable in the header. -Wno-multichar
 # silences the known-benign warning from machine_id's firmware-table probe
 # (it would otherwise spam every rebuild, and protect runs this often).
+# --high-entropy-va needs binutils 2.31 or newer (WinLibs, MSYS2 and every
+# mingw-w64 distro of the last few years have it; a 2015-era TDM-GCC would
+# refuse the link, which is why the installer check below points at WinLibs).
 "$CC" -shared -O2 -fvisibility=hidden -static-libgcc -fno-ident -Wno-multichar \
     -fno-asynchronous-unwind-tables -fno-unwind-tables -Wl,--build-id=none \
+    -Wl,--dynamicbase,--nxcompat,--high-entropy-va \
     -DOX_BUILD_EXPIRES="$EXPIRES" -o ox.dll ox.c -ladvapi32 -lbcrypt
 
 # Best effort, like the .bat (strip ... 2>nul): a missing strip must not fail
@@ -72,7 +79,7 @@ fi
 if [ -n "$CC32" ]; then
     # Intentional word splitting: CC32 may be "<gcc> -m32".
     # shellcheck disable=SC2086
-    if $CC32 -shared -O2 -fvisibility=hidden -static-libgcc -fno-ident -Wno-multichar -fno-asynchronous-unwind-tables -fno-unwind-tables -Wl,--build-id=none -DOX_BUILD_EXPIRES="$EXPIRES" -o ox32.dll ox.c -ladvapi32 -lbcrypt; then # nosemgrep: bash.lang.correctness.unquoted-variable-expansion-in-command -- intentional word splitting of $CC32, see the comment above (shellcheck SC2086 disabled too)
+    if $CC32 -shared -O2 -fvisibility=hidden -static-libgcc -fno-ident -Wno-multichar -fno-asynchronous-unwind-tables -fno-unwind-tables -Wl,--build-id=none -Wl,--dynamicbase,--nxcompat,--high-entropy-va -DOX_BUILD_EXPIRES="$EXPIRES" -o ox32.dll ox.c -ladvapi32 -lbcrypt; then # nosemgrep: bash.lang.correctness.unquoted-variable-expansion-in-command -- intentional word splitting of $CC32, see the comment above (shellcheck SC2086 disabled too)
         _strip32=$(printf '%s' "$CC32" | cut -d' ' -f1)
         _strip32=${_strip32%gcc}strip
         command -v "$_strip32" >/dev/null 2>&1 && "$_strip32" --remove-section=.comment ox32.dll 2>/dev/null || true

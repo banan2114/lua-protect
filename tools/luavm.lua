@@ -870,22 +870,25 @@ end
 -- assembled runtime (file-scope helper; emit() has no locals spare).
 -- The PR-A scope invariant rides here (file-scope too, for the same reason):
 -- every __EK occurrence in the assembled runtime lives inside the chunk whose
--- outermost function declares the trailing __EK parameter (the bind build
--- adds it; the plain build carries none). Handler bodies -- superinstruction
+-- outermost function declares the trailing __EK parameter (the bind and the
+-- stateful-decode builds add it; the plain build carries none). Handler bodies -- superinstruction
 -- decoders included -- are closures spliced into that same chunk, so
 -- wherever a pad is emitted the parameter is lexically in scope. Checked
 -- before substitute_fields and before the renaming pass so the names are the
 -- ones the templates use; a scope miss (a handler emitted outside the
 -- factory, or the parameter suffix lost) fails the build instead of decoding
 -- garbage at run time.
-local function spell_runtime(runtime, rand, mba_add, mba_fold, ek_bind_on)
+local function spell_runtime(runtime, rand, mba_add, mba_fold, per_run_on)
     local n1, n2
     local ek_hits = select(2, runtime:gsub("__EK", ""))
-    if ek_bind_on then
-        assert(runtime:find(",__EK)", 1, true), "bind_strings build lost the __EK factory parameter")
-        assert(ek_hits >= 3, "bind_strings build lost its pad sites")
+    if per_run_on then
+        assert(runtime:find(",__EK)", 1, true), "per-run build lost the __EK factory parameter")
+        -- bind adds at least two pad sites of its own (re-key blocks, pool
+        -- bodies, spdecode); stateful-decode alone contributes exactly two
+        -- (the factory parameter and the chain-seed read).
+        assert(ek_hits >= 2, "per-run build lost its pad sites")
     else
-        assert(ek_hits == 0, "non-bind build emits __EK (breaks byte-identity)")
+        assert(ek_hits == 0, "non-per-run build emits __EK (breaks byte-identity)")
     end
     runtime, n1 = runtime:gsub("local key = %(__blob_key %+ prev%) %% 2147483647",
         function() return "local key = " .. mba_add("__blob_key", "prev") end, 1)
@@ -1260,6 +1263,75 @@ local STR_BODY_TRANSIENT_BIND = "local d=__vdesc[a] local sel=math.floor(d/__DSS
     "local s=__vpool:sub(off+1,off+ln) local t={} " ..
     "for j=1,ln do t[j]=string.char(((s:byte(j)-sel-((off+j)*11)%256-((((__EK or 1)%2147483647*48271+(off+j)*97+104729)%2147483647)%256))%256)) end " ..
     "push(table.concat(t))"
+-- PR-C (--stateful-decode): an ordering barrier for the string byte paths.
+-- The --bind-strings pad above is a pure function of the byte position, so a
+-- replay that reimplements the pad reproduces each position independently.
+-- This layer makes the pad a function of the position AND a per-run chain: at
+-- VM startup the runtime walks the pool bytes (then the load-time constant
+-- bytes, in constant order) advancing
+--   s <- (s*48271 + position) % 2147483647
+-- from a seed folded out of the per-run word, stores the four bytes of s for
+-- every position in an in-memory string (__sdt), and re-masks each byte with
+-- the top byte of s. Every fetch subtracts the same top byte, so the layer
+-- cancels exactly as the bind layer does -- but only for a consumer that
+-- walks the chain from the start of its domain. A carve replaying a single
+-- decode, or one out of order, gets garbage; without the per-run word the
+-- chain cannot be built at all. Composition with --bind-strings is a CHAIN:
+-- the bind pad is added first, the chain pad second, and fetches subtract in
+-- the same order (the pads commute). Scope: the load-time pool and the
+-- load-time constants. Dynamically mounted (append) constants are NOT on the
+-- chain -- their offsets are not known at load; they are bind-only and are
+-- documented as outside this layer (consistency holds: neither side applies a
+-- chain pad to them). --native-strings builds skip the layer entirely (the
+-- C ox_vstr reader cannot see it), the same scope rule --bind-strings uses.
+-- Grouped behind superops because emit() sits at LuaJIT's 60-upvalue
+-- ceiling (the lazy machinery rides the same table for the same reason).
+local SD = {}
+SD.state = "local __sdt,__sdco,__sdn=nil,nil,0\n"
+SD.pad = "local function __sdp(p) return string.byte(__sdt,(p-1)*4+1) end\n"
+-- One pass over both domains; pool first (positions 1..np), then the
+-- load-time constants in index order (positions continue). The 4-byte big
+-- endian s for every position lands in __sdt; __sdco[i] records the constant
+-- byte count before constant i, which is all the fetch needs to locate its
+-- chain slice (`__sdn + __sdco[i] + j`); __sdn holds np. Bytes already
+-- carry the build-time mask; the re-mask adds the chain pad, and the fetch
+-- subtracts it again.
+SD.chain = "do local s=__EK or 0 s=s%2147483647 if s==0 then s=1 end\n" ..
+    " local np=__vpool and #__vpool or 0 local nc=0 for i=1,#__constants do local v=__constants[i] if type(v)=='table' and type(v[1])=='string' then nc=nc+#v[1] end end\n" ..
+    " local parts={} local pb={} local co={} local pos=0 local cb=0\n" ..
+    " for i=1,np do pos=i s=(s*48271+i)%2147483647 local p=math.floor(s/16777216)%256 parts[i]=string.char(p,math.floor(s/65536)%256,math.floor(s/256)%256,s%256) pb[i]=string.char((__vpool:byte(i)+p)%256) end\n" ..
+    " if __vpool then __vpool=table.concat(pb) end\n" ..
+    " for i=1,#__constants do local v=__constants[i] if type(v)=='table' and type(v[1])=='string' then local raw=v[1] co[i]=cb local o={} for j=1,#raw do pos=pos+1 cb=cb+1\n" ..
+    "  s=(s*48271+pos)%2147483647 local p=math.floor(s/16777216)%256 parts[pos]=string.char(p,math.floor(s/65536)%256,math.floor(s/256)%256,s%256) o[j]=string.char((raw:byte(j)+p)%256) end v[1]=table.concat(o) end end\n" ..
+    " __sdt,__sdco,__sdn=table.concat(parts),co,np end\n"
+-- The stateful twin of __spdecode for builds with the chain on. A constant
+-- index absent from __sdco (dynamically mounted, or byte-identical tail
+-- constants with no pad record) carries no chain pad on either side.
+function SD.make_spdecode(bind, sd)
+    local ek = bind and "local r=__EK or 1; " or ""
+    local pad_bind = bind and "-((r%2147483647*48271+i*40503+j*97+104729)%2147483647)%256" or ""
+    local sd_prelude = sd and "local sd0=__sdco and __sdco[i]; " or ""
+    local pad_sd = sd and "-((sd0 and __sdp(__sdn+sd0+j)) or 0)" or ""
+    return "local function __spdecode(v,i) local key=(__seed+i*37)%251+1; " .. ek .. sd_prelude ..
+        "local o={} for j=1,#v do o[j]=string.char((v:byte(j)-key-(j*11)%256" ..
+        pad_bind .. pad_sd .. ")%256) end; return table.concat(o) end\n"
+end
+-- The stateful twin of the STR pool bodies. `cache` picks the cached or the
+-- transient spelling; `bind` and `sd` pick the pads (chain: bind first,
+-- chain second; the fetch subtracts in the same order).
+function SD.make_str_body(bind, sd, cache)
+    local pads = (bind and "-((((__EK or 1)%2147483647*48271+(off+j)*97+104729)%2147483647)%256)" or "")
+        .. (sd and "-__sdp(off+j)" or "")
+    local body = "for j=1,ln do t[j]=string.char(((s:byte(j)-sel-((off+j)*11)%256" .. pads .. ")%256)) end "
+    if cache then
+        return "local d=__vdesc[a] local c=__vcache[a] if c==nil then local sel=math.floor(d/__DSS)%256 local ln=math.floor(d/__DLN)%8192 local off=math.floor(d/__DOFF)%4294967296 local s=__vpool:sub(off+1,off+ln) local t={} "
+            .. body ..
+            "c=table.concat(t) __vcache[a]=c __vq[#__vq+1]=a if #__vq>__VLIMIT then __vcache[table.remove(__vq,1)]=nil end end push(c)"
+    end
+    return "local d=__vdesc[a] local sel=math.floor(d/__DSS)%256 local ln=math.floor(d/__DLN)%8192 local off=math.floor(d/__DOFF)%4294967296 local s=__vpool:sub(off+1,off+ln) local t={} "
+        .. body ..
+        "push(table.concat(t))"
+end
 -- Rebinding the runtime appender (the chunk the host loadstring()s) needs
 -- the same per-run word, passed as a trailing argument at the call site.
 -- Both the signature and the string-marker mask are patched by literal
@@ -1279,6 +1351,8 @@ local function make_bind_append(base)
 end
 local APPEND_SOURCE_BIND = make_bind_append(APPEND_SOURCE)
 local APPEND_SOURCE_CFX_BIND = make_bind_append(APPEND_SOURCE_CFX)
+
+superops.sd = SD
 
 local GETCONST_NATIVE = "local function __getconst(i) local v=__constants[i]; if type(v)=='table' and v.__i64c then return __copy_i64(v.__i64c) end; " ..
     "if type(v)=='table' then local raw=v[1] local key=(__seed+i*37)%251+1 local n=#raw " ..
@@ -2623,6 +2697,7 @@ local function emit(program, source_name, options)
             -- PR-A (--bind-strings): superinstruction literal decoders must
             -- subtract the per-run pad like every other pool reader.
             bind = options.bind_strings and not native_strings or nil,
+            sd = options.stateful_decode and not native_strings or nil,
             carry_pct = tonumber(options.carry_pct) or (30 + rand(41)),
             hoist = tonumber(options.carry_hoist) or (2 + rand(2)),
             limit = tonumber(options.superops_limit),
@@ -2652,14 +2727,20 @@ local function emit(program, source_name, options)
         name_at[op] = set
     end
     fuse.mixrefs, fuse.mixvrefs = {}, {}
+    -- PR-C (--stateful-decode): the same per-run reach as --bind-strings, one
+    -- flag further; either one (or both, chained) means the runtime threads a
+    -- per-run word and every string reader takes a second pad.
     local handlers = {}
-    local str_body = (options.bind_strings and not native_strings) and superops.bind.str_body
+    local str_body = (options.bind_strings and not native_strings or options.stateful_decode and not native_strings)
+        and ((options.stateful_decode and not native_strings)
+            and ((options.bind_strings and not native_strings) and superops.sd.make_str_body(true, true, true) or superops.sd.make_str_body(false, true, true))
+            or superops.bind.str_body)
         or native_strings and STR_BODY_NATIVE or STR_BODY
     -- Fused with the meta gate's tier predicate (the meta gate itself is
     -- set further down). This function is at LuaJIT's 200-local ceiling: no
     -- new locals, the lazy machinery rides superops.
     local lazy_secure = options.preset == "max" or options.secure_online ~= nil or options.pure_online ~= nil
-    local getconst_src = (options.bind_strings and not native_strings)
+    local getconst_src = (options.bind_strings and not native_strings or options.stateful_decode and not native_strings)
         and (lazy_secure
             and ((options.live_decoys and superops.lazy.getconst_lua_bind_decoy)
                 or superops.lazy.getconst_lua_bind)
@@ -3042,8 +3123,8 @@ local function emit(program, source_name, options)
     variants.CONST = { "push(__getconst(a))", "local c=__getconst(a); push(c)" }
     if native_strings then
         variants.STR = { STR_BODY_NATIVE, STR_BODY_NATIVE_CACHE }
-    elseif options.bind_strings then
-        variants.STR = { superops.bind.str_body, superops.bind.str_body }
+    elseif (options.bind_strings and not native_strings or options.stateful_decode and not native_strings) then
+        variants.STR = { str_body, str_body }
     else
         variants.STR = { STR_BODY,
             "local c=__vcache[a] local d=__vdesc[a] " ..
@@ -3062,7 +3143,10 @@ local function emit(program, source_name, options)
     variants.SETU = { "__up[a].v = pop()", "local p=pop(); __up[a].v = p" }
     variants.POP = { "pop()", "local _=pop()" }
     if (tonumber(options.string_cache) or 64) <= 0 then
-        local str_transient = (options.bind_strings and not native_strings) and superops.bind.str_body_transient
+        local str_transient = (options.bind_strings and not native_strings or options.stateful_decode and not native_strings)
+            and ((options.stateful_decode and not native_strings)
+                and ((options.bind_strings and not native_strings) and superops.sd.make_str_body(true, true, false) or superops.sd.make_str_body(false, true, false))
+                or superops.bind.str_body_transient)
             or native_strings and STR_BODY_NATIVE_TRANSIENT or STR_BODY_TRANSIENT
         variants.STR = { str_transient, str_transient }
     end
@@ -4252,7 +4336,7 @@ local function emit(program, source_name, options)
         (options.dialect == "lua52" or options.dialect == "lua53" or options.dialect == "cfxlua") and DECODE_SOURCE_CFX or DECODE_SOURCE)
 
     local runtime=table.concat({
-        "return function(__NF,__G,__L,__RD,__ENV,__CHUNK,__BEAT,__STEP,__nx,__ffi,__TAINT,__LAPSE" .. (sliced and ",__FETCH" or "") .. ",__PLAIN" .. ((options.bind_strings and not native_strings) and ",__EK" or "") .. ")\nlocal __alpha=",
+        "return function(__NF,__G,__L,__RD,__ENV,__CHUNK,__BEAT,__STEP,__nx,__ffi,__TAINT,__LAPSE" .. (sliced and ",__FETCH" or "") .. ",__PLAIN" .. ((options.bind_strings and not native_strings or options.stateful_decode and not native_strings) and ",__EK" or "") .. ")\nlocal __alpha=",
         b64_literal(b64_alphabet),
         ((options.dialect == "lua52" or options.dialect == "lua53" or options.dialect == "cfxlua") and "\nlocal unpack=table.unpack or unpack" or ""),
         "\nlocal __blob_key=" .. mba_add(tostring(runtime_key_base), "__RD") .. "\nif __blob_key==0 then __blob_key=1 end\nlocal __dig_key=", tostring(payload_digest_key), "\n",
@@ -4260,7 +4344,8 @@ local function emit(program, source_name, options)
         "local __need_step=", tostring(step_base and true or false), "\nlocal __max_steps=", tostring(math.floor(max_steps)), "\nlocal __seed=", tostring(seed), "\nlocal __debug_symbols=", tostring(debug_symbols), "\nlocal __anti=", tostring(options.anti_debug and true or false), "\n",
         "local function __mkconst(v,i) local key=(__seed+i*37)%251+1; local o={} for j=1,#v do o[j]=string.char((v:byte(j)+key+(j*11)%256)%256) end; return table.concat(o) end\n",
         "local function __unmask(v,i) local key=(__seed+i*37)%251+1; local o={} for j=1,#v do o[j]=string.char((v:byte(j)-key-(j*11)%256)%256) end; return table.concat(o) end\n",
-        ((options.bind_strings and not native_strings) and superops.bind.spdecode or ""),
+        ((options.stateful_decode and not native_strings) and superops.sd.state .. superops.sd.pad or ""),
+        ((options.bind_strings and not native_strings or options.stateful_decode and not native_strings) and ((options.stateful_decode and not native_strings) and superops.sd.make_spdecode(options.bind_strings and not native_strings, true) or superops.bind.spdecode) or ""),
         LAPSE_CHECK_SOURCE,
         spelled_decode_source, ((step_base or proto_chain) and ((options.dialect == "lua52" or options.dialect == "lua53" or options.dialect == "cfxlua") and STEP_XOR_SOURCE_CFX or STEP_XOR_SOURCE) or ""),
         (native_strings and "local __vbuf,__vlen,__vcap\n" or ""),
@@ -4547,6 +4632,7 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
 ]]
         }),
         ((options.bind_strings and not native_strings) and superops.bind.rekey or ""),
+        ((options.stateful_decode and not native_strings) and superops.sd.chain or ""),
         "local __unpack=table.unpack or unpack\nlocal function __pack(...) return {n=select('#',...),...} end\n",
         getconst_src,
         (layout.vord == 1)
@@ -4804,7 +4890,7 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         dynamic_compiler and ((layout.vord == 1)
             and "local function __writeu(out,v) v=math.floor(v); local g={}; repeat g[#g+1]=v%128; v=math.floor(v/128) until v==0; for i=#g,1,-1 do local b=g[i]; if i>1 then b=b+128 end; out[#out+1]=string.char(b) end end\n"
             or "local function __writeu(out,v) v=math.floor(v); repeat local b=v%128; v=math.floor(v/128); if v>0 then b=b+128 end; out[#out+1]=string.char(b) until v==0 end\n") or "",
-        dynamic_compiler and ((sliced and "" or "local __append_program; ") .. "if __host_loadstring then local __af=__host_loadstring(__append_source," .. quote(append_chunk_name) .. "); if __af then local __mk=__af(); if __mk then __append_program=__mk(__protos,__constants,__opcodes,__seed,__debug_symbols,__writeu,__mk_i64" .. ((options.bind_strings and not native_strings) and ",__EK" or "") .. ") end end end\n") or "",
+        dynamic_compiler and ((sliced and "" or "local __append_program; ") .. "if __host_loadstring then local __af=__host_loadstring(__append_source," .. quote(append_chunk_name) .. "); if __af then local __mk=__af(); if __mk then __append_program=__mk(__protos,__constants,__opcodes,__seed,__debug_symbols,__writeu,__mk_i64" .. ((options.bind_strings and not native_strings or options.stateful_decode and not native_strings) and ",__EK" or "") .. ") end end end\n") or "",
         sliced and (dynamic_compiler and inst2_piece or "") or table.concat(chunk2_pieces),
         (dynamic_compiler and "" or "local function __disabled_loader() return nil,'dynamic compilation disabled' end; __vm_loadstring=__disabled_loader; __vm_load=__disabled_loader; __vm_loadfile=__disabled_loader\n"),
         "return function(...)\n",
@@ -4824,7 +4910,7 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
 
     -- Frame-chain key and successor-shuffle step spelled per build inside
     -- the assembled runtime (file-scope helper; emit() has no locals spare).
-    runtime = spell_runtime(runtime, rand, mba_add, mba_fold, options.bind_strings and not native_strings)
+    runtime = spell_runtime(runtime, rand, mba_add, mba_fold, (options.bind_strings and not native_strings or options.stateful_decode and not native_strings))
 
     -- Each slice is finished on its own: field substitution, the renaming
     -- pass and the opcode-alias sweep are all whole-text transforms, and no
@@ -4926,7 +5012,7 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         local body = runtime:gsub("^return ", "", 1)
         return table.concat({
             ((options.dialect == "luau" or options.dialect == "lua52" or options.dialect == "lua53" or options.dialect == "cfxlua") and "local unpack = table.unpack or unpack local getfenv = getfenv or function() return _G end local setfenv = setfenv or function(f) return f end\n" or ""),
-            ((options.bind_strings and not native_strings) and "local __ek=0; pcall(function() local h=tostring({}):match('0x(%x+)') or '0' local r=tonumber(h,16) or 0 local t=os and os.time and os.time() or 0 __ek=r+t end)\n" or ""),
+            ((options.bind_strings and not native_strings or options.stateful_decode and not native_strings) and "local __ek=0; pcall(function() local h=tostring({}):match('0x(%x+)') or '0' local r=tonumber(h,16) or 0 local t=os and os.time and os.time() or 0 __ek=r+t end)\n" or ""),
             "local __env=((type(getfenv)=='function' and getfenv(0)) or _G) if __env==nil then error('protected chunk needs its host') end\n",
             "local __cfn; if type(debug)=='table' and type(debug.getinfo)=='function' then local __i=debug.getinfo(1,'f'); if __i then __cfn=__i.func end end\n",
             -- The same frame contract the loader uses: hand out one text, drop
@@ -4934,7 +5020,7 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
             "local __r={", table.concat(literals, ","), "} local __g={", table.concat(payload_digests, ","),
             "} local __l={", table.concat(payload_lens, ","), "}\n",
             "local __nf=function(i) local t=__r[i] if not t then return nil end __r[i]=nil return t end\n",
-            "local __vm=(", body, ")(__nf,__g,__l,0,__env,__cfn" .. ((options.bind_strings and not native_strings) and ",nil,nil,nil,nil,nil,nil,nil,__ek" or "") .. ")\n",
+            "local __vm=(", body, ")(__nf,__g,__l,0,__env,__cfn" .. ((options.bind_strings and not native_strings or options.stateful_decode and not native_strings) and ",nil,nil,nil,nil,nil,nil,nil,__ek" or "") .. ")\n",
             "return __vm(...)\n",
         })
     end
@@ -6182,7 +6268,7 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
     -- The frame pass-through flag: true only in a secure build, where the
     -- frames arrive decoded from ox_frame() instead of encoded.
     mk_args = mk_args .. (options.secure_online and ",true" or ",nil")
-    mk_args = mk_args .. ((options.bind_strings and not native_strings) and ",__ek" or "")
+    mk_args = mk_args .. ((options.bind_strings and not native_strings or options.stateful_decode and not native_strings) and ",__ek" or "")
     -- The frame pass-through flag: true only in a secure build, where the
     -- frames arrive decoded from ox_frame() instead of encoded.
     -- Hidden builds wrap the loader in the entry function built below: the
@@ -6269,8 +6355,8 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         end
         return table.concat(out)
     end
-    -- PR-A (--bind-strings): the per-run word __ek is drawn before anything
-    -- else runs (logical statement 1; flatten_loader executes state[1] first).
+    -- PR-A (--bind-strings) / PR-C (--stateful-decode): the per-run word
+    -- __ek is drawn before anything else runs (logical statement 1; flatten_loader executes state[1] first).
     -- It is threaded into the VM factory as the trailing argument and bound
     -- inside it; every string decode derives its pad from it. Entropy never
     -- affects correctness -- the loader, the re-key and the fetch fallback
@@ -6284,7 +6370,7 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
     -- folding commas and ';', so each constant here costs one physical line.
     -- Address plus timestamp is the whole budget; any deterministic entropy
     -- works for the pad (correctness never depends on its value).
-    if options.bind_strings and not native_strings then
+    if (options.bind_strings and not native_strings or options.stateful_decode and not native_strings) then
         local draw
         if options.hide_runtime == false then
             draw = "__ek=0; pcall(function() local h=tostring({}):match('0x(%x+)') or '0' local r=tonumber(h,16) or 0 local t=os and os.time and os.time() or 0 __ek=r+t end)"
@@ -6334,7 +6420,7 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
     -- dance scratch lives inside the closure, so no mode needs extra ones.
     local loader_locals = ",__fetch" .. (native_runtime and "" or ",__so,__sc,__sk,__bo,__fmask")
         .. (options.precheck and ",__penv" or "")
-        .. ((options.bind_strings and not native_strings) and ",__ek" or "")
+        .. ((options.bind_strings and not native_strings or options.stateful_decode and not native_strings) and ",__ek" or "")
         .. (options.bind_digest and ",__psn,__bd,__cdl,__bdc,__ldd,__bsd" or "")
     local loader = ((options.dialect == "luau" or options.dialect == "lua52" or options.dialect == "lua53" or options.dialect == "cfxlua") and "local unpack = table.unpack or unpack local getfenv = getfenv or function() return _G end local setfenv = setfenv or function(f) return f end\n" or "") ..
         ((options.native_lib and (options.dialect == "lua52" or options.dialect == "lua53" or options.dialect == "cfxlua")) and string.format("local __ox_fn,__ox_err=package.loadlib(%q,'luaopen_ox') local __ox=__ox_fn and __ox_fn() or require('ox') if not __ox or not __ox.open then error('failed to load native ox module: '..tostring(__ox_err),0) end\n", options.native_lib) or "") ..

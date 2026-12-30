@@ -100,7 +100,7 @@ for _, key in ipairs({
     "encrypt_strings", "rename_locals", "superops", "hide_runtime", "string_cipher",
     "string_literal", "ai_decoys", "ai_plain", "ai_mark", "provenance", "ai_game", "ai_flood", "ai_vm", "honeypot",
     "pdb", "entry",
-    "obfuscate_loader", "debug_symbols", "anti_debug", "anti_emulator", "anti_tamper", "split_strings", "opaque_predicates", "cff", "proxify", "bind_strings", "bind_digest",
+    "obfuscate_loader", "debug_symbols", "anti_debug", "anti_emulator", "anti_tamper", "split_strings", "opaque_predicates", "cff", "proxify", "bind_strings", "bind_digest", "stateful_decode",
     "seed", "max_steps", "dynamic_compiler", "bind_probe", "bind_expect",
     "precheck",
     "tamper_probes",
@@ -1270,6 +1270,17 @@ local function resolve_options(options, source)
     if resolved.bind_strings and resolved.native_strings == true then
         io.stderr:write("luaprotect: note: --bind-strings does not cover the native (C) string reader; the Lua-side decode is bound\n")
     end
+    -- --stateful-decode (opt-in, off by default): chain the string-decode pad
+    -- through a per-run rolling state instead of a pure function of the byte
+    -- position, so a replay that reimplements the pad cannot open the strings
+    -- out of order. Composes with --bind-strings as a CHAIN (both pads, bind
+    -- first). Lua-side decoder only; the --native-strings reader is not
+    -- covered. Dynamically mounted (dynamic-compiler) constants are outside
+    -- the chain; they keep whatever bind pad applies. See docs/api.md.
+    require_boolean("stateful_decode", resolved.stateful_decode)
+    if resolved.stateful_decode and resolved.native_strings == true then
+        io.stderr:write("luaprotect: note: --stateful-decode does not cover the native (C) string reader; the Lua-side decode is chained\n")
+    end
     -- --bind-digest (opt-in): fingerprint every runtime slice's compiled
     -- function at build time and refuse to run when the host's dump does not
     -- match. lua51 only (GLua/Luau/PUC dumps differ or do not exist); the
@@ -1541,6 +1552,9 @@ local function obfuscate_options(resolved, flow, dynamic_compiler, string_mode)
         -- (--bind-strings). On by default in the max preset; fast and
         -- balanced stay off unless --bind-strings is passed.
         bind_strings = resolved.bind_strings,
+        -- PR-C: --stateful-decode, chain pad over load-time strings
+        -- (pool + load-time constants). Opt-in; off by default.
+        stateful_decode = resolved.stateful_decode,
         -- --bind-digest: fingerprint every runtime slice's compiled function
         -- at build time and refuse to run when the host's dump does not
         -- match. Off by default.
@@ -4262,7 +4276,7 @@ function M.protect(source, options)
     return output, info
 end
 
--- A flat list of 133 flags is a wall. `--help` prints the group a first build
+-- A flat list of 134 flags is a wall. `--help` prints the group a first build
 -- needs plus an index, `--help GROUP` prints one group, `--help all` prints
 -- everything. The flags themselves never depend on the grouping.
 local USAGE_HEADER = [[
@@ -4357,6 +4371,14 @@ local USAGE_GROUPS = {
                              reader is not covered. On by default in the max
                              preset; off in fast and balanced unless requested
   --no-bind-strings           opt out of the max preset's --bind-strings default
+  --stateful-decode           chain the string-decode pad through a per-run
+                             rolling state instead of a position-only pad.
+                             A consistency link and replay barrier, not a
+                             secret -- see docs/api.md. Lua-side decoder
+                             only; --native-strings is not covered. Composes
+                             with --bind-strings (chained, bind first). Off
+                             by default. Dynamic-mount constants are outside
+                             the chain
   --bind-digest               fingerprint every runtime slice's compiled
                              function at build time; at startup the artifact
                              dumps the function the host loads and compares.
@@ -5083,6 +5105,7 @@ local function cli_main()
             opts.string_cache = need_number(i, a); i = i + 1
         elseif a == "--bind-strings" then opts.bind_strings = true
         elseif a == "--no-bind-strings" then opts.bind_strings = false
+        elseif a == "--stateful-decode" then opts.stateful_decode = true
         elseif a == "--bind-digest" then opts.bind_digest = true
         elseif a == "--name" then
             opts.name = need_value(i, a); i = i + 1

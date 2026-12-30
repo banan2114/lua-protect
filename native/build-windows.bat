@@ -24,11 +24,14 @@ rem module than the artifact built beside it -- build-win.bat passes this same
 rem file to --native-names-from. Delete it, or set OX_NAMES=new, to draw a fresh
 rem map, then rebuild the artifact in the same run.
 set "NAMES_DEFINE="
+rem cl spells the define with a slash, so it needs its own variable; both are
+rem initialised here, outside the block, or the MSVC line would expand a
+rem literal %NAMES_DEFINE_MSVC% when OX_NAMES is unset.
+set "NAMES_DEFINE_MSVC="
 if defined OX_NAMES (
     if not exist ox_names.h luajit ..\tools\native.lua names --out ox_names.h || goto :error
     if "%OX_NAMES%"=="new" luajit ..\tools\native.lua names --out ox_names.h || goto :error
     set "NAMES_DEFINE=-DOX_HAS_NAMES"
-    rem cl spells the same thing with a slash.
     set "NAMES_DEFINE_MSVC=/DOX_HAS_NAMES"
     echo export names: ox_names.h
 )

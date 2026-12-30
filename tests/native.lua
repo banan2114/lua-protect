@@ -2258,6 +2258,52 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
                 "contradicts")
             fails({ native_names_from = 7, native_lib = "ox.so" }, "must be a path")
         end)
+
+        test("the adapter loader line asks for the field this build can answer", function()
+            -- The emitter has its own path for a dialect host that loads the
+            -- adapter with package.loadlib(), and it is not the path protect()
+            -- takes (the resolver refuses native_lib off lua51), so nothing else
+            -- in the suite reaches it. It called superops.adapter_open_field()
+            -- before that function existed: both modes died at emit with
+            -- "attempt to call a nil value". Drive the emitter directly.
+            local vm = require("tools.luavm")
+            local program = vm.compile("return 1")
+            local function build(dialect, names, obfuscate)
+                return vm.emit(program, "adapter.lua", {
+                    seed = 7, dialect = dialect, native_lib = "ox.so",
+                    obfuscate_loader = obfuscate,
+                    native = { key_base = 1193046, salt = string.rep("\1", 16),
+                        names = names },
+                })
+            end
+            -- The field the loader asks for. The loader's own locals are renamed
+            -- per build, so the receiver cannot be spelled; the field and the
+            -- message that follows it are what this test is about.
+            local function asked_field(text)
+                return text:match("if not [%w_]+%.([%w_]+) then [^\n]-adapter does not answer")
+            end
+            local map = native.export_names()
+            for _, dialect in ipairs({ "lua52", "lua53", "cfxlua" }) do
+                for _, obfuscate in ipairs({ true, false }) do
+                    local plain = build(dialect, nil, obfuscate)
+                    assert(asked_field(plain) == "open",
+                        dialect .. ": a build without a map asks for '" ..
+                        tostring(asked_field(plain)) .. "' instead of open")
+                    assert(not plain:find(map.ox_open, 1, true),
+                        dialect .. ": a build without a map already asks for an alias")
+
+                    local named = build(dialect, map, obfuscate)
+                    assert(asked_field(named) == map.ox_open,
+                        dialect .. ": a renamed build asks for '" .. tostring(asked_field(named)) ..
+                        "' instead of the map's alias")
+                    -- The plain check must be gone, not merely joined by a second
+                    -- one: accepting a plain adapter on a renamed build is the
+                    -- fall back the map exists to close.
+                    assert(not named:find("%.open then", 1) and not named:find(".open then", 1, true),
+                        dialect .. ": the renamed build still accepts a plain adapter field")
+                end
+            end
+        end)
     end
 
     -- --native-names-from: the other half of the pairing. A script-built (or

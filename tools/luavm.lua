@@ -1134,6 +1134,17 @@ local function names_gap(text, names)
     return missing
 end
 
+-- Which field the adapter table (native/ox_lua.c) is asked for: the alias when
+-- this build has a names map, the plain `open` otherwise. It lives on superops
+-- for the upvalue budget (see the note above), and it is what makes a plain
+-- adapter a refusal rather than a fall back on a renamed build.
+superops.adapter_open_field = function(native)
+    if native and native.names and native.names.ox_open then
+        return "__ox." .. native.names.ox_open
+    end
+    return "__ox.open"
+end
+
 local function rename_native_calls(text, names)
     if not names then return text end
     local missing = names_gap(text, names)

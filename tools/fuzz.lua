@@ -118,6 +118,9 @@ local rows = {
     { name = "vm/max+plain-loader", options = { preset = "max", obfuscate_loader = false }, mode = "vm" },
     { name = "vm/max+no-hide-runtime", options = { preset = "max", hide_runtime = false }, mode = "vm" },
     { name = "vm/xtea", options = { preset = "balanced", string_cipher = "xtea" }, mode = "vm" },
+    -- PR-A: the per-run-word binding must not change what the program prints.
+    { name = "vm/balanced+bind-strings", options = { preset = "balanced", bind_strings = true }, mode = "vm" },
+    { name = "vm/max+bind-strings+no-hide-runtime", options = { preset = "max", bind_strings = true, hide_runtime = false }, mode = "vm" },
     -- `goto` and labels. This row used to be the fallback row: the VM refused
     -- the syntax, and `allow_fallback` turned the build into source obfuscation.
     -- The VM compiles it now (P4), so the row checks that the jump runs.

@@ -68,9 +68,10 @@ endif
 
 .PHONY: test lint docs secrets check fuzz bench bench-store examples native native-force native-named native-secret native-test protect clean
 
-test: ## Run smoke, VM, inline, unroll, mba, obfuscator, release-builder, decoy, signature, embed, pdb, and native tests
+test: ## Run smoke, VM (bind-strings), inline, unroll, mba, obfuscator, release-builder, decoy, signature, embed, pdb, and native tests
 	$(LUAJIT) tests/smoke.lua
 	$(LUAJIT) tests/luavm.lua
+	$(LUAJIT) tests/bind_strings.lua
 	$(LUAJIT) tests/inline.lua
 	$(LUAJIT) tests/unroll.lua
 	$(LUAJIT) tests/mba.lua

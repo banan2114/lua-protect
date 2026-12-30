@@ -4923,7 +4923,7 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         local body = runtime:gsub("^return ", "", 1)
         return table.concat({
             ((options.dialect == "luau" or options.dialect == "lua52" or options.dialect == "lua53" or options.dialect == "cfxlua") and "local unpack = table.unpack or unpack local getfenv = getfenv or function() return _G end local setfenv = setfenv or function(f) return f end\n" or ""),
-            ((options.bind_strings and not native_strings) and "local __ek=0; pcall(function() local h=tostring({}):match('0x(%x+)') or '0' local r=tonumber(h,16) or 0 local t=os and os.time and os.time() or 0 local c=os and os.clock and os.clock() or 0 local m=math and math.floor local g=collectgarbage and collectgarbage('count') or 0 __ek=(r*1000003+(t%1000003)*131+((m and m(c*1000000) or c)%1000003)*7+((m and m(g)) or g))%2147483647 end)\n" or ""),
+            ((options.bind_strings and not native_strings) and "local __ek=0; pcall(function() local h=tostring({}):match('0x(%x+)') or '0' local r=tonumber(h,16) or 0 local t=os and os.time and os.time() or 0 __ek=r+t end)\n" or ""),
             "local __env=((type(getfenv)=='function' and getfenv(0)) or _G) if __env==nil then error('protected chunk needs its host') end\n",
             "local __cfn; if type(debug)=='table' and type(debug.getinfo)=='function' then local __i=debug.getinfo(1,'f'); if __i then __cfn=__i.func end end\n",
             -- The same frame contract the loader uses: hand out one text, drop
@@ -6143,12 +6143,17 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
     -- visible builds use the plain names the rest of that mode uses. Inserted
     -- at index 1 here because every earlier loader_stmts assignment uses
     -- index 1 or table.insert(..., 1, ...) and would overwrite it otherwise.
+    -- The mix is deliberately tiny: the number rewriter expands every literal
+    -- into an MBA identity and the shape pass only breaks at block keywords,
+    -- folding commas and ';', so each constant here costs one physical line.
+    -- Address plus timestamp is the whole budget; any deterministic entropy
+    -- works for the pad (correctness never depends on its value).
     if options.bind_strings and not native_strings then
         local draw
         if options.hide_runtime == false then
-            draw = "__ek=0; pcall(function() local h=tostring({}):match('0x(%x+)') or '0' local r=tonumber(h,16) or 0 local t=os and os.time and os.time() or 0 local c=os and os.clock and os.clock() or 0 local m=math and math.floor local g=collectgarbage and collectgarbage('count') or 0 __ek=(r*1000003+(t%1000003)*131+((m and m(c*1000000) or c)%1000003)*7+((m and m(g)) or g))%2147483647 end)"
+            draw = "__ek=0; pcall(function() local h=tostring({}):match('0x(%x+)') or '0' local r=tonumber(h,16) or 0 local t=os and os.time and os.time() or 0 __ek=r+t end)"
         else
-            draw = "__ek=0; pcall(function() local h=((_G and _G[" .. name_expression("tostring", rand) .. "]) and _G[" .. name_expression("tostring", rand) .. "]({}) or ''):match('0x(%x+)') or '0' local r=tonumber(h,16) or 0 local __os=_G and _G[" .. name_expression("os", rand) .. "] local __tm=__os and __os[" .. name_expression("time", rand) .. "] local __t=(__tm and __tm()) or 0 local __ck=__os and __os[" .. name_expression("clock", rand) .. "] local __c=(__ck and __ck()) or 0 local __mf=_G and _G[" .. name_expression("math", rand) .. "] local __fl=__mf and __mf[" .. name_expression("floor", rand) .. "] local __cg=_G and _G[" .. name_expression("collectgarbage", rand) .. "] local __g=(__cg and __cg(" .. name_expression("count", rand) .. ")) or 0 __ek=(r*1000003+(__t%1000003)*131+((__fl and __fl(__c*1000000) or __c)%1000003)*7+((__fl and __fl(__g)) or __g))%2147483647 end)"
+            draw = "__ek=0; pcall(function() local h=((_G and _G[" .. name_expression("tostring", rand) .. "]) and _G[" .. name_expression("tostring", rand) .. "]({}) or ''):match('0x(%x+)') or '0' local r=tonumber(h,16) or 0 local __os=_G and _G[" .. name_expression("os", rand) .. "] local __tm=__os and __os[" .. name_expression("time", rand) .. "] local __t=(__tm and __tm()) or 0 __ek=r+__t end)"
         end
         table.insert(loader_stmts, 1, draw)
     end

@@ -1254,6 +1254,14 @@ local function resolve_options(options, source)
             error("string_literal must be 'auto', 'esc', 'raw', 'split' or 'mixed'", 2)
         end
     end
+    -- --bind-strings defaults on in the max preset only (explicitly set wins,
+    -- either way): the flag rebinds every string the VM hands out to a per-run
+    -- word, and production builds are what that is for. fast and balanced
+    -- stay off unless --bind-strings is passed. Defaulted here rather than in
+    -- the preset table, like live_decoys, so the preset contents stay honest.
+    if resolved.bind_strings == nil and resolved.preset == "max" then
+        resolved.bind_strings = true
+    end
     require_boolean("native_strings", resolved.native_strings)
     require_boolean("bind_strings", resolved.bind_strings)
     if resolved.native_strings and resolved.native_lib == nil then
@@ -1477,8 +1485,8 @@ local function obfuscate_options(resolved, flow, dynamic_compiler, string_mode)
         name = resolved.name,
         entropy_keys = resolved.entropy_keys,
         -- PR-A: bind string decryption to a per-run word drawn at startup
-        -- (--bind-strings). Off by default: the artifact bytes are then
-        -- exactly what they were before the flag existed.
+        -- (--bind-strings). On by default in the max preset; fast and
+        -- balanced stay off unless --bind-strings is passed.
         bind_strings = resolved.bind_strings,
         -- Resolved-flag plumbing for the VM's secure-tier gate (VM 1c):
         -- preset max (or secure_online/pure_online) enables meta-instructions.
@@ -4197,7 +4205,7 @@ function M.protect(source, options)
     return output, info
 end
 
--- A flat list of 131 flags is a wall. `--help` prints the group a first build
+-- A flat list of 132 flags is a wall. `--help` prints the group a first build
 -- needs plus an index, `--help GROUP` prints one group, `--help all` prints
 -- everything. The flags themselves never depend on the grouping.
 local USAGE_HEADER = [[
@@ -4288,7 +4296,9 @@ local USAGE_GROUPS = {
                              bytes are useless to a static carve replay and the
                              strings come out as garbage. Lua-side decoder only;
                              the --native-strings C reader is not covered.
-                             Off by default: builds are byte-identical to before
+                             On by default in the max preset; off in fast and
+                             balanced unless requested
+  --no-bind-strings           opt out of the max preset's --bind-strings default
   --string-cipher NAME       stream cipher for the artifact's string decoder:
                              auto (default, drawn per build), chacha or xtea
   --string-literal NAME      how ciphertext is written as a Lua literal:
@@ -4998,6 +5008,7 @@ local function cli_main()
         elseif a == "--string-cache" then
             opts.string_cache = need_number(i, a); i = i + 1
         elseif a == "--bind-strings" then opts.bind_strings = true
+        elseif a == "--no-bind-strings" then opts.bind_strings = false
         elseif a == "--name" then
             opts.name = need_value(i, a); i = i + 1
         elseif a == "--pdb" then

@@ -96,10 +96,28 @@
       .nav { gap: 16px; font-size: 12.5px; }
     }
 
-    /* Hero */
+    /* Hero: a decorative grunge banner behind the real HTML headline. The
+       raster carries no text -- the wordmark and the h1 stay in HTML, so
+       nothing is duplicated -- and it is a background, not an <img>, so it
+       cannot swallow a click. The subject sits right of centre, which is why
+       the photo is positioned 72% (68% on narrow screens) and the left stays
+       dark: two overlays above the image and below the content, a left-to-right
+       shade that keeps the headline and the eyebrow readable, and a bottom fade
+       into --bg so the section ends with no seam. No border under the hero any
+       more: the fade is the boundary. */
     .hero {
       padding: 76px 0 60px;
-      border-bottom: 1px solid var(--line);
+      background-color: var(--bg);
+      background-image:
+        linear-gradient(90deg, rgba(10, 10, 12, 0.82) 0%, rgba(10, 10, 12, 0.35) 55%, rgba(10, 10, 12, 0.05) 100%),
+        linear-gradient(180deg, rgba(15, 16, 18, 0) 58%, var(--bg) 100%),
+        url("assets/lua-protect-grunge-banner.jpg");
+      background-size: cover;
+      background-position: center, center, 72% 50%;
+      background-repeat: no-repeat;
+    }
+    @media (max-width: 820px) {
+      .hero { background-position: center, center, 68% center; }
     }
     .eyebrow {
       font-family: var(--mono);

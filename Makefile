@@ -72,6 +72,7 @@ test: ## Run smoke, VM (bind-strings), inline, unroll, mba, obfuscator, release-
 	$(LUAJIT) tests/smoke.lua
 	$(LUAJIT) tests/luavm.lua
 	$(LUAJIT) tests/bind_strings.lua
+	$(LUAJIT) tests/bind_digest.lua
 	$(LUAJIT) tests/inline.lua
 	$(LUAJIT) tests/unroll.lua
 	$(LUAJIT) tests/mba.lua

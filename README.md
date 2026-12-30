@@ -1,3 +1,5 @@
+<p align="center"><img src="images/lua-protect-grunge-banner-text.jpg" alt="lua-protect"></p>
+
 # lua-protect
 
 [![CI](https://github.com/banan2114/lua-protect/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/banan2114/lua-protect/actions/workflows/ci.yml)

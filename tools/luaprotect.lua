@@ -4349,12 +4349,13 @@ local USAGE_GROUPS = {
                              travel unpooled
   --string-cache N            decoded literals kept in memory, 0 = none (default 64)
   --bind-strings              bind VM string decryption to a per-run word drawn
-                             at startup: the decoder machinery and the packed
-                             bytes are useless to a static carve replay and the
-                             strings come out as garbage. Lua-side decoder only;
-                             the --native-strings C reader is not covered.
-                             On by default in the max preset; off in fast and
-                             balanced unless requested
+                             at startup (a heap address and the wall clock).
+                             The arithmetic is exact for any drawn magnitude.
+                             A consistency link and speed bump, not a secret
+                             -- see docs/api.md for the honest accounting.
+                             Lua-side decoder only; the --native-strings C
+                             reader is not covered. On by default in the max
+                             preset; off in fast and balanced unless requested
   --no-bind-strings           opt out of the max preset's --bind-strings default
   --bind-digest               fingerprint every runtime slice's compiled
                              function at build time; at startup the artifact

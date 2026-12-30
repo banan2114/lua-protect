@@ -1223,9 +1223,12 @@ local GETCONST_LUA = "local function __getconst(i) local v=__constants[i]; if ty
 -- A carve that extracts the machinery and the ciphertext but not the
 -- startup re-key (or the loader that binds it) falls back to __ek=1 at
 -- fetch against __ek=0 at load: the pads no longer cancel and the output
--- is mojibake, byte by byte. Entropy quality never affects correctness --
--- both sites read one variable -- only resistance to guessing does, and
--- the fetch fallback (nonzero) is deliberately not the load fallback.
+-- is garbage. That is a consistency link, not a secret -- the drawn word
+-- is r+t (a heap address plus wall time), the effective space is small,
+-- an offline sweep is feasible, and the pad arithmetic is exact at drawn
+-- magnitudes. Entropy quality never affects correctness -- both sites
+-- read one variable. The fetch fallback (nonzero) is deliberately not the
+-- load fallback.
 -- Number constants are untouched: fuse.secure folds and i64 markers keep
 -- the old __unmask path. The --native-strings C reader (ox_vstr) is not
 -- bindable from here; this is the Lua-side binding.
@@ -1239,23 +1242,23 @@ local LAZY_WRITEBACK_LUA_BIND = merge_arms({
 })
 -- The bound string fetch: the per-build unmask plus the per-run pad. The
 -- __ek=1 fallback is what a standalone replay (no loader binding) gets.
-local BIND_SPDECODE_SRC = "local function __spdecode(v,i) local key=(__seed+i*37)%251+1; local r=__EK or 1; local o={} for j=1,#v do o[j]=string.char((v:byte(j)-key-(j*11)%256-((r*2654435761+i*40503+j*97+104729)%2147483647)%256)%256) end; return table.concat(o) end\n"
+local BIND_SPDECODE_SRC = "local function __spdecode(v,i) local key=(__seed+i*37)%251+1; local r=__EK or 1; local o={} for j=1,#v do o[j]=string.char((v:byte(j)-key-(j*11)%256-((r%2147483647*48271+i*40503+j*97+104729)%2147483647)%256)%256) end; return table.concat(o) end\n"
 -- The matching load-time re-key, applied once right after __unpack_payload
 -- returns and before anything reads the constants or the pool. The __ek=0
 -- fallback is the replay-side twin of the fetch fallback. Pool bytes are
 -- keyed by pool position only (no i term), matching the STR handler's
 -- global (off+j) position keying.
-local BIND_REKEY_SRC = "do for i=1,#__constants do local v=__constants[i] if type(v)=='table' and type(v[1])=='string' then local r=__EK or 0; local o={} for j=1,#v[1] do o[j]=string.char((v[1]:byte(j)+((r*2654435761+i*40503+j*97+104729)%2147483647)%256)%256) end v[1]=table.concat(o) end end end\n" ..
-    "do if __vpool and #__vpool>0 then local r=__EK or 0; local o={} for j=1,#__vpool do o[j]=string.char((__vpool:byte(j)+((r*2654435761+j*97+104729)%2147483647)%256)%256) end __vpool=table.concat(o) end end\n"
+local BIND_REKEY_SRC = "do for i=1,#__constants do local v=__constants[i] if type(v)=='table' and type(v[1])=='string' then local r=__EK or 0; local o={} for j=1,#v[1] do o[j]=string.char((v[1]:byte(j)+((r%2147483647*48271+i*40503+j*97+104729)%2147483647)%256)%256) end v[1]=table.concat(o) end end end\n" ..
+    "do if __vpool and #__vpool>0 then local r=__EK or 0; local o={} for j=1,#__vpool do o[j]=string.char((__vpool:byte(j)+((r%2147483647*48271+j*97+104729)%2147483647)%256)%256) end __vpool=table.concat(o) end end\n"
 local STR_BODY_BIND = "local d=__vdesc[a] local c=__vcache[a] " ..
     "if c==nil then local sel=math.floor(d/__DSS)%256 local ln=math.floor(d/__DLN)%8192 local off=math.floor(d/__DOFF)%4294967296 " ..
     "local s=__vpool:sub(off+1,off+ln) local t={} " ..
-    "for j=1,ln do t[j]=string.char(((s:byte(j)-sel-((off+j)*11)%256-((((__EK or 1)*2654435761+(off+j)*97+104729)%2147483647)%256))%256)) end " ..
+    "for j=1,ln do t[j]=string.char(((s:byte(j)-sel-((off+j)*11)%256-((((__EK or 1)%2147483647*48271+(off+j)*97+104729)%2147483647)%256))%256)) end " ..
     "c=table.concat(t) __vcache[a]=c __vq[#__vq+1]=a " ..
     "if #__vq>__VLIMIT then __vcache[table.remove(__vq,1)]=nil end end push(c)"
 local STR_BODY_TRANSIENT_BIND = "local d=__vdesc[a] local sel=math.floor(d/__DSS)%256 local ln=math.floor(d/__DLN)%8192 local off=math.floor(d/__DOFF)%4294967296 " ..
     "local s=__vpool:sub(off+1,off+ln) local t={} " ..
-    "for j=1,ln do t[j]=string.char(((s:byte(j)-sel-((off+j)*11)%256-((((__EK or 1)*2654435761+(off+j)*97+104729)%2147483647)%256))%256)) end " ..
+    "for j=1,ln do t[j]=string.char(((s:byte(j)-sel-((off+j)*11)%256-((((__EK or 1)%2147483647*48271+(off+j)*97+104729)%2147483647)%256))%256)) end " ..
     "push(table.concat(t))"
 -- Rebinding the runtime appender (the chunk the host loadstring()s) needs
 -- the same per-run word, passed as a trailing argument at the call site.
@@ -1266,7 +1269,7 @@ local function make_bind_append(base)
     local sig_from = "return function(__protos,__constants,__opcodes,__seed,__debug_symbols,__writeu,__mk_i64)"
     local sig_to = "return function(__protos,__constants,__opcodes,__seed,__debug_symbols,__writeu,__mk_i64,__ek)"
     local add_from = "local key=(__seed+id*37)%251+1; local o={} for j=1,#v do o[j]=string.char((v:byte(j)+key+(j*11)%256)%256) end; __constants[id]={table.concat(o)}"
-    local add_to = "local key=(__seed+id*37)%251+1; local r=__ek or 0; local o={} for j=1,#v do o[j]=string.char((v:byte(j)+key+(j*11)%256+((r*2654435761+id*40503+j*97+104729)%2147483647)%256)%256) end; __constants[id]={table.concat(o)}"
+    local add_to = "local key=(__seed+id*37)%251+1; local r=__ek or 0; local o={} for j=1,#v do o[j]=string.char((v:byte(j)+key+(j*11)%256+((r%2147483647*48271+id*40503+j*97+104729)%2147483647)%256)%256) end; __constants[id]={table.concat(o)}"
     for _, pair in ipairs({ { sig_from, sig_to }, { add_from, add_to } }) do
         local at = base:find(pair[1], 1, true)
         assert(at, "bind append anchor missing")

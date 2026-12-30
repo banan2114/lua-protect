@@ -4367,7 +4367,7 @@ function M.protect(source, options)
     return output, info
 end
 
--- A flat list of 134 flags is a wall. `--help` prints the group a first build
+-- A flat list of 135 flags is a wall. `--help` prints the group a first build
 -- needs plus an index, `--help GROUP` prints one group, `--help all` prints
 -- everything. The flags themselves never depend on the grouping.
 local USAGE_HEADER = [[

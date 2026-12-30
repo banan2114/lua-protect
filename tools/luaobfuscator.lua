@@ -879,6 +879,9 @@ function M.obfuscate(source, options)
             -- default in the max preset; with it unset the emitted bytes
             -- are exactly what they were before the flag existed.
             bind_strings = options.bind_strings,
+            -- --bind-digest: the slice fingerprints, the canaries and the
+            -- fetch-time check all live in the VM emission; see luavm.lua.
+            bind_digest = options.bind_digest,
         })
     end
 

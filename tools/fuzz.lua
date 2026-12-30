@@ -121,6 +121,10 @@ local rows = {
     -- PR-A: the per-run-word binding must not change what the program prints.
     { name = "vm/balanced+bind-strings", options = { preset = "balanced", bind_strings = true }, mode = "vm" },
     { name = "vm/max+bind-strings+no-hide-runtime", options = { preset = "max", bind_strings = true, hide_runtime = false }, mode = "vm" },
+    -- PR-B: same expectation — the fingerprint must not change what the
+    -- program prints (and the run executes the real fetch path).
+    { name = "vm/balanced+bind-digest", options = { preset = "balanced", bind_digest = true }, mode = "vm" },
+    { name = "vm/max+bind-digest", options = { preset = "max", bind_digest = true }, mode = "vm" },
     -- `goto` and labels. This row used to be the fallback row: the VM refused
     -- the syntax, and `allow_fallback` turned the build into source obfuscation.
     -- The VM compiles it now (P4), so the row checks that the jump runs.

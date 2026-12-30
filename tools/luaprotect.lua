@@ -100,7 +100,7 @@ for _, key in ipairs({
     "encrypt_strings", "rename_locals", "superops", "hide_runtime", "string_cipher",
     "string_literal", "ai_decoys", "ai_plain", "ai_mark", "provenance", "ai_game", "ai_flood", "ai_vm", "honeypot",
     "pdb", "entry",
-    "obfuscate_loader", "debug_symbols", "anti_debug", "anti_emulator", "anti_tamper", "split_strings", "opaque_predicates", "cff", "proxify", "bind_strings",
+    "obfuscate_loader", "debug_symbols", "anti_debug", "anti_emulator", "anti_tamper", "split_strings", "opaque_predicates", "cff", "proxify", "bind_strings", "bind_digest",
     "seed", "max_steps", "dynamic_compiler", "bind_probe", "bind_expect",
     "precheck",
     "tamper_probes",
@@ -395,7 +395,7 @@ local function resolve_options(options, source)
         end
         for _, key in ipairs({ "native", "native_lib", "native_runtime", "native_payload",
                 "native_loader", "native_embed", "native_strings",
-                "dynamic_compiler", "bind_probe", "bind_expect" }) do
+                "dynamic_compiler", "bind_probe", "bind_expect", "bind_digest" }) do
             if resolved[key] then
                 error("dialect '" .. resolved.dialect .. "' cannot use " .. key ..
                     ": unavailable on a dialect host (ffi/loadstring paths)", 2)
@@ -1270,6 +1270,59 @@ local function resolve_options(options, source)
     if resolved.bind_strings and resolved.native_strings == true then
         io.stderr:write("luaprotect: note: --bind-strings does not cover the native (C) string reader; the Lua-side decode is bound\n")
     end
+    -- --bind-digest (opt-in): fingerprint every runtime slice's compiled
+    -- function at build time and refuse to run when the host's dump does not
+    -- match. lua51 only (GLua/Luau/PUC dumps differ or do not exist); the
+    -- hidden runtime and the Lua frame provider are required, so every path
+    -- that would ride different bytes or no frames at all is refused here,
+    -- loudly, rather than half-checked.
+    require_boolean("bind_digest", resolved.bind_digest)
+    if resolved.bind_digest then
+        if resolved.dialect ~= "lua51" then
+            -- resolve has already run the dialect detector by this point, so
+            -- "auto" never reaches this line.
+            error("bind_digest supports --dialect lua51 only (the reference "
+                .. "Lua 5.1/LuaJIT host); got '" .. tostring(resolved.dialect) .. "'", 2)
+        end
+        if resolved.hide_runtime == false then
+            error("bind_digest needs the hidden runtime (drop --no-hide-runtime)", 2)
+        end
+        if resolved.vm == "off" then
+            error("bind_digest needs VM mode: the digest poisons the VM's frame path", 2)
+        end
+        if resolved.vm == "selective" or resolved.vm == "except" then
+            error("bind_digest cannot use --vm " .. resolved.vm ..
+                ": the source-mode parts would not ride the frames the digest poisons", 2)
+        end
+        if resolved.native_loader then
+            error("bind_digest cannot use native_loader: the digest hook rides " ..
+                "the Lua fetch path, not the module", 2)
+        end
+        if resolved.native_runtime then
+            error("bind_digest cannot use native_runtime: the digest hook rides " ..
+                "the Lua fetch path, not the module", 2)
+        end
+        if resolved.native_payload then
+            error("bind_digest cannot use native_payload: the frames do not ride " ..
+                "the Lua frame provider the digest poisons", 2)
+        end
+        if resolved.online_payload then
+            error("bind_digest cannot use online_payload: the frames do not ride " ..
+                "the Lua frame provider the digest poisons", 2)
+        end
+        if resolved.secure_online then
+            error("bind_digest cannot use secure_online: the frames do not ride " ..
+                "the Lua frame provider the digest poisons", 2)
+        end
+        if resolved.pure_online then
+            error("bind_digest cannot use pure_online: the frames do not ride " ..
+                "the Lua frame provider the digest poisons", 2)
+        end
+        if (tonumber(resolved.payload_stages) or 1) > 1 then
+            error("bind_digest cannot use payload_stages > 1: the staged provider " ..
+                "rebuilds the frame table at run time", 2)
+        end
+    end
     if resolved.encrypt_strings == nil then resolved.encrypt_strings = true end
     if resolved.rename_locals == nil then resolved.rename_locals = true end
     resolved.vm = resolved.vm or "auto"
@@ -1488,6 +1541,10 @@ local function obfuscate_options(resolved, flow, dynamic_compiler, string_mode)
         -- (--bind-strings). On by default in the max preset; fast and
         -- balanced stay off unless --bind-strings is passed.
         bind_strings = resolved.bind_strings,
+        -- --bind-digest: fingerprint every runtime slice's compiled function
+        -- at build time and refuse to run when the host's dump does not
+        -- match. Off by default.
+        bind_digest = resolved.bind_digest,
         -- Resolved-flag plumbing for the VM's secure-tier gate (VM 1c):
         -- preset max (or secure_online/pure_online) enables meta-instructions.
         preset = resolved.preset,
@@ -4205,7 +4262,7 @@ function M.protect(source, options)
     return output, info
 end
 
--- A flat list of 132 flags is a wall. `--help` prints the group a first build
+-- A flat list of 133 flags is a wall. `--help` prints the group a first build
 -- needs plus an index, `--help GROUP` prints one group, `--help all` prints
 -- everything. The flags themselves never depend on the grouping.
 local USAGE_HEADER = [[
@@ -4299,6 +4356,22 @@ local USAGE_GROUPS = {
                              On by default in the max preset; off in fast and
                              balanced unless requested
   --no-bind-strings           opt out of the max preset's --bind-strings default
+  --bind-digest               fingerprint every runtime slice's compiled
+                             function at build time; at startup the artifact
+                             dumps the function the host loads and compares.
+                             A missing/constant dump (a patched host) or a
+                             slice that does not match poisons the payload
+                             key: the run ends at the frame reader as the
+                             ordinary damaged payload, never a clean run. A
+                             foreign-cell host (dumps differ but work, e.g. a
+                             different LuaJIT major build) is refused loudly,
+                             naming the flag. Opt-in; off by default. lua51
+                             only, hidden runtime required, Lua frame provider
+                             required; refuses --vm off/selective/except,
+                             native_loader/native_runtime/native_payload,
+                             online builds and payload_stages > 1. GLua hosts
+                             are excluded (their dump environment differs);
+                             rebuild without the flag there
   --string-cipher NAME       stream cipher for the artifact's string decoder:
                              auto (default, drawn per build), chacha or xtea
   --string-literal NAME      how ciphertext is written as a Lua literal:
@@ -5009,6 +5082,7 @@ local function cli_main()
             opts.string_cache = need_number(i, a); i = i + 1
         elseif a == "--bind-strings" then opts.bind_strings = true
         elseif a == "--no-bind-strings" then opts.bind_strings = false
+        elseif a == "--bind-digest" then opts.bind_digest = true
         elseif a == "--name" then
             opts.name = need_value(i, a); i = i + 1
         elseif a == "--pdb" then

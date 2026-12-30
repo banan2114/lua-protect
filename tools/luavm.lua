@@ -4958,6 +4958,17 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
     for i = 1, #slice_texts do
         slice_texts[i] = rename_native_calls(slice_texts[i], options.native and options.native.names)
     end
+    -- --bind-digest: two tiny canary slices are appended after the runtime
+    -- slices (before packing, so the same rename passes apply). They exist
+    -- only so the loader's classifier can fingerprint two more, distinct
+    -- chunks on the host and tell a lying dump (constant, or broken) apart
+    -- from a foreign-cell host (working dumps, different bytes) without ever
+    -- trusting the host blindly. Their contents are irrelevant to semantics;
+    -- fixed per build-tool version, never referenced by the VM.
+    if options.bind_digest then
+        slice_texts[#slice_texts + 1] = "return function(...) return select('#', ...) end\n"
+        slice_texts[#slice_texts + 1] = "return function() local t = {} for i = 1, 3 do t[i] = i * 2 end return t[2] end\n"
+    end
     -- --native-runtime: the interpreter itself is baked into the module (the
     -- builder writes native/ox_rt.inc and the module is rebuilt from it), so its
     -- chain key is derived from the module secret instead of a number in the
@@ -4976,6 +4987,54 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
     end
     local runtime_key = native_runtime and native.rt_key or rand(2147483646)
     local runtime_digest_key = rand(2147483646)
+    -- --bind-digest: fingerprint the exact function this host compiles each
+    -- slice to, plus the two canaries that classify a foreign host. The dumps
+    -- are taken here, on the build host, and baked as loader constants; the
+    -- runtime recomputes them with the host's string.dump and classifies any
+    -- mismatch (see the __bdc helper in the loader). Stored on options because
+    -- emit() is at LuaJIT's local ceiling.
+    if options.bind_digest then
+        if options.secure_online or options.pure_online
+            -- payload_stages is normalized further down; at this point it is
+            -- the raw option (or nil), which is what resolve enforces.
+            or (tonumber(options.payload_stages) or 1) > 1
+            or options.hide_runtime == false
+            or (options.native and (options.native.loader or options.native.runtime
+                or options.native.payload or options.native.online)) then
+            -- Refused loudly at option resolution; belt and braces here so a
+            -- caller that bypasses resolve_options cannot get half a check.
+            error("bind_digest cannot be used with native_loader, native_runtime, "
+                .. "native_payload, online builds, payload_stages > 1 or the visible "
+                .. "runtime", 3)
+        end
+        -- Inline, not via a module-level helper: emit() is at LuaJIT's
+        -- 60-upvalue ceiling and may not take a new one. Dumps happen here,
+        -- after every pass that rewrites slice text, so the fingerprints
+        -- match the bytes the host will compile.
+        local bake = {}
+        for i = 1, #slice_texts do
+            local chunk = assert(loadstring(slice_texts[i], "=binddigest" .. i))
+            -- The host recompiles the slice from the same bytes, but LuaJIT's
+            -- dump orders the string-constant and local tables by a
+            -- per-process hash seed, so the raw dump bytes differ between
+            -- processes (verified: same host, same binary, same source, two
+            -- dump bytes streams of equal length, differing in name order).
+            -- Fingerprint the byte histogram instead (djb2 over the bytes in
+            -- increasing order, exactly djb2 over the sorted dump): identical
+            -- on every process of a given build host. Keys and order are
+            -- spelled to match the loader's copy in __bdc.
+            local dt = string.dump(chunk, true)
+            local cnt = {}
+            for j = 1, #dt do local b = dt:byte(j) cnt[b] = (cnt[b] or 0) + 1 end
+            local h = 5381
+            for b = 0, 255 do
+                local n = cnt[b]
+                if n then for _ = 1, n do h = (h * 31 + b + runtime_digest_key) % 2147483647 end end
+            end
+            bake[i] = h
+        end
+        options.bind_digest_bake = bake
+    end
     -- Slice base keys: slice 0 starts at runtime_key, each later slice derives
     -- from the previous by a fixed step (ox_rt_slice_key in native/ox.c mirrors
     -- this). Slices are fetched in an order the builder cannot know, so no
@@ -5588,7 +5647,9 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
             " local m=__fmask or 0 local bt=2^i if m%(bt*2)<bt then m=m+bt end __fmask=m" ..
             " if m==" .. tostring(fetch_fullmask) .. " then __r=nil end" ..
             " local __s=__unblob(table.concat(p)) for __j=1,#p do p[__j]='' end" ..
-            " local __fn=__ld(__s," .. quote(runtime_chunk_name) .. ") __s=nil return __fn() end" ..
+            " local __fn=__ld(__s," .. quote(runtime_chunk_name) .. ")" ..
+            ((options.bind_digest and " if __bd then __bdc(__fn,i+1) end") or "") ..
+            " __s=nil return __fn() end" ..
             " __rd=__d"
     end
     if bind_offset ~= 0 then
@@ -5973,6 +6034,72 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
             guard_msg, ",0) end end",
         })
     end
+    -- --bind-digest: the fingerprint table (__bd, one djb2 digest per runtime
+    -- slice and per canary) and the classifier __bdc that every fetch calls
+    -- with the function the host actually loads. The dispatcher fetch runs
+    -- the classifier: it dumps the dispatcher and the two canary slices and
+    -- tells a lying host (dump missing, or constant) apart from a
+    -- foreign-cell host (working dumps, different bytes) and from tampering.
+    -- Lying/tampering poisons __psn (and shifts __rd); the frame provider
+    -- then hands out frames that cannot open, and the run ends at the frame
+    -- reader as the ordinary damaged payload. A foreign cell is refused
+    -- loudly, naming the flag -- never a silent false positive, never a
+    -- working program on an unmeasured host.
+    if options.bind_digest then
+        local bake = options.bind_digest_bake
+        local dump_name = name_expression("dump", rand)
+        local can_a, can_b = #bake - 2, #bake - 1  -- 0-based fetch indices
+        loader_stmts[#loader_stmts + 1] =
+            "__bd={" .. table.concat(bake, ",", 1, #bake) .. "}"
+        -- Canonical fingerprint: djb2 over the dump's byte histogram (== djb2
+        -- over the sorted dump). LuaJIT orders a dump's constant and local
+        -- tables by a per-process hash seed, so raw dump bytes differ between
+        -- processes with the same length; the histogram does not. This is
+        -- deliberately NOT the payload djb2 keyed the same way: it is a
+        -- different function with the same loop, spelled to match the bake.
+        loader_stmts[#loader_stmts + 1] =
+            "__bsd=function(__a,__k)" ..
+            " local __c={}" ..
+            " for __q=1,#__a do local __b=__a:byte(__q) __c[__b]=(__c[__b] or 0)+1 end" ..
+            " local __h=5381" ..
+            " for __b=0,255 do" ..
+            "  local __n=__c[__b]" ..
+            "  if __n then for __x=1,__n do __h=(__h*31+__b+__k)%2147483647 end end" ..
+            " end" ..
+            " return __h end"
+        loader_stmts[#loader_stmts + 1] =
+            "__bdc=function(__fn,__i);" ..
+            " local __hd=string[" .. dump_name .. "];" ..
+            " if __cdl==-1 then" ..                                 -- classifier in progress
+            "  if type(__hd)~='function' then __ldd=nil; return end;" ..
+            "  local __o,__dt=pcall(__hd,__fn,true);" ..
+            "  if not __o or type(__dt)~='string' then __ldd=nil; else __ldd=__dt; end;" ..
+            "  return; end;" ..
+            " if type(__hd)~='function' then __psn=1; __rd=__rd+1; return end;" ..
+            " local __o,__dt=pcall(__hd,__fn,true);" ..
+            " if __cdl==nil and __i==1 then" ..                      -- first fetch: classify
+            "  __cdl=-1;" ..
+            "  local __o1,__a1=__o,__dt;" ..
+            "  __fetch(" .. tostring(can_a) .. ");" ..
+            "  local __dA=__ldd;" ..
+            "  __fetch(" .. tostring(can_b) .. ");" ..
+            "  local __dB=__ldd;" ..
+            "  if not __o1 or type(__a1)~='string'" ..
+            "     or type(__dA)~='string' or type(__dB)~='string' then __cdl=1;" ..
+            "  elseif __dA==__dB then __cdl=1;" ..                   -- constant dump
+            "  elseif __bsd(__a1,__dk)==__bd[1]" ..
+            "     and __bsd(__dA,__dk)==__bd[" .. tostring(can_a + 1) .. "]" ..
+            "     and __bsd(__dB,__dk)==__bd[" .. tostring(can_b + 1) .. "] then __cdl=0;" ..
+            "  elseif __bsd(__a1,__dk)~=__bd[1]" ..
+            "     and __bsd(__dA,__dk)~=__bd[" .. tostring(can_a + 1) .. "]" ..
+            "     and __bsd(__dB,__dk)~=__bd[" .. tostring(can_b + 1) .. "] then __cdl=2;" ..  -- foreign cell
+            "  else __cdl=1; end; end;" ..                            -- mixed: tamper
+            " if __cdl==nil then __cdl=0; end;" ..
+            " if __cdl==2 then error('bind digest: host bytecode format mismatch;" ..
+            " rebuild on the target host, or without the bind-digest flag',0) end;" ..
+            " if __cdl==1 or not __o or type(__fn)~='function' or type(__dt)~='string'" ..
+            " or __bsd(__dt,__dk)~=__bd[__i] then __psn=1; __rd=__rd+1; end; end"
+    end
     -- Slice 0 (the dispatcher) is fetched and compiled now; the factory
     -- keeps `__fetch` and pulls the compatibility slices on first use.
     loader_stmts[#loader_stmts + 1] = "__mk=assert(__fetch(0))"
@@ -6021,7 +6148,13 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
                 " __pt=" .. quote(payload_blob) .. " __po=1" ..
                 " __nf=function(i) local l=__ptl[i] if not l then __pt=nil return nil end" ..
                 " local t=__pt:sub(__po,__po+l-1) __po=__po+l" ..
-                " if __po>#__pt then __pt=nil end return t end"
+                " if __po>#__pt then __pt=nil end" ..
+                -- bind_digest: a host that fails the slice fingerprint gets
+                -- frames that cannot open, so the failure surfaces at the
+                -- frame reader as the ordinary damaged payload, with no
+                -- diagnostic naming the check.
+                (options.bind_digest and " if __psn then t=(t:byte(1)==66 and 'C' or 'B')..t:sub(2) end" or "") ..
+                " return t end"
         end
         loader_stmts[#loader_stmts + 1] = frames
     end
@@ -6199,6 +6332,7 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
     local loader_locals = ",__fetch" .. (native_runtime and "" or ",__so,__sc,__sk,__bo,__fmask")
         .. (options.precheck and ",__penv" or "")
         .. ((options.bind_strings and not native_strings) and ",__ek" or "")
+        .. (options.bind_digest and ",__psn,__bd,__cdl,__bdc,__ldd,__bsd" or "")
     local loader = ((options.dialect == "luau" or options.dialect == "lua52" or options.dialect == "lua53" or options.dialect == "cfxlua") and "local unpack = table.unpack or unpack local getfenv = getfenv or function() return _G end local setfenv = setfenv or function(f) return f end\n" or "") ..
         ((options.native_lib and (options.dialect == "lua52" or options.dialect == "lua53" or options.dialect == "cfxlua")) and string.format("local __ox_fn,__ox_err=package.loadlib(%q,'luaopen_ox') local __ox=__ox_fn and __ox_fn() or require('ox') if not __ox or not __ox.open then error('failed to load native ox module: '..tostring(__ox_err),0) end\n", options.native_lib) or "") ..
         "local __r,__a,__k,__n,__g,__p,__dk,__d,__rd,__ld,__mk,__env,__cfn,__t,__s,__pc,__er,__ex,__pkg," ..

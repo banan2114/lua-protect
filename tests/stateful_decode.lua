@@ -242,7 +242,6 @@ local function carve_report(ek)
     local consts = encode_all_consts(CARVE_CONSTANTS, ek, false)
     local pool = pack_pool(LITERAL, 42, 0)
     local pool2, consts2, sdt, sdco, sdn = chain_mask(pool, consts, ek, false)
-    local np = sdn
     -- faithful control: decode every constant with the shared prefix present
     local env = make_env(pool2, sdt, sdco, sdn, ek, false)
     local src = superops.sd.make_spdecode(false, true)
@@ -342,7 +341,6 @@ local function enum_constants(consts2, s0_range, np, sdco_template)
         -- walk pool positions (np) with the candidate seed, then constants in
         -- order, rebuilding the __sdt/__sdco view the fetch twin expects
         local parts, co, cb = {}, {}, 0
-        local pos = 0
         for i = 1, pool_len do
             s = (s * 48271 + i) % 2147483647
             parts[i] = string.char(math.floor(s / 16777216) % 256, math.floor(s / 65536) % 256,
@@ -351,9 +349,8 @@ local function enum_constants(consts2, s0_range, np, sdco_template)
         for i = 1, #consts2 do
             local raw = consts2[i]
             co[i] = cb
-            local o = {}
             for j = 1, #raw do
-                pos = np + cb + 1; cb = cb + 1
+                local pos = np + cb + 1; cb = cb + 1
                 s = (s * 48271 + pos) % 2147483647
                 parts[pos] = string.char(math.floor(s / 16777216) % 256, math.floor(s / 65536) % 256,
                     math.floor(s / 256) % 256, s % 256)

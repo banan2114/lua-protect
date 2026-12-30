@@ -757,6 +757,10 @@ caddy_conflict_check
 
 # ------------------------------------------------------- keys and config
 mkdir -p "$DATA"
+# init chmods the directory too; setup.sh can create it first (the
+# `[ ! -f "$CONFIG" ]` branch runs init, but an upgraded box may already
+# have a 0755 server-data from an older release).
+chmod 700 "$DATA" 2>/dev/null || true
 FIRST_SECRET=0
 [ -f "$DATA/secret.key" ] || FIRST_SECRET=1
 if [ ! -f "$CONFIG" ]; then

@@ -430,6 +430,12 @@ def _file_digest(path: str) -> bytes:
     return digest.digest()
 
 
+# Connections the public server will hold at once before it starts
+# answering `503` instead of spawning a thread (ACTIVATION_MAX_CONNECTIONS).
+DEFAULT_MAX_CONNECTIONS = 128
+
+
+
 class Store:
     """Machine quota + replay window.
 
@@ -1000,12 +1006,23 @@ class Store:
             if key in self.nonces:
                 return E_REPLAY
             live = self.machines.get(machine, 0)
-            if limit and machine not in self.machines and len(self.machines) >= limit:
+            new_machine = machine not in self.machines
+            if limit and new_machine and len(self.machines) >= limit:
                 return E_QUOTA
             self.nonces[key] = now
             self.machines[machine] = live + 1
             self._append_nonce(key, now)     # durable before the reply
-            self._mark_dirty()
+            if new_machine:
+                # The quota counts distinct machines over the store's lifetime,
+                # so a machine the snapshot forgets can register again for free:
+                # a crash between this accept and the next batch would let the
+                # count go past ACTIVATION_MAX_MACHINES, and a supervisor that
+                # restarts on every crash turns that into a way to mint slots.
+                # One write per NEW machine -- not per activation -- so the
+                # batch's whole point (no full rewrite per request) stands.
+                self._save()
+            else:
+                self._mark_dirty()
         return None
 
 
@@ -1405,6 +1422,11 @@ class Config:
         self.days = float(os.environ.get("ACTIVATION_DAYS", "1"))
         self.max_skew = int(os.environ.get("ACTIVATION_SKEW", "900"))
         self.max_machines = int(os.environ.get("ACTIVATION_MAX_MACHINES", "0"))
+        # How many connections may be live at once (beyond that they are shed
+        # with a 503). A thread per connection means this is also the thread
+        # ceiling; 128 leaves room for a burst of artifacts retrying at once.
+        self.max_connections = int(os.environ.get(
+            "ACTIVATION_MAX_CONNECTIONS", str(DEFAULT_MAX_CONNECTIONS)))
         # Revoking one build: its fingerprint is in every request, so a deny
         # list is the cheapest form of revocation the protocol allows. Comma
         # separated 16-hex fingerprints; empty means nothing is revoked.
@@ -1646,6 +1668,12 @@ def _read_revocations(path: str) -> set[str]:
 
 class Handler(BaseHTTPRequestHandler):
     config: Config = None            # set by main()
+
+    # A client that opens a socket and never finishes its header holds a thread
+    # and a slot until something gives up on it; without this, nothing does.
+    # Ten seconds is far more than a loopback artifact needs to write one line
+    # and far less than a slowloris can afford to spend per connection.
+    timeout = 10
 
     def log_message(self, fmt, *args):      # noqa: N802 - the base class spells it this way
         # Never log the body: it carries the hwid, and the reply carries a lease.
@@ -2197,6 +2225,11 @@ class AdminHandler(BaseHTTPRequestHandler):
             snap["lease_days"] = self.config.days
             snap["max_machines"] = self.config.max_machines
             snap["revoke_file"] = self.config.revoke_file
+            # Connections answered 503 because the cap was full (see
+            # `BoundedThreadingHTTPServer`): a non-zero number here on a quiet
+            # server is either a burst or somebody probing the front door.
+            snap["shed_connections"] = getattr(self.server, "shed", 0)
+            snap["max_connections"] = self.config.max_connections
             self._json(200, snap)
             return
         if path == "/admin/requests":
@@ -2298,7 +2331,56 @@ class AdminHandler(BaseHTTPRequestHandler):
         self._json(404, {"error": "not found"})
 
 
-class LoopbackServer(ThreadingHTTPServer):
+class BoundedThreadingHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer with a hard cap on live connections.
+
+    Every connection costs a thread, and a thread that is waiting for a header
+    it will never get costs one for `Handler.timeout` seconds. Unbounded, that
+    is a free way to exhaust the process from one address: the rate limiter
+    counts requests, and a connection that has not sent one is not a request.
+
+    Past the cap the server sheds: the connection is answered with a 503 and
+    closed immediately, which costs no thread. Shedding is deliberately dumb --
+    the client that gets it was not going to be served in finite time anyway --
+    and it is counted in `shed` so the admin status can show it (the counter is
+    bumped without a lock, so under a stampede it may trail by a few).
+    """
+
+    MAX_CONNECTIONS = DEFAULT_MAX_CONNECTIONS
+    SHED_REPLY = (b"HTTP/1.1 503 Service Unavailable\r\n"
+                  b"Content-Length: 0\r\nConnection: close\r\n\r\n")
+
+    def __init__(self, *args, max_connections=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        cap = int(max_connections or self.MAX_CONNECTIONS)
+        self.max_connections = max(1, cap)
+        self._slots = threading.BoundedSemaphore(self.max_connections)
+        self.shed = 0
+
+    def process_request(self, request, client_address):
+        # Non-blocking acquire: a blocked server would just move the queue.
+        if not self._slots.acquire(blocking=False):
+            self.shed += 1
+            try:
+                request.sendall(self.SHED_REPLY)
+            except OSError:
+                pass                      # the peer may be gone already
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
+
+
+class LoopbackServer(BoundedThreadingHTTPServer):
     """A server bound to one loopback address, not to every interface.
 
     ``HTTPServer`` calls ``bind()`` with ``('', 8081)`` for an IPv4 host, which
@@ -2332,7 +2414,9 @@ def main():
         raise SystemExit(1) from broken
     Handler.config = config
     try:
-        server = ThreadingHTTPServer((config.host, config.port), Handler)
+        server = BoundedThreadingHTTPServer(
+            (config.host, config.port), Handler,
+            max_connections=config.max_connections)
     except OSError as busy:
         # The default port, 8080, is nginx's on a great many machines. Say so
         # instead of printing a traceback nobody can act on.

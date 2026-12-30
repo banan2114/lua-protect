@@ -64,8 +64,14 @@ rem drop the unwind tables, the build-id note and the section that names the
 rem compiler, so a byte scan of the DLL says nothing about how it was built.
 rem -ladvapi32 is RegGetValueA (the machine id), -lbcrypt is ox_os_random
 rem (BCryptGenRandom): without it the link dies at "undefined symbol".
+rem -Wl,--dynamicbase,--nxcompat,--high-entropy-va is the PE hardening an
+rem MSVC build gets by default (ASLR with high entropy for 64-bit, DEP).
+rem --high-entropy-va needs binutils 2.31 or newer AND the 64-bit PE target:
+rem i386pe ld has no such option and fails the link, so the 32-bit line below
+rem takes --dynamicbase,--nxcompat alone.
 gcc -shared -O2 -fvisibility=hidden -static-libgcc -fno-ident -Wno-multichar ^
     -fno-asynchronous-unwind-tables -fno-unwind-tables -Wl,--build-id=none ^
+    -Wl,--dynamicbase,--nxcompat,--high-entropy-va ^
     -DOX_BUILD_EXPIRES=%EXPIRES% -o ox.dll ox.c -ladvapi32 -lbcrypt || goto :error
 strip --remove-section=.comment ox.dll 2>nul
 echo built native\ox.dll with MinGW
@@ -78,7 +84,11 @@ if not defined GCC32 (
     del .ox32probe.c .ox32probe.dll 2>nul
 )
 if defined GCC32 (
-    %GCC32% -shared -O2 -fvisibility=hidden -static-libgcc -fno-ident -Wno-multichar -fno-asynchronous-unwind-tables -fno-unwind-tables -Wl,--build-id=none -DOX_BUILD_EXPIRES=%EXPIRES% -o ox32.dll ox.c -ladvapi32 -lbcrypt
+    rem ASLR + DEP only: i386pe ld rejects --high-entropy-va -- measured with
+    rem i686-w64-mingw32-gcc 14 / binutils 2.47 -- and the 32-bit PE header has
+    rem no high-entropy field to set. No brackets in this comment: inside the
+    rem block a stray closing one would end it early.
+    %GCC32% -shared -O2 -fvisibility=hidden -static-libgcc -fno-ident -Wno-multichar -fno-asynchronous-unwind-tables -fno-unwind-tables -Wl,--build-id=none -Wl,--dynamicbase,--nxcompat -DOX_BUILD_EXPIRES=%EXPIRES% -o ox32.dll ox.c -ladvapi32 -lbcrypt
     if not errorlevel 1 (
         strip --remove-section=.comment ox32.dll 2>nul
         echo built native\ox32.dll with MinGW (32-bit)

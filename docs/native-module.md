@@ -58,6 +58,109 @@ luajit tools/luaprotect.lua app.lua -o dist/app.lua --preset max \
 `--native-embed`; the builder refuses the combination instead of building
 something that cannot load.
 
+## Export names (`--native-names`)
+
+A module built with `--native-names` exports one drawn alias per entry
+point instead of `ox_open`/`ox_step`/..., so `nm -D` on the `.so` (or the PE
+export table of a `.dll`) and a `strings` pass show `lp<hex>` and nothing a
+signature can match on. Two builds have no export in common.
+
+**The map covers the whole shipped surface**: every `OX_API` in
+`native/ox.c` -- including the five `ox_secure_*` calls a `--secure-online`
+build makes, which used to keep their real names -- except two documented
+exceptions:
+
+| symbol | why it stays plain |
+|---|---|
+| `ox_abi` | the version handshake: `native module mismatch` from a renamed module is worth more than hiding one name |
+| `luaopen_ox` | the adapter's entry point; the Lua loader and `package.loadlib()` look it up by name. Compiled only into `native-lua*` builds |
+
+**What it buys, and what it does not.** This is an anti-static measure: it
+removes the export table as the shortest description of what the module is
+and what API to call, and it stops a signature from matching two builds of
+the same product. It is not confidentiality. A live process can still dump
+a module, and the artifact and the module have to agree on the mapping at
+run time, so the mapping is there to be found by anyone who already has both
+files and a debugger.
+
+### Drawing and pairing
+
+```sh
+luajit tools/native.lua names                  # -> native/ox_names.h
+luajit tools/native.lua names --out x.h --map x.lua   # header + the same map as Lua
+```
+
+- `--native-names` draws a fresh map, writes `native/ox_names.h` (or
+  `--native-names-header PATH`), compiles the artifact against it and
+  rebuilds the module with `-DOX_HAS_NAMES` (`--native-cc` is required).
+  This is the `make native-named` path.
+- `--native-names-from PATH` reads a map that already exists and rebuilds
+  nothing: no compiler is needed on the machine that emits the artifact.
+  This is how a module built elsewhere pairs -- `build-win.bat` builds the
+  DLL first and then passes `native\ox_names.h` here. It is also the only
+  form that combines with `--native-embed`, because the module is already
+  final when the artifact captures it.
+
+The pairing is enforced, not assumed:
+
+- a build whose map misses a call it makes stops with
+  `native_names: the export map does not cover ox_guard -- this build calls it`
+  (the flag names itself, so the fix is in the message);
+- a map that is not a generated header, or one without `ox_open` (the symbol
+  the loader probes), is refused when it is read;
+- a module that answers `ox_abi` but not the name the map gives it is refused
+  at build time when it loads locally, and at run time as
+  `native module mismatch` otherwise -- never a silent fall back to plain
+  names, and never a nil call three steps later.
+
+Keep the header with the module. It is not a source file: it describes one
+compile and is regenerated per build. Do not commit it.
+
+### The adapter (`native-lua*`)
+
+`native/ox_lua.c` registers its Lua fields under the names it was compiled
+with:
+
+- `make native-lua` (plain): `open`, `check`, `beat`, ... -- what every
+  existing adapter build has.
+- `make native-lua-named` (`-DOX_HAS_NAMES`, needs `native/ox_names.h`): the
+  fields become the same `lp<hex>` aliases, so `pairs()` on the table shows
+  `abi` plus aliases and nothing else.
+
+`abi` keeps its name in both, for the same reason `ox_abi` does, and
+`luaopen_ox` keeps its name because the loader convention is the only way to
+load the file at all. Scoping note: the builder refuses `--native-lib` on
+every non-`lua51` dialect, so the adapter is not wired to artifacts today --
+the named build is what a paired adapter would need, and the artifact's
+adapter path already asks for the map's field name (so it cannot silently
+accept a plain adapter) if that ever changes.
+
+### Windows
+
+`native\build-windows.bat` and `native/build-windows.sh` understand the same
+two switches:
+
+- `OX_NAMES` (any non-empty value, `build-win.bat` sets it by default):
+  draws `ox_names.h` **once** -- the header is kept across runs so the DLL and
+  the artifact built beside it stay paired -- and compiles both arch lines with
+  `-DOX_HAS_NAMES` (`/DOX_HAS_NAMES` for MSVC). `OX_NAMES=new` redraws it,
+  `OX_NAMES=0` in `build-win.bat` turns names off.
+- `OX_TEST` is refused: these scripts build the module that ships.
+
+## Test-only entry points (`-DOX_TEST`)
+
+`ox_test_tamper`, `ox_test_key`, `ox_test_api_mask`, the five
+`ox_selftest_*` primitives and `ox_lease_lapsed_plain` exist so the test suite
+can read the module's key material and force sensor verdicts. They are
+compiled only with `-DOX_TEST` (`-DOX_TEST_SENSORS` and `-DOX_SELFTEST=1` are
+still accepted and resolve to the same switch), and **every shipped build
+leaves them out**: `make native`, `make native-named`, both Windows scripts
+and the `--native-cc` rebuild do not define the flag, and the builder refuses
+a `--native-cc` whose command carries `-DOX_TEST`. A release module therefore
+does not export them at all -- stronger than renaming, because there is
+nothing left to find. `tests/native.lua` and `tests/secure_online.lua` compile
+their own modules with the flag.
+
 ## Notes
 
 - **One secret per project.** The module is compiled from

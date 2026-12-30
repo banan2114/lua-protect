@@ -1111,8 +1111,38 @@ local STR_BODY_TRANSIENT = "local d=__vdesc[a] local sel=math.floor(d/__DSS)%256
     -- Native decode: pool slice in, finished literal out -- string.char/concat stay
     -- untouched, so dumper hooks log nothing. All module calls go through one helper
     -- when --native-names renames exports (a stale name is an ffi error at runtime).
+-- --native-names bookkeeping lives on the superops table, not as new
+-- file-scope locals: emit() is already against LuaJIT's 60-upvalue and
+-- 200-local ceilings (see the note above superops.bind), and superops is an
+-- upvalue it has anyway. The loops that read the declarations are here so the
+-- emitter only stores results.
+-- Every call this text makes has to be in the map. A map read from a header
+-- (--native-names-from) can be older than the build calling it -- a new
+-- --secure-online build against a header drawn before those five exports were
+-- in the list is exactly this case -- and the artifact would then call one
+-- plain name into a module that exports aliases: a missing symbol at the
+-- target instead of a refusal here. ox_abi is the documented exception.
+local function names_gap(text, names)
+    local missing, seen = {}, {}
+    for field in text:gmatch("%.(ox_[%w_]+)%(") do
+        if field ~= "ox_abi" and not names[field] and not seen[field] then
+            seen[field] = true
+            missing[#missing + 1] = field
+        end
+    end
+    table.sort(missing)
+    return missing
+end
+
 local function rename_native_calls(text, names)
     if not names then return text end
+    local missing = names_gap(text, names)
+    if #missing > 0 then
+        error("native_names: the export map does not cover " .. table.concat(missing, ", ") ..
+            " -- this build calls " .. (#missing > 1 and "them" or "it") ..
+            ". Draw a map for this build (--native-names) or re-draw the header from " ..
+            "the same tree (`luajit tools/native.lua names native/ox_names.h`)", 3)
+    end
     -- Any receiver, not just __nx: the interpreter hands the module to its own
     -- chunk under a local whose name the renaming pass has already randomised.
     -- A name the map does not have (ox_abi) is left alone.
@@ -5500,6 +5530,10 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
             -- the artifact and the module cannot drift apart; a module built
             -- without the header fails the probe below with the same message as
             -- an ABI clash.
+            --
+            -- rename_native_calls() proves the map covers what the artifact
+            -- calls before any of this reaches the loader, so nothing is
+            -- renamed here that the module cannot answer.
             for i = 1, #cdef do
                 for name, alias in pairs(native.names) do
                     cdef[i] = (cdef[i]:gsub("%f[%w_]" .. name .. "%f[^%w_]", alias))
@@ -5670,7 +5704,8 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         -- A module built without ox_names.h has the old exports and the same ABI,
         -- so the version check cannot catch it. One lookup of a name only this
         -- build has turns that into the same clean message rather than a nil call
-        -- three steps later.
+        -- three steps later -- and it is also what catches a module renamed from
+        -- a different map, because the alias is drawn per build.
         native_setup[#native_setup + 1] = " if not __nx then error('native module not found') end" ..
             " if not pcall(function() return __nx." .. native.names.ox_open ..
             " end) then error('native module mismatch') end"
@@ -6422,8 +6457,14 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         .. (options.precheck and ",__penv" or "")
         .. ((options.bind_strings and not native_strings or options.stateful_decode and not native_strings) and ",__ek" or "")
         .. (options.bind_digest and ",__psn,__bd,__cdl,__bdc,__ldd,__bsd" or "")
+    -- The adapter module (native/ox_lua.c) registers its Lua fields under the
+    -- names it was compiled with: `open`/`check`/... in a plain build, the
+    -- generated lp<hex> aliases in one built with -DOX_HAS_NAMES. A build that
+    -- has a names map has to ask for the alias, or it would accept a plain
+    -- adapter it cannot pair with -- and the plain one is the leak the map
+    -- exists to close.
     local loader = ((options.dialect == "luau" or options.dialect == "lua52" or options.dialect == "lua53" or options.dialect == "cfxlua") and "local unpack = table.unpack or unpack local getfenv = getfenv or function() return _G end local setfenv = setfenv or function(f) return f end\n" or "") ..
-        ((options.native_lib and (options.dialect == "lua52" or options.dialect == "lua53" or options.dialect == "cfxlua")) and string.format("local __ox_fn,__ox_err=package.loadlib(%q,'luaopen_ox') local __ox=__ox_fn and __ox_fn() or require('ox') if not __ox or not __ox.open then error('failed to load native ox module: '..tostring(__ox_err),0) end\n", options.native_lib) or "") ..
+        ((options.native_lib and (options.dialect == "lua52" or options.dialect == "lua53" or options.dialect == "cfxlua")) and string.format("local __ox_fn,__ox_err=package.loadlib(%q,'luaopen_ox') local __ox=__ox_fn and __ox_fn() or require('ox') if not __ox then error('native module mismatch: '..tostring(__ox_err),0) end if not %s then error('native module mismatch: the adapter does not answer the name this build calls',0) end\n", options.native_lib, superops.adapter_open_field(native)) or "") ..
         "local __r,__a,__k,__n,__g,__p,__dk,__d,__rd,__ld,__mk,__env,__cfn,__t,__s,__pc,__er,__ex,__pkg," ..
         "__ff,__nx,__ns,__nk,__np,__nb,__nt,__ne,__tk,__tg,__beat,__st," ..
         "__nf,__pg,__plen,__ptl,__pt,__po,__pn" ..

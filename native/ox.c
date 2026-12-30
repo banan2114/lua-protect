@@ -774,6 +774,19 @@ static const uint32_t g_sha_k[64] = {
 #define OX_API __attribute__((visibility("default")))
 #endif
 
+/* Test-only entry points. One switch, `-DOX_TEST`, and it is OFF in every
+ * shipped build: the Makefile's `native`/`native-named` targets do not define
+ * it, neither do the two Windows scripts, and the builder refuses a
+ * --native-cc command that does. tests/native.lua and tests/secure_online.lua
+ * compile their own modules with it.
+ *
+ * The two older spellings (-DOX_TEST_SENSORS, -DOX_SELFTEST=1) are still
+ * accepted: existing command lines and muscle memory keep working, and both
+ * resolve to the same switch here rather than to two half-overlapping ones. */
+#if defined(OX_TEST) || defined(OX_TEST_SENSORS) || (defined(OX_SELFTEST) && OX_SELFTEST)
+#  define OX_TEST_BUILD 1
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -1557,9 +1570,9 @@ static void ox_wipe(void *p, size_t n)
     while (n--) *v++ = 0;
 }
 
-#if defined(OX_SELFTEST) && OX_SELFTEST
+#if defined(OX_TEST_BUILD)
 /* Test-only entry points, compiled only into the vector build in
- * tests/secure_online.lua. A shipped module has none of them. */
+ * tests/secure_online.lua (-DOX_TEST). A shipped module has none of them. */
 OX_API int ox_selftest_x25519(unsigned char out[32], const unsigned char k[32],
                               const unsigned char u[32])
 {
@@ -4015,13 +4028,16 @@ OX_API int ox_lease_lapsed(uint32_t now) { return lease_expired(now); }
 /* 1 when this module was built for an artifact that requires activation. */
 OX_API int ox_require_activation(void) { return OX_REQUIRE_ACTIVATION; }
 
+#if defined(OX_TEST_BUILD)
 /* The lease check under a name a test can call.
  *
  * With --native-names the artifact's calls are lp<hex> and a test cannot know
  * them, so this stays under its real name and forwards. It is not a way in:
- * asking whether the lease lapsed changes nothing, and only the artifact's own
- * module has it. */
+ * asking whether the lease lapsed changes nothing. Nothing in the tree calls
+ * it -- it is here so a test can, which is why it is behind the same switch as
+ * the other test entry points: a shipped module does not export it at all. */
 OX_API int ox_lease_lapsed_plain(uint32_t now) { return lease_expired(now); }
+#endif
 
 /*
  * Per-run nonce for the activation request (8 bytes). It is not a secret, it
@@ -4387,11 +4403,11 @@ OX_API int ox_secret_state(void)
     return g_secret_state;
 }
 
-#ifdef OX_TEST_SENSORS
+#if defined(OX_TEST_BUILD)
 /*
- * Test-only switches, compiled in with -DOX_TEST_SENSORS and absent from any
- * release module: force a sensor verdict, and read the material the module
- * would derive from it. tests/native.lua uses these to prove that each sensor
+ * Test-only switches, compiled in with -DOX_TEST and absent from any release
+ * module: force a sensor verdict, and read the material the module would
+ * derive from it. tests/native.lua uses these to prove that each sensor
  * lands in its own part of the key, which is the property a single "guard
  * passed" flag cannot have.
  */

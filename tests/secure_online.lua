@@ -140,7 +140,7 @@ local function vector_module()
         "#define OX_BUILD_ED_PUB {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0}\n",
     }))
     local lib = work .. "/libox_vectors.so"
-    assert(sh(COMPILER .. " -O2 -fPIC " .. SHARED .. " -DOX_SELFTEST=1 -o '" .. lib
+    assert(sh(COMPILER .. " -O2 -fPIC " .. SHARED .. " -DOX_TEST -o '" .. lib
         .. "' '" .. work .. "/ox.c' 2>'" .. work .. "/cc.log'"), "vector build failed")
     return ffi.load(lib)
 end

@@ -10,6 +10,30 @@ cd "$(dirname "$0")"
 # to derive the payload key after that moment, e.g. EXPIRES=1893456000
 EXPIRES=${EXPIRES:-0}
 
+# Test entry points (ox_test_*, ox_selftest_*) are compiled out unless -DOX_TEST
+# is passed, and this script builds the module that ships: refuse the flag
+# instead of quietly honouring it. tests/native.lua compiles its own module.
+if [ -n "${OX_TEST:-}" ]; then
+    echo "error: OX_TEST is set, but this script builds the shipped module." >&2
+    echo "       Unset it: the test entry points hand a caller the module's key." >&2
+    exit 1
+fi
+
+# Export names (--native-names): OX_NAMES=1 compiles the module against
+# ox_names.h, so a byte scan of the DLL finds lp<hex> instead of ox_open/ox_step.
+# The header is drawn once and then reused: redrawing it on every run would
+# describe a different module than the artifact that was built beside it (the
+# builder passes the same file to --native-names-from). Delete it, or set
+# OX_NAMES=new, to draw a fresh map -- then rebuild the artifact in the same run.
+NAMES_DEFINE=""
+if [ -n "${OX_NAMES:-}" ]; then
+    if [ ! -f ox_names.h ] || [ "${OX_NAMES}" = "new" ]; then
+        "$LUAJIT" ../tools/native.lua names --out ox_names.h
+    fi
+    NAMES_DEFINE="-DOX_HAS_NAMES"
+    echo "export names: ox_names.h"
+fi
+
 LUAJIT=${LUAJIT:-luajit}
 CC=${CC:-x86_64-w64-mingw32-gcc}
 STRIP=${STRIP:-x86_64-w64-mingw32-strip}
@@ -56,7 +80,7 @@ fi
 "$CC" -shared -O2 -fvisibility=hidden -static-libgcc -fno-ident -Wno-multichar \
     -fno-asynchronous-unwind-tables -fno-unwind-tables -Wl,--build-id=none \
     -Wl,--dynamicbase,--nxcompat,--high-entropy-va \
-    -DOX_BUILD_EXPIRES="$EXPIRES" -o ox.dll ox.c -ladvapi32 -lbcrypt
+    $NAMES_DEFINE -DOX_BUILD_EXPIRES="$EXPIRES" -o ox.dll ox.c -ladvapi32 -lbcrypt
 
 # Best effort, like the .bat (strip ... 2>nul): a missing strip must not fail
 # a build whose DLL is already good.
@@ -83,7 +107,7 @@ if [ -n "$CC32" ]; then
     # with binutils 2.47, i386pe ld fails the whole link with "unrecognized
     # option '--high-entropy-va'" -- the 32-bit PE target has no such field.
     # shellcheck disable=SC2086
-    if $CC32 -shared -O2 -fvisibility=hidden -static-libgcc -fno-ident -Wno-multichar -fno-asynchronous-unwind-tables -fno-unwind-tables -Wl,--build-id=none -Wl,--dynamicbase,--nxcompat -DOX_BUILD_EXPIRES="$EXPIRES" -o ox32.dll ox.c -ladvapi32 -lbcrypt; then # nosemgrep: bash.lang.correctness.unquoted-variable-expansion-in-command -- intentional word splitting of $CC32, see the comment above (shellcheck SC2086 disabled too)
+    if $CC32 -shared -O2 -fvisibility=hidden -static-libgcc -fno-ident -Wno-multichar -fno-asynchronous-unwind-tables -fno-unwind-tables -Wl,--build-id=none -Wl,--dynamicbase,--nxcompat $NAMES_DEFINE -DOX_BUILD_EXPIRES="$EXPIRES" -o ox32.dll ox.c -ladvapi32 -lbcrypt; then # nosemgrep: bash.lang.correctness.unquoted-variable-expansion-in-command -- intentional word splitting of $CC32, see the comment above (shellcheck SC2086 disabled too)
         _strip32=$(printf '%s' "$CC32" | cut -d' ' -f1)
         _strip32=${_strip32%gcc}strip
         command -v "$_strip32" >/dev/null 2>&1 && "$_strip32" --remove-section=.comment ox32.dll 2>/dev/null || true

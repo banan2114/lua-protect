@@ -110,7 +110,7 @@ for _, key in ipairs({
     "native_embed", "native_embed_sign", "native_guard", "native_loader", "native_strings", "native", "native_key",
     "anti_reader",
     "native_runtime", "native_payload", "native_inc", "native_payload_inc", "native_num", "native_num_inc",
-    "native_secret_header", "native_names", "native_names_header",
+    "native_secret_header", "native_names", "native_names_header", "native_names_from",
     "native_marks", "native_marks_header", "native_junk", "native_junk_header",
     "native_cff", "native_cff_header", "native_constants", "native_sealed", "native_sealed_header",
     "native_cc", "native_secret_file", "entropy_keys", "native_bundle",
@@ -707,10 +707,38 @@ local function resolve_options(options, source)
     if resolved.native_names and resolved.native_lib == nil then
         error("native_names needs native_lib: the names are the module's exports", 2)
     end
-    if resolved.native_names and resolved.native_embed then
+    -- --native-names-from: pair this artifact with a module somebody else
+    -- built. The header is the whole map, so nothing is drawn and nothing is
+    -- rebuilt -- which is what makes a script-built DLL (build-windows.bat,
+    -- build-windows.sh) usable: those draw the map with
+    -- `luajit tools/native.lua names` before they compile, so the file on disk
+    -- and the artifact have to agree by construction, and the checks below
+    -- prove they do. --native-embed is allowed here and only here: the module
+    -- is already final, so capturing it into the artifact cannot beat the
+    -- rename the way a post-capture rebuild would.
+    if resolved.native_names_from ~= nil then
+        if type(resolved.native_names_from) ~= "string" or resolved.native_names_from == "" then
+            error("native_names_from must be a path to a generated ox_names.h", 2)
+        end
+        if resolved.native_names_header ~= nil then
+            error("native_names_from and native_names_header disagree: one reads a map " ..
+                "that exists, the other names where a drawn one is written", 2)
+        end
+        if resolved.native_names == false then
+            error("native_names_from contradicts --no-native-names: the map is the point " ..
+                "of the option", 2)
+        end
+        resolved.native_names = true
+        if resolved.native_lib == nil then
+            error("native_names_from needs native_lib: the map describes one module's " ..
+                "exports, and the artifact has to call that module", 2)
+        end
+    end
+    if resolved.native_names and resolved.native_embed and not resolved.native_names_from then
         error("native_names cannot be combined with native_embed: the module is copied " ..
             "into the artifact while it is being built, before it is rebuilt with the " ..
-            "new names, so the embedded copy would export the old ones", 2)
+            "new names, so the embedded copy would export the old ones " ..
+            "(with --native-names-from the module is already final and embedding is fine)", 2)
     end
     require_boolean("native_marks", resolved.native_marks)
     if resolved.native_marks and resolved.native_lib == nil then
@@ -805,9 +833,20 @@ local function resolve_options(options, source)
                 "written there", 2)
         end
     end
-    if resolved.native_names and not resolved.native_cc then
+    -- The test entry points (ox_test_key reads the module's key, ox_test_tamper
+    -- forces a sensor verdict) must not reach a shipped module, and a --native-cc
+    -- that compiles them in is the one way to get them there. Refused here, at
+    -- the option, so the message names the flag rather than a compiler run.
+    if type(resolved.native_cc) == "string" and resolved.native_cc:find("OX_TEST", 1, true) then
+        error("native_cc must not compile with -DOX_TEST: that ships the test entry points " ..
+            "(ox_test_key reads this module's key, ox_test_tamper forces the sensor " ..
+            "verdicts) in a release module. Drop it from the command; tests/native.lua " ..
+            "builds its own module with it", 2)
+    end
+    if resolved.native_names and not resolved.native_cc and not resolved.native_names_from then
         error("native_names needs native_cc: the module is rebuilt with the generated " ..
-            "header, and a module without it still exports the old names", 2)
+            "header, and a module without it still exports the old names " ..
+            "(or pass --native-names-from with the header that module was built from)", 2)
     end
     if resolved.native_names_header ~= nil then
         if type(resolved.native_names_header) ~= "string" or resolved.native_names_header == "" then
@@ -2698,6 +2737,17 @@ end
     -- drew an export map; anything else is an error, not an uncallable module.
 local function native_cc_for(resolved)
     local cc = resolved.native_cc
+    -- A shipped module must not carry the -DOX_TEST entry points: they hand a
+    -- caller the module's key material and force sensor verdicts, and they are
+    -- exactly what `nm` would then show. The builder adds -DOX_HAS_NAMES to the
+    -- command itself, so a command that already carries -DOX_TEST is refused
+    -- rather than trusted.
+    if cc and cc:find("OX_TEST", 1, true) then
+        error("native_cc must not compile with -DOX_TEST: that ships the test entry " ..
+            "points (ox_test_key reads this module's key, ox_test_tamper forces the " ..
+            "sensor verdicts) in a release module. Drop it from the command; " ..
+            "tests/native.lua builds its own module with it", 3)
+    end
     if not cc or not resolved.native_names then return cc end
     if cc:find("OX_HAS_NAMES", 1, true) then return cc end
     if cc:find("make", 1, true) then
@@ -3301,7 +3351,30 @@ local function protect_impl(source, options)
         -- it there (after the secret compile) only worked while a stale
         -- header from an earlier build happened to be lying around.
         local pre_names_map
-        if resolved.native_names then
+        if resolved.native_names and resolved.native_names_from then
+            -- --native-names-from: the map already exists, because the module it
+            -- describes already exists (a script-built DLL, a module built on
+            -- another machine). Read it, do not draw one, and do not touch the
+            -- file: a builder that rewrote somebody else's header would pair the
+            -- artifact with a map the module was never compiled with.
+            local names_path = resolved.native_names_from
+            local names_file, names_err = io.open(names_path, "rb")
+            if not names_file then
+                error("native_names_from: cannot read " .. names_path .. ": " ..
+                    tostring(names_err) ..
+                    "\n(it is written by `luajit tools/native.lua names`, or by a " ..
+                    "--native-names build)", 2)
+            end
+            local text = names_file:read("*a")
+            names_file:close()
+            local map, why = native_mod.parse_names_header(text)
+            if not map then
+                error("native_names_from: " .. names_path .. " is not a generated name " ..
+                    "map (" .. tostring(why) .. ")", 2)
+            end
+            pre_names_map = map
+            resolved.native_names_map = pre_names_map
+        elseif resolved.native_names then
             pre_names_map = native_mod.export_names()
             local names_path = resolved.native_names_header or "native/ox_names.h"
             local names_file, names_err = io.open(names_path, "wb")
@@ -3499,6 +3572,21 @@ local function protect_impl(source, options)
         -- again by the wrapper, after the rebuild.
         local renamed = resolved.native_names and resolved.native_cc
         if why == "abi" and not renamed then
+            if resolved.native_names_map then
+                -- The module answered ox_abi (it loads) but not the name this map
+                -- gives it: the header is not the one the module was built with.
+                -- Saying "rebuild it" here would send the operator to the wrong
+                -- file: the module is fine, the pairing is not.
+                error(string.format(
+                    "native module %s does not answer the names in %s: that header was " ..
+                    "not the one this module was compiled with. Draw them together -- " ..
+                    "`luajit tools/native.lua names %s` then compile the module with " ..
+                    "-DOX_HAS_NAMES -- or pass the header from the build that made the module",
+                    tostring(resolved.native_lib),
+                    tostring(resolved.native_names_from or resolved.native_names_header
+                        or "native/ox_names.h"),
+                    tostring(resolved.native_names_header or "native/ox_names.h")), 2)
+            end
             error(string.format(
                 "native module %s does not report a build lease (ox_build_expires): " ..
                 "rebuild it from this tree (make native)", tostring(resolved.native_lib)), 2)
@@ -4174,7 +4262,10 @@ function M.protect(source, options)
     local junk = info and info.native and info.native.junk
     local cff = info and info.native and info.native.cff
     local mut = info and info.native and info.native.mut
-    if names or marks or junk or cff or mut then
+    local names_from = type(options) == "table" and options.native_names_from or nil
+    -- A script-built (or otherwise pre-built) renamed module needs no compile
+    -- here; it needs the pairing checks below and nothing else.
+    if (names and not names_from) or marks or junk or cff or mut then
         local cc = type(options) == "table" and options.native_cc or nil
         local lib = type(options) == "table" and options.native_lib or nil
         -- One definition of "the command that builds a renamed module": the
@@ -4638,6 +4729,15 @@ local USAGE_GROUPS = {
                              in common to match on. ox_abi keeps its name
   --native-names-header PATH  where --native-names writes that header
                              (default: native/ox_names.h, next to ox.c)
+  --native-names-from PATH    pair this artifact with a module built earlier:
+                             read the export map out of PATH instead of drawing
+                             one, and rebuild nothing (no --native-cc needed).
+                             This is how a script-built DLL pairs: the script
+                             draws the map with `tools/native.lua names` and
+                             compiles it in, the artifact is built from the same
+                             file. A map that does not belong to the module, or
+                             one that misses a call this build makes, stops the
+                             build here instead of at the target
   --native-secret PATH|auto    build-time secret (default: native/secret.key);
                              `auto` draws a fresh key per build and rebuilds the
                              module with it (needs --native-cc): a leaked module
@@ -5198,6 +5298,8 @@ local function cli_main()
         elseif a == "--payload-frame-bytes" then
             opts.payload_frame_bytes = need_integer(i, a, 0, 1048576,
                 "--payload-frame-bytes expects 0..1048576 (0 = no cap)\n"); i = i + 1
+        elseif a == "--native-names-from" then
+            opts.native_names_from = need_value(i, a); i = i + 1
         elseif a == "--native-lib" then
             opts.native_lib = need_value(i, a); i = i + 1
         elseif a == "--native-lib32" then

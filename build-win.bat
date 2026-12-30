@@ -25,6 +25,16 @@ if "%SRC%"=="" set "SRC=examples\protected-app\app.lua"
 set "OUT=%~2"
 if "%OUT%"=="" set "OUT=out\app.win.lua"
 
+rem Export names on by default (OX_NAMES=0 turns them off): build-windows.bat
+rem compiles native\ox.dll against native\ox_names.h, so the DLL exports
+rem lp^<hex^> instead of ox_open/ox_step, and the artifact has to call it by the
+rem same names. --native-names-from reads that file -- no compiler needed on this
+rem side, no second map drawn -- which is what keeps the two halves paired even
+rem though the artifact is built after the DLL (and embeds it).
+if not defined OX_NAMES set "OX_NAMES=1"
+set "NAMES_FLAGS="
+if not "%OX_NAMES%"=="0" set "NAMES_FLAGS=--native-names-from native\ox_names.h"
+
 rem Activation flags: empty unless ACTIVATION_URL is set, so a plain build is
 rem exactly what it was before.
 set "ACT_FLAGS="
@@ -56,12 +66,12 @@ goto :protect
 echo [2/2] %SRC% -^> %OUT%
 if "%ACT_FLAGS%"=="" goto :plain
 echo     activation: %ACTIVATION_URL%
-luajit tools\luaprotect.lua "%SRC%" -o "%OUT%" --preset max --native-lib native/ox.dll --native-secret native/secret.key --native-embed --native-loader --native-guard %ACT_FLAGS%
+luajit tools\luaprotect.lua "%SRC%" -o "%OUT%" --preset max --native-lib native/ox.dll --native-secret native/secret.key --native-embed --native-loader --native-guard %NAMES_FLAGS% %ACT_FLAGS%
 if errorlevel 1 goto :protect_failed
 goto :built
 
 :plain
-luajit tools\luaprotect.lua "%SRC%" -o "%OUT%" --preset max --native-lib native/ox.dll --native-embed --native-loader --native-guard
+luajit tools\luaprotect.lua "%SRC%" -o "%OUT%" --preset max --native-lib native/ox.dll --native-embed --native-loader --native-guard %NAMES_FLAGS%
 if errorlevel 1 goto :protect_failed
 
 :built

@@ -15,6 +15,36 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/*
+ * -DOX_HAS_NAMES: this adapter is built for a module compiled with a per-build
+ * export map (native/ox_names.h, drawn by --native-names or
+ * `tools/native.lua names`). The header defines one macro per export -- ox_open
+ * is `lp<hex>` -- so including it renames both this file's extern declarations
+ * and the externs below at once, and OX_FIELD stringifies the same macro for
+ * the Lua field. One map, one place: the fields, the symbols and the artifact
+ * that calls them cannot drift apart.
+ *
+ * Plain builds (make native-lua) include nothing and keep today's field names,
+ * which is what every existing lua5x artifact expects; the doc
+ * (docs/native-module.md) spells the scoping out.
+ *
+ * luaopen_ox keeps its name in both builds: it is the entry point the Lua
+ * loader and package.loadlib() look up by convention, and a renamed adapter
+ * could not be loaded at all. Same exception as ox_abi (the version handshake).
+ */
+#ifdef OX_HAS_NAMES
+#include "ox_names.h"
+#define OX_STR_(x) #x
+#define OX_STR(x) OX_STR_(x)
+/* the map's alias, e.g. "lp3f2a..." */
+#define OX_FIELD(sym) OX_STR(sym)
+#else
+#define OX_STR_(x) #x
+#define OX_STR(x) OX_STR_(x)
+/* today's field name: the symbol without its ox_ prefix ("open", "check") */
+#define OX_FIELD(sym) (OX_STR(sym) + 3)
+#endif
+
 extern int ox_open(const unsigned char *salt, size_t n,
                    uint32_t digest, uint32_t *out);
 extern uint32_t ox_abi(void);
@@ -117,19 +147,22 @@ static int l_activation_grace(lua_State *L) {
     return 1;
 }
 
+/* Field names: OX_FIELD(ox_open) is "open" in a plain build and the map's
+ * lp<hex> alias in a named one. abi is the one field that keeps its name --
+ * the handshake, same reason ox_abi does. */
 static const luaL_Reg ox_funcs[] = {
-    { "open",               l_open },
-    { "abi",                l_abi },
-    { "build_expires",      l_build_expires },
-    { "hwid",               l_hwid },
-    { "check",              l_check },
-    { "beat",               l_beat },
-    { "activate",           l_activate },
-    { "lease_until",        l_lease_until },
-    { "lease_lapsed",       l_lease_lapsed },
-    { "require_activation", l_require_activation },
-    { "offline_limit",      l_offline_limit },
-    { "activation_grace",   l_activation_grace },
+    { OX_FIELD(ox_open),               l_open },
+    { "abi",                           l_abi },
+    { OX_FIELD(ox_build_expires),      l_build_expires },
+    { OX_FIELD(ox_hwid),               l_hwid },
+    { OX_FIELD(ox_check),              l_check },
+    { OX_FIELD(ox_beat),               l_beat },
+    { OX_FIELD(ox_activate),           l_activate },
+    { OX_FIELD(ox_lease_until),        l_lease_until },
+    { OX_FIELD(ox_lease_lapsed),       l_lease_lapsed },
+    { OX_FIELD(ox_require_activation), l_require_activation },
+    { OX_FIELD(ox_offline_limit),      l_offline_limit },
+    { OX_FIELD(ox_activation_grace),   l_activation_grace },
     { NULL, NULL }
 };
 

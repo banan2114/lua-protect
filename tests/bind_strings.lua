@@ -49,11 +49,18 @@ local function pack_pool(text, sel, offset)
 end
 
 -- Load-time re-key twin (pool half of superops.bind.rekey), fixed __EK.
+-- Mirror of the emitted load re-key, including the pre-reduction: the drawn
+-- word is ~1.4e14 (heap address + wall time added at startup), so the old
+-- `w*2654435761` overflowed 2^53, its low bits rounded to zero and the pad
+-- came out as 0 for every j — the re-key silently did nothing and the file
+-- bytes decoded as-is. The drawn word must be folded before it meets the
+-- multiplier; products then stay far below 2^53 at any drawn magnitude.
 local function rekey_pool(pool, ek)
     local bytes = {}
+    ek = ek % 2147483647
     for j = 1, #pool do
         bytes[j] = string.char(
-            (pool:byte(j) + (ek * 2654435761 + j * 97 + 104729) % 2147483647 % 256) % 256)
+            (pool:byte(j) + (ek * 48271 + j * 97 + 104729) % 2147483647 % 256) % 256)
     end
     return table.concat(bytes)
 end
@@ -119,10 +126,10 @@ for _, ek in ipairs(EK_VALUES) do
 end
 test("pad expression is byte-identical to STR_BODY_BIND's, modulo descriptor-local names", function()
     local str_body = superops.bind.str_body
-    local anchor = "((((__EK or 1)*2654435761+(off+j)*97+104729)%2147483647)%256)"
+    local anchor = "((((__EK or 1)%2147483647*48271+(off+j)*97+104729)%2147483647)%256)"
     assert(str_body:find(anchor, 1, true), "STR bind pad anchor not found")
     local snippet = superops.literal_stmt(1, "k1", false, "1", true)
-    local tagged = "((((__EK or 1)*2654435761+(off1+j1)*97+104729)%2147483647)%256)"
+    local tagged = "((((__EK or 1)%2147483647*48271+(off1+j1)*97+104729)%2147483647)%256)"
     assert(snippet:find(tagged, 1, true), "literal_stmt pad is not the STR bind pad, modulo local names")
 end)
 test("unbound literal_stmt emits no __EK at all (base builds stay byte-identical)", function()
@@ -131,6 +138,88 @@ test("unbound literal_stmt emits no __EK at all (base builds stay byte-identical
     snippet = superops.literal_stmt(1, "k1", true, "")
     assert(snippet:find("__EK", 1, true) == nil, "bind-less literal_stmt speaks __EK")
 end)
+
+-- Drawn-magnitude words: the startup draw is `tostring({}):match("0x(%x+)")`
+-- plus `os.time()`, measured at ~1.4e14. With the old multiplier the product
+-- exceeded 2^53, its low bits rounded to zero, and the pad came out 0 for
+-- every byte: the load re-key was the identity and the file bytes decoded
+-- as-is. The arithmetic must be exact there (it is now), so the re-key
+-- actually masks, neighbouring words mojibake, and the exact word round-trips.
+-- Decode with word+/-1, 1, 1e9, 4.34e8 -> not the plaintext; exact word -> it.
+local BIG_WORDS = { 1e9, 1.2e14, 1.4e14 }
+local WRONG_WORDS = { 1, 1e9, 434000000 }
+for _, ek in ipairs(BIG_WORDS) do
+    test(("drawn-magnitude word %.0f re-keys the pool (not the identity)"):format(ek), function()
+        local pool = pack_pool(LITERAL, 42, 0)
+        assert(rekey_pool(pool, ek) ~= pool, "the re-key is the identity at this word")
+        local desc = descriptor(0, #LITERAL, 42, LAYOUT_A)
+        local function decode_with(word)
+            local env = {
+                __DSS = DSS, __DLN = DLN, __DOFF = DOFF,
+                __vpool = rekey_pool(pool, ek), __vdesc = { desc },
+                __EK = word, a = 1,
+                __vcache = {}, __vq = {}, __VLIMIT = 64,
+            }
+            local snippet = superops.literal_stmt(1, "k1", false, "1", true)
+            return eval_env(snippet .. " return k1", env)
+        end
+        assert(decode_with(ek) == LITERAL, "exact word did not round-trip")
+        for _, wrong in ipairs({ ek - 1, ek + 1 }) do
+            assert(decode_with(wrong) ~= LITERAL,
+                string.format("neighbour word %s decoded to the plaintext", tostring(wrong)))
+        end
+        for _, wrong in ipairs(WRONG_WORDS) do
+            if wrong ~= ek then
+                assert(decode_with(wrong) ~= LITERAL,
+                    string.format("word %s decoded to the plaintext", tostring(wrong)))
+            end
+        end
+    end)
+end
+
+-- Constants-table path (the __spdecode pair): same load re-key arithmetic
+-- plus the i*40503 constant index term. Round-trip with a fake seed, and
+-- mojibake with any wrong drawn-magnitude word.
+local function encode_const(plain, i, seed)
+    local bytes = {}
+    local key = (seed + i * 37) % 251 + 1
+    for j = 1, #plain do
+        bytes[j] = string.char((plain:byte(j) + key + (j * 11) % 256) % 256)
+    end
+    return table.concat(bytes)
+end
+local function rekey_const(raw, ek, i)
+    local bytes = {}
+    ek = ek % 2147483647
+    for j = 1, #raw do
+        bytes[j] = string.char((raw:byte(j) + (ek * 48271 + i * 40503 + j * 97 + 104729) % 2147483647 % 256) % 256)
+    end
+    return table.concat(bytes)
+end
+local function decode_const(raw, ek, i, seed)
+    local bytes = {}
+    ek = ek % 2147483647
+    local key = (seed + i * 37) % 251 + 1
+    for j = 1, #raw do
+        bytes[j] = string.char((raw:byte(j) - key - (j * 11) % 256 -
+            (ek * 48271 + i * 40503 + j * 97 + 104729) % 2147483647 % 256) % 256)
+    end
+    return table.concat(bytes)
+end
+for _, ek in ipairs(BIG_WORDS) do
+    test(("drawn-magnitude word %.0f round-trips a constant (exact word)"):format(ek), function()
+        local plain, i, seed = "exact-drawn-magnitude-probe-content", 3, 777
+        local raw = rekey_const(encode_const(plain, i, seed), ek, i)
+        assert(raw ~= encode_const(plain, i, seed), "the constants re-key is the identity at this word")
+        assert(decode_const(raw, ek, i, seed) == plain, "exact word did not decode")
+        for _, wrong in ipairs({ ek - 1, ek + 1, 1, 1e9, 434000000 }) do
+            if wrong ~= ek then
+                assert(decode_const(raw, wrong, i, seed) ~= plain,
+                    string.format("word %s decoded the constant to plaintext", tostring(wrong)))
+            end
+        end
+    end)
+end
 
 -- End-to-end: the emitted VM build runs with the per-run draw (both loader
 -- modes) and produces the right value; several seeds.

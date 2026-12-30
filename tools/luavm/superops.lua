@@ -57,7 +57,7 @@ function M.literal_stmt(idx, target, cache, tag, bind)
     local d, sel, ln, off, s, t, j =
         "d" .. tag, "sel" .. tag, "ln" .. tag, "off" .. tag,
         "s" .. tag, "t" .. tag, "j" .. tag
-    local pad = bind and ("-((((__EK or 1)*2654435761+(" .. off .. "+" .. j .. ")*97+104729)%2147483647)%256)") or ""
+    local pad = bind and ("-((((__EK or 1)%2147483647*48271+(" .. off .. "+" .. j .. ")*97+104729)%2147483647)%256)") or ""
     local sel_stmts = "local " .. sel .. "=math.floor(" .. d .. "/__DSS)%256 local " .. ln .. "=math.floor(" .. d .. "/__DLN)%8192 local " .. off .. "=math.floor(" .. d .. "/__DOFF)%4294967296 " ..
         "local " .. s .. "=__vpool:sub(" .. off .. "+1," .. off .. "+" .. ln .. ") local " .. t .. "={} " ..
         "for " .. j .. "=1," .. ln .. " do " .. t .. "[" .. j .. "]=string.char((" .. s .. ":byte(" .. j ..

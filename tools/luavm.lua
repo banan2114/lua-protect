@@ -5444,23 +5444,49 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
     -- message) so the rest of the loader cannot tell the shapes apart. Hosts
     -- with no compiler at all keep the loud refusal.
     if options.hide_runtime == false then
-        loader_stmts[#loader_stmts + 1] =
-            "__ld=((_G and _G[" .. name_expression("loadstring", rand) .. "]) or (_G and _G[" ..
-            name_expression("load", rand) .. "]) or loadstring or load" ..
-            " or (function() local __cs=(_G and _G[" .. name_expression("CompileString", rand) .. "]) or CompileString" ..
-            " if type(__cs)=='function' then return function(__s,__n) return __cs(__s,__n or 'chunk',false) end end end)()" ..
-            ") if type(__ld)~='function' then error('protected chunk needs loadstring') end"
+        if options.anti_debug then
+            -- --anti-debug needs to tell our own CompileString adapter apart
+            -- from a host wrapper around loadstring: the adapter is marked
+            -- here, in the chunk-scope local the header declares (__ld_adapter);
+            -- flatten_loader keeps execution order logical but block-scopes a
+            -- `local` to its branch, so the flag cannot be a local in this
+            -- statement -- it has to come from the chunk scope.
+            loader_stmts[#loader_stmts + 1] =
+                "local __adf=(function() local __cs=(_G and _G[" .. name_expression("CompileString", rand) .. "]) or CompileString" ..
+                " if type(__cs)=='function' then return function(__s,__n) return __cs(__s,__n or 'chunk',false) end end end)()" ..
+                " __ld=((_G and _G[" .. name_expression("loadstring", rand) .. "]) or (_G and _G[" ..
+                name_expression("load", rand) .. "]) or loadstring or load or __adf)" ..
+                " __ld_adapter=(__adf~=nil and __ld==__adf)" ..
+                " if type(__ld)~='function' then error('protected chunk needs loadstring') end"
+        else
+            loader_stmts[#loader_stmts + 1] =
+                "__ld=((_G and _G[" .. name_expression("loadstring", rand) .. "]) or (_G and _G[" ..
+                name_expression("load", rand) .. "]) or loadstring or load" ..
+                " or (function() local __cs=(_G and _G[" .. name_expression("CompileString", rand) .. "]) or CompileString" ..
+                " if type(__cs)=='function' then return function(__s,__n) return __cs(__s,__n or 'chunk',false) end end end)()" ..
+                ") if type(__ld)~='function' then error('protected chunk needs loadstring') end"
+        end
     else
         -- Hidden builds: every name is byte-assembled and nil-`_G` guarded; a
         -- host without any string compiler gets the documented refusal. The
         -- `getfenv`-captured environment from the first statement is the
         -- fallback for hosts whose stdlib lives there instead of in `_G`.
-        loader_stmts[#loader_stmts + 1] =
-            "local __csf=(function() local __cs=((_G and _G[" .. name_expression("CompileString", rand) .. "]) or (__env0 and __env0[" .. name_expression("CompileString", rand) .. "]))" ..
-            " if type(__cs)=='function' then return function(__s,__n) return __cs(__s,__n or 'chunk',false) end end end)() " ..
-            "__ld=((_G and _G[" .. name_expression("loadstring", rand) .. "]) or (_G and _G[" .. name_expression("load", rand) .. "])" ..
-            " or (__env0 and __env0[" .. name_expression("loadstring", rand) .. "]) or (__env0 and __env0[" .. name_expression("load", rand) .. "]) or __csf)" ..
-            " if type(__ld)~='function' then error('protected chunk needs loadstring') end"
+        if options.anti_debug then
+            loader_stmts[#loader_stmts + 1] =
+                "local __csf=(function() local __cs=((_G and _G[" .. name_expression("CompileString", rand) .. "]) or (__env0 and __env0[" .. name_expression("CompileString", rand) .. "]))" ..
+                " if type(__cs)=='function' then return function(__s,__n) return __cs(__s,__n or 'chunk',false) end end end)() " ..
+                "__ld=((_G and _G[" .. name_expression("loadstring", rand) .. "]) or (_G and _G[" .. name_expression("load", rand) .. "])" ..
+                " or (__env0 and __env0[" .. name_expression("loadstring", rand) .. "]) or (__env0 and __env0[" .. name_expression("load", rand) .. "]) or __csf)" ..
+                " __ld_adapter=(__csf~=nil and __ld==__csf)" ..
+                " if type(__ld)~='function' then error('protected chunk needs loadstring') end"
+        else
+            loader_stmts[#loader_stmts + 1] =
+                "local __csf=(function() local __cs=((_G and _G[" .. name_expression("CompileString", rand) .. "]) or (__env0 and __env0[" .. name_expression("CompileString", rand) .. "]))" ..
+                " if type(__cs)=='function' then return function(__s,__n) return __cs(__s,__n or 'chunk',false) end end end)() " ..
+                "__ld=((_G and _G[" .. name_expression("loadstring", rand) .. "]) or (_G and _G[" .. name_expression("load", rand) .. "])" ..
+                " or (__env0 and __env0[" .. name_expression("loadstring", rand) .. "]) or (__env0 and __env0[" .. name_expression("load", rand) .. "]) or __csf)" ..
+                " if type(__ld)~='function' then error('protected chunk needs loadstring') end"
+        end
     end
 
     if options.anti_debug then
@@ -6178,7 +6204,7 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
             -- C hook, refuse a Lua debugger's closure, refuse what cannot be
             -- classified.
             "if type(debug)=='table' then local __hk=debug.gethook; if __hk then local __ok,__h=pcall(__hk); if __ok and __h~=nil then local __tripped=true; local __gi2=debug.getinfo; if __gi2 then local __gok,__gd=pcall(__gi2,__h,'S'); if __gok and type(__gd)=='table' and __gd.what=='C' then __tripped=false end end; if __tripped then error(",
-            guard_msg, ",0) end end end; local __gi=debug.getinfo; if __gi then local __ok,__d2=pcall(__gi,__ld,'S'); if __ok and __d2 and __d2.what~='C' then error(",
+            guard_msg, ",0) end end end; local __gi=debug.getinfo; if __gi then local __ok,__d2=pcall(__gi,__ld,'S'); if __ok and __d2 and __d2.what~='C' and not __ld_adapter then error(",
             guard_msg, ",0) end; local __ok,__p2=pcall(__gi,pcall,'S'); if __ok and __p2 and __p2.what~='C' then error(",
             guard_msg, ",0) end end end",
         })
@@ -6186,7 +6212,7 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         -- on Lua closures, so a Lua wrapper on a C primitive used by the
         -- decoder (string.char, table.concat, bit.*) is dumpable and refused.
         loader_stmts[#loader_stmts + 1] = table.concat({
-            "local __dp=string[" .. name_expression("dump", rand) .. "] if type(__dp)=='function' and pcall(__dp,function() end) then if pcall(__dp,string.char) or pcall(__dp,table.concat) or pcall(__dp,__ld) or pcall(__dp,pcall) or (type(bit)=='table' and pcall(__dp,bit.band)) then error(",
+            "local __dp=string[" .. name_expression("dump", rand) .. "] if type(__dp)=='function' and pcall(__dp,function() end) then if pcall(__dp,string.char) or pcall(__dp,table.concat) or (not __ld_adapter and pcall(__dp,__ld)) or pcall(__dp,pcall) or (type(bit)=='table' and pcall(__dp,bit.band)) then error(",
             guard_msg, ",0) end end",
         })
     end
@@ -6509,6 +6535,7 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         ((options.payload_stages > 1) and ",__stage,__build" or "") ..
         ((options.payload_stages > 1 and not (native and (native.payload or native.online))) and ",__ptab" or "") ..
         ((options.payload_stages > 1 and native and native.payload and not native.online) and ",__mount" or "") ..
+        (options.anti_debug and ",__ld_adapter" or "") ..
         loader_locals .. "\n"
     if options.obfuscate_loader == false then
         loader = loader .. table.concat(loader_stmts, "\n") .. "\n" .. loader_tail

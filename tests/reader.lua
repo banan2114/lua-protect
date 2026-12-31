@@ -124,8 +124,13 @@ end
 
 build_module()
 
+-- The max preset defaults --bind-digest on since the default flip, and the
+-- digest refuses a host whose dump hook it cannot trust *before* the reader
+-- detection gets its turn. These rows are about the anti-reader path, so the
+-- digest is pinned off here; the refusal the default produces on this same
+-- hooked host is pinned in the test after them.
 local CLEAN = DIR .. "/clean.lua"
-write_file(CLEAN, assert(build(PROGRAM, { anti_reader = true })))
+write_file(CLEAN, assert(build(PROGRAM, { anti_reader = true, bind_digest = false })))
 local PLAIN = DIR .. "/plain.lua"
 write_file(PLAIN, assert(build(PROGRAM, {})))
 
@@ -165,6 +170,22 @@ test("a host hooked before the artifact is refused", function()
     local out = run(CLEAN, prelude)
     assert(not out:find("ran", 1, true), "the artifact ran under a pre-hooked string.dump: " .. out)
     assert(out:find("payload", 1, true), "it died without saying why: " .. out)
+end)
+
+test("max default: a pre-hooked dump host is refused by the digest, by name", function()
+    -- Same hooked host as above, but on the artifact the max preset builds
+    -- today (digest on). The layered refusal is the point: the digest answers
+    -- first and names its flag instead of dying quietly.
+    local path = DIR .. "/digest-clean.lua"
+    write_file(path, assert(build(PROGRAM, { anti_reader = true })))
+    local prelude = DIR .. "/hooked-dump-digest.lua"
+    write_file(prelude, table.concat({
+        "local orig = string.dump\n",
+        "string.dump = function(f) return orig(f) end\n",
+    }))
+    local out = run(path, prelude)
+    assert(not out:find("ran", 1, true), "the artifact ran under a pre-hooked string.dump: " .. out)
+    assert(out:find("bind digest", 1, true), "the defaulted digest did not answer: " .. out)
 end)
 
 test("a host that hooked a debug reader is refused", function()

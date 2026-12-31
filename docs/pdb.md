@@ -35,10 +35,10 @@ server**, bound to one build, never packed into what ships.
 |---|---|---|
 | PDB produced | no | yes, at build time |
 | Where it is written | nowhere | `<output>.pdb.json`, next to the artifact |
-| PDB on the server | no file at all | `server-data/pdb/<fp>.json` — **not wired yet**, the upload is §6 |
+| PDB on the server | no file at all | `server-data/pdb/<fp>.json`, served by `POST`/`GET /admin/pdb/<fp>` (§6) |
 | PDB in the artifact | **never** | **never** |
 | Local/upvalue names in the artifact | `(stripped)` | `(stripped)` |
-| Who uploads it | — | the build flow, during the build: `manage.sh`'s Protection screens or `tools/protect.sh` directly (**not implemented**) |
+| Who uploads it | — | the build flow, during the build: `manage.sh`'s Protection screens or `tools/protect.sh` directly, both through `activate.lua admin pdb-post` (§6) |
 
 - **Release is the default** and stays exactly as today: no file is written,
   nothing is uploaded, the artifact is byte-for-byte what it is now. A

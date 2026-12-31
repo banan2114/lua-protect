@@ -52,9 +52,9 @@ server**, bound to one build, never packed into what ships.
   preset, whichever entry you came in by (`sh manage.sh` → Protection, or
   `sh tools/protect.sh app.lua` directly; the screens are the same). The file is `0600`, owned by whoever owns `server-data/` (the
   `lua-protect` service user once `setup.sh` has run), and it is the only
-  artifact of the process that names the program. Until the upload exists, the
-  file beside the artifact is the only copy, and it is created with the
-  builder's umask.
+  artifact of the process that names the program. `activate.lua admin
+  pdb-post` uploads it (§6); until that upload succeeds the file beside the
+  artifact is the only copy, and it is created with the builder's umask.
 - **The artifact never contains the PDB in either mode.** Debug does not
   change the payload, the symbols or the error strings: it is the same
   artifact, plus a file on the server. A build made without `--pdb` cannot be

@@ -23,6 +23,15 @@
 -- difference: the anti-debug guard looks at __ld (the adapter closure our
 -- loader builds), never at __cs, which is all this regression pins. The
 -- oracle is the same source on the real host.
+--
+-- History, take two: some embedders (Potassium et al.) provide a
+-- `debug.getinfo` polyfill whose answer has NO `what` field (`debug.info`
+-- reports [C] instead). The guard read `.what ~= 'C'` as instrumentation
+-- and refused every clean host in that shape. The guard now refuses only
+-- when `what` is a string that is not 'C'; hooks (__foreign_hook / the
+-- loader's gethook classification) keep the stronger presence-based check.
+-- `potassium_env` below pins that shape: the polyfill is consulted (a
+-- counter proves it) and a max --anti-debug artifact runs to the oracle.
 package.path = "./?.lua;" .. package.path
 
 local protect = require("tools.luaprotect")
@@ -91,6 +100,36 @@ local function gmod_env()
     }
     env._G = env
     return env, out
+end
+
+-- A Potassium-style host: the real stdlib plus loadstring/load as C
+-- builtins, but `debug.getinfo` is a polyfill whose answer has no `what`
+-- field (Potassium reports [C] via `debug.info` instead). `shim.calls`
+-- counts the polyfill invocations so the test can prove the guard path
+-- really went through it (a suite that never consults the polyfill would
+-- prove nothing). gethook stays the real one: no hook installed, nil
+-- answer -- the hook signal is out of scope for this fix, by design.
+local function potassium_env()
+    local env, out = gmod_env()
+    env.loadstring = loadstring
+    env.load = load
+    local real_debug = debug
+    local shim = { calls = 0 }
+    local proxy = {}
+    for k, v in pairs(real_debug) do proxy[k] = v end
+    proxy.getinfo = function(...)
+        shim.calls = shim.calls + 1
+        local info = real_debug.getinfo(...)
+        if type(info) == "table" then
+            local copy = {}
+            for k, v in pairs(info) do copy[k] = v end
+            copy.what = nil -- the polyfill has no `what`; nil is not 'C'
+            return copy
+        end
+        return info
+    end
+    env.debug = proxy
+    return env, out, shim
 end
 
 local function run_in_env(artifact, env)
@@ -190,6 +229,32 @@ test("the CompileString stand-in speaks the GLua contract (chunk, or nil + messa
     assert(type(chunk) == "function", "no chunk returned for a good source")
     local c, err = env.CompileString("this is not lua!!", "x", false)
     assert(c == nil and type(err) == "string", "compile error did not come back as nil + message")
+end)
+
+test("a Potassium-style host (getinfo without `what`) runs a max --anti-debug artifact", function()
+    local artifact = build({ preset = "max", seed = 7 }) -- anti_debug on by default
+    local env, out, shim = potassium_env()
+    local result = run_in_env(artifact, env)
+    assert(result.ok, "artifact refused to run: " .. tostring(result.err))
+    assert(shim.calls > 0, "the getinfo polyfill was never consulted -- suite is a no-op")
+    assert(result.r1 == want.r1 and result.r2 == want.r2, "wrong result")
+    assert(table.concat(out, "\n") == want.out, "printed output differs from the oracle")
+end)
+
+test("the Potassium-style host still discriminates a C loadstring from a Lua one", function()
+    -- The polyfill answers nil for everything, so the getinfo checks
+    -- tolerate both shapes; what keeps the control meaningful is the
+    -- dump check, which does NOT go through getinfo: a Lua closure where
+    -- a C primitive is expected still faults string.dump and refuses.
+    local artifact = build({ preset = "max", seed = 7 })
+    local env, out = potassium_env()
+    local real_pcall = pcall
+    env.pcall = function(...) return real_pcall(...) end -- Lua closure over a C primitive
+    local result = run_in_env(artifact, env)
+    assert(not result.ok, "a Lua-wrapped pcall went undetected")
+    local printed = table.concat(out, "\n")
+    assert(not printed:find("GMOD-ORACLE-1a2b3c", 1, true),
+        "the payload ran despite the wrapper: " .. printed)
 end)
 
 print(string.format("gmod: %d passed, %d failed", passed, failed))

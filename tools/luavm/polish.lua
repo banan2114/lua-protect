@@ -20,7 +20,7 @@ local M = {}
 ---@param number_seed number|nil
 ---@return string source
 ---@return number renamed
-function M.rename_runtime(source, seed, number_seed)
+local function rename_runtime_impl(source, seed, number_seed)
     local tokens = lexer.lex(source)
     local renamed = rename.rename(tokens, seed)
     if number_seed then require("tools.luaobfuscator.numbers").mutate(tokens, number_seed) end
@@ -28,6 +28,40 @@ function M.rename_runtime(source, seed, number_seed)
     -- line (shape, see docs/shape.md); the spaces this drops are re-added by
     -- needs_space where the syntax requires them.
     return lexer.to_source(tokens, { compact = true }), renamed
+end
+
+-- Per-process memo. rename_runtime is a pure function of (source, seed,
+-- number_seed): the lexer, the renamer and the number mutator draw everything
+-- from the explicit seeds, nothing from global or per-process state, so a
+-- repeat of the same triple can only produce what the uncached call would.
+-- Repeated builds of the same (program, seed, options) re-polish byte-identical
+-- runtime and loader texts (~20 KB each), which is ~40-50 ms of the build;
+-- the key is the full text itself, so the memo cannot conflate two texts that
+-- differ anywhere, and the seeds are covered by their own comparison. Bounded:
+-- past POLISH_CACHE_MAX distinct texts the table resets (a build only ever
+-- polishes a handful of large texts; keeping them is the win). This is a
+-- build-host optimization; it changes no emitted byte.
+local polish_cache = {}
+local polish_cache_texts = 0
+local POLISH_CACHE_MAX = 8
+function M.rename_runtime(source, seed, number_seed)
+    local inner = polish_cache[source]
+    local key = tostring(seed) .. "/" .. tostring(number_seed)
+    if inner and inner[key] then
+        local hit = inner[key]
+        return hit[1], hit[2]
+    end
+    local out, renamed = rename_runtime_impl(source, seed, number_seed)
+    if not inner then
+        polish_cache_texts = polish_cache_texts + 1
+        if polish_cache_texts > POLISH_CACHE_MAX then
+            polish_cache, polish_cache_texts = {}, 1
+        end
+        inner = {}
+        polish_cache[source] = inner
+    end
+    inner[key] = { out, renamed }
+    return out, renamed
 end
 
 return M

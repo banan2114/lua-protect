@@ -2052,6 +2052,40 @@ test("pdb: refused where the map would name the wrong thing", function()
     end
 end)
 
+test("pdb footer: refused where the footer would name the wrong frame", function()
+    local source = "return 1\n"
+    local cases = {
+        { { preset = "fast", pdb_footer = true }, "needs a VM build" },
+        { { vm = "off", pdb_footer = true }, "needs a VM build" },
+        { { dialect = "luau", pdb_footer = true }, "needs a Lua 5.1 VM build" },
+        { { vm = "selective", pdb_footer = true }, "cannot be combined with --vm selective" },
+        { { vm = "except", pdb_footer = true }, "cannot be combined with --vm except" },
+    }
+    for _, case in ipairs(cases) do
+        local ok, err = pcall(protect.protect, source, case[1])
+        assert(not ok, "accepted a build whose footer would lie: " .. case[2])
+        -- The refusal has to name the flag the caller passed: "--pdb needs a VM
+        -- build" for a --pdb-footer build sends them to the wrong option.
+        assert(tostring(err):find("--pdb-footer", 1, true),
+            "--pdb-footer is not named in: " .. tostring(err))
+        assert(tostring(err):find(case[2], 1, true),
+            "wrong reason: " .. tostring(err))
+    end
+end)
+
+test("pdb footer: the two scopes --pdb refuses still build, and say why", function()
+    -- A staged build may carry the footer: the footer prints what the runtime
+    -- knows, and stage-1 ids are still what the map (once written) describes.
+    local staged = protect.protect("return 1\n", { preset = "balanced", seed = 4211,
+        payload_stages = 2, pdb_footer = true })
+    assert(staged, "a staged footer build was refused")
+    -- And the footer is independent of the map: no --pdb, no map file, and the
+    -- build still works (the CLI is what writes files, the library returns text).
+    local without_map, info = protect.protect("return 1\n", { preset = "balanced",
+        seed = 4211, pdb_footer = true })
+    assert(without_map and not (info and info.pdb), "a footer build without --pdb lost the artifact")
+end)
+
 test("CLI: --pdb writes the map beside the artifact, never inside it", function()
     local output = os.tmpname() .. ".pdb-out.lua"
     local map_path = output .. ".pdb.json"

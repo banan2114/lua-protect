@@ -1,11 +1,14 @@
 # PDB: debug symbols for protected builds (spec)
 
-**Status: the server half (§6, upload/fetch) and the build side are
-implemented — `--pdb` collects the map while the build runs and the CLI writes
-it beside the artifact. The manager's upload call and `explain` itself are
-still specification.** Roadmap: `VM-Improvement-Plan.md` §5. Every section
-below states what exists today and what the feature needs; the last section
-lists what is explicitly out of scope for the first cut.
+**Status: implemented, end to end.** `--pdb` collects the map while the build
+runs and the CLI writes it beside the artifact; `tools/activate.lua admin
+pdb-post` uploads it; `POST`/`GET /admin/pdb/<fp>` (plus `pdb-get`) serve it;
+`tools/pdb.lua` and `manage.sh explain` turn a pasted traceback into a
+source position, and `--pdb-footer` (opt-in) is the runtime half that prints
+the pc. The footer is the only part of the feature that changes an artifact's
+bytes, and only when the build asks for it. Roadmap:
+`VM-Improvement-Plan.md` §5. Every section below states what exists today; the
+last section lists what is explicitly out of scope.
 
 The problem it solves: a release artifact carries no names. `tools/luavm.lua`
 only keeps local/upvalue names when it is told to (`__debug_symbols`); a
@@ -32,10 +35,10 @@ server**, bound to one build, never packed into what ships.
 |---|---|---|
 | PDB produced | no | yes, at build time |
 | Where it is written | nowhere | `<output>.pdb.json`, next to the artifact |
-| PDB on the server | no file at all | `server-data/pdb/<fp>.json` — **not wired yet**, the upload is §6 |
+| PDB on the server | no file at all | `server-data/pdb/<fp>.json`, served by `POST`/`GET /admin/pdb/<fp>` (§6) |
 | PDB in the artifact | **never** | **never** |
 | Local/upvalue names in the artifact | `(stripped)` | `(stripped)` |
-| Who uploads it | — | the build flow, during the build: `manage.sh`'s Protection screens or `tools/protect.sh` directly (**not implemented**) |
+| Who uploads it | — | the build flow, during the build: `manage.sh`'s Protection screens or `tools/protect.sh` directly, both through `activate.lua admin pdb-post` (§6) |
 
 - **Release is the default** and stays exactly as today: no file is written,
   nothing is uploaded, the artifact is byte-for-byte what it is now. A
@@ -201,8 +204,8 @@ build 1f3a9c2b0c41   entry src/app.lua
   value          the nil value is local 'config' (slot 2 of load_config)
 ```
 
-The same report without the footer — the shape every build produces today,
-because the footer is §6's runtime change:
+The same report from a build that did **not** ask for `--pdb-footer` — the
+shape every artifact produces by default, because the footer is opt-in (§6):
 
 ```
   proto 12   load_config          stage 1
@@ -348,11 +351,25 @@ rather than chosen:
   (the parameter), `config` 2, `defaults` 3, `retries` 4.
 - The error line says the chunk name (`app.lua:34`), not `load_config`, and
   `--line-numbers exact` on the same source says `app.lua:37` — the line the
-  map points at. The `at [proto N, pc M, fp F]` footer that would name the exact
-  pc is §6's next step and does not exist yet, so `manage.sh explain` resolves
-  this pair to the prototype: `load_config`, its locals with `config` at slot 2,
-  the candidate lines 34..40, and the plain statement that the statement is not
-  determined. `src/app.lua:37:15` arrives with the footer.
+  map points at. Without a footer `manage.sh explain` resolves the pair to the
+  prototype: `load_config`, its locals with `config` at slot 2, the candidate
+  lines 34..40, and the plain statement that the statement is not determined.
+
+With `--pdb-footer` the pc comes from the artifact, on the line after the error
+and nowhere else (measured on the same body as lines 1..12 of the fixture in
+`tests/pdb.lua`, `--preset max --seed 4211` — the section's numbers come from
+that copy, which has no 33-line prefix, so its mark is a different 12 hex
+digits):
+
+```
+luajit: app.lua:5: attempt to index a nil value
+at [proto 7, pc 3, fp 1cb3a8adee74]
+```
+
+`explain` on that paste and `app.lua.pdb.json` renders `app.lua:8:15` —
+`config` at slot 2, the pc's own column in the line the compiler saw — and no
+longer says the statement is not determined. The pair is the same map either
+way: the footer changes the artifact's bytes, never the map (§6).
 
 Acceptance for the first implementation: this pair (artifact + PDB) must render
 `src/app.lua:37` and `config`; the same artifact with **no** PDB must render
@@ -413,8 +430,65 @@ The steps, as implemented:
    relabels the build), and `source_mark` is `build_marks().source`.
 6. **Hard rule: `--pdb` does not change artifact bytes.** No new field in
    `pack_payload`, no `__debug_symbols`, no `line_numbers` coercion, no footer.
-   The runtime footer below is a **later, separate opt-in** and the only part of
-   this feature allowed to change an artifact at all.
+   The runtime footer is a **separate opt-in** (`--pdb-footer`) and the only
+   part of this feature allowed to change an artifact at all; a `--pdb` map is
+   byte-identical whether the footer was built into that artifact or not (the
+   `built_at` stamp the CLI rewrites on every write aside).
+
+### Runtime footer — implemented (`--pdb-footer`, opt-in, off by default)
+
+`--pdb-footer` makes the artifact append one line to an **uncaught** VM error:
+
+```
+at [proto N, pc M, fp F]
+```
+
+`N` and `M` are the proto id and the runtime pc the error was raised at, `F` is
+the build's own 12-hex mark — the same `fp` the map is keyed by — so a paste can
+never be resolved against a different build. Nothing else is printed: no names,
+no locals, no source text (§3's rule holds for the artifact as well). Errors the
+program catches (`pcall`) never reach the point where the footer is appended, so
+a build that handles its own errors behaves exactly as before.
+
+Where it lives, and why there:
+
+| piece | how | where |
+|---|---|---|
+| the pc at the raise | `__frame.pc` is written per instruction (`__frame.pc=pc`) and the innermost `__run` records `{__proto.__F_id, __frame.pc}` the first time it sees a failure | `tools/luavm.lua` `emitted_line_tracking`, the `__run` error branch |
+| the mark | `pdb_footer_fp`, resolved by `protect_impl` from `marks_for(...)` before the build — the same value `LP_BUILD_MARK=1` prints and the map stores as `fp` | `tools/luaprotect.lua` `marks_for`, `obfuscate_options` |
+| the append | the VM's outer entry piece appends the line to the error string immediately before `__host_error(err, 0)`, i.e. only when the error leaves the VM | `tools/luavm.lua` the `return function(...)` entry piece |
+| the respellings | the whole footer is spelled as an expression, not a constant literal, so the loader's `bind_calls` rewrite and the opcode-alias sweep in `finish_slice` have nothing to rename | — |
+
+Two consequences worth stating, because they are the cost of the feature:
+
+- **A footer build writes `__frame.pc` per instruction.** With the default
+  `--line-numbers proto` the frame's pc is normally set once at entry, so this is
+  one table write per executed instruction in every VM build that asks for a
+  footer. Lines are untouched: `--line-numbers proto` still stores the
+  definition line for every pc, so the error's own line does not move.
+- **The footer is the only byte-changing part.** Footer-off builds (including
+  every `--pdb` build) are byte-identical to the builder before the flag existed
+  (`cmp`, seeds 7/99/4211, `fast`/`balanced`/`max`/`--vm on`/`--layers 2`).
+
+Applies and refuses like `--pdb`, with two deliberate differences:
+
+- `--@vm` tiers **are allowed**: only the VM half has frames, so the footer
+  reports positions in the VM half — the same half the map covers (§6 above).
+  A crash *inside* a `--@vm(none)` function still prints a footer, because the
+  error passes through the VM before it leaves the chunk: the pc then names the
+  **call site** in the VM half (the last VM frame), not the statement inside the
+  host function — measured on a `--@vm(none)` fixture whose nil index is on
+  line 2: the footer's pc resolved to the call on line 6. The error's own line
+  already names the plain function's line, and the two together are the honest
+  answer; the map cannot do better, because the host half has no pcs.
+- `--payload-stages N`, `N > 1` **is allowed** (unlike the map): the footer
+  prints what the runtime knows. Explain accuracy for such a build still comes
+  from the stage-1 map, so a build that needs both the footer and a map stays on
+  one stage.
+- Refused: `vm = "off"` (a source build has no VM frame), any dialect other than
+  `lua51`, and `--vm selective`/`--vm except` (the host half raises its own
+  errors, so a footer on the pair would name a VM position for a line the VM did
+  not run). Each message names `--pdb-footer`, not `--pdb`.
 
 Refused on purpose, each message naming `--pdb` and the build that would have
 produced nothing usable:
@@ -444,8 +518,10 @@ Acceptance — what is checked, and where:
    `--line-numbers exact` build reports line 37. The lookup itself is
    `tests/pdb.lua`: it builds a fixture with `--pdb`, crashes it, and explains
    the captured paste, so §3's rendering is the tool's own output rather than a
-   sketch (the pc row is exercised with a synthetic footer, since the runtime
-   does not print one until §6's change lands).
+   sketch. The pc row is covered twice: from a **real** footer (`--pdb
+   --pdb-footer`, the crash's own stderr, asserted to the exact `line:col` and
+   to the map's `fp`) and from synthetic pastes, which is how the shapes a
+   person actually sends — an interpreter path, a wrapped line — stay covered.
 2. **Byte identity with `--pdb` on and off.** Same test, plus `tests/luavm.lua`
    ("pdb: sparse map keyed by runtime pc, and the artifact does not move") at
    the emitter. Measured by hand as well: `balanced` and `max` at seeds 4211 and
@@ -463,11 +539,12 @@ Acceptance — what is checked, and where:
    `tests/luaprotect.lua` pass unchanged, and `make examples` leaves `dist/`
    untouched.
 
-- **Runtime footer** (opt-in, debug builds only): on an uncaught error,
-  append `at [proto N, pc M, fp F]` to the message. Without it the operator
-  has to guess the pc from the line, and the mapping is only as good as that
-  guess. This is the one place where a debug build's artifact does differ
-  from a release one — and it still carries no names.
+- **Runtime footer — implemented (opt-in, `--pdb-footer`, off by default)**:
+  on an uncaught error, append `at [proto N, pc M, fp F]` to the message; see
+  the section above for the emit point, the refusals and the cost. Without it
+  the operator has to guess the pc from the line, and the mapping is only as
+  good as that guess. It is the one place where a debug build's artifact does
+  differ from a release one — and it still carries no names.
 - **Upload — implemented (server side)**: `POST /admin/pdb/<fp>` on the
   existing admin socket (`127.0.0.1:8081`, `ACTIVATION_ADMIN` plus the
   bearer token, the same guard as `/admin/status`). `fp` must be 12
@@ -504,11 +581,12 @@ Acceptance — what is checked, and where:
   deliverable and the map stays at `<out>.pdb.json`. An upload failure is not
   retried and nothing is queued: the map sits next to the artifact, and
   `pdb-post --file` is the retry.
-- **Not implemented yet, and this is what the feature still needs**: the
-  runtime footer above, and that is all of it. The server half, the build half,
-  the upload, the fetch (`pdb-get`) and the lookup (`manage.sh explain`,
-  `tools/pdb.lua`) are in place; everything the lookup prints without the
-  footer is the prototype and its locals, marked as such (§3).
+- **Nothing in the first cut is missing.** The server half, the build half, the
+  upload, the fetch (`pdb-get`), the lookup (`manage.sh explain`,
+  `tools/pdb.lua`) and the runtime footer are in place. Everything the lookup
+  prints for an artifact built *without* `--pdb-footer` is the prototype and its
+  locals, marked as such (§3) — that is the artifact's choice, not a gap in the
+  tool.
 - **Natural next targets** after the Lua VM: the native module (MSVC `.pdb`
   for Windows and DWARF for ELF are already produced by the build, and
   `native/ox.c` notes the PDB path in its crash text), and `--payload-stages`

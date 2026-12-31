@@ -3078,5 +3078,56 @@ test("pdb: sparse map keyed by runtime pc, and the artifact does not move", func
     assert(names.path, "the map lost the parameter")
 end)
 
+-- --pdb-footer (docs/pdb.md §6): the one opt-in that changes the artifact. The
+-- runtime appends `at [proto N, pc M, fp F]` where an error leaves the VM, and a
+-- build that never asks for it is byte-identical to one that never heard of the
+-- flag.
+test("pdb footer: the artifact names its own pc, and only when asked", function()
+    local source = "local function f(t)\n    return t.a + 1\nend\nreturn f(nil)\n"
+    local plain = vm.emit(vm.compile(source, "lua51"), "footer.lua", { seed = 33 })
+    local again = vm.emit(vm.compile(source, "lua51"), "footer.lua", { seed = 33 })
+    assert(plain == again, "the emitter is not deterministic at one seed")
+    local off = vm.emit(vm.compile(source, "lua51"), "footer.lua",
+        { seed = 33, pdb_footer = false })
+    assert(off == plain, "pdb_footer = false changed the artifact")
+
+    local built = vm.emit(vm.compile(source, "lua51"), "footer.lua",
+        { seed = 33, pdb_footer = true, pdb_footer_fp = "0123456789ab" })
+    assert(built ~= plain, "pdb_footer did not change the artifact")
+    local chunk, err = loadstring(built)
+    assert(chunk, "the footer build does not compile: " .. tostring(err))
+    local ok, raised = pcall(chunk)
+    assert(not ok, "the fixture did not raise")
+    raised = tostring(raised)
+    local proto, pc, fp = raised:match("at %[proto (%d+), pc (%d+), fp (%x+)%]")
+    assert(proto and pc, "the footer has no position: " .. raised)
+    assert(fp == "0123456789ab", "the footer did not print the build's mark: " .. raised)
+
+    -- The footer is the last line and nothing else was added: the error text
+    -- before it is the one the same build prints without the flag.
+    local plain_chunk = assert(loadstring(vm.emit(vm.compile(source, "lua51"), "footer.lua", { seed = 33 })))
+    local _, plain_error = pcall(plain_chunk)
+    local first_footer_line = raised:match("^(.-)\nat %[proto")
+    assert(first_footer_line == tostring(plain_error),
+        "the footer changed the error text itself: " .. tostring(plain_error))
+
+    -- A caught error never reaches the append point.
+    local caught = assert(loadstring(vm.emit(vm.compile(
+        "local ok, err = pcall(function() error('x') end)\nreturn tostring(err)\n", "lua51"),
+        "caught.lua", { seed = 33, pdb_footer = true, pdb_footer_fp = "0123456789ab" })))
+    local ok2, text = pcall(caught)
+    assert(ok2, "the caught-error build raised")
+    assert(not tostring(text):find("at [proto", 1, true), "a caught error carried the footer")
+
+    -- And a mark that is not a mark is a build error, not a footer that names
+    -- the wrong build.
+    for _, mark in ipairs({ "not-a-mark", "0123456789a'", "0123456789abc" }) do
+        local bad, why = pcall(vm.emit, vm.compile(source, "lua51"), "footer.lua",
+            { seed = 33, pdb_footer = true, pdb_footer_fp = mark })
+        assert(not bad and tostring(why):find("12-hex", 1, true),
+            "a build with no mark to print was accepted: " .. tostring(mark))
+    end
+end)
+
 print(string.format("\n%d/%d VM tests passed", total - failed, total))
 if failed > 0 then os.exit(1) end

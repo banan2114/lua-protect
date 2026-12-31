@@ -4393,6 +4393,8 @@ local function emit(program, source_name, options)
     spelled_decode_source = spell_decode_source(rand, mba_expr31, mba_fold,
         (options.dialect == "lua52" or options.dialect == "lua53" or options.dialect == "cfxlua") and DECODE_SOURCE_CFX or DECODE_SOURCE)
 
+
+
     local runtime=table.concat({
         "return function(__NF,__G,__L,__RD,__ENV,__CHUNK,__BEAT,__STEP,__nx,__ffi,__TAINT,__LAPSE" .. (sliced and ",__FETCH" or "") .. ",__PLAIN" .. ((options.bind_strings and not native_strings or options.stateful_decode and not native_strings) and ",__EK" or "") .. ")\nlocal __alpha=",
         b64_literal(b64_alphabet),
@@ -4966,7 +4968,26 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
             " __ours[__vm_load]=true __ours[__vm_loadfile]=true __ours[__decode_core]=true end\n" ..
             "__verify()\n" or "",
         "local __argv={n=select('#',...)}\nfor __i=1,__argv.n do __argv[__i]=select(__i,...) end\n",
-        "if __anti and __foreign_hook() then error(__prefix..'instrumentation detected',0) end; if __anti and __host_debug and __host_debug.getinfo then local __gi=__host_debug.getinfo; if __host_loadstring then local __ok,__d=__host_pcall(__gi,__host_loadstring,'S'); if __ok and __d and __d.what~='C' then error(__prefix..'instrumentation detected',0) end end; if __host_load and __host_load~=__host_loadstring then local __ok,__d=__host_pcall(__gi,__host_load,'S'); if __ok and __d and __d.what~='C' then error(__prefix..'instrumentation detected',0) end end; local __pok,__pd=__host_pcall(__gi,pcall,'S'); if __pok and __pd and __pd.what~='C' then error(__prefix..'instrumentation detected',0) end end; local __env=__ENV or __global_env; local __chunk_fn=__CHUNK; local __budget={steps=0}; " .. (options.pdb_footer and "__pdb_at=nil; " or "") .. "local __result=__pack(__host_pcall(__run,1,__env,{}, __argv,__budget,__chunk_fn)); if not __result[1] then " .. (options.pdb_footer and "if __pdb_at and type(__result[2])=='string' then __result[2]=__result[2]..'\\nat [proto '..__pdb_at[1]..', pc '..__pdb_at[2]..', fp '..__pdb_fp..']' end " or "") .. "__host_error(__result[2],0) end; " .. (live_decoys and "__decoy_pass(); " or "") .. "return __unpack(__result,2,__result.n)\n",
+        -- The anti-debug runtime preamble (dead code behind `__anti=false`):
+        -- --anti-debug builds ship it with the getinfo `what` checks strengthened
+        -- to require a string before comparing (a Potassium-style `debug.getinfo`
+        -- polyfill without `what` must not read as instrumentation); builds
+        -- without the flag ship the preamble byte-for-byte as before. The gsub is
+        -- counted and asserted so an --anti-debug build can never ship an
+        -- unpatched preamble silently. Anonymous function: no extra local at the
+        -- 200-local limit.
+        (function()
+            local preamble = "if __anti and __foreign_hook() then error(__prefix..'instrumentation detected',0) end; if __anti and __host_debug and __host_debug.getinfo then local __gi=__host_debug.getinfo; if __host_loadstring then local __ok,__d=__host_pcall(__gi,__host_loadstring,'S'); if __ok and __d and __d.what~='C' then error(__prefix..'instrumentation detected',0) end end; if __host_load and __host_load~=__host_loadstring then local __ok,__d=__host_pcall(__gi,__host_load,'S'); if __ok and __d and __d.what~='C' then error(__prefix..'instrumentation detected',0) end end; local __pok,__pd=__host_pcall(__gi,pcall,'S'); if __pok and __pd and __pd.what~='C' then error(__prefix..'instrumentation detected',0) end end; local __env=__ENV or __global_env; local __chunk_fn=__CHUNK; local __budget={steps=0}; " .. (options.pdb_footer and "__pdb_at=nil; " or "") .. "local __result=__pack(__host_pcall(__run,1,__env,{}, __argv,__budget,__chunk_fn)); if not __result[1] then " .. (options.pdb_footer and "if __pdb_at and type(__result[2])=='string' then __result[2]=__result[2]..'\\nat [proto '..__pdb_at[1]..', pc '..__pdb_at[2]..', fp '..__pdb_fp..']' end " or "") .. "__host_error(__result[2],0) end; " .. (live_decoys and "__decoy_pass(); " or "") .. "return __unpack(__result,2,__result.n)\n"
+            if options.anti_debug then
+                local n1, n2
+                preamble, n1 = preamble:gsub("__d%.what~='C'", "type(__d.what)=='string' and __d.what~='C'")
+                preamble, n2 = preamble:gsub("__pd%.what~='C'", "type(__pd.what)=='string' and __pd.what~='C'")
+                if n1 ~= 2 or n2 ~= 1 then
+                    error("anti-debug preamble did not patch cleanly", 0)
+                end
+            end
+            return preamble
+        end)(),
         "end\nend\n",
     })
 
@@ -6204,8 +6225,8 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
             -- C hook, refuse a Lua debugger's closure, refuse what cannot be
             -- classified.
             "if type(debug)=='table' then local __hk=debug.gethook; if __hk then local __ok,__h=pcall(__hk); if __ok and __h~=nil then local __tripped=true; local __gi2=debug.getinfo; if __gi2 then local __gok,__gd=pcall(__gi2,__h,'S'); if __gok and type(__gd)=='table' and __gd.what=='C' then __tripped=false end end; if __tripped then error(",
-            guard_msg, ",0) end end end; local __gi=debug.getinfo; if __gi then local __ok,__d2=pcall(__gi,__ld,'S'); if __ok and __d2 and __d2.what~='C' and not __ld_adapter then error(",
-            guard_msg, ",0) end; local __ok,__p2=pcall(__gi,pcall,'S'); if __ok and __p2 and __p2.what~='C' then error(",
+            guard_msg, ",0) end end end; local __gi=debug.getinfo; if __gi then local __ok,__d2=pcall(__gi,__ld,'S'); if __ok and __d2 and type(__d2.what)=='string' and __d2.what~='C' and not __ld_adapter then error(",
+            guard_msg, ",0) end; local __ok,__p2=pcall(__gi,pcall,'S'); if __ok and __p2 and type(__p2.what)=='string' and __p2.what~='C' then error(",
             guard_msg, ",0) end end end",
         })
         -- Second signal, independent of debug.getinfo: string.dump only works

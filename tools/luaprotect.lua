@@ -168,6 +168,65 @@ local function require_string(option, value)
     end
 end
 
+-- Why --bind-digest cannot be applied to this build, or nil when it can.
+--
+-- One predicate, two call sites: an explicit flag is refused with the returned
+-- message, and the max preset's default turns on only when nothing blocks it.
+-- Sharing the list is the whole point. The default must never be able to turn
+-- a build that resolved cleanly into an error, so it asks the same function the
+-- refusal asks; restating the conditions in two places is how the two drift
+-- apart, and a drifted default is a build that stops building.
+--
+---@param resolved table
+---@return string|nil
+local function bind_digest_blocker(resolved)
+    if resolved.dialect ~= "lua51" then
+        -- The dialect detector has already run by the time this is asked, so
+        -- "auto" never reaches this line.
+        return "bind_digest supports --dialect lua51 only (the reference "
+            .. "Lua 5.1/LuaJIT host); got '" .. tostring(resolved.dialect) .. "'"
+    end
+    if resolved.hide_runtime == false then
+        return "bind_digest needs the hidden runtime (drop --no-hide-runtime)"
+    end
+    if resolved.vm == "off" then
+        return "bind_digest needs VM mode: the digest poisons the VM's frame path"
+    end
+    if resolved.vm == "selective" or resolved.vm == "except" then
+        return "bind_digest cannot use --vm " .. resolved.vm
+            .. ": the source-mode parts would not ride the frames the digest poisons"
+    end
+    if resolved.native_loader then
+        return "bind_digest cannot use native_loader: the digest hook rides "
+            .. "the Lua fetch path, not the module"
+    end
+    if resolved.native_runtime then
+        return "bind_digest cannot use native_runtime: the digest hook rides "
+            .. "the Lua fetch path, not the module"
+    end
+    if resolved.native_payload then
+        return "bind_digest cannot use native_payload: the frames do not ride "
+            .. "the Lua frame provider the digest poisons"
+    end
+    if resolved.online_payload then
+        return "bind_digest cannot use online_payload: the frames do not ride "
+            .. "the Lua frame provider the digest poisons"
+    end
+    if resolved.secure_online then
+        return "bind_digest cannot use secure_online: the frames do not ride "
+            .. "the Lua frame provider the digest poisons"
+    end
+    if resolved.pure_online then
+        return "bind_digest cannot use pure_online: the frames do not ride "
+            .. "the Lua frame provider the digest poisons"
+    end
+    if (tonumber(resolved.payload_stages) or 1) > 1 then
+        return "bind_digest cannot use payload_stages > 1: the staged provider "
+            .. "rebuilds the frame table at run time"
+    end
+    return nil
+end
+
 -- The package endpoint: /activate's sibling, /payload, on the same origin.
 -- The activation URL is a literal in the artifact, so the swap happens here,
 -- where a URL it cannot apply to is a build error rather than a start that
@@ -1309,69 +1368,45 @@ local function resolve_options(options, source)
     if resolved.bind_strings and resolved.native_strings == true then
         io.stderr:write("luaprotect: note: --bind-strings does not cover the native (C) string reader; the Lua-side decode is bound\n")
     end
-    -- --stateful-decode (opt-in, off by default): chain the string-decode pad
-    -- through a per-run rolling state instead of a pure function of the byte
-    -- position, so a replay that reimplements the pad cannot open the strings
-    -- out of order. Composes with --bind-strings as a CHAIN (both pads, bind
-    -- first). Lua-side decoder only; the --native-strings reader is not
-    -- covered. Dynamically mounted (dynamic-compiler) constants are outside
-    -- the chain; they keep whatever bind pad applies. See docs/api.md.
+    -- --stateful-decode defaults on in the max preset, scoped exactly like
+    -- live_decoys below: max, and a build that actually reaches the VM. A max
+    -- build with the VM off is a different build, and a preset default must not
+    -- add work -- or a refusal -- to a path the flag cannot serve, so it stays
+    -- off there, silently. An explicit --stateful-decode/--no-stateful-decode
+    -- wins either way.
+    if resolved.stateful_decode == nil and resolved.preset == "max"
+        and resolved.vm ~= "off" then
+        resolved.stateful_decode = true
+    end
+    -- --stateful-decode (on by default in max; off in fast and balanced):
+    -- chain the string-decode pad through a per-run rolling state instead of a
+    -- pure function of the byte position, so a replay that reimplements the pad
+    -- cannot open the strings out of order. Composes with --bind-strings as a
+    -- CHAIN (both pads, bind first). Lua-side decoder only; the
+    -- --native-strings reader is not covered. Dynamically mounted
+    -- (dynamic-compiler) constants are outside the chain; they keep whatever
+    -- bind pad applies. See docs/api.md.
     require_boolean("stateful_decode", resolved.stateful_decode)
     if resolved.stateful_decode and resolved.native_strings == true then
         io.stderr:write("luaprotect: note: --stateful-decode does not cover the native (C) string reader; the Lua-side decode is chained\n")
     end
-    -- --bind-digest (opt-in): fingerprint every runtime slice's compiled
-    -- function at build time and refuse to run when the host's dump does not
-    -- match. lua51 only (GLua/Luau/PUC dumps differ or do not exist); the
-    -- hidden runtime and the Lua frame provider are required, so every path
+    -- --bind-digest (on by default in max, where it applies): fingerprint every
+    -- runtime slice's compiled function at build time and refuse to run when
+    -- the host's dump does not match. lua51 only (GLua/Luau/PUC dumps differ
+    -- or do not exist); the hidden runtime and the Lua frame provider are
+    -- required, so every path
     -- that would ride different bytes or no frames at all is refused here,
-    -- loudly, rather than half-checked.
+    -- loudly, rather than half-checked. The default is set only where that
+    -- refusal would not fire, through the same predicate, so an inapplicable
+    -- max build stays off silently instead of failing to resolve.
+    if resolved.bind_digest == nil and resolved.preset == "max"
+        and bind_digest_blocker(resolved) == nil then
+        resolved.bind_digest = true
+    end
     require_boolean("bind_digest", resolved.bind_digest)
     if resolved.bind_digest then
-        if resolved.dialect ~= "lua51" then
-            -- resolve has already run the dialect detector by this point, so
-            -- "auto" never reaches this line.
-            error("bind_digest supports --dialect lua51 only (the reference "
-                .. "Lua 5.1/LuaJIT host); got '" .. tostring(resolved.dialect) .. "'", 2)
-        end
-        if resolved.hide_runtime == false then
-            error("bind_digest needs the hidden runtime (drop --no-hide-runtime)", 2)
-        end
-        if resolved.vm == "off" then
-            error("bind_digest needs VM mode: the digest poisons the VM's frame path", 2)
-        end
-        if resolved.vm == "selective" or resolved.vm == "except" then
-            error("bind_digest cannot use --vm " .. resolved.vm ..
-                ": the source-mode parts would not ride the frames the digest poisons", 2)
-        end
-        if resolved.native_loader then
-            error("bind_digest cannot use native_loader: the digest hook rides " ..
-                "the Lua fetch path, not the module", 2)
-        end
-        if resolved.native_runtime then
-            error("bind_digest cannot use native_runtime: the digest hook rides " ..
-                "the Lua fetch path, not the module", 2)
-        end
-        if resolved.native_payload then
-            error("bind_digest cannot use native_payload: the frames do not ride " ..
-                "the Lua frame provider the digest poisons", 2)
-        end
-        if resolved.online_payload then
-            error("bind_digest cannot use online_payload: the frames do not ride " ..
-                "the Lua frame provider the digest poisons", 2)
-        end
-        if resolved.secure_online then
-            error("bind_digest cannot use secure_online: the frames do not ride " ..
-                "the Lua frame provider the digest poisons", 2)
-        end
-        if resolved.pure_online then
-            error("bind_digest cannot use pure_online: the frames do not ride " ..
-                "the Lua frame provider the digest poisons", 2)
-        end
-        if (tonumber(resolved.payload_stages) or 1) > 1 then
-            error("bind_digest cannot use payload_stages > 1: the staged provider " ..
-                "rebuilds the frame table at run time", 2)
-        end
+        local blocker = bind_digest_blocker(resolved)
+        if blocker then error(blocker, 2) end
     end
     if resolved.encrypt_strings == nil then resolved.encrypt_strings = true end
     if resolved.rename_locals == nil then resolved.rename_locals = true end
@@ -4367,7 +4402,7 @@ function M.protect(source, options)
     return output, info
 end
 
--- A flat list of 135 flags is a wall. `--help` prints the group a first build
+-- A flat list of 137 flags is a wall. `--help` prints the group a first build
 -- needs plus an index, `--help GROUP` prints one group, `--help all` prints
 -- everything. The flags themselves never depend on the grouping.
 local USAGE_HEADER = [[
@@ -4467,9 +4502,11 @@ local USAGE_GROUPS = {
                              A consistency link and replay barrier, not a
                              secret -- see docs/api.md. Lua-side decoder
                              only; --native-strings is not covered. Composes
-                             with --bind-strings (chained, bind first). Off
-                             by default. Dynamic-mount constants are outside
-                             the chain
+                             with --bind-strings (chained, bind first). On by
+                             default in the max preset; off in fast and
+                             balanced unless requested. Dynamic-mount
+                             constants are outside the chain
+  --no-stateful-decode        opt out of the max preset's --stateful-decode default
   --bind-digest               fingerprint every runtime slice's compiled
                              function at build time; at startup the artifact
                              dumps the function the host loads and compares.
@@ -4479,13 +4516,16 @@ local USAGE_GROUPS = {
                              ordinary damaged payload, never a clean run. A
                              foreign-cell host (dumps differ but work, e.g. a
                              different LuaJIT major build) is refused loudly,
-                             naming the flag. Opt-in; off by default. lua51
+                             naming the flag. On by default in the max preset,
+                             and only where every condition below holds; off
+                             in fast and balanced unless requested. lua51
                              only, hidden runtime required, Lua frame provider
                              required; refuses --vm off/selective/except,
                              native_loader/native_runtime/native_payload,
                              online builds and payload_stages > 1. GLua hosts
                              are excluded (their dump environment differs);
                              rebuild without the flag there
+  --no-bind-digest            opt out of the max preset's --bind-digest default
   --string-cipher NAME       stream cipher for the artifact's string decoder:
                              auto (default, drawn per build), chacha or xtea
   --string-literal NAME      how ciphertext is written as a Lua literal:
@@ -5206,7 +5246,9 @@ local function cli_main()
         elseif a == "--bind-strings" then opts.bind_strings = true
         elseif a == "--no-bind-strings" then opts.bind_strings = false
         elseif a == "--stateful-decode" then opts.stateful_decode = true
+        elseif a == "--no-stateful-decode" then opts.stateful_decode = false
         elseif a == "--bind-digest" then opts.bind_digest = true
+        elseif a == "--no-bind-digest" then opts.bind_digest = false
         elseif a == "--name" then
             opts.name = need_value(i, a); i = i + 1
         elseif a == "--pdb" then

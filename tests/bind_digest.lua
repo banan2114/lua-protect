@@ -194,5 +194,55 @@ expect_error("online_payload is refused",
 expect_error("payload_stages > 1 is refused",
     "print(1)", { preset = "balanced", seed = 7, bind_digest = true, payload_stages = 2 })
 
+-- The max preset's default (the "max carries every protection that applies"
+-- rule). These pins fail if the default flips back off, and the second one
+-- fails if it starts turning inapplicable builds into refusals.
+local FLIP_SRC = [[
+local s = 0
+for i = 1, 10 do s = s + i end
+print("sum", s)
+]]
+
+test("max preset defaults --bind-digest on (same bytes as the explicit flag)", function()
+    local function build_max(extra)
+        local opts = { preset = "max", seed = 7, name = "flip.lua" }
+        for k, v in pairs(extra or {}) do opts[k] = v end
+        return protect.protect(FLIP_SRC, opts)
+    end
+    local def, on, off = build_max(nil), build_max({ bind_digest = true }), build_max({ bind_digest = false })
+    assert(def == on, "the max default is not the explicit flag's build")
+    assert(def ~= off, "the max default did not turn --bind-digest on")
+end)
+
+test("max default refuses a broken host dump like the explicit flag", function()
+    -- anti_debug off so the digest is what refuses, not the pre-existing
+    -- dump guard (the same split the P2a/P2b max test above uses).
+    local artifact = protect.protect(FLIP_SRC, { preset = "max", seed = 7,
+        anti_debug = false, anti_emulator = false, name = "flip2.lua" })
+    local ok, err = run_with_dump(artifact, function() return "not a real dump" end)
+    assert(not ok and tostring(err):find("damaged payload", 1, true) ~= nil,
+        "the defaulted digest did not poison the frame path: " .. tostring(err))
+end)
+
+test("max default stays silent where the flag cannot apply", function()
+    for _, cell in ipairs({
+        { "dialect lua52", { dialect = "lua52" } },
+        { "vm off", { vm = "off" } },
+        { "vm selective", { vm = "selective" }, "-- luaprotect: vm\n" },
+        { "hide_runtime false", { hide_runtime = false } },
+        { "payload_stages 2", { payload_stages = 2 } },
+    }) do
+        local opts = { preset = "max", seed = 7, name = "flip3.lua" }
+        for k, v in pairs(cell[2]) do opts[k] = v end
+        local off = { preset = "max", seed = 7, name = "flip3.lua", bind_digest = false }
+        for k, v in pairs(cell[2]) do off[k] = v end
+        local src = (cell[3] or "") .. "function f(a) return a * 7 end\nprint(f(6))\n"
+        local ok, artifact = pcall(protect.protect, src, opts)
+        assert(ok, "max + " .. cell[1] .. " now refuses: " .. tostring(artifact))
+        assert(protect.protect(src, off) == artifact,
+            "the default was not silent on " .. cell[1])
+    end
+end)
+
 print(("%d passed, %d failed"):format(total - failed, failed))
 if failed > 0 then os.exit(1) end

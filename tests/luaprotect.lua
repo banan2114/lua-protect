@@ -999,9 +999,12 @@ end)
 
 test("self-hash catches a patched runtime", function()
     local source = "local s=0 for i=1,300 do s=s+i end return s"
+    -- max defaults --bind-digest on since the default flip; this test is
+    -- about the self-hash guard, and the digest catches a tampered dump
+    -- first (its own refusal is pinned in tests/bind_digest.lua and below).
     local function build(steps)
         return protect.protect(source, { preset = "max", vm = "on", seed = 31,
-            anti_debug = false, self_hash = steps })
+            anti_debug = false, self_hash = steps, bind_digest = false })
     end
     local watched = assert(build(200), "build with self-hash failed")
     local unwatched = assert(build(0), "build without self-hash failed")
@@ -1039,6 +1042,55 @@ test("self-hash option is validated", function()
     local ok2, err2 = pcall(protect.protect, "return 1", { preset = "max", self_hash = "often" })
     assert(not ok2 and tostring(err2):find("self_hash", 1, true),
         "non-numeric interval accepted: " .. tostring(err2))
+end)
+
+test("max defaults: --stateful-decode and --bind-digest on, off where they cannot apply", function()
+    local src = "function f(a) return a * 7 end\nprint(f(6))\n"
+    local PLAIN = "-- luaprotect: plain\n" .. src
+    local MARKED = "-- luaprotect: vm\n" .. src
+    local def = protect.protect(src, { preset = "max", seed = 7 })
+    local both = protect.protect(src, { preset = "max", seed = 7,
+        stateful_decode = true, bind_digest = true })
+    local none = protect.protect(src, { preset = "max", seed = 7,
+        stateful_decode = false, bind_digest = false })
+    assert(def == both, "the max defaults are not the same build as the explicit flags")
+    assert(def ~= none, "max did not turn the two protections on")
+    assert(none ~= both, "the explicit off forms changed nothing")
+    -- Explicit off wins, and fast/balanced are untouched by the flip.
+    for _, preset in ipairs({ "fast", "balanced" }) do
+        local plain = protect.protect(src, { preset = preset, seed = 7 })
+        local pinned = protect.protect(src, { preset = preset, seed = 7,
+            stateful_decode = false, bind_digest = false })
+        assert(plain == pinned, preset .. " was changed by the max defaults")
+    end
+    -- --bind-digest's default is silent on every path the flag cannot cover:
+    -- the build must still work AND be the same bytes as an explicit off. A
+    -- preset default that resolved into a refusal would break the rule.
+    for _, cell in ipairs({
+        { "vm off", { vm = "off" }, src },
+        { "vm selective", { vm = "selective" }, MARKED },
+        { "vm except", { vm = "except" }, PLAIN },
+        { "hide_runtime false", { hide_runtime = false }, src },
+        { "dialect lua52", { dialect = "lua52" }, src },
+        { "payload_stages 2", { payload_stages = 2 }, src },
+    }) do
+        local opts = { preset = "max", seed = 7 }
+        for k, v in pairs(cell[2]) do opts[k] = v end
+        local off = { preset = "max", seed = 7, bind_digest = false }
+        for k, v in pairs(cell[2]) do off[k] = v end
+        local ok, artifact = pcall(protect.protect, cell[3], opts)
+        assert(ok, "max + " .. cell[1] .. " now refuses: " .. tostring(artifact))
+        assert(loadstring(artifact), "max + " .. cell[1] .. " stopped building")
+        assert(protect.protect(cell[3], off) == artifact,
+            "the bind_digest default was not silent on " .. cell[1])
+    end
+    -- --stateful-decode's default is scoped like live_decoys: a max build with
+    -- the VM off keeps it off, silently. (On --vm selective/except it applies,
+    -- because those builds do reach the VM.)
+    local vmoff = protect.protect(src, { preset = "max", seed = 7, vm = "off" })
+    local vmoff_off = protect.protect(src, { preset = "max", seed = 7, vm = "off",
+        stateful_decode = false })
+    assert(vmoff == vmoff_off, "the stateful_decode default reached a --vm off build")
 end)
 
 test("dirt is validated and needs VM mode", function()

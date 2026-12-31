@@ -498,5 +498,28 @@ test("end-to-end --stateful-decode composes with --bind-digest", function()
     assert(chunk() == "hello world|7,1,8,2,9,3,10,4|23")
 end)
 
+-- The max preset's default (the "max carries every protection that applies"
+-- rule): on wherever the build reaches the VM, off silently on --vm off.
+-- These pins fail if the default flips back off.
+test("max preset defaults --stateful-decode on (same bytes as the explicit flag)", function()
+    local protect2 = require("tools.luaprotect")
+    local function build_max(extra)
+        local opts = { preset = "max", seed = 7 }
+        for k, v in pairs(extra or {}) do opts[k] = v end
+        return protect2.protect(E2E, opts)
+    end
+    local def = build_max(nil)
+    assert(def == build_max({ stateful_decode = true }), "the max default is not the explicit flag's build")
+    assert(def ~= build_max({ stateful_decode = false }), "the max default did not turn --stateful-decode on")
+    local chunk = assert(loadstring(def))
+    assert(chunk() == "hello world|7,1,8,2,9,3,10,4|23")
+end)
+test("max --vm off keeps --stateful-decode off, silently", function()
+    local protect2 = require("tools.luaprotect")
+    local a = protect2.protect(E2E, { preset = "max", seed = 7, vm = "off" })
+    local b = protect2.protect(E2E, { preset = "max", seed = 7, vm = "off", stateful_decode = false })
+    assert(a == b, "the default reached a --vm off build")
+end)
+
 print(("%d passed, %d failed"):format(total - failed, failed))
 if failed > 0 then os.exit(1) end

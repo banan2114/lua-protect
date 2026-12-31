@@ -12,6 +12,12 @@ local total, failed, skipped = 0, 0, 0
 -- "ok" line only appears afterwards).
 local TRACE = os.getenv("LP_TEST_TRACE") ~= nil and os.getenv("LP_TEST_TRACE") ~= ""
 
+-- LP_DIAG_UNPACK (throwaway diagnostic for the macOS "ox_unpack failed with 1"
+-- flake; branch diag/macos-unpack-probe). When set, the unpack test prints one
+-- flushed diag line per round before the ox_unpack call and the failing
+-- assert carries the round's inputs; unset, behavior is unchanged.
+local DIAG = os.getenv("LP_DIAG_UNPACK") ~= nil and os.getenv("LP_DIAG_UNPACK") ~= ""
+
 local function test(name, fn)
     total = total + 1
     if TRACE then
@@ -533,6 +539,12 @@ else
             -- Probe with a buffer that only fits the frames: the C side reports
             -- the size the expansion needs instead of overrunning it.
             local probe = ffi.new("uint8_t[?]", total)
+            if DIAG then
+                io.stdout:write(string.format(
+                    "diag unpack round %d: #runtime=%d key0=%d digest_key=%d dig_arr[0]=%d\n",
+                    round, #runtime, key0, digest_key, tonumber(dig_arr[0])))
+                io.stdout:flush()
+            end
             local rc = lib.ox_unpack(blob, #blob, size_arr, count, dig_arr, alphabet, 64,
                 key0, digest_key, probe, total, out_len, blob_dig)
             local buf, cap
@@ -548,7 +560,15 @@ else
             else
                 buf, cap = probe, total
             end
-            assert(rc == 0, "ox_unpack failed with " .. rc)
+            if DIAG then
+                local d1 = count >= 2 and tostring(tonumber(dig_arr[1])) or "-"
+                local d2 = count >= 3 and tostring(tonumber(dig_arr[2])) or "-"
+                assert(rc == 0, string.format(
+                    "ox_unpack failed with %d (diag: round=%d #runtime=%d key0=%d digest_key=%d dig_arr[0]=%d dig_arr[1]=%s dig_arr[2]=%s)",
+                    rc, round, #runtime, key0, digest_key, tonumber(dig_arr[0]), d1, d2))
+            else
+                assert(rc == 0, "ox_unpack failed with " .. rc)
+            end
             assert(ffi.string(buf, tonumber(out_len[0])) == runtime,
                 "decoded text differs from the reference (round " .. round .. ")")
             -- The key must not collapse to an eight-bit mask: under the old

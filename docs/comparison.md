@@ -45,27 +45,29 @@ Columns are labelled; a pair is never printed bare. Sorted by Core.
 | --- | --- | --- | --- |
 | Luraph | 67.3 | 71.8 | |
 | Prometheus | 48.0 | 58.0 | |
-| lua-protect | 41.0 | 58.0 † | |
+| lua-protect | 44.0 | 62.0 † | |
 | IronBrew | 30.3 | 39.8 | no commits since Sep 2023 |
 
 † Self-assessed by the project team from in-repo evidence (tests/corpus/docs);
 not an independent run. One internal exercise recovered a small sample in ~45
 minutes. Scores reflect little external soak time (active development since
-November 2026).
+November 2026). Row refreshed 2026-12-31: max defaults
+--stateful-decode/--bind-digest, GLua CompileString-host support, PDB
+upload/explain end to end.
 
 ## Reading the numbers
 
-- **`lua-protect` ties Prometheus on Total (58.0) and trails it by 7.0 on Core
-  (41.0 vs 48.0).** The tie comes from the 20 points outside Core: this project is
-  MIT-licensed, the builder runs locally, and the activation server is a script in
-  this repository (`server/`), so `open / local` and `activation` score near their
-  ceiling. If you are buying protection per artifact, Core is the column that
-  describes it.
+- **`lua-protect` is ahead of Prometheus on Total (62.0 vs 58.0) and behind it on
+  Core (44.0 vs 48.0).** The 4.0 lead on Total comes from the 18 points outside
+  Core: this project is MIT-licensed, the builder runs locally, and the activation
+  server is a script in this repository (`server/`), so `open / local` and
+  `activation` score near their ceiling. If you are buying protection per artifact,
+  Core is the column that describes it — and there Prometheus leads by 4.0.
 - **The Core gap is the honest headline.** A higher Total than Core means the
   product is easier to adopt than it is hard to break — the same thing
   [`audit.md`](audit.md) says in prose: the goal is cost and attribution, not
   mathematical unreadability.
-- **Total − Core, per tool:** Luraph 4.5, Prometheus 10.0, lua-protect 17.0,
+- **Total − Core, per tool:** Luraph 4.5, Prometheus 10.0, lua-protect 18.0,
   IronBrew 9.5. A large gap is not a flaw; it says where the score comes from.
 - **IronBrew's 30.3 / 39.8 is not an activity claim.** The project has had no
   commits since Sep 2023; "unmaintained" is the accurate word, and "archived" is

@@ -885,6 +885,12 @@ function M.obfuscate(source, options)
             -- PR-C: --stateful-decode, chain pad for the load-time strings
             -- (pool + load-time constants). Opt-in; off by default.
             stateful_decode = options.stateful_decode,
+            -- --pdb-footer (docs/pdb.md §6): the runtime footer, and the
+            -- build's own mark to print in it. Both are resolved by
+            -- luaprotect (the emitter never computes a mark); nil here keeps
+            -- the emission byte-identical to a build without the flag.
+            pdb_footer = options.pdb_footer,
+            pdb_footer_fp = options.pdb_footer_fp,
         })
     end
 

@@ -494,6 +494,88 @@ test("a crashed debug build explains to its own source line and variable", funct
         "the statement line was claimed without a pc:\n" .. out)
 end)
 
+test("--pdb-footer names the exact pc, and explain resolves it to the column", function()
+    local artifact = build("footer", "--pdb --pdb-footer")
+    local map = artifact .. ".pdb.json"
+    local document = assert(read_file(map), "the footer build wrote no map")
+    local report = crash(artifact)
+    -- The shape docs/pdb.md §6 specifies, on its own line under the error and
+    -- nothing else: a proto id, a pc and the build mark. No names, no locals,
+    -- no source text -- a release artifact that carried those would be worth
+    -- less than the map it makes useful.
+    local proto, pc, fp = report:match("%[proto%s+(%d+),%s*pc%s+(%d+),%s*fp%s+(%x+)%]")
+    assert(proto and pc and fp, "the footer is missing or malformed:\n" .. report)
+    assert(report:find("\nat [proto", 1, true),
+        "the footer does not start a line of its own:\n" .. report)
+    assert(#fp == 12, "the footer's mark is not 12 hex digits: " .. fp)
+    assert(fp == build_mark(artifact),
+        "the footer's mark is not the build's: " .. fp .. " vs " .. tostring(build_mark(artifact)))
+    local map_fp = document:match('"fp"%s*:%s*"(%x+)"')
+    assert(map_fp == fp, "the map is keyed by a different build: " .. tostring(map_fp) .. " vs " .. fp)
+    -- The crash the fixture is: a nil index inside load_config (FIXTURE line 8,
+    -- column 15 -- the `c` of `config` in the line the compiler saw).
+    assert(report:find("footer.lua:%d+: attempt to index a nil value"),
+        "the footer build did not crash the way the fixture does:\n" .. report)
+    local paste = DIR .. "/footer-crash.txt"
+    write_file(paste, report)
+    local ok, out = capture_status("'" .. INTERP .. "' tools/pdb.lua explain --text '" .. paste
+        .. "' --map '" .. map .. "'")
+    assert(ok, "explain did not resolve a footer build:\n" .. out)
+    assert(out:find("load_config", 1, true), "the function name is missing:\n" .. out)
+    assert(out:find("footer.lua:8:15", 1, true),
+        "the pc did not resolve to the fixture's line and column:\n" .. out)
+    assert(out:find("slot 2 = config", 1, true), "the local `config` is missing:\n" .. out)
+    assert(out:find("proto " .. proto, 1, true),
+        "explain looked at a different prototype than the footer named:\n" .. out)
+    assert(not out:find("not determined", 1, true),
+        "the statement line is still undetermined with the footer on:\n" .. out)
+    assert(out:find("local function load_config", 1, true) == nil, "the tool printed source text")
+end)
+
+test("the footer is opt-in: same map, and an artifact without it carries none", function()
+    -- One source, one seed, two builds that differ only by the flag.
+    local src = DIR .. "/same.lua"
+    write_file(src, FIXTURE)
+    local function protect_to(out, extra)
+        local command = "'" .. INTERP .. "' tools/luaprotect.lua '" .. src .. "' -o '" .. out
+            .. "' --preset max --seed 4211 " .. (extra or "")
+        local ok, text = capture_status(command)
+        assert(ok, "the fixture build failed:\n" .. text)
+        return out
+    end
+    local off = protect_to(DIR .. "/dist/same-off.lua", "--pdb")
+    local on = protect_to(DIR .. "/dist/same-on.lua", "--pdb --pdb-footer")
+    -- `built_at` is re-stamped by the CLI, so two writes of one build differ
+    -- in that field alone (docs/pdb.md §2): compare the rest.
+    local function without_stamp(text)
+        local out, count = text:gsub('"built_at"(%s*):(%s*)[%d%.]+', '"built_at"%1:%2 0')
+        assert(count == 1, "the map carries no built_at stamp to normalise")
+        return out
+    end
+    local off_map = without_stamp(assert(read_file(off .. ".pdb.json")))
+    local on_map = without_stamp(assert(read_file(on .. ".pdb.json")))
+    assert(off_map == on_map, "the footer changed the map")
+    assert(read_file(off) ~= read_file(on), "the footer did not change the artifact")
+    local off_report = crash(off)
+    assert(not off_report:find("at [proto", 1, true),
+        "a build without --pdb-footer printed a footer:\n" .. off_report)
+    local on_report = crash(on)
+    assert(on_report:find("at [proto", 1, true), "the footer build printed no footer:\n" .. on_report)
+    -- The error line itself is the same in both: the footer appends, never replaces.
+    local off_first = off_report:match("^[^\n]*")
+    local on_first = on_report:match("^[^\n]*")
+    assert(off_first == on_first, "the footer changed the error line: " .. on_first)
+    -- And the same map still resolves the footer-less paste to the prototype,
+    -- with the statement left undetermined: the flag is what buys the pc.
+    local paste = DIR .. "/same-crash.txt"
+    write_file(paste, off_report)
+    local ok, out = capture_status("'" .. INTERP .. "' tools/pdb.lua explain --text '" .. paste
+        .. "' --map '" .. off .. ".pdb.json'")
+    assert(ok, "explain did not resolve the footer-less build:\n" .. out)
+    assert(out:find("not determined", 1, true),
+        "a build without a footer claimed a statement line:\n" .. out)
+end)
+
 test("a damaged payload explains as a refusal, with no invented source line", function()
     local artifact = build("app2", "--pdb")
     local map = artifact .. ".pdb.json"

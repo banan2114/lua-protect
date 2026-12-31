@@ -42,6 +42,7 @@ local artifact, info = luaprotect.protect(source, {
 - `unroll`: numeric-for unrolling (`tools/unroll.lua`), opt-in, off by default; `--unroll` / `--no-unroll` on the CLI. VM builds unroll at compile time; `--vm off` builds and the NONE half of attributed builds unroll the AST and print it back. See “Numeric-for unrolling” below.
 - `mba`: mixed boolean-arithmetic rewriting (`tools/mba.lua`), opt-in, off by default; `--mba` / `--no-mba` on the CLI. VM builds rewrite at compile time (after inline and unroll); `--vm off` builds and the NONE half of attributed builds rewrite the AST and print it back. See “Mixed boolean-arithmetic rewriting” below.
 - `pdb`: collect a debug map while the build runs and return it as `info.pdb` (see "Debug map" below). Off by default; the artifact is byte-for-byte the build without it. `entry`: the source path recorded in the map (the CLI sets it to the input it was given). `docs/pdb.md`.
+- `pdb_footer`: opt-in runtime footer. On an uncaught VM error the artifact appends `at [proto N, pc M, fp F]` (the build's own mark), which is what lets `explain` resolve the exact `line:col`. Off by default and **the only option in this list that changes the artifact's bytes**; the map is identical with it on or off. Same refusals as `pdb` except that `payload_stages > 1` and `--@vm` tiers are allowed. `docs/pdb.md` §6.
 
 ## Hosts a built artifact needs
 
@@ -669,6 +670,40 @@ luajit tools/luaprotect.lua src/app.lua -o dist/app.lua --pdb
   source pass injects are real `local function __x` definitions, so they are
   named the way the compiled text names them.
 - `--pdb` is listed in `--help` (the `debug` group).
+
+### Runtime footer (`--pdb-footer`)
+
+```
+luajit tools/luaprotect.lua src/app.lua -o dist/app.lua --pdb --pdb-footer
+```
+
+An artifact built with `--pdb-footer` appends one line to an **uncaught** VM
+error — the pc the error was raised at, and the build's mark, which is what
+makes the paste resolvable against one map and no other:
+
+```
+luajit: app.lua:5: attempt to index a nil value
+at [proto 7, pc 3, fp 1cb3a8adee74]
+```
+
+- The artifact is the only thing that changes: the map is byte-identical with
+  and without the flag, and a build without the flag is byte-identical to the
+  builder before the flag existed. This is the one exception to the "PDB never
+  touches the artifact" rule, which is why it is a separate opt-in.
+- It prints **no names**, no locals and no source text — `docs/pdb.md` §3's rule
+  applies to the artifact too.
+- Errors the program catches with `pcall` are untouched: the append happens
+  where the error leaves the VM.
+- Cost: the runtime writes `__frame.pc` once per executed instruction in that
+  build (the frames in a `--line-numbers proto` build otherwise carry the entry
+  pc only). The reported line does not move: `proto` mode stores the definition
+  line for every pc.
+- Refused, naming `--pdb-footer`: `vm = "off"` / `--preset fast`, any dialect
+  other than `lua51`, and `--vm selective` / `--vm except`. Unlike `pdb`,
+  `payload_stages > 1` is allowed (the footer prints what the runtime knows; a
+  map still needs one stage), and `--@vm` tiers are allowed — a crash inside a
+  `--@vm(none)` function reports the VM call site, because the host half has no
+  pcs.
 - **Upload is opt-in and cannot fail the build.** `luajit tools/activate.lua
   admin pdb-post --file <out>.pdb.json` reads the map, takes the `fp` from the
   map itself (a file whose `fp` is not 12 lowercase hex digits is refused

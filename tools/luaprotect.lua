@@ -99,7 +99,7 @@ for _, key in ipairs({
     "vm_strings", "string_cache", "code_cache", "mangle_numbers", "shuffle_blocks",
     "encrypt_strings", "rename_locals", "superops", "hide_runtime", "string_cipher",
     "string_literal", "ai_decoys", "ai_plain", "ai_mark", "provenance", "ai_game", "ai_flood", "ai_vm", "honeypot",
-    "pdb", "entry",
+    "pdb", "pdb_footer", "entry",
     "obfuscate_loader", "debug_symbols", "anti_debug", "anti_emulator", "anti_tamper", "split_strings", "opaque_predicates", "cff", "proxify", "bind_strings", "bind_digest", "stateful_decode",
     "seed", "max_steps", "dynamic_compiler", "bind_probe", "bind_expect",
     "precheck",
@@ -1633,6 +1633,13 @@ local function obfuscate_options(resolved, flow, dynamic_compiler, string_mode)
         -- at build time and refuse to run when the host's dump does not
         -- match. Off by default.
         bind_digest = resolved.bind_digest,
+        -- --pdb-footer (docs/pdb.md §6): the only PDB option that changes the
+        -- artifact, and only when asked. `pdb_footer_fp` is the build's own
+        -- mark, resolved in protect_impl before the build so the footer names
+        -- exactly the build the map is keyed by. Neither key is user-settable
+        -- except through --pdb-footer (pdb_footer_fp is not in OPTION_KEYS).
+        pdb_footer = resolved.pdb_footer,
+        pdb_footer_fp = resolved.pdb_footer_fp,
         -- Resolved-flag plumbing for the VM's secure-tier gate (VM 1c):
         -- preset max (or secure_online/pure_online) enables meta-instructions.
         preset = resolved.preset,
@@ -3265,6 +3272,30 @@ local function protect_impl(source, options)
         end
     end
 
+    -- --pdb-footer (docs/pdb.md §6): the runtime footer. It needs the same
+    -- build --pdb needs -- a lua51 VM whose frames are the ones the map
+    -- describes -- with one deliberate difference: a staged build may carry
+    -- the footer (the footer prints what the runtime knows, and a stage-1 map
+    -- is still what explain needs), so the stage rule above is not repeated
+    -- here. Each refusal names this flag, not --pdb.
+    require_boolean("pdb_footer", resolved.pdb_footer)
+    if resolved.pdb_footer then
+        if resolved.vm == "off" then
+            error("--pdb-footer needs a VM build: a source build runs the host's interpreter "
+                .. "and has no VM frame to report (vm = off, preset " .. tostring(resolved.preset)
+                .. "). Use --preset balanced (or --vm on), or drop --pdb-footer.", 2)
+        end
+        if resolved.dialect ~= "lua51" then
+            error("--pdb-footer needs a Lua 5.1 VM build: dialect " .. tostring(resolved.dialect)
+                .. " is compiled to source, so there is no VM pc to print.", 2)
+        end
+        if resolved.vm == "selective" or resolved.vm == "except" then
+            error("--pdb-footer cannot be combined with --vm " .. tostring(resolved.vm)
+                .. ": the host half raises its own errors, and a footer on the pair would "
+                .. "report a VM position for a line the VM did not run. Use --vm on.", 2)
+        end
+    end
+
     -- max + a module that is rebuilt on this machine: the module is the boundary,
     -- so it is exactly the thing that must not be shared between builds. A leaked
     -- .so then opens one artifact instead of every artifact the customer has
@@ -3904,6 +3935,10 @@ local function protect_impl(source, options)
 
     if tier_resolution and #tier_resolution.none_top > 0 then
         -- top-level --@vm(none): splice the marked functions out of the VM.
+        -- A --pdb-footer build prints the build's mark, so it is resolved here
+        -- from the full source (the same call pdb_document makes) before the
+        -- split leaves only the VM half of it in the emitter.
+        if resolved.pdb_footer then resolved.pdb_footer_fp = marks_for(resolved, source, "vm").build end
         return protect_tiers(source, resolved, dynamic_compiler, warnings, tier_resolution)
     end
 
@@ -3913,6 +3948,13 @@ local function protect_impl(source, options)
 
     local fallback, shape_info
     if resolved.vm ~= "off" then
+        -- One marks table per build, computed before the build so a
+        -- --pdb-footer artifact can print the mark its map is keyed by. The
+        -- value is a deterministic function of the seed, the source and the
+        -- mode (plus --ai-mark / --mark-key), so hoisting it changes nothing
+        -- for builds that do not ask for a footer.
+        local marks = marks_for(resolved, source, "vm")
+        if resolved.pdb_footer then resolved.pdb_footer_fp = marks.build end
         -- In VM builds the user's own strings live in the virtualized constant
         -- pool; the outer string pass only covers runtime literals (hex
         -- ciphertexts, error text, debug names). Decoding those per use is pure
@@ -4017,9 +4059,9 @@ local function protect_impl(source, options)
                         "the flag changed nothing. Use --vm off to get it"
                 end
             end
-            -- One marks table per build: the zero width run in the comments and
-            -- the stamp the artifact prints have to say the same thing.
-            local marks = marks_for(resolved, source, "vm")
+            -- One marks table per build: the zero width run in the comments, the
+            -- stamp the artifact prints and a --pdb-footer artifact's footer all
+            -- say the same thing (the table was built before the build above).
             output = decoy_prefix(output, resolved, source, "vm", marks)
             output = provenance_prefix(resolved, marks) .. stamp_prefix(resolved, marks) .. output
             output = rename_loader_internals(output, resolved.seed, source, "vm")
@@ -4402,7 +4444,7 @@ function M.protect(source, options)
     return output, info
 end
 
--- A flat list of 137 flags is a wall. `--help` prints the group a first build
+-- A flat list of 138 flags is a wall. `--help` prints the group a first build
 -- needs plus an index, `--help GROUP` prints one group, `--help all` prints
 -- everything. The flags themselves never depend on the grouping.
 local USAGE_HEADER = [[
@@ -4951,6 +4993,11 @@ local USAGE_GROUPS = {
                               artifact: proto, pc, file:line:col and names.
                               VM builds with one payload stage, needs -o.
                               docs/pdb.md
+  --pdb-footer                append `at [proto N, pc M, fp F]` to an uncaught
+                              VM error, so the map resolves the exact pc to a
+                              file:line:col. Off by default, and the only PDB
+                              option that changes the artifact's bytes.
+                              docs/pdb.md
   --no-validate               skip the final loadstring() compile check
 ]],
     },
@@ -5251,6 +5298,7 @@ local function cli_main()
         elseif a == "--no-bind-digest" then opts.bind_digest = false
         elseif a == "--name" then
             opts.name = need_value(i, a); i = i + 1
+        elseif a == "--pdb-footer" then opts.pdb_footer = true
         elseif a == "--pdb" then
             -- The map is a second output file, written next to the artifact
             -- (docs/pdb.md). It never travels inside it.

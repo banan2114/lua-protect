@@ -2600,6 +2600,17 @@ local function emit(program, source_name, options)
     local native_strings = (options.native and options.native.key_base
         and options.native.strings ~= false) and true or false
     local debug_symbols=options.debug_symbols and true or false
+    -- --pdb-footer (docs/pdb.md §6): the one part of the PDB feature allowed to
+    -- change an artifact, and only when the build asks for it. The footer
+    -- prints the build's own mark -- the same 12-hex fp the map is keyed by,
+    -- handed in by the builder because the emitter does not compute marks -- so
+    -- it can never name a build the map does not know. Read straight off the
+    -- option table at each site: emit() sits at Lua's 200-local and 60-upvalue
+    -- ceilings, and both are full.
+    if options.pdb_footer and (type(options.pdb_footer_fp) ~= "string"
+        or #options.pdb_footer_fp ~= 12 or options.pdb_footer_fp:find("%X")) then
+        error("pdb_footer needs the build's 12-hex mark (nothing to print)", 0)
+    end
     local dynamic_compiler=options.dynamic_compiler
     if dynamic_compiler==nil then
         -- Dialect hosts refuse the dynamic compiler (luaprotect rejects an
@@ -3968,8 +3979,14 @@ local function emit(program, source_name, options)
     -- In "proto" and "none" mode every instruction of a prototype carries the
     -- same line, so updating it per instruction is wasted work on the hottest
     -- path in the interpreter: set it once when the frame is entered.
+    -- The footer needs the pc the error happened at, and the frame only
+    -- carries it when something writes it. "proto" stores the definition line
+    -- for every pc (source_line), so tracking the pc here does not move the
+    -- reported line: the message keeps the prefix it has today, and only the
+    -- footer gains the position.
     local emitted_line_tracking = line_mode == "exact"
-        and "  __frame.pc=pc; __frame.line=__proto.__F_lines[pc] or __proto.__F_linedefined or 0" or nil
+        and "  __frame.pc=pc; __frame.line=__proto.__F_lines[pc] or __proto.__F_linedefined or 0"
+        or (options.pdb_footer and "  __frame.pc=pc" or nil)
 
     local max_steps=tonumber(options.max_steps) or 0
     if max_steps<0 then error("max_steps must be non-negative") end
@@ -4714,6 +4731,10 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         "local function __ename(err, name, src) err=tostring(err) local head,rest=err:match('^([^:\\n]*):(.*)$') if head and (head=='luavm' or head:sub(1,1)=='!') then if name then return name..':'..rest end local shown=src and src:sub(1,40) or '' return '[string \\''..shown:gsub('[\\n\\r]',' ')..'\\']:'..rest end return err end\n" ..
         "local __global_env=_G local __main_frames,__frame_map,__vm_functions={},setmetatable({}, {__mode='k'}),setmetatable({}, {__mode='k'}); local __host_pcall,__host_error=" ..("((__global_env and __global_env[" .. name_expression("pcall", rand) .. "]) or pcall)").."," ..("((__global_env and __global_env[" .. name_expression("error", rand) .. "]) or error)").."; local __self_name=",quote(runtime_chunk_name:sub(2)),"; local __host_getfenv,__host_setfenv=" ..("((__global_env and __global_env[" .. name_expression("getfenv", rand) .. "]) or getfenv)").."," ..("((__global_env and __global_env[" .. name_expression("setfenv", rand) .. "]) or setfenv)").."; local __host_loadfile=loadfile; local __max_frames=1000; local __vm_loadstring,__vm_load,__vm_loadfile,__debug_proxy; local __host_debug=debug; local __host_loadstring,__host_load=" ..("((__global_env and __global_env[" .. name_expression("loadstring", rand) .. "]) or loadstring)").."," ..("((__global_env and __global_env[" .. name_expression("load", rand) .. "]) or load)").."\n",
         sliced and "local __getglobal,__shared,__s1done,__s2done,__run,__make_closure,__dynamic_compiler,__append_program\n" or "",
+        -- --pdb-footer: the position the innermost VM frame died at, and the
+        -- mark to print beside it. Both live in the runtime's own scope, so no
+        -- slice boundary and no host global is involved.
+        options.pdb_footer and ("local __pdb_at,__pdb_fp=nil," .. quote(options.pdb_footer_fp) .. "\n") or "",
                 -- Lua 5.4's coroutine.running() returns the main thread (plus true), so
         -- the nil test that means "main" on 5.1 needs the second value there.
         ((options.dialect == "lua52" or options.dialect == "lua53" or options.dialect == "cfxlua") and "local function __getframes() local co,__ismain if coroutine then co,__ismain=coroutine.running() end if not co or __ismain then return __main_frames end; local frames=__frame_map[co]; if not frames then frames={}; __frame_map[co]=frames end; return frames end\n" or "local function __getframes() local co=coroutine and coroutine.running(); if not co then return __main_frames end; local frames=__frame_map[co]; if not frames then frames={}; __frame_map[co]=frames end; return frames end\n"),
@@ -4908,7 +4929,7 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
         " local __result=__pack(__host_pcall(__loop))\n __budget.steps=__steps\n",
         (program.uses_close and " if __result[1] then local __ce=__close_pending_from(__pending,nil,nil); if __ce then __result[1]=false; __result[2]=__ce; __result.n=2 end else __result[2]=__close_pending_from(__pending,nil,__result[2]) end\n" or ""),
         " __frames[#__frames]=nil\n",
-        " if not __result[1] then local err=__result[2]; if type(err)~='string' then __host_error(err,0) end; if __self_name~='' and err:sub(1,#__self_name+1)==__self_name..':' then err=err:sub(#__self_name+2):gsub('^%d+: ','',1); local ln=__proto.__F_lines[__frame.pc or 1] or __proto.__F_linedefined or 0; err=(__proto.__F_name or 'source')..':'..ln..': '..err end; err=err:gsub([[(attempt to [%a ]-) ([%a]+) '[^']*' %((a %a+ value)%)]],function(v,k,d) if k=='local' or k=='upvalue' or k=='global' or k=='field' or k=='method' then return v..' '..d end end):gsub([[(attempt to [%a ]-) ([%a]+) '[^']*']],function(v,k) if k=='local' or k=='upvalue' or k=='global' or k=='field' or k=='method' then return v end end); __host_error(err,0) end\n",
+        " if not __result[1] then local err=__result[2]; " .. (options.pdb_footer and "if __pdb_at==nil then __pdb_at={__proto.__F_id,__frame.pc or 1} end " or "") .. "if type(err)~='string' then __host_error(err,0) end; if __self_name~='' and err:sub(1,#__self_name+1)==__self_name..':' then err=err:sub(#__self_name+2):gsub('^%d+: ','',1); local ln=__proto.__F_lines[__frame.pc or 1] or __proto.__F_linedefined or 0; err=(__proto.__F_name or 'source')..':'..ln..': '..err end; err=err:gsub([[(attempt to [%a ]-) ([%a]+) '[^']*' %((a %a+ value)%)]],function(v,k,d) if k=='local' or k=='upvalue' or k=='global' or k=='field' or k=='method' then return v..' '..d end end):gsub([[(attempt to [%a ]-) ([%a]+) '[^']*']],function(v,k) if k=='local' or k=='upvalue' or k=='global' or k=='field' or k=='method' then return v end end); __host_error(err,0) end\n",
         " return __unpack(__result,2,__result.n)\nend\n",
         "__make_closure=function(id,env,up,budget) local state={env=env,up=up,proto=id}; local fn; fn=function(...) return __run(id,state.env,up,__pack(...),budget,fn,state) end; __vm_functions[fn]=state; __ours[fn]=true; return fn end\n",
         live_decoys and ("local __decoy_ids={" .. table.concat(decoy_ids, ",") .. "}\n"
@@ -4945,7 +4966,7 @@ __alpha,__blob_key,__G,__L=nil,nil,nil,nil
             " __ours[__vm_load]=true __ours[__vm_loadfile]=true __ours[__decode_core]=true end\n" ..
             "__verify()\n" or "",
         "local __argv={n=select('#',...)}\nfor __i=1,__argv.n do __argv[__i]=select(__i,...) end\n",
-        "if __anti and __foreign_hook() then error(__prefix..'instrumentation detected',0) end; if __anti and __host_debug and __host_debug.getinfo then local __gi=__host_debug.getinfo; if __host_loadstring then local __ok,__d=__host_pcall(__gi,__host_loadstring,'S'); if __ok and __d and __d.what~='C' then error(__prefix..'instrumentation detected',0) end end; if __host_load and __host_load~=__host_loadstring then local __ok,__d=__host_pcall(__gi,__host_load,'S'); if __ok and __d and __d.what~='C' then error(__prefix..'instrumentation detected',0) end end; local __pok,__pd=__host_pcall(__gi,pcall,'S'); if __pok and __pd and __pd.what~='C' then error(__prefix..'instrumentation detected',0) end end; local __env=__ENV or __global_env; local __chunk_fn=__CHUNK; local __budget={steps=0}; local __result=__pack(__host_pcall(__run,1,__env,{}, __argv,__budget,__chunk_fn)); if not __result[1] then __host_error(__result[2],0) end; " .. (live_decoys and "__decoy_pass(); " or "") .. "return __unpack(__result,2,__result.n)\n",
+        "if __anti and __foreign_hook() then error(__prefix..'instrumentation detected',0) end; if __anti and __host_debug and __host_debug.getinfo then local __gi=__host_debug.getinfo; if __host_loadstring then local __ok,__d=__host_pcall(__gi,__host_loadstring,'S'); if __ok and __d and __d.what~='C' then error(__prefix..'instrumentation detected',0) end end; if __host_load and __host_load~=__host_loadstring then local __ok,__d=__host_pcall(__gi,__host_load,'S'); if __ok and __d and __d.what~='C' then error(__prefix..'instrumentation detected',0) end end; local __pok,__pd=__host_pcall(__gi,pcall,'S'); if __pok and __pd and __pd.what~='C' then error(__prefix..'instrumentation detected',0) end end; local __env=__ENV or __global_env; local __chunk_fn=__CHUNK; local __budget={steps=0}; " .. (options.pdb_footer and "__pdb_at=nil; " or "") .. "local __result=__pack(__host_pcall(__run,1,__env,{}, __argv,__budget,__chunk_fn)); if not __result[1] then " .. (options.pdb_footer and "if __pdb_at and type(__result[2])=='string' then __result[2]=__result[2]..'\\nat [proto '..__pdb_at[1]..', pc '..__pdb_at[2]..', fp '..__pdb_fp..']' end " or "") .. "__host_error(__result[2],0) end; " .. (live_decoys and "__decoy_pass(); " or "") .. "return __unpack(__result,2,__result.n)\n",
         "end\nend\n",
     })
 

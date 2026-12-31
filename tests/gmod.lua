@@ -139,7 +139,7 @@ end)
 
 test("a GLua host with no compiler at all is refused loudly, with no payload leak", function()
     local artifact = build({ preset = "max", seed = 7 })
-    local env, out = gmod_env()
+    local env = gmod_env()
     env.CompileString = nil
     local result = run_in_env(artifact, env)
     assert(not result.ok, "the artifact ran without any compiler")
@@ -149,7 +149,7 @@ end)
 
 test("a host that wraps pcall in Lua is still refused (loyalty control)", function()
     local artifact = build({ preset = "max", seed = 7 })
-    local env, out = gmod_env()
+    local env = gmod_env()
     local real_pcall = pcall
     env.pcall = function(...) return real_pcall(...) end -- Lua closure, stranded on purpose
     local result = run_in_env(artifact, env)

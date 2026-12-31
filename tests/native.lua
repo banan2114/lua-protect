@@ -1093,12 +1093,13 @@ os.exit(ok and 0 or 1)
 
     test("each sensor lands in its own part of the key", function()
         -- Item A from docs/advice-review-2026-12-02.md: multiple independent verdicts,
-        -- each affecting its own slice of key material. Built with -DOX_TEST_SENSORS;
-        -- release modules do not export these.
+        -- each affecting its own slice of key material. Built with -DOX_TEST
+        -- (the one switch for every test-only entry point); release modules do
+        -- not export these at all.
         local dir = DIR .. "/sensors"
         local lib = dir .. "/libox.so"
         sh("mkdir -p '" .. dir .. "'")
-        build_module(lib, SECRET, "-DOX_TEST_SENSORS")
+        build_module(lib, SECRET, "-DOX_TEST")
 
         local ffi = require("ffi")
         ffi.cdef [[
@@ -1314,7 +1315,7 @@ os.exit(ok and 0 or 1)
         write_file(sdir .. "/ox.c", assert(read_file("native/ox.c")))
         write_file(sdir .. "/ox_mut.h", head1)
         write_file(sdir .. "/ox_secret.h", assert(read_file(where .. "/ox_secret.h")))
-        assert(sh(COMPILER .. " -O2 -fPIC " .. SHARED .. " -DOX_TEST_SENSORS -o '" .. sdir ..
+        assert(sh(COMPILER .. " -O2 -fPIC " .. SHARED .. " -DOX_TEST -o '" .. sdir ..
             "/libox.so' '" .. sdir .. "/ox.c'"), "test module did not compile")
         local ffi = require("ffi")
         pcall(ffi.cdef, [[void ox_test_tamper(uint32_t bits); void ox_test_key(unsigned char *out);]])
@@ -2249,6 +2250,259 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
             fails({ native_names = "yes", native_lib = "ox.so", native_cc = "cc" },
                 "must be a boolean")
             fails({ native_names_header = "x.h" }, "only applies with native_names")
+            -- The map has to exist, be a map, and cover what the build calls.
+            fails({ native_names_from = "x.h" }, "needs native_lib")
+            fails({ native_lib = "ox.so", native_names_header = "a.h",
+                native_names_from = "b.h" }, "disagree")
+            fails({ native_names = false, native_lib = "ox.so", native_names_from = "x.h" },
+                "contradicts")
+            fails({ native_names_from = 7, native_lib = "ox.so" }, "must be a path")
+        end)
+
+        test("the adapter loader line asks for the field this build can answer", function()
+            -- The emitter has its own path for a dialect host that loads the
+            -- adapter with package.loadlib(), and it is not the path protect()
+            -- takes (the resolver refuses native_lib off lua51), so nothing else
+            -- in the suite reaches it. It called superops.adapter_open_field()
+            -- before that function existed: both modes died at emit with
+            -- "attempt to call a nil value". Drive the emitter directly.
+            local vm = require("tools.luavm")
+            local program = vm.compile("return 1")
+            local function build(dialect, names, obfuscate)
+                return vm.emit(program, "adapter.lua", {
+                    seed = 7, dialect = dialect, native_lib = "ox.so",
+                    obfuscate_loader = obfuscate,
+                    native = { key_base = 1193046, salt = string.rep("\1", 16),
+                        names = names },
+                })
+            end
+            -- The field the loader asks for. The loader's own locals are renamed
+            -- per build, so the receiver cannot be spelled; the field and the
+            -- message that follows it are what this test is about.
+            local function asked_field(text)
+                return text:match("if not [%w_]+%.([%w_]+) then [^\n]-adapter does not answer")
+            end
+            local map = native.export_names()
+            for _, dialect in ipairs({ "lua52", "lua53", "cfxlua" }) do
+                for _, obfuscate in ipairs({ true, false }) do
+                    local plain = build(dialect, nil, obfuscate)
+                    assert(asked_field(plain) == "open",
+                        dialect .. ": a build without a map asks for '" ..
+                        tostring(asked_field(plain)) .. "' instead of open")
+                    assert(not plain:find(map.ox_open, 1, true),
+                        dialect .. ": a build without a map already asks for an alias")
+
+                    local named = build(dialect, map, obfuscate)
+                    assert(asked_field(named) == map.ox_open,
+                        dialect .. ": a renamed build asks for '" .. tostring(asked_field(named)) ..
+                        "' instead of the map's alias")
+                    -- The plain check must be gone, not merely joined by a second
+                    -- one: accepting a plain adapter on a renamed build is the
+                    -- fall back the map exists to close.
+                    assert(not named:find("%.open then", 1) and not named:find(".open then", 1, true),
+                        dialect .. ": the renamed build still accepts a plain adapter field")
+                end
+            end
+        end)
+    end
+
+    -- --native-names-from: the other half of the pairing. A script-built (or
+    -- otherwise pre-built) renamed module needs no compiler on this machine --
+    -- the header is the whole map -- but the build has to prove the two belong
+    -- together before it hands the artifact to a customer.
+    do
+        local dir = DIR .. "/names-from"
+        sh("mkdir -p '" .. dir .. "'")
+        write_file(dir .. "/in.lua", 'local n=0 for i=1,10 do n=n+i end print("sum", n)')
+
+        -- One module per map, at a fixed path: the artifact names the file it
+        -- was built against, so a mismatch has to be produced by replacing the
+        -- module behind that path, which is exactly what happens on a server
+        -- where somebody rebuilt the .so without rebuilding the artifact.
+        local function module_from(header, out)
+            local map = assert(native.export_names())
+            local text = native.names_header(map)
+            write_file(header, text)
+            local work = dir .. "/" .. out .. "-src"
+            sh("mkdir -p '" .. work .. "'")
+            write_file(work .. "/ox.c", assert(read_file("native/ox.c")))
+            write_file(work .. "/ox_secret.h", native.header(assert(read_file(SECRET))))
+            write_file(work .. "/ox_names.h", text)
+            os.remove(work .. "/ox_rt.inc")
+            assert(sh(COMPILER .. " -O2 -fPIC " .. SHARED .. " -DOX_HAS_NAMES -I'" .. work ..
+                "' -o '" .. dir .. "/" .. out .. "' '" .. work .. "/ox.c'"),
+                "renamed module did not compile")
+            return map
+        end
+
+        test("a module built elsewhere pairs through its header, with no compiler here", function()
+            local header = dir .. "/ox_names.h"
+            module_from(header, "libox.so")
+            local artifact = dir .. "/app.lua"
+            local out = protect.protect(assert(read_file(dir .. "/in.lua")), {
+                preset = "max", seed = 71, anti_debug = false,
+                native_lib = dir .. "/libox.so", native_secret = SECRET,
+                native_names_from = header,
+                -- No native_cc at all: this is the script-built path.
+            })
+            write_file(artifact, out)
+            local code, output = run(artifact)
+            assert(code == 0, "the paired artifact did not run: " .. output)
+        end)
+
+        test("a header that does not cover a call this build makes stops the build", function()
+            local header = dir .. "/short.h"
+            module_from(dir .. "/full.h", "libox2.so")
+            local text = assert(read_file(dir .. "/full.h"))
+            -- Drop ox_guard: every --native-lib build runs the module's guard
+            -- before it executes a single instruction.
+            local trimmed = text:gsub("#define%s+ox_guard%s+lp%x+\n", "")
+            assert(trimmed ~= text, "ox_guard was not in the header")
+            write_file(header, trimmed)
+            local ok, err = pcall(protect.protect, assert(read_file(dir .. "/in.lua")), {
+                preset = "max", seed = 72, anti_debug = false,
+                native_lib = dir .. "/libox2.so", native_secret = SECRET,
+                native_names_from = header,
+            })
+            assert(not ok, "a map missing ox_guard was accepted")
+            assert(tostring(err):find("does not cover ox_guard", 1, true), "wrong error: " .. tostring(err))
+        end)
+
+        test("a header that is not a map is refused with the reason", function()
+            local header = dir .. "/junk.h"
+            write_file(header, "#pragma once\n/* nothing here */\n")
+            local ok, err = pcall(protect.protect, "return 1", {
+                preset = "max", seed = 73, anti_debug = false,
+                native_lib = dir .. "/libox.so", native_secret = SECRET,
+                native_names_from = header,
+            })
+            assert(not ok, "a junk header was accepted")
+            assert(tostring(err):find("is not a generated name map", 1, true), "wrong error: " .. tostring(err))
+            local ok2, err2 = pcall(protect.protect, "return 1", {
+                preset = "max", seed = 73, anti_debug = false,
+                native_lib = dir .. "/libox.so", native_secret = SECRET,
+                native_names_from = dir .. "/no-such-file.h",
+            })
+            assert(not ok2 and tostring(err2):find("cannot read", 1, true), "wrong error: " .. tostring(err2))
+            -- ox_open is what the artifact looks up to tell a matching module
+            -- from a mismatched one, so a map without it is unusable.
+            local noopen = dir .. "/no-open.h"
+            local full = assert(read_file(dir .. "/full.h"))
+            write_file(noopen, (full:gsub("#define%s+ox_open%s+lp%x+\n", "")))
+            local ok3, err3 = pcall(protect.protect, "return 1", {
+                preset = "max", seed = 73, anti_debug = false,
+                native_lib = dir .. "/libox.so", native_secret = SECRET,
+                native_names_from = noopen,
+            })
+            assert(not ok3 and tostring(err3):find("no ox_open entry", 1, true),
+                "wrong error: " .. tostring(err3))
+        end)
+
+        test("a module behind the same path that answers another map is a mismatch", function()
+            local header = dir .. "/pair.h"
+            module_from(header, "libox3.so")
+            local artifact = dir .. "/pair.lua"
+            write_file(artifact, protect.protect(assert(read_file(dir .. "/in.lua")), {
+                preset = "max", seed = 74, anti_debug = false,
+                native_lib = dir .. "/libox3.so", native_secret = SECRET,
+                native_names_from = header,
+            }))
+            local code0, out0 = run(artifact)
+            assert(code0 == 0, "the honest pairing failed: " .. out0)
+            -- Somebody rebuilt the module from a fresh map, same file name.
+            local work = dir .. "/swap-src"
+            sh("mkdir -p '" .. work .. "'")
+            write_file(work .. "/ox.c", assert(read_file("native/ox.c")))
+            write_file(work .. "/ox_secret.h", native.header(assert(read_file(SECRET))))
+            write_file(work .. "/ox_names.h", native.names_header(native.export_names()))
+            os.remove(work .. "/ox_rt.inc")
+            assert(sh(COMPILER .. " -O2 -fPIC " .. SHARED .. " -DOX_HAS_NAMES -I'" .. work ..
+                "' -o '" .. dir .. "/libox3.so' '" .. work .. "/ox.c'"), "swap module did not compile")
+            local code, output = run(artifact)
+            assert(code ~= 0, "a module from another map served the artifact: " .. output)
+            assert(output:find("native module mismatch", 1, true),
+                "expected the mismatch message, got: " .. output)
+        end)
+
+        test("the builder refuses a --native-cc that compiles the test entry points in", function()
+            -- -DOX_TEST hands a caller ox_test_key (the module's key) and
+            -- ox_test_tamper (forced sensor verdicts); a shipped module must not
+            -- carry them, and the tidy way to lose them is to never build with
+            -- the flag.
+            local ok, err = pcall(protect.protect, "return 1", {
+                preset = "max", seed = 75, anti_debug = false,
+                native_lib = dir .. "/libox.so", native_secret = SECRET,
+                native_names = true,
+                native_cc = COMPILER .. " -DOX_TEST -O2 -o /dev/null",
+            })
+            assert(not ok, "a --native-cc with -DOX_TEST was accepted")
+            assert(tostring(err):find("must not compile with -DOX_TEST", 1, true),
+                "wrong error: " .. tostring(err))
+        end)
+    end
+
+    -- The shipped surface: no test entry points, and no shipped export left out
+    -- of the name map. The first is what `nm -D` on a release module shows; the
+    -- second is what keeps the map honest when somebody adds an OX_API to ox.c
+    -- and forgets that the rename exists.
+    do
+        local dir = DIR .. "/surface"
+        sh("mkdir -p '" .. dir .. "'")
+
+        test("a shipped module has no test entry points at all", function()
+            local lib = build_module(dir .. "/plain.so", SECRET, "", nil, nil, nil)
+            local text = assert(read_file(lib))
+            for _, name in ipairs({ "ox_test_tamper", "ox_test_key", "ox_test_api_mask",
+                "ox_selftest_x25519", "ox_selftest_hkdf", "ox_selftest_hmac",
+                "ox_selftest_random", "ox_lease_lapsed_plain" }) do
+                assert(not text:find(name, 1, true), name .. " is in a shipped module")
+            end
+            local probe = ffi.load(lib)
+            assert(probe.ox_abi() > 0, "the shipped module does not answer ox_abi")
+        end)
+
+        test("every shipped OX_API is in the name map or excluded on the record", function()
+            -- The inventory is read out of ox.c itself: a declaration regex, not
+            -- a grep for one spelling (several are wrapped across lines).
+            local text = assert(read_file("native/ox.c"))
+            local seen, shipped, testonly = {}, {}, {}
+            for name in text:gmatch("OX_API%s+[^%(]-%s(ox_[%w_]+)%s*%(") do
+                if not seen[name] then
+                    seen[name] = true
+                    shipped[#shipped + 1] = name
+                end
+            end
+            assert(#shipped >= 40, "the declaration scan found only " .. #shipped .. " exports")
+            local renamed = {}
+            for _, name in ipairs(native.RENAMED_EXPORTS) do renamed[name] = true end
+            for _, name in ipairs(native.TEST_ONLY_EXPORTS) do testonly[name] = true end
+            local uncovered = {}
+            for _, name in ipairs(shipped) do
+                if not renamed[name] and not testonly[name] and not native.EXCLUDED_EXPORTS[name] then
+                    uncovered[#uncovered + 1] = name
+                end
+            end
+            assert(#uncovered == 0, "shipped exports outside the map: " .. table.concat(uncovered, ", "))
+            -- Each test-only entry point has to be guarded in ox.c: a name in the
+            -- list that is still compiled unconditionally would be a shipped
+            -- symbol the list merely pretends to hide.
+            for _, name in ipairs(native.TEST_ONLY_EXPORTS) do
+                local at = text:find(name, 1, true)
+                assert(at, name .. " is listed as test-only but is not declared in ox.c")
+                local guard_at = text:find("OX_TEST_BUILD", math.max(1, at - 1200), true)
+                assert(guard_at and guard_at < at, name .. " is not inside an OX_TEST_BUILD guard")
+            end
+            -- The map itself has to be buildable: one alias per export, no clash
+            -- with a shipped name.
+            local map = native.export_names()
+            local aliases, n = {}, 0
+            for plain, alias in pairs(map) do
+                n = n + 1
+                assert(not aliases[alias], "two exports share the alias " .. alias)
+                aliases[alias] = plain
+                assert(not plain:find(alias, 1, true), "an alias contains its plain name")
+            end
+            assert(n == #native.RENAMED_EXPORTS, "export_names() returned " .. n .. " names")
         end)
     end
 

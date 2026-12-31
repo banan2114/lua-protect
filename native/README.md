@@ -14,7 +14,18 @@ make native-lua      # build native/ox.so (luaopen_ox) for Lua 5.2/5.3/5.4 (set 
                        # dialect (the emitted native path is FFI-only), so the
                        # adapter is not wired to artifacts today
 make native-force    # rebuild without regenerating secret.key
+make native-lua-named  # adapter built against native/ox_names.h: the Lua fields
+                       # become lp<hex> aliases too (draw the header first,
+                       # `luajit tools/native.lua names`)
 ```
+
+`make native` and `make native-named` build the *shipped* module: the test
+entry points (`ox_test_*`, `ox_selftest_*`, `ox_lease_lapsed_plain`) are
+compiled out unless `OX_TEST=1` (`make native OX_TEST=1` for a module you
+poke at by hand), and the builder refuses a `--native-cc` that carries
+`-DOX_TEST`. `OX_NAMES=1` on the Windows scripts and `make native-named`
+compile the per-build export-name map in (`native/ox_names.h`); both are
+described in [`../docs/native-module.md`](../docs/native-module.md).
 
 Windows: run `native\build-windows.bat` (finds Visual Studio or MinGW by
 itself; builds `native\ox.dll`).

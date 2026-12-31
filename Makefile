@@ -13,6 +13,23 @@ EXPIRES ?= 0
 # levels pass the native suite). Override with make native OPT=...
 OPT ?= -O3
 NATIVE_DIR ?= native
+# Test-only entry points (ox_test_*, ox_selftest_*, ox_lease_lapsed_plain) are
+# compiled out of every shipped module: ox.c guards them with -DOX_TEST, which
+# this default leaves undefined, so `make native` and `make native-named` both
+# produce a module with no way to read its key or force a sensor verdict.
+# Tests that need them compile their own module with -DOX_TEST (tests/native.lua,
+# tests/secure_online.lua); `make native OX_TEST=1` is for poking at a dev
+# module by hand, and the builder refuses a --native-cc that carries the flag.
+OX_TEST ?= 0
+ifeq ($(OX_TEST),1)
+OX_TEST_FLAGS ?= -DOX_TEST
+else
+OX_TEST_FLAGS ?=
+endif
+# make cannot see a define inside a variable, so flipping OX_TEST=1 and running
+# `make native` again used to leave the previous module in place. The value is
+# written to a stamp the module depends on; a changed value rebuilds, the same
+# value does not.
 
 # What stays in the module besides code: GCC writes its version into .comment
 # (survives -s), ld emits .note.gnu.build-id, and unwind tables expose function
@@ -66,7 +83,7 @@ NATIVE_SHARED ?= -shared
 NATIVE_LIB ?= $(NATIVE_DIR)/libox.so
 endif
 
-.PHONY: test lint docs secrets check fuzz bench bench-store examples native native-force native-named native-secret native-test protect clean
+.PHONY: test lint docs secrets check fuzz bench bench-store examples native native-force native-named native-lua native-lua-named native-secret native-test protect clean FORCE
 
 test: ## Run smoke, VM (bind-strings), inline, unroll, mba, obfuscator, release-builder, decoy, signature, embed, pdb, and native tests
 	$(LUAJIT) tests/smoke.lua
@@ -193,11 +210,16 @@ $(NATIVE_DIR)/ox_secret.h: $(NATIVE_DIR)/secret.key
 # now the other way round: a plain `make native` compiles without the macro, so a
 # leftover header cannot rename anything, and the build that did write the header
 # says so with -DOX_HAS_NAMES, which makes a missing header a compile error.
-$(NATIVE_LIB): $(NATIVE_DIR)/ox.c $(NATIVE_DIR)/ox_secret.h $(wildcard $(NATIVE_DIR)/ox_rt.inc) $(wildcard $(NATIVE_DIR)/ox_build.inc) $(wildcard $(NATIVE_DIR)/ox_payload.inc) $(wildcard $(NATIVE_DIR)/ox_num.inc)
+$(NATIVE_DIR)/.ox_test_stamp: FORCE
+	@printf '%s\n' "$(OX_TEST)" | cmp -s - $@ || printf '%s\n' "$(OX_TEST)" > $@
+
+FORCE:
+
+$(NATIVE_LIB): $(NATIVE_DIR)/ox.c $(NATIVE_DIR)/.ox_test_stamp $(NATIVE_DIR)/ox_secret.h $(wildcard $(NATIVE_DIR)/ox_rt.inc) $(wildcard $(NATIVE_DIR)/ox_build.inc) $(wildcard $(NATIVE_DIR)/ox_payload.inc) $(wildcard $(NATIVE_DIR)/ox_num.inc)
 	@# a seal describes exactly one linked file: left behind, it would make the next
 	@# plain build fail its own guard ("bad payload" with no visible reason)
 	-$(OX_RM) $(NATIVE_DIR)/ox_text.h
-	$(CC) $(OPT) -fPIC $(NATIVE_SHARED) -fvisibility=hidden -s $(NATIVE_HARDEN) -DOX_BUILD_EXPIRES=$(EXPIRES) -o $@ $(NATIVE_DIR)/ox.c
+	$(CC) $(OPT) -fPIC $(NATIVE_SHARED) -fvisibility=hidden -s $(NATIVE_HARDEN) $(OX_TEST_FLAGS) -DOX_BUILD_EXPIRES=$(EXPIRES) -o $@ $(NATIVE_DIR)/ox.c
 	@command -v objcopy >/dev/null 2>&1 && objcopy --remove-section=.comment $@ 2>/dev/null || true
 
 # The build --native-names ends with: the header exists by then, the macro says
@@ -214,11 +236,24 @@ native-named: ## Rebuild the module with the export name map from native/ox_name
 		echo "native-named: $(NATIVE_DIR)/ox_names.h is missing -- it is drawn per build by --native-names"; \
 		exit 1; }
 	-$(OX_RM) $(NATIVE_DIR)/ox_text.h
-	$(CC) $(OPT) -fPIC $(NATIVE_SHARED) -fvisibility=hidden -s $(NATIVE_HARDEN) -DOX_HAS_NAMES -DOX_BUILD_EXPIRES=$(EXPIRES) -o $(NATIVE_LIB) $(NATIVE_DIR)/ox.c
+	$(CC) $(OPT) -fPIC $(NATIVE_SHARED) -fvisibility=hidden -s $(NATIVE_HARDEN) $(OX_TEST_FLAGS) -DOX_HAS_NAMES -DOX_BUILD_EXPIRES=$(EXPIRES) -o $(NATIVE_LIB) $(NATIVE_DIR)/ox.c
 	@command -v objcopy >/dev/null 2>&1 && objcopy --remove-section=.comment $(NATIVE_LIB) 2>/dev/null || true
 
 native-secret: $(NATIVE_DIR)/secret.key ## Generate the native secret only
 
 native-lua: $(NATIVE_DIR)/secret.key ## Build native/ox.so with luaopen_ox for Lua 5.2/5.3/5.4 (set LUA_INC)
 	cc -O2 -fPIC -shared -I$(NATIVE_DIR) -I$(or $(LUA_INC),/usr/include/lua5.4) \
+		$(NATIVE_DIR)/ox.c $(NATIVE_DIR)/ox_lua.c -o $(NATIVE_DIR)/ox.so
+
+# The adapter compiled against a name map: the Lua fields become the same
+# lp<hex> aliases the module's C symbols get, so `pairs()` on the table shows
+# nothing a signature can match on. ox_abi and luaopen_ox keep their names (the
+# handshake and the loader convention); see docs/native-module.md.
+# The header must exist: `luajit tools/native.lua names native/ox_names.h`.
+native-lua-named: $(NATIVE_DIR)/secret.key ## Adapter build with the export aliases from native/ox_names.h
+	@test -f $(NATIVE_DIR)/ox_names.h || { \
+		echo "native-lua-named: $(NATIVE_DIR)/ox_names.h is missing -- draw it with"; \
+		echo "  luajit tools/native.lua names $(NATIVE_DIR)/ox_names.h"; \
+		exit 1; }
+	cc -O2 -fPIC -shared -I$(NATIVE_DIR) -I$(or $(LUA_INC),/usr/include/lua5.4) -DOX_HAS_NAMES \
 		$(NATIVE_DIR)/ox.c $(NATIVE_DIR)/ox_lua.c -o $(NATIVE_DIR)/ox.so

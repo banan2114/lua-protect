@@ -35,6 +35,8 @@ native/ox_num.inc
 native/ox_build.inc
 # --native-names: single-build exports embedded in the module
 native/ox_names.h
+# make's OX_TEST stamp: flipping the flag rewrites it, it is not source
+native/.ox_test_stamp
 # --native-marks: byte under which the build stores its marks
 native/ox_marks.h
 # --native-junk: single-build junk (bytes + seed)

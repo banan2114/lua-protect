@@ -8,6 +8,34 @@ rem Optional offline lease: set EXPIRES to a unix time to make the DLL refuse
 rem to derive the payload key after that moment, e.g.  set EXPIRES=1893456000
 if not defined EXPIRES set EXPIRES=0
 
+rem Test entry points (ox_test_*, ox_selftest_*) are compiled out unless
+rem -DOX_TEST is passed, and this script builds the module that ships: refuse
+rem the flag instead of quietly honouring it. tests\native.lua compiles its own.
+if defined OX_TEST (
+    echo error: OX_TEST is set, but this script builds the shipped module.
+    echo        Unset it: the test entry points hand a caller the module's key.
+    exit /b 1
+)
+
+rem Export names (--native-names): OX_NAMES=1 compiles against ox_names.h, so a
+rem byte scan of the DLL finds lp^<hex^> instead of ox_open/ox_step. The header is
+rem drawn once and then reused: redrawing it every run would describe a different
+rem module than the artifact built beside it -- build-win.bat passes this same
+rem file to --native-names-from. Delete it, or set OX_NAMES=new, to draw a fresh
+rem map, then rebuild the artifact in the same run.
+set "NAMES_DEFINE="
+rem cl spells the define with a slash, so it needs its own variable; both are
+rem initialised here, outside the block, or the MSVC line would expand a
+rem literal %NAMES_DEFINE_MSVC% when OX_NAMES is unset.
+set "NAMES_DEFINE_MSVC="
+if defined OX_NAMES (
+    if not exist ox_names.h luajit ..\tools\native.lua names --out ox_names.h || goto :error
+    if "%OX_NAMES%"=="new" luajit ..\tools\native.lua names --out ox_names.h || goto :error
+    set "NAMES_DEFINE=-DOX_HAS_NAMES"
+    set "NAMES_DEFINE_MSVC=/DOX_HAS_NAMES"
+    echo export names: ox_names.h
+)
+
 if not exist secret.key (
     luajit ..\tools\native.lua gen secret.key || goto :error
 )
@@ -24,7 +52,7 @@ goto :find_gcc
 rem /Brepro: no timestamp in the image, so a rebuild of the same tree gives the
 rem same bytes instead of a different file with a different date in it.
 rem advapi32: the machine id reads MachineGuid with RegGetValueA.
-cl /nologo /LD /O2 /W3 /Brepro /DOX_BUILD_EXPIRES=%EXPIRES% ox.c /Fe:ox.dll advapi32.lib || goto :error
+cl /nologo /LD /O2 /W3 /Brepro %NAMES_DEFINE_MSVC% /DOX_BUILD_EXPIRES=%EXPIRES% ox.c /Fe:ox.dll advapi32.lib || goto :error
 echo built native\ox.dll with MSVC
 rem Best-effort 32-bit twin: most Windows LuaJITs are 32-bit and refuse the
 rem x64 DLL above, so build ox32.dll too when a vcvarsall is at hand. This
@@ -33,7 +61,7 @@ set "VCVARS="
 if exist "%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" for /f "delims=" %%D in ('"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find VC\Auxiliary\Build\vcvarsall.bat 2^>nul') do if not defined VCVARS set "VCVARS=%%D"
 if defined VCVARS (
     call "%VCVARS%" x86 >nul 2>nul
-    cl /nologo /LD /O2 /W3 /Brepro /DOX_BUILD_EXPIRES=%EXPIRES% ox.c /Fe:ox32.dll advapi32.lib
+    cl /nologo /LD /O2 /W3 /Brepro %NAMES_DEFINE_MSVC% /DOX_BUILD_EXPIRES=%EXPIRES% ox.c /Fe:ox32.dll advapi32.lib
     if not errorlevel 1 (echo built native\ox32.dll with MSVC ^(x86^)) else echo warning: 32-bit module build failed; artifacts will carry only the x64 module.
 ) else (
     echo warning: vcvarsall.bat not found - skipping the 32-bit module; most Windows LuaJITs will refuse the x64 DLL.
@@ -72,7 +100,7 @@ rem takes --dynamicbase,--nxcompat alone.
 gcc -shared -O2 -fvisibility=hidden -static-libgcc -fno-ident -Wno-multichar ^
     -fno-asynchronous-unwind-tables -fno-unwind-tables -Wl,--build-id=none ^
     -Wl,--dynamicbase,--nxcompat,--high-entropy-va ^
-    -DOX_BUILD_EXPIRES=%EXPIRES% -o ox.dll ox.c -ladvapi32 -lbcrypt || goto :error
+    %NAMES_DEFINE% -DOX_BUILD_EXPIRES=%EXPIRES% -o ox.dll ox.c -ladvapi32 -lbcrypt || goto :error
 strip --remove-section=.comment ox.dll 2>nul
 echo built native\ox.dll with MinGW
 rem Best-effort 32-bit twin (see the MSVC path above for why).
@@ -88,7 +116,7 @@ if defined GCC32 (
     rem i686-w64-mingw32-gcc 14 / binutils 2.47 -- and the 32-bit PE header has
     rem no high-entropy field to set. No brackets in this comment: inside the
     rem block a stray closing one would end it early.
-    %GCC32% -shared -O2 -fvisibility=hidden -static-libgcc -fno-ident -Wno-multichar -fno-asynchronous-unwind-tables -fno-unwind-tables -Wl,--build-id=none -Wl,--dynamicbase,--nxcompat -DOX_BUILD_EXPIRES=%EXPIRES% -o ox32.dll ox.c -ladvapi32 -lbcrypt
+    %GCC32% -shared -O2 -fvisibility=hidden -static-libgcc -fno-ident -Wno-multichar -fno-asynchronous-unwind-tables -fno-unwind-tables -Wl,--build-id=none -Wl,--dynamicbase,--nxcompat %NAMES_DEFINE% -DOX_BUILD_EXPIRES=%EXPIRES% -o ox32.dll ox.c -ladvapi32 -lbcrypt
     if not errorlevel 1 (
         strip --remove-section=.comment ox32.dll 2>nul
         echo built native\ox32.dll with MinGW (32-bit)

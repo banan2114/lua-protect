@@ -191,9 +191,18 @@ function M.header(secret, opts)
     return table.concat(parts, "\n")
 end
 
--- Every export the artifact may call. ox_abi is deliberately not here: it is
--- the version handshake, and a clean "native module mismatch" is worth more than
--- hiding one name.
+-- Every export the artifact may call -- the whole shipped surface of ox.c
+-- except the two groups below. ox_abi is deliberately not here: it is the
+-- version handshake, and a clean "native module mismatch" is worth more than
+-- hiding one name (`strings` sees "ox_abi" in the artifact and the module, and
+-- learns nothing else from it).
+--
+-- The secure-online five were the gap this list used to have: a
+-- --secure-online build called them by their real names, so an `nm` on that
+-- module still said ox_secure_unwrap and the LPACT2 exchange was not covered
+-- by the rename at all. Keep this list and native/ox.c in step: the
+-- export-surface test in tests/native.lua fails if a shipped OX_API symbol is
+-- neither here nor in M.EXCLUDED_EXPORTS nor in M.TEST_ONLY_EXPORTS.
 M.RENAMED_EXPORTS = {
     "ox_open", "ox_step", "ox_guard", "ox_check", "ox_beat", "ox_hwid",
     "ox_activate", "ox_activate_cached", "ox_activate_cached2", "ox_cache_seal",
@@ -204,6 +213,31 @@ M.RENAMED_EXPORTS = {
     "ox_num_info", "ox_num", "ox_num_stat",
     "ox_has_payload", "ox_key_tag", "ox_secret_state", "ox_build_expires", "ox_lease_until",
     "ox_lease_lapsed",
+    -- --secure-online: the five calls the whole LPACT2 exchange is made of.
+    "ox_secure_nonce", "ox_secure_keypair", "ox_secure_unwrap",
+    "ox_secure_pay_auth", "ox_secure_payload_mount",
+}
+
+-- Symbols that stay plain on purpose, with the reason. One entry, and the
+-- export-surface test insists it stays one entry.
+M.EXCLUDED_EXPORTS = {
+    ox_abi = "version handshake: a clean 'native module mismatch' is worth more " ..
+             "than hiding one name",
+}
+
+-- Compiled out of every shipped build: ox.c guards all of these with -DOX_TEST
+-- (see the switch above OX_TEST_BUILD), so a release module does not export
+-- them at all -- which is stronger than renaming them, because there is nothing
+-- left to find. tests/native.lua and tests/secure_online.lua build their own
+-- modules with -DOX_TEST and call these by their real names.
+M.TEST_ONLY_EXPORTS = {
+    "ox_test_tamper", "ox_test_key", "ox_test_api_mask",
+    "ox_selftest_x25519", "ox_selftest_x25519_keypair", "ox_selftest_hkdf",
+    "ox_selftest_hmac", "ox_selftest_random",
+    -- The lease check under a name a test can call: nothing in the tree calls
+    -- it, so it rides with the test entry points instead of taking a slot in
+    -- the shipped name map.
+    "ox_lease_lapsed_plain",
 }
 
 -- A per-build export table: 12 hex characters behind an "lp" prefix. Two builds
@@ -250,6 +284,31 @@ function M.names_header(map)
     parts[#parts + 1] = "#endif"
     parts[#parts + 1] = ""
     return table.concat(parts, "\n")
+end
+
+-- Read a header this module generated back into a map. The header is the only
+-- copy of a build's export table that outlives the process that drew it (the map
+-- itself is random per build and lives in memory), so a build that compiles the
+-- header and a build that emits an artifact against it have to agree on how to
+-- read it. Anything that is not a `#define ox_<name> lp<hex>` line is skipped,
+-- including the header's own comments and guards.
+function M.parse_names_header(text)
+    if type(text) ~= "string" then return nil, "not a string" end
+    local map, count = {}, 0
+    for name, alias in text:gmatch("#define%s+(ox_[%w_]+)%s+(lp%x+)") do
+        if map[name] and map[name] ~= alias then
+            return nil, name .. " is defined twice (" .. map[name] .. ", " .. alias .. ")"
+        end
+        map[name] = alias
+        count = count + 1
+    end
+    if count == 0 then return nil, "no `#define ox_<name> lp<hex>` lines" end
+    if not map.ox_open then
+        -- The artifact probes ox_open's alias to tell a mismatched module from a
+        -- matching one, so a map without it cannot be used even in principle.
+        return nil, "no ox_open entry (the artifact probes it to detect a mismatch)"
+    end
+    return map
 end
 
 -- --native-marks: the byte ox.c stores its marks under (native/ox_marks.h). Drawn
@@ -1585,6 +1644,37 @@ local function main(argv)
         local ok, reason = M.verify(secret, token, flag(argv, "--tag", "default"))
         print(string.format("verdict  %s", ok and "ok" or tostring(reason)))
         return
+    elseif command == "names" then
+        -- One build's export table, written down: the header ox.c compiles in
+        -- (-DOX_HAS_NAMES) and, when asked for, the same map as a Lua file so a
+        -- builder can pair an artifact with a module it did not compile itself
+        -- (luaprotect --native-names-from reads the header directly).
+        local out_path = flag(argv, "--out", "native/ox_names.h")
+        local map_path = flag(argv, "--map", nil)
+        local map = M.export_names()
+        local file, err = io.open(out_path, "wb")
+        if not file then io.stderr:write("native: cannot write " .. tostring(out_path) .. ": " .. tostring(err) .. "\n"); os.exit(1) end
+        file:write(M.names_header(map))
+        file:close()
+        local nin = 0
+        for _ in pairs(map) do nin = nin + 1 end
+        io.stderr:write(string.format("native: wrote %s (%d exports)\n", out_path, nin))
+        if map_path then
+            local names = {}
+            for name in pairs(map) do names[#names + 1] = name end
+            table.sort(names)
+            local mf, merr = io.open(map_path, "wb")
+            if not mf then io.stderr:write("native: cannot write " .. tostring(map_path) .. ": " .. tostring(merr) .. "\n"); os.exit(1) end
+            mf:write("-- Generated by lua-protect (tools/native.lua names): the export table\n")
+            mf:write("-- of one module build. Not committed, not shared.\nreturn {\n")
+            for _, name in ipairs(names) do
+                mf:write(string.format("    [%q] = %q,\n", name, map[name]))
+            end
+            mf:write("}\n")
+            mf:close()
+            io.stderr:write("native: wrote " .. map_path .. "\n")
+        end
+        return
     elseif command == "hwid" then
         local lib_path = flag(argv, "--lib", "native/libox.so")
         local ffi = require("ffi")
@@ -1604,6 +1694,10 @@ usage:
   luajit tools/native.lua issue --days N [--hwid HEX|auto] [--tag LABEL]
                                   [--key PATH] [--out FILE]
   luajit tools/native.lua inspect <token-hex> [--key PATH] [--tag LABEL]
+  luajit tools/native.lua names [--out PATH] [--map PATH]
+                                  draw one build's export table into a header
+                                  (default native/ox_names.h) and, with --map,
+                                  the same table as a Lua file
   luajit tools/native.lua hwid [--lib PATH]       machine id via the module
 ]])
     os.exit(2)

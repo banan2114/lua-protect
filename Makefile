@@ -126,6 +126,7 @@ test: ## Run smoke, VM (bind-strings), inline, unroll, mba, obfuscator, release-
 	$(LUAJIT) tests/corpus.lua
 	$(LUAJIT) tests/dialect.lua
 	$(LUAJIT) tests/hoststubs.lua
+	$(LUAJIT) tests/gmod.lua
 
 server-init: ## Create server-data/: keys and config.env for the activation server
 	$(LUAJIT) tools/server.lua init

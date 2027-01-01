@@ -529,6 +529,18 @@ else
                 total = total + sizes[i]
             end
 
+            -- Flake A (#225): this round-trip occasionally fails with rc=1 from
+            -- ox_unpack on an otherwise clean module. Before blaming the
+            -- decoder, look at the guard: a tripped guard is the reason the
+            -- module refuses to answer at all. The rc goes into the message --
+            -- on a clean test module a non-zero guard here is a finding, not a
+            -- thing to skip over (the existing ox_guard assert at the top of the
+            -- test stays as it is; this is the same check, re-aimed at the point
+            -- that actually trips).
+            local guard_rc = lib.ox_guard()
+            assert(guard_rc == 0,
+                string.format("guard rc %d (ox_abi %d) before the first ox_unpack", guard_rc, lib.ox_abi()))
+
             local out_len = ffi.new("size_t[1]")
             local blob_dig = ffi.new("uint32_t[1]")
             -- Probe with a buffer that only fits the frames: the C side reports
@@ -2746,14 +2758,37 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
             local one = assert(read_file(a .. "/libox.so"))
             local two = assert(read_file(b .. "/libox.so"))
             assert(one ~= two, "two builds produced the same module file")
-            -- The seed also becomes the guard's scan stride, so the code is not
-            -- byte-identical either, not just the data.
+            -- The junk table length is drawn per build (uniformly 256..1023, see
+            -- tools/native.lua), so a hard 512 threshold flaked whenever the
+            -- shorter draw made the legitimate gap smaller than the constant
+            -- (~5% of runs; 433 was observed). Derive the floor from the actual
+            -- lengths instead. Two independently drawn tables agree at about a
+            -- 1/256 rate at every position (junk bytes are uniform), so over the
+            -- overlap min(len_a, len_b) the expected difference count is
+            -- ~min * 255/256 -- at the 256 floor that is ~255 differences, with
+            -- a per-position match probability of 1/256 against needing half
+            -- the bytes to collide. Half the minimum length is therefore far
+            -- below the legitimate expectation and far above the regression this
+            -- check exists to catch (identical/missing junk: differences ~0
+            -- modulo the guard-stride edit in the code, which is a small fixed
+            -- number of bytes), so floor(min/2) cannot flake in either
+            -- direction. The len >= 256 and bytes-in-file checks above stay.
+            local header_a = assert(read_file(a .. "/ox_junk.h"), "build A wrote no junk header")
+            local header_b = assert(read_file(b .. "/ox_junk.h"), "build B wrote no junk header")
+            local len_a = tonumber(header_a:match("#define OX_JUNK_LEN (%d+)"))
+            local len_b = tonumber(header_b:match("#define OX_JUNK_LEN (%d+)"))
+            assert(len_a and len_a >= 256, "build A junk length missing or too small")
+            assert(len_b and len_b >= 256, "build B junk length missing or too small")
             local differences = 0
             for i = 1, math.min(#one, #two) do
                 if one:byte(i) ~= two:byte(i) then differences = differences + 1 end
             end
-            assert(differences > 512,
-                "only " .. differences .. " bytes differ: the build is nearly the same file")
+            -- The seed also becomes the guard's scan stride, so the code is not
+            -- byte-identical either, not just the data.
+            local floor_diff = math.floor(math.min(len_a, len_b) / 2)
+            assert(differences > floor_diff,
+                string.format("only %d bytes differ (junk lengths %d/%d, floor %d): the build is nearly the same file",
+                    differences, len_a, len_b, floor_diff))
         end)
 
         test("live decoys run in a build whose keys come from the module", function()

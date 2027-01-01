@@ -43,6 +43,8 @@ native/ox_marks.h
 native/ox_junk.h
 native/ox_literals.inc
 native/ox_hard.h
+# --native-vm: the oxvm programs and this build's opcode alphabet
+native/ox_vm.inc
 ox_text.h
 native/*.so
 native/*.dll

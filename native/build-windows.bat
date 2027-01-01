@@ -49,6 +49,31 @@ if exist ox_literals.inc (
     luajit ..\tools\native.lua literals --out ox_literals.inc --src ox.c --key secret.key || goto :error
 )
 
+rem --native-vm (Phase B): OX_VM=1 compiles the oxvm programs in -- the seal
+rem compare, the frame decision and the lease decision run in the machine
+rem instead of C branches. Redrawn from secret.key like the literal table: a
+rem header from another secret decodes to noise and every payload is refused as
+rem damaged. With OX_VM unset the header is removed, so a leftover one cannot
+rem be picked up by __has_include and compile a machine nobody asked for.
+rem Flat, no parenthesised block: a value set inside one of those cannot be
+rem read back on a later line without delayed expansion, and nothing here is
+rem worth that trap.
+rem The flag may also arrive as an argument -- `--native-cc
+rem "native\\build-windows.bat -DOX_VM"` -- so look for it in %* as well.
+set "VM_ARGS=%*"
+if not "%VM_ARGS:-DOX_VM=%"=="%VM_ARGS%" set "OX_VM=1"
+set "VM_DEFINE="
+set "VM_DEFINE_MSVC="
+if not defined OX_VM goto :novm
+luajit ..\tools\native.lua vm --out ox_vm.inc --key secret.key || goto :error
+set "VM_DEFINE=-DOX_VM"
+set "VM_DEFINE_MSVC=/DOX_VM"
+echo native VM: on
+goto :vm_done
+:novm
+if exist ox_vm.inc del /q ox_vm.inc
+:vm_done
+
 rem Visual Studio's cl is only on PATH inside the "x64 Native Tools" prompt.
 where cl >nul 2>nul
 if %errorlevel%==0 goto :msvc
@@ -60,7 +85,7 @@ goto :find_gcc
 rem /Brepro: no timestamp in the image, so a rebuild of the same tree gives the
 rem same bytes instead of a different file with a different date in it.
 rem advapi32: the machine id reads MachineGuid with RegGetValueA.
-cl /nologo /LD /O2 /W3 /Brepro %NAMES_DEFINE_MSVC% /DOX_BUILD_EXPIRES=%EXPIRES% ox.c /Fe:ox.dll advapi32.lib || goto :error
+cl /nologo /LD /O2 /W3 /Brepro %NAMES_DEFINE_MSVC% %VM_DEFINE_MSVC% /DOX_BUILD_EXPIRES=%EXPIRES% ox.c /Fe:ox.dll advapi32.lib || goto :error
 echo built native\ox.dll with MSVC
 rem Best-effort 32-bit twin: most Windows LuaJITs are 32-bit and refuse the
 rem x64 DLL above, so build ox32.dll too when a vcvarsall is at hand. This
@@ -69,7 +94,7 @@ set "VCVARS="
 if exist "%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" for /f "delims=" %%D in ('"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find VC\Auxiliary\Build\vcvarsall.bat 2^>nul') do if not defined VCVARS set "VCVARS=%%D"
 if defined VCVARS (
     call "%VCVARS%" x86 >nul 2>nul
-    cl /nologo /LD /O2 /W3 /Brepro %NAMES_DEFINE_MSVC% /DOX_BUILD_EXPIRES=%EXPIRES% ox.c /Fe:ox32.dll advapi32.lib
+    cl /nologo /LD /O2 /W3 /Brepro %NAMES_DEFINE_MSVC% %VM_DEFINE_MSVC% /DOX_BUILD_EXPIRES=%EXPIRES% ox.c /Fe:ox32.dll advapi32.lib
     if not errorlevel 1 (echo built native\ox32.dll with MSVC ^(x86^)) else echo warning: 32-bit module build failed; artifacts will carry only the x64 module.
 ) else (
     echo warning: vcvarsall.bat not found - skipping the 32-bit module; most Windows LuaJITs will refuse the x64 DLL.
@@ -111,7 +136,7 @@ rem takes --dynamicbase,--nxcompat alone.
 gcc -shared -O2 -fvisibility=hidden -static-libgcc -fno-ident -Wno-multichar ^
     -fno-asynchronous-unwind-tables -fno-unwind-tables -Wl,--build-id=none ^
     -Wl,--dynamicbase,--nxcompat,--high-entropy-va ^
-    %NAMES_DEFINE% -DOX_BUILD_EXPIRES=%EXPIRES% -o ox.dll ox.c -ladvapi32 -lbcrypt || goto :error
+    %NAMES_DEFINE% %VM_DEFINE% -DOX_BUILD_EXPIRES=%EXPIRES% -o ox.dll ox.c -ladvapi32 -lbcrypt || goto :error
 strip --remove-section=.comment ox.dll 2>nul
 echo built native\ox.dll with MinGW
 rem Best-effort 32-bit twin (see the MSVC path above for why).
@@ -127,7 +152,7 @@ if defined GCC32 (
     rem i686-w64-mingw32-gcc 14 / binutils 2.47 -- and the 32-bit PE header has
     rem no high-entropy field to set. No brackets in this comment: inside the
     rem block a stray closing one would end it early.
-    %GCC32% -shared -O2 -fvisibility=hidden -static-libgcc -fno-ident -Wno-multichar -fno-asynchronous-unwind-tables -fno-unwind-tables -Wl,--build-id=none -Wl,--dynamicbase,--nxcompat %NAMES_DEFINE% -DOX_BUILD_EXPIRES=%EXPIRES% -o ox32.dll ox.c -ladvapi32 -lbcrypt
+    %GCC32% -shared -O2 -fvisibility=hidden -static-libgcc -fno-ident -Wno-multichar -fno-asynchronous-unwind-tables -fno-unwind-tables -Wl,--build-id=none -Wl,--dynamicbase,--nxcompat %NAMES_DEFINE% %VM_DEFINE% -DOX_BUILD_EXPIRES=%EXPIRES% -o ox32.dll ox.c -ladvapi32 -lbcrypt
     if not errorlevel 1 (
         strip --remove-section=.comment ox32.dll 2>nul
         echo built native\ox32.dll with MinGW (32-bit)

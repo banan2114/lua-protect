@@ -874,6 +874,22 @@ static const uint32_t g_sha_k[64] = {
 #  endif
 #endif
 
+/* --native-vm: the oxvm programs and this build's opcode alphabet, written by
+ * the builder into native/ox_vm.inc (see the interpreter in the guard section).
+ * Presence is the switch, exactly like ox_literals.inc: with no header on disk a
+ * plain `make native` compiles the C cores, with one it compiles the machine.
+ * The builder passes -DOX_VM for every build it asked for, so a VM build whose
+ * header went missing stops at the #error instead of quietly shipping the plain
+ * module -- the same rule --native-names learned from (see OX_HAS_NAMES). */
+#if defined(__has_include)
+#  if __has_include("ox_vm.inc")
+#    include "ox_vm.inc"
+#  endif
+#endif
+#if defined(OX_VM) && !defined(OX_VM_INC)
+#  error "OX_VM is set but native/ox_vm.inc is missing: rebuild with --native-vm, do not compile the plain module"
+#endif
+
 /* The builder writes ox_build.inc for artifacts that use --activate: it tells
  * this module to withhold every payload key until a lease has been accepted,
  * and pins the tag/fingerprint that lease has to name. Compiled in, so deleting
@@ -2583,6 +2599,359 @@ static OX_NOINLINE void ox_text_hmac(unsigned int k, const unsigned char *slice,
     ox_wipe(key, sizeof(key));
 }
 
+
+#if defined(OX_VM_INC)
+/* --------------------------------------------------------------- the oxvm ---
+ *
+ * Phase B: a small register machine that runs three of this module's decisions.
+ *
+ * The interpreter below is plain C on purpose. It is the thing a reader has to
+ * defeat either way, and hiding *it* behind more machinery would only move the
+ * same work one level down. What matters is that it never reads anything that
+ * looks like C: the programs it runs were assembled by the builder
+ * (tools/native.lua) from listings kept next to the encoder, then scaled by
+ * three things that belong to this build alone.
+ *
+ *   - every opcode byte is permuted per build (ox_vm_opmap, drawn from the
+ *     module secret), so the same listing has different bytes in two builds and
+ *     the same listing in two builds is not a constant to match on;
+ *   - the program blob is masked with the ox_num.inc keystream family (FNV-1a
+ *     over the secret, mixed, then one xorshift32 word per four bytes), so a
+ *     copy of the header without the key decodes to noise;
+ *   - the machine is a table dispatch over a switch: no call graph, no strings,
+ *     nothing that says "this loop compares a MAC".
+ *
+ * Fail-closed is the whole contract. The header has to belong to this secret
+ * before a byte of it is decoded (ox_vm_paired), every operand is checked before
+ * use (register index, buffer index, buffer length, branch target), the program
+ * bounds are checked against the header's own offsets, and the step budget is a
+ * function of the program length and of the caller's buffer length, so no loop
+ * can spin. Every failure returns OX_VM_FAULT, and every caller treats that
+ * exactly like "does not match", "not authenticated" or "lapsed" -- there is no
+ * path where a broken program produces a successful answer, and no path that
+ * depends on which byte of noise happened to look like an instruction.
+ *
+ * No libc call is made in here, by construction: the machine only touches the
+ * buffers its caller marshalled in, its registers and its stack.
+ */
+#define OX_VM_FAULT (-1)
+#define OX_VM_REGS 8u
+#define OX_VM_BUFS 4u
+
+typedef struct {
+    unsigned char *p;
+    uint32_t n;
+} ox_vm_buf;
+
+/* The canonical instruction numbers. They are part of the ISA and fixed across
+ * builds; what is per build is the byte each one is written as (ox_vm_opmap in
+ * the header). This enum and tools/native.lua's VM_ORDER have to stay in step,
+ * and the tests compare the two by assembling and reading back.
+ */
+enum {
+    OX_OP_HALT = 0, OX_OP_LDI, OX_OP_MOV, OX_OP_ADD, OX_OP_SUB, OX_OP_XOR,
+    OX_OP_AND, OX_OP_MUL, OX_OP_SHL, OX_OP_SHR, OX_OP_ROL, OX_OP_ROR,
+    OX_OP_LDB, OX_OP_STB, OX_OP_CMP, OX_OP_BEQ, OX_OP_BNE, OX_OP_BLT,
+    OX_OP_BGE, OX_OP_JMP, OX_OP_DJNZ
+};
+
+static uint32_t ox_vm_mix32(uint32_t x)
+{
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
+}
+
+/* The state the blob was masked from: FNV-1a over the live secret, mixed twice,
+ * XOR the per-build salt in the header. Same derivation as ox_consts_init()
+ * (that is the table family this belongs to); after a tamper verdict the secret
+ * is zeros, so this produces noise and the run faults -- intended. */
+static uint32_t ox_vm_mask_state(const unsigned char *s, size_t n)
+{
+    uint32_t a = 2166136261u;
+    size_t i;
+    for (i = 0; i < n; ++i) {
+        a ^= s[i];
+        a *= 16777619u;
+    }
+    return ox_vm_mix32(ox_vm_mix32(a ^ (uint32_t)n) ^ (uint32_t)OX_VM_SALT);
+}
+
+/* Is this header this build's? A word drawn from the secret by a derivation of
+ * its own (not the mask state, which would hand the blob to anyone who read the
+ * header). Checked before a single program byte is decoded, so a header from
+ * another secret is a fault on every call and not a coincidence: without it the
+ * foreign blob would decode into noise and, rarely, noise that happens to say
+ * "the tags match" -- which is the one answer this machine may never give. */
+static int ox_vm_paired(void)
+{
+    const unsigned char *s = ox_secret();
+    uint32_t a = 2166136261u;
+    size_t i;
+    for (i = 0; i < 32; ++i) {
+        a ^= s[i];
+        a *= 16777619u;
+    }
+    return ox_vm_mix32(a ^ 0x4f585643u) == (uint32_t)OX_VM_PAIR;
+}
+
+static void ox_vm_mask_step(uint32_t *state)
+{
+    uint32_t x = *state | 1u;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    *state = x;
+}
+
+/* One program out of the blob and unmasked, into the caller's stack. The blob is
+ * masked a word at a time from offset 0, so a program that does not start on a
+ * four-byte boundary would need the words of its prefix: the builder pads them,
+ * and the prefix is stepped through here without keeping it. n is the padded
+ * length; the instruction bounds still use the real one. */
+static int ox_vm_decode(unsigned prog, unsigned char *dst, unsigned *real)
+{
+    const unsigned char *src = ox_vm_blob;
+    unsigned off = (unsigned)ox_vm_prog_off[prog];
+    unsigned len = (unsigned)ox_vm_prog_len[prog];
+    unsigned n = (len + 3u) & ~3u;
+    uint32_t state = ox_vm_mask_state(ox_secret(), 32);
+    unsigned i;
+
+    if (len == 0 || n > (unsigned)OX_VM_MAXLEN) return OX_VM_FAULT;
+    if ((unsigned)off + n > (unsigned)OX_VM_BLOB_LEN) return OX_VM_FAULT;
+    for (i = 0; i < off; i += 4) ox_vm_mask_step(&state);
+    for (i = 0; i < n; i += 4) {
+        uint32_t w = (uint32_t)src[off + i] | ((uint32_t)src[off + i + 1] << 8) |
+                     ((uint32_t)src[off + i + 2] << 16) | ((uint32_t)src[off + i + 3] << 24);
+        w ^= state;
+        ox_vm_mask_step(&state);
+        dst[i] = (unsigned char)(w & 0xffu);
+        dst[i + 1] = (unsigned char)((w >> 8) & 0xffu);
+        dst[i + 2] = (unsigned char)((w >> 16) & 0xffu);
+        dst[i + 3] = (unsigned char)((w >> 24) & 0xffu);
+    }
+    *real = len;
+    return 0;
+}
+
+static int32_t ox_vm_sld16(const unsigned char *p)
+{
+    return (int32_t)(int16_t)((unsigned)p[0] | ((unsigned)p[1] << 8));
+}
+
+static uint32_t ox_vm_ld32(const unsigned char *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |
+           ((uint32_t)p[3] << 24);
+}
+
+/* Run program `prog` with `bufs` marshalled by the caller and r6 = arg0,
+ * r7 = arg1. arg_units is the amount of work the caller is asking for (a byte
+ * count for the keystream program, 0 for the rest): it only widens the step
+ * budget, which is otherwise a function of the program's own size. On 0, *out
+ * holds r0. Anything else is a fault. */
+static int ox_vm_run(unsigned prog, ox_vm_buf *bufs, unsigned nbufs,
+                     uint32_t arg0, uint32_t arg1, uint32_t arg_units,
+                     uint32_t *out)
+{
+    unsigned char code[OX_VM_MAXLEN];
+    uint32_t r[OX_VM_REGS];
+    unsigned len = 0, pc = 0, steps, budget, i;
+    int zero = 0, less = 0;
+
+    if (prog >= (unsigned)OX_VM_PROGS || nbufs > OX_VM_BUFS || !out) return OX_VM_FAULT;
+    if (!ox_vm_paired()) return OX_VM_FAULT;
+    if (ox_vm_decode(prog, code, &len) != 0) return OX_VM_FAULT;
+    for (i = 0; i < OX_VM_REGS; ++i) r[i] = 0;
+    r[6] = arg0;
+    r[7] = arg1;
+
+    /* Every instruction consumes at least one byte of the program, and the
+     * keystream program spends a fixed number of instructions per unit of work,
+     * so this bound is never reached by a program that terminates -- while a
+     * program that does not (a stray branch into its own data, a blob that
+     * decoded into nonsense that still parses) is cut off here. */
+    budget = len * 16u + 512u + 48u * arg_units;
+    for (steps = 0; steps < budget; ++steps) {
+        unsigned op, a, b;
+        if (pc >= len) return OX_VM_FAULT;
+        op = (unsigned)ox_vm_opmap[code[pc] & 0x1fu];
+        switch (op) {
+        case OX_OP_HALT:
+            *out = r[0];
+            return 0;
+        case OX_OP_LDI:
+            if (pc + 6 > len) return OX_VM_FAULT;
+            a = (unsigned)(code[pc + 1] & 7u);
+            r[a] = ox_vm_ld32(code + pc + 2);
+            pc += 6;
+            break;
+        case OX_OP_MOV:
+        case OX_OP_ADD:
+        case OX_OP_SUB:
+        case OX_OP_XOR:
+        case OX_OP_AND:
+        case OX_OP_MUL:
+            if (pc + 3 > len) return OX_VM_FAULT;
+            a = (unsigned)(code[pc + 1] & 7u);
+            b = (unsigned)(code[pc + 2] & 7u);
+            if (op == OX_OP_MOV) r[a] = r[b];
+            else if (op == OX_OP_ADD) r[a] = r[a] + r[b];
+            else if (op == OX_OP_SUB) r[a] = r[a] - r[b];
+            else if (op == OX_OP_XOR) r[a] = r[a] ^ r[b];
+            else if (op == OX_OP_AND) r[a] = r[a] & r[b];
+            else r[a] = r[a] * r[b];
+            pc += 3;
+            break;
+        case OX_OP_SHL:
+        case OX_OP_SHR:
+        case OX_OP_ROL:
+        case OX_OP_ROR:
+            if (pc + 3 > len) return OX_VM_FAULT;
+            a = (unsigned)(code[pc + 1] & 7u);
+            b = (unsigned)(code[pc + 2] & 31u);
+            if (op == OX_OP_SHL) r[a] = b ? (r[a] << b) : r[a];
+            else if (op == OX_OP_SHR) r[a] = b ? (r[a] >> b) : r[a];
+            else if (op == OX_OP_ROL) r[a] = b ? ((r[a] << b) | (r[a] >> (32u - b))) : r[a];
+            else r[a] = b ? ((r[a] >> b) | (r[a] << (32u - b))) : r[a];
+            pc += 3;
+            break;
+        case OX_OP_LDB:
+            if (pc + 4 > len) return OX_VM_FAULT;
+            a = (unsigned)(code[pc + 1] & 7u);
+            b = (unsigned)code[pc + 2];
+            {
+                unsigned ix = (unsigned)(code[pc + 3] & 7u);
+                if (b >= nbufs || !bufs[b].p || r[ix] >= bufs[b].n) return OX_VM_FAULT;
+                r[a] = (uint32_t)bufs[b].p[r[ix]];
+            }
+            pc += 4;
+            break;
+        case OX_OP_STB:
+            if (pc + 4 > len) return OX_VM_FAULT;
+            b = (unsigned)code[pc + 1];
+            {
+                unsigned ix = (unsigned)(code[pc + 2] & 7u);
+                unsigned vx = (unsigned)(code[pc + 3] & 7u);
+                if (b >= nbufs || !bufs[b].p || r[ix] >= bufs[b].n) return OX_VM_FAULT;
+                bufs[b].p[r[ix]] = (unsigned char)(r[vx] & 0xffu);
+            }
+            pc += 4;
+            break;
+        case OX_OP_CMP:
+            if (pc + 3 > len) return OX_VM_FAULT;
+            a = (unsigned)(code[pc + 1] & 7u);
+            b = (unsigned)(code[pc + 2] & 7u);
+            zero = (r[a] == r[b]);
+            less = (r[a] < r[b]);
+            pc += 3;
+            break;
+        case OX_OP_BEQ:
+        case OX_OP_BNE:
+        case OX_OP_BLT:
+        case OX_OP_BGE:
+        case OX_OP_JMP:
+            if (pc + 3 > len) return OX_VM_FAULT;
+            {
+                int32_t rel = ox_vm_sld16(code + pc + 1);
+                int take = (op == OX_OP_JMP) || (op == OX_OP_BEQ && zero) ||
+                           (op == OX_OP_BNE && !zero) || (op == OX_OP_BLT && less) ||
+                           (op == OX_OP_BGE && !less);
+                if (take) {
+                    int32_t target = (int32_t)pc + rel;
+                    if (target < 0 || (unsigned)target >= len) return OX_VM_FAULT;
+                    pc = (unsigned)target;
+                } else {
+                    pc += 3;
+                }
+            }
+            break;
+        case OX_OP_DJNZ:
+            if (pc + 4 > len) return OX_VM_FAULT;
+            a = (unsigned)(code[pc + 1] & 7u);
+            r[a] = r[a] - 1u;
+            if (r[a] != 0) {
+                int32_t rel = ox_vm_sld16(code + pc + 2);
+                int32_t target = (int32_t)pc + rel;
+                if (target < 0 || (unsigned)target >= len) return OX_VM_FAULT;
+                pc = (unsigned)target;
+            } else {
+                pc += 4;
+            }
+            break;
+        default:
+            return OX_VM_FAULT;      /* not an opcode in this build's alphabet */
+        }
+    }
+    return OX_VM_FAULT;
+}
+
+#ifdef OX_TEXT_SEAL
+/* Core 1: seal/guard tag compare. 1 when the two 32-byte tags agree, 0 when
+ * they do not -- and 0 as well when the machine faults, because a broken program
+ * must never be able to answer "clean". Only a sealed build has tags to compare,
+ * so the wrapper only exists there. */
+static int ox_vm_seal_cmp(const unsigned char *mac, const unsigned char *expect, size_t n)
+{
+    ox_vm_buf bufs[3];
+    uint32_t out = 0;
+
+    if (!mac || !expect || n != 32) return 0;
+    bufs[0].p = (unsigned char *)mac;
+    bufs[0].n = 32;
+    bufs[1].p = (unsigned char *)expect;
+    bufs[1].n = 32;
+    bufs[2].p = (unsigned char *)&out;
+    bufs[2].n = 1;
+    if (ox_vm_run(OX_VM_SEAL_CMP, bufs, 3, 0, 0, 0, &out) != 0) return 0;
+    return out == 1u;
+}
+#endif
+
+/* Core 2: did the frame authenticate? Two 32-bit numbers in, yes/no out.
+ *
+ * The digest over the frame is a per-byte loop and stays C: Phase B measured the
+ * keystream block of unpack_core running in this machine at 4.3-5.2x the C
+ * time on the unpack path (the interpreter spends ~1.5 ns per instruction and
+ * the per-byte loop is 21 of them), which is over the budget the phase was
+ * given, so the block boundary moved instead: the machine runs the decision
+ * (this frame is the one the build was made for, or the payload stops here) and
+ * C runs the arithmetic that produces its two inputs. See docs/native-module.md.
+ */
+static int ox_vm_frame_auth(uint32_t got, uint32_t want)
+{
+    ox_vm_buf bufs[1];
+    uint32_t out = 0;
+
+    bufs[0].p = 0;
+    bufs[0].n = 0;
+    if (ox_vm_run(OX_VM_FRAME_AUTH, bufs, 0, got, want, 0, &out) != 0) return 0;
+    return out == 1u;
+}
+
+/* Core 3: the lease decision. 0 = still valid, 1 = lapsed; a fault counts as
+ * lapsed, so a damaged blob cannot extend a lease. */
+static int ox_vm_lease_lapsed(uint32_t expires, uint32_t now, int *lapsed)
+{
+    ox_vm_buf bufs[1];
+    uint32_t out = 0;
+
+    if (!lapsed) return OX_VM_FAULT;
+    bufs[0].p = 0;
+    bufs[0].n = 0;
+    if (ox_vm_run(OX_VM_LEASE, bufs, 0, expires, now, 0, &out) != 0) {
+        *lapsed = 1;
+        return OX_VM_FAULT;
+    }
+    *lapsed = out != 0;
+    return 0;
+}
+#endif  /* OX_VM_INC */
+
 #ifdef OX_TEXT_SEAL
 /* The mask comes from the secret, not from the header: only the 32 digest bytes
  * in ox_text.h may change between the two links, and a number that ends up as an
@@ -2650,8 +3019,22 @@ static int ox_text_seal_check(const unsigned char *base, size_t len)
     sha256_final(&outer, mac);
     ox_wipe(key, sizeof(key));
     ox_wipe(pad, sizeof(pad));
+#if defined(OX_VM_INC)
+    /* Phase B, core 1: the tags are compared by the machine. The 32 bytes this
+     * build sealed are unmasked here and handed over with the hash; the answer
+     * is 1 for equal, 0 for different *and* for a fault, so a damaged blob can
+     * never say "clean". */
+    {
+        unsigned char expect[32];
+        for (i = 0; i < 32; ++i)
+            expect[i] = (unsigned char)(OX_TEXT_SEAL_MAC[i] ^ ox_seal_mask((unsigned int)i));
+        bad = ox_vm_seal_cmp(mac, expect, sizeof(expect)) == 1 ? 0 : 1;
+        ox_wipe(expect, sizeof(expect));
+    }
+#else
     for (i = 0; i < 32; ++i)
         bad |= (unsigned char)(OX_TEXT_SEAL_MAC[i] ^ ox_seal_mask((unsigned int)i)) ^ mac[i];
+#endif
     return bad == 0 ? 0 : -1;
 }
 #endif
@@ -2890,8 +3273,19 @@ static int ox_data_seal_check(void)
     sha256_final(&outer, mac);
     fclose(file);
     ox_wipe(key, sizeof(key));
+#if defined(OX_VM_INC)
+    /* Same core as the text seal above: one program, both digests. */
+    {
+        unsigned char expect[32];
+        for (i = 0; i < 32; ++i)
+            expect[i] = (unsigned char)(OX_SEAL_MAC2[i] ^ ox_seal_mask2((unsigned int)i));
+        bad = ox_vm_seal_cmp(mac, expect, sizeof(expect)) == 1 ? 0 : 1;
+        ox_wipe(expect, sizeof(expect));
+    }
+#else
     for (i = 0; i < 32; ++i)
         bad |= (unsigned char)(OX_SEAL_MAC2[i] ^ ox_seal_mask2((unsigned int)i)) ^ mac[i];
+#endif
     return bad == 0 ? 0 : -1;
 }
 #  elif defined(__APPLE__)
@@ -3031,8 +3425,19 @@ static int ox_data_seal_check(void)
     sha256_final(&outer, mac);
     fclose(file);
     ox_wipe(key, sizeof(key));
+#if defined(OX_VM_INC)
+    /* Same core as the text seal above: one program, both digests. */
+    {
+        unsigned char expect[32];
+        for (i = 0; i < 32; ++i)
+            expect[i] = (unsigned char)(OX_SEAL_MAC2[i] ^ ox_seal_mask2((unsigned int)i));
+        bad = ox_vm_seal_cmp(mac, expect, sizeof(expect)) == 1 ? 0 : 1;
+        ox_wipe(expect, sizeof(expect));
+    }
+#else
     for (i = 0; i < 32; ++i)
         bad |= (unsigned char)(OX_SEAL_MAC2[i] ^ ox_seal_mask2((unsigned int)i)) ^ mac[i];
+#endif
     return bad == 0 ? 0 : -1;
 }
 #  else
@@ -3219,8 +3624,19 @@ static int ox_data_seal_check(void)
     }
     fclose(file);
     ox_wipe(key, sizeof(key));
+#if defined(OX_VM_INC)
+    /* Same core as the text seal above: one program, both digests. */
+    {
+        unsigned char expect[32];
+        for (i = 0; i < 32; ++i)
+            expect[i] = (unsigned char)(OX_SEAL_MAC2[i] ^ ox_seal_mask2((unsigned int)i));
+        bad = ox_vm_seal_cmp(mac, expect, sizeof(expect)) == 1 ? 0 : 1;
+        ox_wipe(expect, sizeof(expect));
+    }
+#else
     for (i = 0; i < 32; ++i)
         bad |= (unsigned char)(OX_SEAL_MAC2[i] ^ ox_seal_mask2((unsigned int)i)) ^ mac[i];
+#endif
     return bad == 0 ? 0 : -1;
 }
 #  endif
@@ -3967,7 +4383,19 @@ static int lease2_verify(const unsigned char *lease, size_t n, uint32_t now,
     _OX_JUNK(8);
     expires = load32_le(lease + 5);
     _OX_JUNK_IF(9, _OX_JUNK(10));
+#if defined(OX_VM_INC)
+    /* Phase B, core 3: "expired or not" is a compare and two branches, so it
+     * runs in the machine. Both operands are 32-bit (the lease stores the
+     * expiry as le32, the caller passes a 32-bit clock), so the 32-bit compare
+     * inside the VM is the same one the C line used to do. A fault counts as
+     * expired: a damaged blob refuses the lease, it does not extend it. */
+    {
+        int lapsed = 1;
+        if (ox_vm_lease_lapsed(expires, now, &lapsed) != 0 || lapsed) return -8;
+    }
+#else
     if (expires == 0 || now == 0 || (uint64_t)now > (uint64_t)expires) return -8;
+#endif
     return 0;
 }
 
@@ -4538,14 +4966,24 @@ static int unpack_core(const unsigned char *blob, size_t blob_len,
                 /* xorshift32 stream over the whole key, one step per byte; it
                    restarts for every frame, exactly like the builder's
                    xor_bytes() in tools/luavm.lua. A plain "byte - key % 256"
-                   here would make the key an 8-bit mask. */
+                   here would make the key an 8-bit mask.
+                   Phase B: this loop stays C. Running it in oxvm cost 4.3-5.2x
+                   the unpack time, over the phase's budget, so the machine
+                   decides the frame below instead -- see ox_vm_frame_auth. */
                 x ^= x << 13;
                 x ^= x >> 17;
                 x ^= x << 5;
                 out[cursor++] = (unsigned char)(bytes[c] ^ (unsigned char)(x & 0xFFu));
             }
         }
+#if defined(OX_VM_INC)
+        /* Core 2: one decision per frame, on the two numbers the C digest and
+         * the build's table produced. A fault is a refusal, like a mismatch. */
+        if (!ox_vm_frame_auth(ox_digest(out + cursor - want, want, digest_key), digests[i]))
+            return 1;
+#else
         if (ox_digest(out + cursor - want, want, digest_key) != digests[i]) return 1;
+#endif
         k = (uint32_t)(((uint64_t)k * 131u + (uint64_t)digests[i]) % (uint64_t)OX_MOD);
         if (k == 0) k = 1;
     }
@@ -5940,6 +6378,23 @@ OX_API int ox_guard(void)
     } else if (g_text_ready == 1 && (g_guard_calls % OX_TEXT_CADENCE) == 0) {
         if (ox_text_verify_one()) { ox_tamper_sub(OX_T_TEXT); g_guard = -1; return -5; }
     }
+#ifdef OX_TEXT_SEAL
+    /* Phase B4: in a sealed build one more 256-byte slice is re-verified on
+     * *every* call, not every OX_TEXT_CADENCE calls, so the sweep covers the
+     * segment 16x sooner (a slice per call instead of a slice per 16). Same
+     * seed, same stride, same round-robin the cadence check above uses.
+     *
+     * The disagreement is not answered here: it is folded into g_tamper with
+     * the same ox_tamper_* the other sensors use, and the punishment is what
+     * g_tamper already means everywhere -- every key derived after this point is
+     * wrong, so the artifact decodes into garbage. A refusal here would be a
+     * new, visible branch for a patcher to find and toggles off; a poisoned key
+     * is not a branch at all. A clean process never reaches the body: the slice
+     * matches, nothing is folded, and ox_guard returns exactly what it did. */
+    if (g_text_ready == 1 && (g_guard_calls % OX_TEXT_CADENCE) != 0) {
+        if (ox_text_verify_one()) ox_tamper_xor(OX_T_TEXT);
+    }
+#endif
     if (debugger_present()) { ox_tamper_xor(OX_T_DEBUGGER); g_guard = -1; return -3; }
 
     ox_junk_stir();

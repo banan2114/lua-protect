@@ -10,6 +10,18 @@ cd "$(dirname "$0")"
 # to derive the payload key after that moment, e.g. EXPIRES=1893456000
 EXPIRES=${EXPIRES:-0}
 
+# --native-vm may arrive as an argument as well as in the environment: the
+# builder's --native-cc rule tells a caller to add -DOX_VM to the command, and
+# the positional list below is rewritten (`set --`), so read "$@" first.
+# The flag may also arrive as an argument (the builder's --native-cc rule asks
+# for it: `--native-cc "sh native/build-windows.sh -DOX_VM"`), and the
+# positional list below is rewritten, so read it off "$@" before that.
+for _arg in "$@"; do
+    case $_arg in
+        -DOX_VM | /DOX_VM) OX_VM=1 ;;
+    esac
+done
+
 # Test entry points (ox_test_*, ox_selftest_*) are compiled out unless -DOX_TEST
 # is passed, and this script builds the module that ships: refuse the flag
 # instead of quietly honouring it. tests/native.lua compiles its own module.
@@ -38,6 +50,16 @@ if [ -n "${OX_NAMES:-}" ]; then
     echo "export names: ox_names.h"
 fi
 
+# --native-vm (Phase B): OX_VM=1 compiles the module with the oxvm programs --
+# the seal compare, the frame decision and the lease decision run in the machine
+# instead of C branches. The macro is passed so that a missing ox_vm.inc is a
+# compile error here rather than a silent plain module; the header itself is
+# (re)drawn below, once secret.key is known.
+if [ -n "${OX_VM:-}" ]; then
+    set -- -DOX_VM "$@"
+    echo "native VM: on"
+fi
+
 LUAJIT=${LUAJIT:-luajit}
 CC=${CC:-x86_64-w64-mingw32-gcc}
 STRIP=${STRIP:-x86_64-w64-mingw32-strip}
@@ -64,6 +86,17 @@ fi
 # literals in .rodata. Same rule the Makefile applies.
 if [ -f ox_literals.inc ]; then
     "$LUAJIT" ../tools/native.lua literals --out ox_literals.inc --src ox.c --key secret.key
+fi
+
+# --native-vm: the programs and this build's opcode alphabet, redrawn from
+# secret.key like the literal table -- a header from another secret decodes to
+# noise and every payload comes back "damaged", which is correct and invisible.
+# With OX_VM unset the header is removed: a leftover one would be picked up by
+# __has_include and compile a machine this build never asked for.
+if [ -n "${OX_VM:-}" ]; then
+    "$LUAJIT" ../tools/native.lua vm --out ox_vm.inc --key secret.key
+else
+    rm -f ox_vm.inc
 fi
 
 if ! command -v "$CC" >/dev/null 2>&1; then

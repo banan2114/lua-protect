@@ -2987,7 +2987,7 @@ static int ox_data_seal_check(void)
         if (seg->cmd == LC_SEGMENT_64 && size >= sizeof(struct segment_command_64) &&
             seg->filesize > 0 &&
             memcmp(seg->segname, OX_LIT(text_seg, OX_S_SEG_TEXT, "__TEXT"), 7) != 0 &&
-            memcmp(seg->segname, OX_LIT(link_seg, OX_S_LINKEDIT, "LINKEDIT"), 11) != 0) {
+            memcmp(seg->segname, OX_LIT(link_seg, OX_S_LINKEDIT, "__LINKEDIT"), 11) != 0) {
             off = seg->fileoff;
             filesz = seg->filesize;
             ox_wipe(le8, sizeof(le8));

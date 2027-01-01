@@ -74,6 +74,84 @@ static int g_secret_state = 0;      /* 0 = not built yet, 1 = live, -1 = wiped *
 static void *g_secret_page = NULL;
 static size_t g_secret_page_len = 0;
 
+/* --native-literals: the module's own strings, out of .rodata.
+ *
+ * Every runtime literal below is written OX_LIT(buf, OX_S_<name>, "text"):
+ * `buf` is a stack buffer belonging to the calling function, and the literal is
+ * the plain build's copy of the text. A module compiled with the builder's
+ * ox_literals.inc (tools/native.lua literals) decodes the text from a masked
+ * table into that buffer instead -- so `strings` on the module shows neither the
+ * error text nor the HKDF separators nor the registry paths, and there is no
+ * writable global copy to breakpoint: the mask is derived from the module secret
+ * at run time and each call site owns its bytes.
+ *
+ * Without the table the same call returns the literal it was handed: a plain
+ * `make native` decodes nothing and reads exactly like the masked one, but it is
+ * not the old binary -- Phase A also changed the export and import surfaces
+ * around it. Same text, same answers, different file; tests/native.lua compares
+ * ox_abi, ox_guard and ox_hwid across the two builds instead of a checksum. */
+#if defined(__has_include)
+#  if __has_include("ox_literals.inc")
+#    include "ox_literals.inc"
+#  endif
+#endif
+
+#  ifndef OX_LIT_MAX
+#    define OX_LIT_MAX 64
+#  endif
+/* A site asks for a buffer and then asks for the string:
+ *
+ *     OX_LIT_BUF(tag_sep);
+ *     ... OX_LIT(tag_sep, OX_S_LP2_WRAP_TAG, "LP2-WRAP-TAG-v1|") ...
+ *
+ * Both calls are the same in every build, and ox_lit() is a real function in
+ * both -- one decodes into the caller's buffer, the other hands back the
+ * literal it was given. That shape is deliberate: the earlier version defined
+ * OX_LIT_BUF() to nothing when the header was absent and relied on the
+ * compiler not to expand an unused macro argument. MSVC's traditional
+ * preprocessor does expand it, so the plain build failed on the one platform
+ * whose module cannot be built in this sandbox. A function call cannot be
+ * mis-expanded, costs nothing after inlining, and keeps the rule the mechanism
+ * exists for: the only plaintext copy is the caller's own stack frame. */
+#  define OX_LIT_BUF(name) char name[OX_LIT_MAX + 1]
+#  define OX_LIT(name, id, lit) ox_lit((uint32_t)(id), (name), sizeof(name), (lit))
+static const char *ox_lit(uint32_t id, char *buf, size_t cap, const char *plain);
+
+#if !(defined(OX_LITERALS_INC) && OX_LITERALS_INC)
+/* Without the table the ids are never read -- they only have to exist, because
+ * the site macro passes one in every build (a function call cannot be
+ * selectively mis-expanded the way an unused macro argument can). One #define
+ * per site, kept in step with the generator by the plain build itself: a site
+ * whose id is missing here fails to compile on the next plain build, which is
+ * every CI job. */
+#  define OX_S_RB 0
+#  define OX_S_URANDOM 0
+#  define OX_S_REG_PATH 0
+#  define OX_S_REG_MACHINEGUID 0
+#  define OX_S_VOLUME_C 0
+#  define OX_S_MACHINE_ID 0
+#  define OX_S_DBUS_MACHINE_ID 0
+#  define OX_S_SEG_TEXT 0
+#  define OX_S_LINKEDIT 0
+#  define OX_S_DOM_TEXT 0
+#  define OX_S_DOM_DATA 0
+#  define OX_S_DELETED 0
+#  define OX_S_KERNEL32 0
+#  define OX_S_BCRYPT_DLL 0
+#  define OX_S_ADVAPI32_DLL 0
+#  define OX_S_LEASE_MAGIC 0
+#  define OX_S_LP2_WRAP_LABEL 0
+#  define OX_S_LP2_WRAP_TAG 0
+#  define OX_S_LP2_WRAP_STREAM 0
+#  define OX_S_PAYLOAD_MAGIC 0
+#  define OX_S_PKG_LABEL_PAY 0
+#  define OX_S_PAY_REQ_LABEL 0
+#  define OX_S_PKG_LABEL_PKG 0
+#  define OX_S_PKG_TAG_LABEL 0
+#  define OX_S_PKG_STREAM_LABEL 0
+#  define OX_S_PKG_MAGIC 0
+#endif
+
 #if !defined(_WIN32)
 /* --------------------------------------------------------- raw syscalls ---
  * The import table was the last part of this module that described it out
@@ -139,9 +217,28 @@ static long ox_sys6(long n, long a, long b, long c, long d, long e, long f)
  * maps and tracer state" to a plain `strings`. ox_mark() is defined with the rest
  * of the mark machinery further down; these are the three thin accessors the
  * code above needs before it. */
+#if defined(_WIN32)
+/* Resolved by hash from the module's own headers (Phase A, A3): the two names
+ * that used to be direct imports -- BCryptGenRandom and RegGetValueA -- are the
+ * only ones in the import table that said what this module does with the host.
+ * Both live behind these two thin wrappers, so the resolve happens in one place
+ * and a machine that cannot answer falls back to the behaviour it had before
+ * (weaker hwid material, or no randomness). */
+static int ox_win_random(unsigned char *buf, size_t n);
+static LONG ox_win_reg_sz(const char *subkey, const char *value, char *out, DWORD *len);
+#endif
+
 static const char *ox_path_auxv(void);
 static const char *ox_path_maps(void);
 static const char *ox_path_status(void);
+
+/* ox_fopen_rb(path): the mode itself comes from the literal table when the
+ * build carries one, so the two characters are not a marker in .rodata. */
+static FILE *ox_fopen_rb(const char *path)
+{
+    OX_LIT_BUF(mode);
+    return fopen(path, OX_LIT(mode, OX_S_RB, "rb"));
+}
 
 static size_t ox_read_file(const char *path, char *buf, size_t cap)
 {
@@ -149,7 +246,7 @@ static size_t ox_read_file(const char *path, char *buf, size_t cap)
     FILE *file;
     size_t used = 0;
     if (!buf || cap < 2) return 0;
-    file = fopen(path, "rb");
+    file = ox_fopen_rb(path);
     if (!file) { buf[0] = 0; return 0; }
     while (used + 1 < cap) {
         size_t n = fread(buf + used, 1, cap - 1 - used, file);
@@ -439,6 +536,63 @@ static const unsigned char *ox_secret(void)
     if (g_secret_state == 0) ox_secret_init();
     return g_secret;                /* zeros once wiped */
 }
+
+#if defined(OX_LITERALS_INC) && OX_LITERALS_INC
+/* The literal table is masked with a keystream that starts from the module's
+ * own secret: the bytes in .rodata mean nothing until ox_secret_init() has run,
+ * so a copy of the file alone does not decode them. (A copy of the file plus a
+ * debugger does -- see docs/native-module.md for what that does and does not
+ * buy. This is a cost, not a boundary.)
+ *
+ * After a tamper verdict the secret is wiped on purpose, so these decodes
+ * produce garbage like every other key in the module. That is the intended
+ * failure mode, not a bug. */
+static uint32_t ox_lit_step(uint32_t x)
+{
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    return x;
+}
+
+static uint32_t ox_lit_seed(uint32_t id)
+{
+    const unsigned char *secret = ox_secret();
+    uint32_t word = (uint32_t)secret[0] | ((uint32_t)secret[1] << 8) |
+                    ((uint32_t)secret[2] << 16) | ((uint32_t)secret[3] << 24);
+    uint32_t seed = word ^ (id * 0x9e3779b1u) ^ (uint32_t)OX_LIT_K;
+    return seed ? seed : 0x1b873593u;
+}
+
+static const char *ox_lit(uint32_t id, char *buf, size_t cap, const char *plain)
+{
+    uint32_t x, off, i;
+    unsigned len;
+    (void)plain;
+    if (!buf || cap == 0) return buf;
+    if (id >= (uint32_t)OX_LIT_COUNT) { buf[0] = 0; return buf; }
+    off = (uint32_t)((unsigned short)(ox_lit_off[id] ^
+        (unsigned short)((id * 2654435761u) >> 8)));
+    len = (unsigned)((unsigned char)(ox_lit_len[id] ^ (unsigned char)((id * 40503u) >> 3)));
+    if ((size_t)len + 1 > cap) len = (unsigned)(cap - 1);
+    x = ox_lit_seed(id);
+    for (i = 0; i < len; ++i) {
+        x = ox_lit_step(x);
+        buf[i] = (char)(ox_lit_blob[off + i] ^ (unsigned char)(x & 0xffu));
+    }
+    buf[len] = 0;
+    return buf;
+}
+#else
+/* No table in this build: the literal the site passed is the answer, and the
+ * buffer the site declared stays untouched (it is passed, so no compiler calls
+ * it unused). Inlined to nothing at any optimisation level. */
+static const char *ox_lit(uint32_t id, char *buf, size_t cap, const char *plain)
+{
+    (void)id; (void)buf; (void)cap;
+    return plain;
+}
+#endif
 
 /* Reader detected or hard tamper: the key is gone for good, so every later
  * ox_open()/ox_step() answers with the wrong bytes instead of a hint. */
@@ -1404,16 +1558,17 @@ static void ox_sha512(const unsigned char *data, size_t n, unsigned char out[64]
 static int ox_os_random(unsigned char *buf, size_t n)
 {
 #if defined(_WIN32)
-    /* BCryptGenRandom with the system-preferred RNG (no handle needed). Built
-     * with -lbcrypt / bcrypt.lib; not exercised by the Linux test runner. */
-#  if defined(_MSC_VER)
-#    pragma comment(lib, "bcrypt.lib")
-#  endif
-    return BCryptGenRandom(NULL, buf, (ULONG)n,
-                           BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0 ? 0 : -1;
+    /* BCryptGenRandom is resolved by hash from bcrypt.dll (Phase A, A3): the
+     * import table no longer names an RNG. Falls through to advapi32's
+     * SystemFunction036 -- the same bytes behind a name the loader shows
+     * generically -- and only then to -1. Not exercised by the Linux runner;
+     * the Windows CI job is the compile check. */
+    return ox_win_random(buf, n);
 #else
     size_t got = 0;
-    int fd = open("/dev/urandom", O_RDONLY);
+    int fd;
+    OX_LIT_BUF(urandom);
+    fd = open(OX_LIT(urandom, OX_S_URANDOM, "/dev/urandom"), O_RDONLY);
     if (fd < 0) return -1;
     while (got < n) {
         ssize_t r = read(fd, buf + got, n - got);
@@ -1844,9 +1999,44 @@ static void ox_junk_stir(void)
     g_junk_sink = acc;
 }
 #  define OX_GUARD_STRIDE (48u + (OX_JUNK_SEED % 32u))
+
+/* Phase A junk blocks. The bytes above are drawn fresh for every module build
+ * and mixed with the module secret by the builder, so the arithmetic below is
+ * this copy's. _OX_JUNK(n) is neutral by construction -- it writes the same
+ * volatile sink ox_junk_stir() writes and nothing reads it -- and _OX_JUNK_IF
+ * reads a junk byte twice through a volatile pointer, so the compiler keeps a
+ * branch that can never be taken instead of folding it away.
+ *
+ * They sit only in the functions Phase B will virtualise (the seal compare, the
+ * keystream unwrap, the lease/hwid arithmetic), so the next stage starts from
+ * code whose shape is already per build rather than from a clean textbook
+ * function. Without --native-junk both macros disappear and the module is the
+ * plain one, byte for byte in these functions. */
+static const volatile unsigned char *const g_junk_v =
+    (const volatile unsigned char *)OX_JUNK_DATA;
+
+static unsigned ox_junk_byte(unsigned i)
+{
+    return (unsigned)g_junk_v[i % (unsigned)OX_JUNK_LEN];
+}
+
+#  define _OX_JUNK(n) do { \
+        uint32_t _oj_v = (uint32_t)ox_junk_byte((n) * 7u) ^ (uint32_t)(n) * 0x9e3779b1u \
+                         ^ (uint32_t)OX_JUNK_SEED; \
+        unsigned _oj_i; \
+        for (_oj_i = 0; _oj_i < 1u + (unsigned)(_oj_v & 3u); ++_oj_i) \
+            _oj_v = _oj_v * 1664525u + 1013904223u; \
+        ox_junk_stir(); \
+    } while (0)
+#  define _OX_JUNK_IF(n, stmt) do { \
+        unsigned _oj_a = ox_junk_byte((n) * 13u); \
+        if (ox_junk_byte((n) * 13u) != _oj_a) { stmt; } \
+    } while (0)
 #else
 #  define ox_junk_stir() ((void)0)
 #  define OX_GUARD_STRIDE 64u
+#  define _OX_JUNK(n) ((void)0)
+#  define _OX_JUNK_IF(n, stmt) ((void)0)
 #endif
 
 /* --------------------------------------------------------------- licensing */
@@ -1910,6 +2100,8 @@ static int constant_time_equal(const unsigned char *a, const unsigned char *b, s
 {
     unsigned char diff = 0;
     size_t i;
+    _OX_JUNK(1);
+    _OX_JUNK_IF(2, _OX_JUNK(3));
     for (i = 0; i < n; ++i) diff |= (unsigned char)(a[i] ^ b[i]);
     return diff == 0;
 }
@@ -1936,8 +2128,12 @@ static void machine_id(unsigned char out[16])
          * neither sets g_machine_id_strong. */
         char guid[128];
         DWORD guid_len = (DWORD)sizeof(guid);
-        if (RegGetValueA(HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Cryptography",
-                         "MachineGuid", RRF_RT_REG_SZ, NULL, guid, &guid_len) == 0 &&
+        OX_LIT_BUF(reg_path);
+        OX_LIT_BUF(reg_value);
+        if (ox_win_reg_sz(OX_LIT(reg_path, OX_S_REG_PATH,
+                            "SOFTWARE\\Microsoft\\Cryptography"),
+                         OX_LIT(reg_value, OX_S_REG_MACHINEGUID, "MachineGuid"),
+                         guid, &guid_len) == 0 &&
             guid_len > 1) {
             used = (size_t)(guid_len - 1);           /* without the terminating NUL */
             if (used > sizeof(material)) used = sizeof(material);
@@ -1964,7 +2160,9 @@ static void machine_id(unsigned char out[16])
             DWORD serial = 0;
             char name[MAX_COMPUTERNAME_LENGTH + 1];
             DWORD name_len = (DWORD)sizeof(name);
-            if (GetVolumeInformationA("C:\\", NULL, 0, &serial, NULL, NULL, NULL, 0) && used + 4 < sizeof(material)) {
+            OX_LIT_BUF(volume);
+            if (GetVolumeInformationA(OX_LIT(volume, OX_S_VOLUME_C, "C:\\"), NULL, 0,
+                &serial, NULL, NULL, NULL, 0) && used + 4 < sizeof(material)) {
                 material[used++] = (unsigned char)(serial);
                 material[used++] = (unsigned char)(serial >> 8);
                 material[used++] = (unsigned char)(serial >> 16);
@@ -2004,10 +2202,15 @@ static void machine_id(unsigned char out[16])
             }
         }
 #endif
-        static const char *paths[] = { "/etc/machine-id", "/var/lib/dbus/machine-id" };
+        /* The two paths come from the literal table when the build carries one,
+         * so neither file name is a pointer into .rodata any more. */
         size_t i;
-        for (i = 0; used == 0 && i < sizeof(paths) / sizeof(paths[0]); ++i) {
-            used = ox_read_file(paths[i], (char *)material, sizeof(material));
+        OX_LIT_BUF(machine_id);
+        for (i = 0; used == 0 && i < 2; ++i) {
+            const char *candidate = (i == 0)
+                ? OX_LIT(machine_id, OX_S_MACHINE_ID, "/etc/machine-id")
+                : OX_LIT(machine_id, OX_S_DBUS_MACHINE_ID, "/var/lib/dbus/machine-id");
+            used = ox_read_file(candidate, (char *)material, sizeof(material));
             if (used > 0) { g_machine_id_strong = 1; break; }
         }
         if (used == 0) {
@@ -2295,6 +2498,7 @@ static int ox_text_bounds(const unsigned char **base, size_t *len)
     intptr_t slide;
     const unsigned char *cmds;
     uint32_t j;
+    OX_LIT_BUF(text_seg);
     if (ox_dyld_own(&hdr, &slide, NULL) != 0) return -1;
     cmds = (const unsigned char *)hdr + sizeof(struct mach_header_64);
     *base = NULL;
@@ -2306,7 +2510,7 @@ static int ox_text_bounds(const unsigned char **base, size_t *len)
         uint32_t size = seg->cmdsize;
         if (size == 0) break;
         if (seg->cmd == LC_SEGMENT_64 && size >= sizeof(struct segment_command_64) &&
-            memcmp(seg->segname, "__TEXT", 7) == 0 &&
+            memcmp(seg->segname, OX_LIT(text_seg, OX_S_SEG_TEXT, "__TEXT"), 7) == 0 &&
             (seg->initprot & VM_PROT_EXECUTE)) {
             *base = (const unsigned char *)(uintptr_t)(slide + (intptr_t)seg->vmaddr);
             *len = (size_t)seg->vmsize;
@@ -2413,6 +2617,7 @@ static int ox_text_seal_check(const unsigned char *base, size_t len)
     unsigned char key[32], pad[64], ipad[64], opad[64];
     unsigned char mac[32];
     int i, bad = 0;
+    OX_LIT_BUF(domsg);
 
     memcpy(key, ox_secret(), 32);
     ox_wipe(pad, sizeof(pad));
@@ -2423,7 +2628,7 @@ static int ox_text_seal_check(const unsigned char *base, size_t len)
     }
     sha256_init(&inner);
     sha256_update(&inner, ipad, sizeof(ipad));
-    sha256_update(&inner, (const unsigned char *)"OXTEXT", 6);
+    sha256_update(&inner, (const unsigned char *)OX_LIT(domsg, OX_S_DOM_TEXT, "OXTEXT"), 6);
     if (g_text_uuid_off >= 0 && (size_t)g_text_uuid_off + 16 <= len) {
         /* Mach-O only: LC_UUID hashes the link, so the builder's two links
          * differ there by construction -- hashing it verbatim could never
@@ -2484,6 +2689,7 @@ static int ox_data_seal_check(void)
     static unsigned char zlen[40];
     static char path[1024];
     HMODULE module = NULL;
+    OX_LIT_BUF(domsg);
     const unsigned char *self = (const unsigned char *)&ox_data_seal_check;
     const unsigned char *slot_addr = OX_SEAL_MAC2;
     const unsigned char *text_slot_addr = OX_TEXT_SEAL_MAC;
@@ -2502,7 +2708,7 @@ static int ox_data_seal_check(void)
         return 0;
     if (!GetModuleFileNameA(module, path, (DWORD)sizeof(path)))
         return 0;
-    file = fopen(path, "rb");
+    file = ox_fopen_rb(path);
     if (!file) return 0;    /* deleted after an embed load: skip, as on ELF */
     if (fread(doshdr, 1, sizeof(doshdr), file) != sizeof(doshdr) ||
         doshdr[0] != 'M' || doshdr[1] != 'Z') {
@@ -2634,7 +2840,7 @@ static int ox_data_seal_check(void)
     }
     sha256_init(&inner);
     sha256_update(&inner, ipad, sizeof(ipad));
-    sha256_update(&inner, (const unsigned char *)"OXDATA", 6);
+    sha256_update(&inner, (const unsigned char *)OX_LIT(domsg, OX_S_DOM_DATA, "OXDATA"), 6);
     for (i = 0; i < nsec; ++i) {
         const unsigned char *sec = sechdr + (size_t)i * 40;
         uint32_t rawsize = load32_le(sec + 16), rawoff = load32_le(sec + 20);
@@ -2705,6 +2911,9 @@ static int ox_data_seal_check(void)
     uint32_t image, ncmds, sizeofcmds, i;
     const unsigned char *cmds;
     const char *path;
+    OX_LIT_BUF(domsg);
+    OX_LIT_BUF(text_seg);
+    OX_LIT_BUF(link_seg);
     FILE *file;
     unsigned char ehdr[32];
     uint64_t slot_off = 0, text_slot_off = 0;
@@ -2716,7 +2925,7 @@ static int ox_data_seal_check(void)
     if (ox_dyld_own(&hdr, &slide, &image) != 0) return 0;
     path = _dyld_get_image_name(image);
     if (!path) return 0;
-    file = fopen(path, "rb");
+    file = ox_fopen_rb(path);
     if (!file) return 0;    /* deleted after an embed load: skip, as on ELF */
     if (fread(ehdr, 1, sizeof(ehdr), file) != sizeof(ehdr) ||
         load32_le(ehdr) != MH_MAGIC_64) {
@@ -2769,7 +2978,7 @@ static int ox_data_seal_check(void)
     }
     sha256_init(&inner);
     sha256_update(&inner, ipad, sizeof(ipad));
-    sha256_update(&inner, (const unsigned char *)"OXDATA", 6);
+    sha256_update(&inner, (const unsigned char *)OX_LIT(domsg, OX_S_DOM_DATA, "OXDATA"), 6);
     cmds = lcbuf;
     for (i = 0; i < ncmds; ++i) {
         const struct segment_command_64 *seg =
@@ -2780,8 +2989,8 @@ static int ox_data_seal_check(void)
         if (size < 8) break;
         if (seg->cmd == LC_SEGMENT_64 && size >= sizeof(struct segment_command_64) &&
             seg->filesize > 0 &&
-            memcmp(seg->segname, "__TEXT", 7) != 0 &&
-            memcmp(seg->segname, "__LINKEDIT", 11) != 0) {
+            memcmp(seg->segname, OX_LIT(text_seg, OX_S_SEG_TEXT, "__TEXT"), 7) != 0 &&
+            memcmp(seg->segname, OX_LIT(link_seg, OX_S_LINKEDIT, "__LINKEDIT"), 11) != 0) {
             off = seg->fileoff;
             filesz = seg->filesize;
             ox_wipe(le8, sizeof(le8));
@@ -2849,6 +3058,7 @@ static int ox_data_seal_check(void)
     static unsigned char phdrs[128 * 56];
     static unsigned char chunk[8192];
     char *cursor = maps, *line, path[1024];
+    OX_LIT_BUF(domsg);
     const unsigned char *slot_addr = OX_SEAL_MAC2;
     const unsigned char *text_slot_addr = OX_TEXT_SEAL_MAC;
     FILE *file;
@@ -2892,10 +3102,11 @@ static int ox_data_seal_check(void)
     if (!path[0]) return 0;
     {
         size_t n = strlen(path);
-        const char *gone = " (deleted)";
+        OX_LIT_BUF(gone_buf);
+        const char *gone = OX_LIT(gone_buf, OX_S_DELETED, " (deleted)");
         if (n > strlen(gone) && strcmp(path + n - strlen(gone), gone) == 0) return 0;
     }
-    file = fopen(path, "rb");
+    file = ox_fopen_rb(path);
     if (!file) return 0;
     if (fread(ehdr, 1, sizeof(ehdr), file) != sizeof(ehdr) ||
         ehdr[0] != 0x7f || ehdr[1] != 'E' || ehdr[2] != 'L' || ehdr[3] != 'F' || ehdr[4] != 2) {
@@ -2965,7 +3176,7 @@ static int ox_data_seal_check(void)
         }
         sha256_init(&inner);
         sha256_update(&inner, ipad, sizeof(ipad));
-        sha256_update(&inner, (const unsigned char *)"OXDATA", 6);
+        sha256_update(&inner, (const unsigned char *)OX_LIT(domsg, OX_S_DOM_DATA, "OXDATA"), 6);
         for (i = 0; i < phnum; ++i) {
             const unsigned char *ph = phdrs + (size_t)i * 56;
             uint64_t off = ox_rd64_le(ph + 8), filesz = ox_rd64_le(ph + 32), done = 0;
@@ -3191,10 +3402,11 @@ static ox_win_api g_api;
 static void ox_api_load(void)
 {
     HMODULE kernel;
+    OX_LIT_BUF(dll);
 
     if (g_api.loaded) return;
     g_api.loaded = 1;
-    kernel = GetModuleHandleA("kernel32.dll");
+    kernel = GetModuleHandleA(OX_LIT(dll, OX_S_KERNEL32, "kernel32.dll"));
     if (!kernel) return;
     g_api.IsDebuggerPresent =
         (BOOL (WINAPI *)(void))ox_export_by_hash(kernel, 0x694a8c81u, 0);
@@ -3204,6 +3416,76 @@ static void ox_api_load(void)
         (BOOL (WINAPI *)(HANDLE, LPCONTEXT))ox_export_by_hash(kernel, 0x85cca27eu, 0);
     g_api.OpenThread =
         (HANDLE (WINAPI *)(DWORD, BOOL, DWORD))ox_export_by_hash(kernel, 0xd435861du, 0);
+}
+
+/* Phase A, A3: the two Windows imports that used to spell out what the module
+ * does with the host. Both are resolved from the module's own export directory
+ * by FNV-1a hash -- the same walker ox_api_load() uses -- so the import table
+ * names no RNG and no registry call. The hashes are checked against the four
+ * names ox_api_load() already resolves (0x694a8c81 IsDebuggerPresent and the
+ * three others), which is what makes the two below trustworthy without a
+ * Windows toolchain to link against:
+ *   0x87ee904c BCryptGenRandom      (bcrypt.dll)
+ *   0x57949ea7 RegGetValueA         (advapi32.dll)
+ *   0xc05622f1 SystemFunction036    (advapi32.dll, the RtlGenRandom behind the
+ *                                   registry-free fallback)
+ * A machine where the resolve fails keeps the behaviour it had before this
+ * change: no randomness (same as a failed BCryptGenRandom) or the weaker hwid
+ * material (volume serial and computer name), never a wrong key. */
+typedef BOOL (WINAPI *ox_win_rng_fn)(PVOID, ULONG);
+typedef NTSTATUS (WINAPI *ox_win_bcrypt_fn)(PVOID, PUCHAR, ULONG, ULONG);
+typedef LONG (WINAPI *ox_win_reg_fn)(HKEY, LPCSTR, LPCSTR, DWORD, PVOID, PVOID, LPDWORD);
+
+static ox_win_bcrypt_fn g_win_bcrypt;
+static ox_win_rng_fn g_win_rtl;
+static ox_win_reg_fn g_win_reg;
+static int g_win_resolved;
+
+static void ox_win_resolve(void)
+{
+    HMODULE module;
+    OX_LIT_BUF(bcrypt_name);
+    OX_LIT_BUF(advapi_name);
+
+    if (g_win_resolved) return;
+    g_win_resolved = 1;
+    module = LoadLibraryA(OX_LIT(bcrypt_name, OX_S_BCRYPT_DLL, "bcrypt.dll"));
+    if (module)
+        g_win_bcrypt = (ox_win_bcrypt_fn)ox_export_by_hash(module, 0x87ee904cu, 0);
+    module = LoadLibraryA(OX_LIT(advapi_name, OX_S_ADVAPI32_DLL, "advapi32.dll"));
+    if (!module) return;
+    g_win_rtl = (ox_win_rng_fn)ox_export_by_hash(module, 0xc05622f1u, 0);
+    g_win_reg = (ox_win_reg_fn)ox_export_by_hash(module, 0x57949ea7u, 0);
+}
+
+static int ox_win_random(unsigned char *buf, size_t n)
+{
+    unsigned long long left = (unsigned long long)n;
+    unsigned char *cursor = buf;
+
+    ox_win_resolve();
+    /* BCryptGenRandom(NULL, ..., BCRYPT_USE_SYSTEM_PREFERRED_RNG) needs no
+     * handle; the function itself is what the import table used to name. */
+    while (left > 0) {
+        ULONG chunk = left > 0x40000000ull ? 0x40000000UL : (ULONG)left;
+        if (g_win_bcrypt) {
+            if (g_win_bcrypt(NULL, cursor, chunk, 0x00000002UL) != 0) return -1;
+        } else if (g_win_rtl) {
+            if (!g_win_rtl(cursor, chunk)) return -1;
+        } else {
+            return -1;
+        }
+        cursor += chunk;
+        left -= chunk;
+    }
+    return 0;
+}
+
+static LONG ox_win_reg_sz(const char *subkey, const char *value, char *out, DWORD *len)
+{
+    ox_win_resolve();
+    if (!g_win_reg) return -1;
+    return g_win_reg(HKEY_LOCAL_MACHINE, subkey, value, RRF_RT_REG_SZ, NULL, out, len);
 }
 
 static int hardware_breakpoints(void)
@@ -3352,6 +3634,7 @@ OX_API uint32_t ox_build_expires(void) { return OX_BUILD_EXPIRES; }
  * the failure never leaves C as a message. */
 OX_API int ox_hwid(unsigned char *out)
 {
+    _OX_JUNK(7);
     if (!out) return -1;
     machine_id(out);
     return g_machine_id_strong ? 0 : 1;
@@ -3660,7 +3943,8 @@ static int lease2_verify(const unsigned char *lease, size_t n, uint32_t now,
 
     if (!lease || n != OX_LEASE2_SIGNED) return -2;
     if (!ox_has_ed_pub()) return -2;         /* a secure build is always signed */
-    if (memcmp(lease, "LA2", 3) != 0) return -3;
+    OX_LIT_BUF(la2);
+    if (memcmp(lease, OX_LIT(la2, OX_S_LEASE_MAGIC, "LA2"), 3) != 0) return -3;
     if (lease[3] != 2 || lease[4] != 0) return -3;
 
     ox_build_ed_pub(pk);
@@ -3680,7 +3964,9 @@ static int lease2_verify(const unsigned char *lease, size_t n, uint32_t now,
     if (!g_machine_id_strong) return -8;
     if (!constant_time_equal(hwid, lease + 17, 16)) return -6;
 
+    _OX_JUNK(8);
     expires = load32_le(lease + 5);
+    _OX_JUNK_IF(9, _OX_JUNK(10));
     if (expires == 0 || now == 0 || (uint64_t)now > (uint64_t)expires) return -8;
     return 0;
 }
@@ -3689,9 +3975,10 @@ static int lease2_verify(const unsigned char *lease, size_t n, uint32_t now,
  * Every variable field is fixed length, so the concatenation is unambiguous. */
 static size_t lp2_wrap_info(unsigned char *out, const unsigned char *lease)
 {
-    static const char label[] = "lua-protect/lpact2/wrap/v1|";
-    size_t n = sizeof(label) - 1;
-    memcpy(out, label, n);
+    OX_LIT_BUF(label);
+    const char *lab = OX_LIT(label, OX_S_LP2_WRAP_LABEL, "lua-protect/lpact2/wrap/v1|");
+    size_t n = strlen(lab);
+    memcpy(out, lab, n);
     memcpy(out + n, lease + 9, 8); n += 8;
     out[n++] = '|';
     memcpy(out + n, lease + 33, 32); n += 32;
@@ -3730,6 +4017,8 @@ OX_API int ox_secure_unwrap(const unsigned char *lease, size_t n, uint32_t now,
     unsigned char stream_in[19 + 16 + 4];
     size_t info_n;
     int rc;
+    OX_LIT_BUF(tag_sep);
+    OX_LIT_BUF(stream_sep);
 
     if (g_guard < 0) return -1;
     if (!lease || !client_priv || !client_pub || !wrap_nonce ||
@@ -3755,7 +4044,7 @@ OX_API int ox_secure_unwrap(const unsigned char *lease, size_t n, uint32_t now,
 
     /* Encrypt-then-MAC: the tag covers the signed lease body, the nonce and
      * the wrapped CK. It is checked before any byte of CK is produced. */
-    memcpy(tag_in, "LP2-WRAP-TAG-v1|", 16);
+    memcpy(tag_in, OX_LIT(tag_sep, OX_S_LP2_WRAP_TAG, "LP2-WRAP-TAG-v1|"), 16);
     memcpy(tag_in + 16, lease, OX_LEASE2_BODY);
     memcpy(tag_in + 16 + OX_LEASE2_BODY, wrap_nonce, 16);
     memcpy(tag_in + 16 + OX_LEASE2_BODY + 16, wrapped_ck, 32);
@@ -3769,7 +4058,7 @@ OX_API int ox_secure_unwrap(const unsigned char *lease, size_t n, uint32_t now,
     ox_wipe(mac_key, sizeof(mac_key));
 
     /* One 32-byte keystream block: HMAC(enc_key, label || nonce || be32(0)). */
-    memcpy(stream_in, "LP2-WRAP-STREAM-v1|", 19);
+    memcpy(stream_in, OX_LIT(stream_sep, OX_S_LP2_WRAP_STREAM, "LP2-WRAP-STREAM-v1|"), 19);
     memcpy(stream_in + 19, wrap_nonce, 16);
     stream_in[35] = 0; stream_in[36] = 0; stream_in[37] = 0; stream_in[38] = 0;
     hmac_sha256(enc_key, 32, stream_in, sizeof(stream_in), stream);
@@ -4315,6 +4604,8 @@ OX_API int ox_unpack(const unsigned char *blob, size_t blob_len,
                      unsigned char *out, size_t out_cap,
                      size_t *out_len, uint32_t *blob_digest)
 {
+    _OX_JUNK(4);
+    _OX_JUNK_IF(5, _OX_JUNK(6));
     return unpack_core(blob, blob_len, sizes, frames, digests, alphabet, alphabet_len,
                        key, digest_key, out, out_cap, out_len, blob_digest);
 }
@@ -4397,11 +4688,16 @@ OX_API int ox_runtime_chunk(uint32_t slice, unsigned char *out, size_t out_cap,
 /* State of the build key: 0 = not built yet, 1 = live, -1 = wiped (a reader was
  * detected). Exported so a test can prove the wipe happened; it tells an
  * attacker nothing they could not learn by calling ox_open twice. */
+#if defined(OX_TEST_BUILD)
+/* Test-only: nothing in the tree ships a call, and a shipped module has no
+ * business answering questions about its own key state. -DOX_TEST builds
+ * (tests/native.lua) still read it. */
 OX_API int ox_secret_state(void)
 {
     if (g_secret_state == 0) ox_secret_init();
     return g_secret_state;
 }
+#endif
 
 #if defined(OX_TEST_BUILD)
 /*
@@ -4521,7 +4817,8 @@ OX_API int ox_payload_mount(const unsigned char *data, size_t len)
     /* Gate first: a blob is not even parsed until a lease for this build has
      * been accepted (and, in a secure build, CK unwrapped). */
     if (ox_mount_gate() != 0) return -5;
-    if (memcmp(data, "LPP1", 4) != 0) return -4;
+    OX_LIT_BUF(lpp1);
+    if (memcmp(data, OX_LIT(lpp1, OX_S_PAYLOAD_MAGIC, "LPP1"), 4) != 0) return -4;
     uint32_t count = ox_rd32le(data + 4);
     size_t header = 12 + (size_t)count * 8;
     if (count == 0 || count > 65536 || len < header) return -4;
@@ -4628,16 +4925,12 @@ static int ox_mount_frame(uint32_t index, unsigned char *out, size_t out_cap,
  * CK therefore still does not decode anything -- the module is the third part.
  */
 #if defined(OX_SECURE_ONLINE) && OX_SECURE_ONLINE
-#define OX_PKG_MAGIC "LPS2"
+/* The package magic and its separators are OX_LIT sites at their use sites below,
+ * so a --native-literals module carries none of them in .rodata. */
 #define OX_PKG_HEAD 24u
 #define OX_PKG_MAX ((size_t)64u * 1024u * 1024u)
-#define OX_PKG_LABEL_PKG "lua-protect/lpact2/pkg/v1|"
-#define OX_PKG_LABEL_PAY "lua-protect/lpact2/pay/v1|"
 /* The three wire labels, spelled once: an off-by-one here is a tag that never
  * matches, and sizeof - 1 keeps the length and the text in step. */
-#define OX_PAY_REQ_LABEL "LP2-PAY-REQ-v1|"
-#define OX_PKG_STREAM_LABEL "LP2-PKG-STREAM-v1|"
-#define OX_PKG_TAG_LABEL "LP2-PKG-TAG-v1|"
 
 static unsigned char *g_pkg_data = NULL;   /* decoded frames, one block */
 static size_t g_pkg_data_len = 0;
@@ -4753,12 +5046,16 @@ OX_API int ox_secure_pay_auth(const unsigned char nonce[16], uint32_t now,
     /* The gate, not just g_ck_ok: an expired activation must not fetch a
      * package it could no longer mount. */
     if (ox_mount_gate() != 0) return -5;
-    if (lp2_derive(pkey, sizeof(pkey), OX_PKG_LABEL_PAY,
-                   sizeof(OX_PKG_LABEL_PAY) - 1) != 0) return -2;
+    OX_LIT_BUF(pay_label);
+    const char *pay = OX_LIT(pay_label, OX_S_PKG_LABEL_PAY, "lua-protect/lpact2/pay/v1|");
+    if (lp2_derive(pkey, sizeof(pkey), pay, strlen(pay)) != 0) return -2;
     ox_be32(be, now);
     ox_hmac_begin(&h, pkey, sizeof(pkey));
-    ox_hmac_feed(&h, (const unsigned char *)OX_PAY_REQ_LABEL,
-                 sizeof(OX_PAY_REQ_LABEL) - 1);
+    OX_LIT_BUF(req_label);
+    {
+        const char *req = OX_LIT(req_label, OX_S_PAY_REQ_LABEL, "LP2-PAY-REQ-v1|");
+        ox_hmac_feed(&h, (const unsigned char *)req, strlen(req));
+    }
     ox_hmac_feed(&h, g_lease_id, 16);
     ox_hmac_feed(&h, fp, 8);
     ox_hmac_feed(&h, digest, 32);
@@ -4921,8 +5218,9 @@ OX_API int ox_secure_payload_mount(const unsigned char nonce[16],
     if (ox_mount_gate() != 0) return -5;
     if (g_open_key == 0) return -5;        /* ox_open() has not run yet */
     if (ox_all_zero(want, 32)) return -5;  /* no digest compiled in: nothing to check against */
-    if (lp2_derive(seed, sizeof(seed), OX_PKG_LABEL_PKG,
-                   sizeof(OX_PKG_LABEL_PKG) - 1) != 0) return -2;
+    OX_LIT_BUF(pkg_label);
+    const char *pkg = OX_LIT(pkg_label, OX_S_PKG_LABEL_PKG, "lua-protect/lpact2/pkg/v1|");
+    if (lp2_derive(seed, sizeof(seed), pkg, strlen(pkg)) != 0) return -2;
     memcpy(enc_key, seed, 32);
     memcpy(mac_key, seed + 32, 32);
     ox_wipe(seed, sizeof(seed));
@@ -4930,8 +5228,11 @@ OX_API int ox_secure_payload_mount(const unsigned char nonce[16],
     /* Encrypt-then-MAC: the tag is over the ciphertext, so nothing is
      * decrypted before it verifies. */
     ox_hmac_begin(&h, mac_key, sizeof(mac_key));
-    ox_hmac_feed(&h, (const unsigned char *)OX_PKG_TAG_LABEL,
-                 sizeof(OX_PKG_TAG_LABEL) - 1);
+    {
+        OX_LIT_BUF(pkg_tag_label);
+        const char *pkg_tag = OX_LIT(pkg_tag_label, OX_S_PKG_TAG_LABEL, "LP2-PKG-TAG-v1|");
+        ox_hmac_feed(&h, (const unsigned char *)pkg_tag, strlen(pkg_tag));
+    }
     ox_hmac_feed(&h, nonce, 16);
     ox_hmac_feed(&h, ct, ct_len);
     ox_hmac_end(&h, got);
@@ -4945,12 +5246,14 @@ OX_API int ox_secure_payload_mount(const unsigned char nonce[16],
     /* One HMAC keystream block per 32 bytes, counter in big endian. */
     plain = (unsigned char *)malloc(ct_len);
     if (!plain) { ox_wipe(enc_key, sizeof(enc_key)); return -1; }
+    OX_LIT_BUF(pkg_stream_buf);
+    const char *pkg_stream =
+        OX_LIT(pkg_stream_buf, OX_S_PKG_STREAM_LABEL, "LP2-PKG-STREAM-v1|");
     for (pos = 0; pos < ct_len; pos += 32) {
         size_t take = ct_len - pos < 32 ? ct_len - pos : 32;
         ox_be32(be, (uint32_t)(pos / 32));
         ox_hmac_begin(&h, enc_key, sizeof(enc_key));
-        ox_hmac_feed(&h, (const unsigned char *)OX_PKG_STREAM_LABEL,
-                     sizeof(OX_PKG_STREAM_LABEL) - 1);
+        ox_hmac_feed(&h, (const unsigned char *)pkg_stream, strlen(pkg_stream));
         ox_hmac_feed(&h, nonce, 16);
         ox_hmac_feed(&h, be, 4);
         ox_hmac_end(&h, ks);
@@ -4965,7 +5268,8 @@ OX_API int ox_secure_payload_mount(const unsigned char nonce[16],
     if (!constant_time_equal(got, want, 32)) { rc = -7; goto done; }
 
     if (ct_len < OX_PKG_HEAD) goto done;
-    if (memcmp(plain, OX_PKG_MAGIC, 4) != 0) goto done;
+    OX_LIT_BUF(pkg_magic);
+    if (memcmp(plain, OX_LIT(pkg_magic, OX_S_PKG_MAGIC, "LPS2"), 4) != 0) goto done;
     count = lp2_rd32le(plain + 4);
     digest_key = lp2_rd32le(plain + 8);
     alpha_len = lp2_rd32le(plain + 12);
@@ -5480,6 +5784,11 @@ OX_API int ox_num(uint32_t id, double *values, uint32_t nslots, uint32_t limit,
 
 /* Counters for tests and for tools/bench.lua: how many regions ran and how many
  * instructions they executed. Not a security surface, so no guard here. */
+/* Kept shipped, deliberately (Phase A, A2): its only readers are
+ * tests/numeric.lua, which loads the module at the path the Makefile builds --
+ * moving it under -DOX_TEST would mean those tests compile a module of their
+ * own, and the counters are what proves the numeric regions actually ran. It
+ * answers two integers and names nothing. */
 OX_API int ox_num_stat(uint32_t *runs, uint32_t *steps)
 {
 #if defined(OX_NUM_INC) && OX_NUM_INC
@@ -5588,8 +5897,6 @@ OX_API void ox_taint(uint32_t reason)
     ox_tamper_add(OX_T_READER);
     ox_secret_wipe();
 }
-OX_API uint32_t ox_taint_reason(void) { return g_taint; }
-
 /*
  * Run the anti-debug checks. 0 = clean. Anything else also poisons the key
  * derivation, so the payload stops opening without pointing at the guard.
@@ -5718,8 +6025,6 @@ OX_API int ox_vstr(const unsigned char *pool, size_t pool_len, uint32_t off,
 }
 
 /* Session-less by design; present so callers can wipe anything they cached. */
-OX_API void ox_close(void) { }
-
 #ifdef __cplusplus
 }
 #endif

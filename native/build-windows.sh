@@ -57,6 +57,15 @@ fi
 # swapped in from the server can never leave a stale header behind.
 "$LUAJIT" ../tools/native.lua header secret.key ox_secret.h
 
+# A literal table left next to ox.c is picked up by __has_include whatever
+# secret drew it, and one drawn for another key decodes garbage: the module
+# loads, ox_abi and ox_guard are fine, ox_hwid quietly reports the wrong bytes.
+# Redraw it for this secret.key, or leave it absent -- the module then keeps its
+# literals in .rodata. Same rule the Makefile applies.
+if [ -f ox_literals.inc ]; then
+    "$LUAJIT" ../tools/native.lua literals --out ox_literals.inc --src ox.c --key secret.key
+fi
+
 if ! command -v "$CC" >/dev/null 2>&1; then
     echo "error: no cross compiler '$CC' on PATH." >&2
     echo "Debian/Ubuntu: sudo apt install gcc-mingw-w64-x86-64" >&2
@@ -67,9 +76,9 @@ fi
 
 # -static-libgcc keeps libgcc out of the imports: the artifact writes this DLL
 # to %TEMP% and loads it there, and Windows looks for dependencies next to the
-# DLL, not next to gcc. -ladvapi32 is RegGetValueA (the machine id), -lbcrypt is
-# ox_os_random (BCryptGenRandom) -- without it the link dies at
-# "undefined symbol: BCryptGenRandom". -fno-ident and the rest drop the build-id note and the
+# DLL, not next to gcc. -ladvapi32 and -lbcrypt are kept for an older ox.c:
+# this one resolves RegGetValueA and BCryptGenRandom by hash at run time, so
+# neither name reaches the import table. -fno-ident and the rest drop the build-id note and the
 # section that names the compiler, so a byte scan of the DLL says nothing
 # about how it was built. Same line as build-windows.bat. -Wl,--dynamicbase,
 # --nxcompat and --high-entropy-va are the PE hardening an MSVC build gets by

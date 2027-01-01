@@ -463,9 +463,11 @@ jobs:
             rm -f native/ox.dll
             # Dash options, not slashes: MSYS rewrites /nologo and friends into
             # C:/Program Files/Git/nologo before cl ever sees them.
-            # advapi32.lib is not optional: machine_id reads MachineGuid with
-            # RegGetValueA, and the batch file links it too -- without it this
-            # fallback dies at LNK1120 on an unresolved __imp_RegGetValueA.
+            # advapi32.lib is passed the way the batch file passes it, but this
+            # ox.c no longer references a symbol from it: RegGetValueA is found
+            # by hash at run time (Phase A, A3) and the check below asserts the
+            # name is not in the import table. Kept so an older ox.c still
+            # links here.
             if ! (
               cd native
               [ -f secret.key ] || luajit ../tools/native.lua gen secret.key
@@ -500,6 +502,18 @@ jobs:
           fi
           rm -f native/empty.c native/empty.dll native/empty.lib native/empty.exp
           echo "no debug-API imports of our own in the module"
+          # Phase A (A3): the two imports that named what the module does with
+          # the host are resolved by hash now, so their names must not be in the
+          # DLL either. The kernel32 quartet above is the older half of the same
+          # rule; these two are the ones a loader dump would have read as
+          # "randomness" and "registry".
+          for name in BCryptGenRandom RegGetValueA; do
+            if grep -a -q "$name" native/ox.dll; then
+              echo "::error::the module still imports $name; it resolves it by hash now"
+              exit 1
+            fi
+          done
+          echo "no RNG or registry import of our own in the module"
           # Absence of the name is only half of it: the functions are found by
           # walking an export table with forwarders, and a resolution that fails
           # skips the check without a word. Build with the test exports and ask

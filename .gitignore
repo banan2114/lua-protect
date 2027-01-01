@@ -41,6 +41,7 @@ native/.ox_test_stamp
 native/ox_marks.h
 # --native-junk: single-build junk (bytes + seed)
 native/ox_junk.h
+native/ox_literals.inc
 native/ox_hard.h
 ox_text.h
 native/*.so

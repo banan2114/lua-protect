@@ -161,6 +161,91 @@ does not export them at all -- stronger than renaming, because there is
 nothing left to find. `tests/native.lua` and `tests/secure_online.lua` compile
 their own modules with the flag.
 
+## What the module does to itself
+
+Phase A of the hardening work is not one switch but four, and they answer four
+different questions a reader might ask of the `.so`/`.dll`. All four are driven
+by the builder; a plain `make native` gets none of them and is the module that
+was there before.
+
+- **Its own text (`--native-literals`).** The strings that used to sit in
+  `.rodata` -- the MachineGuid path, `/etc/machine-id`, `/dev/urandom`, the
+  `LP2-*` separators, the activation and wrap labels, the `bcrypt.dll` and
+  `advapi32.dll` names -- are not in the binary any more. The builder reads
+  `native/ox.c`, finds the `OX_LIT(name, id, "text")` sites, and writes
+  `native/ox_literals.inc`: one masked blob, a per-literal offset and length,
+  and a per-build keystream seeded from the module secret times a constant. A
+  site decodes into a stack buffer of the function that asked
+  (`char buf[OX_LIT_MAX + 1]`) and the plaintext dies at the end of the call.
+  There is no writable table, no lazily filled cache and no global pointer to
+  the decoded text: the only copy that ever exists is on the caller's stack.
+  That matters for the hot separators (`HKDF` info strings are rebuilt for
+  every unwrap) as much as for the cold paths. Without the header every site
+  falls back to its literal: the plain build decodes nothing, ships the same
+  text it always did, and answers exactly what the masked one answers -- it is
+  not the same file, though. Phase A also took three names out of the export
+  table and two names out of the Windows import table, so "no header" means the
+  literal path, not the old binary. What is promised is the behaviour and the
+  text, and `tests/native.lua` compares the two builds on `ox_abi`, `ox_guard`
+  and `ox_hwid` rather than on a checksum.
+
+  The table is keyed to the module secret, so a table left next to `ox.c` is
+  only valid for the secret in `ox_secret.h`. Any build that compiles `ox.c`
+  redraws one that is on disk (the `Makefile`, `build-windows.sh`,
+  `build-windows.bat`) instead of trusting its timestamp, and a builder run that
+  does not ask for literals removes it -- a table drawn for another secret
+  produces a module that loads, passes `ox_abi` and `ox_guard`, and then quietly
+  reports the wrong hardware id.
+- **The export table (`--native-names`, and this round's audit).** An export
+  list is a table of contents: 36 speaking names told a reader which function
+  to open first. The audit walked every name against the runtime templates,
+  the `native/ox_lua.c` adapter, the internal C calls and the tests; the ones
+  with no shipped caller were deleted (`ox_close`, `ox_taint_reason`) or moved
+  under `-DOX_TEST` (`ox_secret_state`), and the shipped module now exports
+  **33** names. `ox_num_stat` stays on purpose: `tests/numeric.lua` loads the
+  module the Makefile builds, not a `-DOX_TEST` copy, and cutting the name
+  would mean the number path is never read the way a user reads it. With
+  `--native-names` the rest become `lp<hex12>` per build anyway; the audit is
+  about the names that survive that rename with a caller behind them.
+- **What it asks the host for (`Phase A, A3`).** The import table was the other
+  table of contents -- `BCryptGenRandom` and `RegGetValueA` in a loader dump
+  say "randomness" and "registry" before one instruction is decoded. Both are
+  resolved at run time now: `LoadLibraryA` on a name that comes out of the
+  literal table, then a walk of that module's export directory comparing
+  FNV-1a hashes (`0x87ee904c` for `BCryptGenRandom`, `0x57949ea7` for
+  `RegGetValueA`, with `0xc05622f1`, advapi32's `SystemFunction036`, as the
+  randomness fallback). The hashes are checked against the four names
+  `ox_api_load()` already resolves (`0x694a8c81` `IsDebuggerPresent` and the
+  three others), which is what makes the new pair trustworthy without linking
+  against them. A host that cannot answer loses the strong hwid material or
+  the RNG -- the same two outcomes the direct calls had on failure -- never a
+  wrong key. On Linux the module imports nothing but `libc` (`open`, `read`,
+  `close`, `memmove`, `__memcpy_chk`, `__stack_chk_fail`) and no new name
+  joined that list.
+- **Its own shape (`--native-junk`).** The junk header supplies random bytes
+  and a seed mixed with the module secret; two rebuilds from one key are not
+  the same file. Phase A also puts small `_OX_JUNK()` blocks into the
+  functions Phase B will virtualise -- the constant-time compare in the seal
+  path, the keystream unwrap, the hwid and lease arithmetic -- so the next
+  stage starts from code whose instruction selection already differs per build.
+  The blocks are neutral by construction: they stir the same volatile sink the
+  junk table stirs and nothing reads it, a condition that reads the same byte
+  twice can never be taken, and the only thing they change in behaviour is the
+  guard's scan stride (`48 + seed % 32`). Without the header both macros are
+  `((void)0)` and the functions are the plain ones.
+
+**The ceiling.** None of this is encryption of code, and it is not meant to
+be. A local binary is readable by whoever runs it: the decoder is in the file,
+the masked table is in the file, and a debugger holding the process while
+`ox_unpack` runs will see the separator it rebuilds. What the four mechanisms
+buy is that the file no longer hands over a map -- no list of the strings to
+search for, no export named after the interesting function, no import that says
+"randomness" or "registry" -- and that no two builds agree on what they look
+like, so a hash, a YARA rule or an AV signature written for one module does not
+match the next. The price of the analysis goes up; the answer stays reachable.
+Phase B (the VM in front of the sensitive cores) is the next step, and it does
+not change that ceiling either.
+
 ## Notes
 
 - **One secret per project.** The module is compiled from

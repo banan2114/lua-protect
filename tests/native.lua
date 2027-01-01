@@ -66,6 +66,7 @@ local function have_compiler()
     return sh("cc --version >/dev/null 2>&1") or sh("gcc --version >/dev/null 2>&1")
 end
 
+local IS_WINDOWS = package.config:sub(1, 1) == "\\"
 local COMPILER = have_compiler() and (sh("cc --version >/dev/null 2>&1") and "cc" or "gcc") or nil
 
 -- Darwin links a bundle only with -dynamiclib; -shared there produces a
@@ -1053,6 +1054,87 @@ os.exit(ok and 0 or 1)
         assert(total == same, string.format("only %s of %s keys replayed", tostring(same), total))
     end)
 
+    test("--native-literals moves the module's own strings out of the file", function()
+        -- Phase A, A1: every runtime literal in ox.c is an OX_LIT site. With the
+        -- builder's table the module decodes each one into the calling
+        -- function's stack buffer, so the registry path, the package magic and
+        -- the HKDF separators stop being pointers into .rodata. Without the
+        -- header the same source compiles to the plain module, literals and all:
+        -- both halves are asserted here so "the strings are gone" cannot quietly
+        -- become "the strings were never there".
+        local dir = DIR .. "/literals"
+        sh("mkdir -p '" .. dir .. "'")
+        local secret = assert(native.read_secret(SECRET))
+        write_file(dir .. "/ox_secret.h", native.header(secret))
+        write_file(dir .. "/ox.c", assert(read_file("native/ox.c")))
+        os.remove(dir .. "/ox_literals.inc")
+        local source = assert(read_file("native/ox.c"))
+        local sites, maxlen = native.parse_literal_sites(source)
+        assert(#sites >= 20, "the literal table has only " .. #sites .. " sites")
+        write_file(dir .. "/ox_literals.inc", native.literals_header(secret, sites, maxlen))
+
+        local plain = dir .. "/libox_plain.so"
+        local masked = dir .. "/libox_literals.so"
+        os.remove(dir .. "/ox_literals.inc")
+        assert(sh(COMPILER .. " -O2 -fPIC " .. SHARED .. " -o '" .. plain .. "' '" ..
+            dir .. "/ox.c'"), "compiler failed for the plain module")
+        write_file(dir .. "/ox_literals.inc", native.literals_header(secret, sites, maxlen))
+        assert(sh(COMPILER .. " -O2 -fPIC " .. SHARED .. " -o '" .. masked .. "' '" ..
+            dir .. "/ox.c'"), "compiler failed for the literals module")
+
+        local plain_bytes = assert(read_file(plain))
+        local masked_bytes = assert(read_file(masked))
+        -- "machine-id" only exists on the non-Windows path, the package magic on
+        -- the secure-online one; both are compiled into this .so on Linux and
+        -- both must be gone from the masked build. The plain build is the
+        -- control: if it does not carry them either, the test proves nothing.
+        -- Both files are opened by the non-Windows half of ox_os_random /
+        -- machine_id(), so this test only has needles on a POSIX host; on
+        -- Windows the same table is exercised by the ABI/guard rows below.
+        local needles = { "/etc/machine-id", "/dev/urandom" }
+        local seen_plain = 0
+        for _, needle in ipairs(needles) do
+            if plain_bytes:find(needle, 1, true) then seen_plain = seen_plain + 1 end
+            assert(not masked_bytes:find(needle, 1, true),
+                "the masked module still carries " .. needle .. " verbatim")
+        end
+        assert(seen_plain > 0 or IS_WINDOWS, "the control build carries none of the needles")
+
+        -- And the masked module is not a different module: same ABI, same
+        -- guard, same hwid answer as the plain one.
+        local ffi_ok, ffi = pcall(require, "ffi")
+        if ffi_ok then
+            pcall(ffi.cdef, [[int ox_abi(void); int ox_guard(void);]])
+            pcall(ffi.cdef, [[int ox_hwid(unsigned char *out);]])
+            local a, b = ffi.load(plain), ffi.load(masked)
+            assert(a.ox_abi() == b.ox_abi(), "the masked module answers a different ABI")
+            assert(b.ox_guard() == 0, "the masked module failed its own guard")
+            -- ox_hwid is the row that notices a table keyed to the wrong
+            -- secret: the machine id is read through the table in the masked
+            -- build, so a mask from another key turns that open() into a miss
+            -- and the answer drops to the fallback material (rc 1, other
+            -- bytes) while ox_abi and ox_guard stay green. Compare the return
+            -- code and all 16 bytes.
+            local hwid_plain = ffi.new("unsigned char[16]")
+            local hwid_masked = ffi.new("unsigned char[16]")
+            local rc_plain = a.ox_hwid(hwid_plain)
+            local rc_masked = b.ox_hwid(hwid_masked)
+            assert(rc_plain == rc_masked, string.format(
+                "ox_hwid answers rc %d from the plain module and %d from the masked one",
+                rc_plain, rc_masked))
+            assert(ffi.string(hwid_plain, 16) == ffi.string(hwid_masked, 16),
+                "the masked module reports a different 16-byte hardware id than the plain one")
+        end
+
+        -- The table is a function of (secret, ox.c): same secret, same bytes;
+        -- another secret, another mask.
+        local again = native.literals_header(secret, sites, maxlen)
+        assert(again == read_file(dir .. "/ox_literals.inc"), "the table is not deterministic")
+        local other = assert(native.read_secret(OTHER_KEY))
+        assert(native.literals_header(other, sites, maxlen) ~= again,
+            "two secrets produced the same literal table")
+    end)
+
     test("the compiled module does not contain the build key", function()
         -- The break this replaces: `static const unsigned char OX_SECRET[32]` put
         -- the key in .rodata, so `grep` on a leaked .so handed over the key to
@@ -1081,8 +1163,11 @@ os.exit(ok and 0 or 1)
             native.header(assert(native.read_secret(SECRET))))
         write_file(dir .. "/ox.c", assert(read_file("native/ox.c")))
         local lib = dir .. "/libox.so"
-        compile_or_die(COMPILER .. " -O2 -fPIC " .. SHARED .. " -o '" .. lib .. "' '" .. dir .. "/ox.c'",
-            lib)
+        -- -DOX_TEST: ox_secret_state() left the shipped surface in Phase A
+        -- (nothing but this test ever read it), so the observation point now
+        -- exists only in a test build.
+        compile_or_die(COMPILER .. " -O2 -fPIC " .. SHARED .. " -DOX_TEST -o '" .. lib ..
+            "' '" .. dir .. "/ox.c'", lib)
         pcall(ffi.cdef, "int ox_secret_state(void); void ox_taint(uint32_t);")
         local module = ffi.load(lib)
         assert(module.ox_secret_state() == 1, "the key was not built on demand")

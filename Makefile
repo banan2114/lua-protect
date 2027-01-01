@@ -198,8 +198,12 @@ native-force: ## Force-rebuild the native module even if files look up to date
 $(NATIVE_DIR)/secret.key:
 	$(LUAJIT) tools/native.lua gen $@
 
-$(NATIVE_DIR)/ox_secret.h: $(NATIVE_DIR)/secret.key
-	$(LUAJIT) tools/native.lua header $< $@
+# Redrawn every time for the same reason the table is: ox_secret.h and
+# ox_literals.inc are one pair, and a table drawn from secret.key beside a header
+# drawn from some other key is the same mismatch seen from the other side. Both
+# generators are deterministic in the key, so a rebuild moves nothing else.
+$(NATIVE_DIR)/ox_secret.h: FORCE $(NATIVE_DIR)/secret.key
+	$(LUAJIT) tools/native.lua header $(NATIVE_DIR)/secret.key $@
 
 # ox_rt.inc only exists for --native-runtime builds (interpreter inside the
 # module): if present, the module must rebuild when it changes.
@@ -211,12 +215,26 @@ $(NATIVE_DIR)/ox_secret.h: $(NATIVE_DIR)/secret.key
 # now the other way round: a plain `make native` compiles without the macro, so a
 # leftover header cannot rename anything, and the build that did write the header
 # says so with -DOX_HAS_NAMES, which makes a missing header a compile error.
+# --native-literals: the masked literal table is keyed by the secret and is read
+# out of ox.c, so a table on disk is redrawn on every build that compiles ox.c --
+# never trusted because it looks newer than secret.key. A table drawn for another
+# secret (a key replaced after the build, a project key borrowed from the
+# activation server, a --native-secrets run) is exactly as new as a correct one,
+# and a module compiled against it loads, answers ox_abi and ox_guard, and then
+# quietly reports the wrong hwid. mtime cannot tell the two apart; the key can.
+# The header stays opt-in: with no ox_literals.inc on disk the rule does not
+# exist, nothing is generated, and the module keeps its literals in .rodata.
+ifneq ($(wildcard $(NATIVE_DIR)/ox_literals.inc),)
+$(NATIVE_DIR)/ox_literals.inc: FORCE $(NATIVE_DIR)/ox.c $(NATIVE_DIR)/secret.key
+	$(LUAJIT) tools/native.lua literals --out $(NATIVE_DIR)/ox_literals.inc --src $(NATIVE_DIR)/ox.c --key $(NATIVE_DIR)/secret.key
+endif
+
 $(NATIVE_DIR)/.ox_test_stamp: FORCE
 	@printf '%s\n' "$(OX_TEST)" | cmp -s - $@ || printf '%s\n' "$(OX_TEST)" > $@
 
 FORCE:
 
-$(NATIVE_LIB): $(NATIVE_DIR)/ox.c $(NATIVE_DIR)/.ox_test_stamp $(NATIVE_DIR)/ox_secret.h $(wildcard $(NATIVE_DIR)/ox_rt.inc) $(wildcard $(NATIVE_DIR)/ox_build.inc) $(wildcard $(NATIVE_DIR)/ox_payload.inc) $(wildcard $(NATIVE_DIR)/ox_num.inc)
+$(NATIVE_LIB): $(NATIVE_DIR)/ox.c $(NATIVE_DIR)/.ox_test_stamp $(NATIVE_DIR)/ox_secret.h $(wildcard $(NATIVE_DIR)/ox_rt.inc) $(wildcard $(NATIVE_DIR)/ox_build.inc) $(wildcard $(NATIVE_DIR)/ox_payload.inc) $(wildcard $(NATIVE_DIR)/ox_num.inc) $(wildcard $(NATIVE_DIR)/ox_literals.inc)
 	@# a seal describes exactly one linked file: left behind, it would make the next
 	@# plain build fail its own guard ("bad payload" with no visible reason)
 	-$(OX_RM) $(NATIVE_DIR)/ox_text.h
@@ -232,7 +250,7 @@ $(NATIVE_LIB): $(NATIVE_DIR)/ox.c $(NATIVE_DIR)/.ox_test_stamp $(NATIVE_DIR)/ox_
 # file it never builds as intermediate and delete it on the way out. It is not
 # ours to remove: --native-names drew it for exactly this compile.
 .SECONDARY: $(NATIVE_DIR)/ox_names.h
-native-named: ## Rebuild the module with the export name map from native/ox_names.h
+native-named: $(wildcard $(NATIVE_DIR)/ox_literals.inc) ## Rebuild the module with the export name map from native/ox_names.h
 	@test -f $(NATIVE_DIR)/ox_names.h || { \
 		echo "native-named: $(NATIVE_DIR)/ox_names.h is missing -- it is drawn per build by --native-names"; \
 		exit 1; }
@@ -242,7 +260,7 @@ native-named: ## Rebuild the module with the export name map from native/ox_name
 
 native-secret: $(NATIVE_DIR)/secret.key ## Generate the native secret only
 
-native-lua: $(NATIVE_DIR)/secret.key ## Build native/ox.so with luaopen_ox for Lua 5.2/5.3/5.4 (set LUA_INC)
+native-lua: $(NATIVE_DIR)/secret.key $(wildcard $(NATIVE_DIR)/ox_literals.inc) ## Build native/ox.so with luaopen_ox for Lua 5.2/5.3/5.4 (set LUA_INC)
 	cc -O2 -fPIC -shared -I$(NATIVE_DIR) -I$(or $(LUA_INC),/usr/include/lua5.4) \
 		$(NATIVE_DIR)/ox.c $(NATIVE_DIR)/ox_lua.c -o $(NATIVE_DIR)/ox.so
 
@@ -251,7 +269,7 @@ native-lua: $(NATIVE_DIR)/secret.key ## Build native/ox.so with luaopen_ox for L
 # nothing a signature can match on. ox_abi and luaopen_ox keep their names (the
 # handshake and the loader convention); see docs/native-module.md.
 # The header must exist: `luajit tools/native.lua names native/ox_names.h`.
-native-lua-named: $(NATIVE_DIR)/secret.key ## Adapter build with the export aliases from native/ox_names.h
+native-lua-named: $(NATIVE_DIR)/secret.key $(wildcard $(NATIVE_DIR)/ox_literals.inc) ## Adapter build with the export aliases from native/ox_names.h
 	@test -f $(NATIVE_DIR)/ox_names.h || { \
 		echo "native-lua-named: $(NATIVE_DIR)/ox_names.h is missing -- draw it with"; \
 		echo "  luajit tools/native.lua names $(NATIVE_DIR)/ox_names.h"; \

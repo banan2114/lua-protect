@@ -112,6 +112,7 @@ for _, key in ipairs({
     "native_runtime", "native_payload", "native_inc", "native_payload_inc", "native_num", "native_num_inc",
     "native_secret_header", "native_names", "native_names_header", "native_names_from",
     "native_marks", "native_marks_header", "native_junk", "native_junk_header",
+    "native_literals", "native_literals_inc",
     "native_cff", "native_cff_header", "native_constants", "native_sealed", "native_sealed_header",
     "native_cc", "native_secret_file", "entropy_keys", "native_bundle",
     "native_mut", "native_mut_header",
@@ -298,6 +299,7 @@ local function resolve_options(options, source)
             native_runtime = true, native_guard = true,
             native_sealed = true, native_names = true,
             native_marks = true, native_junk = true, native_mut = true,
+            native_literals = true,
             native_constants = true, native_cff = true,
             anti_reader = true, anti_emulator = true,
         }
@@ -846,6 +848,25 @@ local function resolve_options(options, source)
         if not resolved.native_marks then
             error("native_marks_header only applies with native_marks: the mask is " ..
                 "generated there", 2)
+        end
+    end
+    require_boolean("native_literals", resolved.native_literals)
+    if resolved.native_literals and resolved.native_lib == nil then
+        error("native_literals needs native_lib: the literals are the module's own", 2)
+    end
+    if resolved.native_literals and not resolved.native_cc then
+        error("native_literals needs native_cc: the module is rebuilt from the " ..
+            "literal table, and a module built without it keeps its strings in " ..
+            ".rodata", 2)
+    end
+    if resolved.native_literals_inc ~= nil then
+        if type(resolved.native_literals_inc) ~= "string"
+            or resolved.native_literals_inc == "" then
+            error("native_literals_inc must be a path", 2)
+        end
+        if not resolved.native_literals then
+            error("native_literals_inc only applies with native_literals: the table " ..
+                "is generated there", 2)
         end
     end
     require_boolean("native_mut", resolved.native_mut)
@@ -3523,7 +3544,7 @@ local function protect_impl(source, options)
                 error("native_junk: cannot write " .. path .. ": " .. tostring(err) ..
                     "\n(the header goes next to native/ox.c, so that directory must exist)", 2)
             end
-            file:write(native_mod.junk_header())
+            file:write(native_mod.junk_header({ secret = secret }))
             file:close()
         end
         if resolved.native_marks then
@@ -3539,6 +3560,38 @@ local function protect_impl(source, options)
                     "\n(the header goes next to native/ox.c, so that directory must exist)", 2)
             end
             file:write(native_mod.marks_header())
+            file:close()
+        end
+        if resolved.native_literals then
+            -- Every runtime string in ox.c is an OX_LIT site: with this header
+            -- the module decodes its own literals from a table masked with this
+            -- build's secret, so .rodata stops naming the registry path, the
+            -- package magic, the HKDF separators and the machine-id files.
+            -- The site list is read back out of ox.c, so the table cannot
+            -- describe a literal the module no longer uses.
+            native.literals = true
+            local path = resolved.native_literals_inc or "native/ox_literals.inc"
+            local src_path = "native/ox.c"
+            local handle, src_err = io.open(src_path, "rb")
+            if not handle then
+                error("native_literals: cannot read " .. src_path .. ": " ..
+                    tostring(src_err) ..
+                    "\n(run the builder from the repository root: the table is " ..
+                    "generated from the C file itself)", 2)
+            end
+            local source = handle:read("*a")
+            handle:close()
+            local ok_sites, sites, maxlen = pcall(native_mod.parse_literal_sites, source)
+            if not ok_sites then
+                error("native_literals: " .. tostring(sites), 2)
+            end
+            local file, err = io.open(path, "wb")
+            if not file then
+                error("native_literals: cannot write " .. path .. ": " .. tostring(err) ..
+                    "\n(the header goes next to native/ox.c, so that directory must " ..
+                    "exist)", 2)
+            end
+            file:write(native_mod.literals_header(secret, sites, maxlen))
             file:close()
         end
         if resolved.native_mut then
@@ -4444,7 +4497,7 @@ function M.protect(source, options)
     return output, info
 end
 
--- A flat list of 138 flags is a wall. `--help` prints the group a first build
+-- A flat list of 140 flags is a wall. `--help` prints the group a first build
 -- needs plus an index, `--help GROUP` prints one group, `--help all` prints
 -- everything. The flags themselves never depend on the grouping.
 local USAGE_HEADER = [[
@@ -4797,6 +4850,16 @@ local USAGE_GROUPS = {
                              then finds no LP1/lua-protect/frida in the .so
   --native-marks-header PATH  where --native-marks writes the mask header
                              (default: native/ox_marks.h, next to ox.c)
+  --native-literals           move the module's own string literals out of
+                             .rodata (native/ox_literals.inc, needs --native-cc):
+                             the registry path, the package and HKDF separators
+                             and the machine-id files become a table masked with
+                             this build's secret, decoded into the caller's stack
+                             at each use. `strings` stops being a table of
+                             contents; a plain `make native` still builds the
+                             literals straight from ox.c
+  --native-literals-inc PATH  where --native-literals writes the table
+                             (default: native/ox_literals.inc, next to ox.c)
   --native-mut                draw the sensor fold's arithmetic per build
                              (native/ox_mut.h, needs --native-cc): the
                              multipliers a verdict folds through and the key
@@ -5411,6 +5474,9 @@ local function cli_main()
         elseif a == "--native-junk-header" then
             opts.native_junk_header = need_value(i, a); i = i + 1
         elseif a == "--native-marks" then opts.native_marks = true
+        elseif a == "--native-literals" then opts.native_literals = true
+        elseif a == "--native-literals-inc" then
+            opts.native_literals_inc = need_value(i, a); i = i + 1
         elseif a == "--native-marks-header" then
             opts.native_marks_header = need_value(i, a); i = i + 1
         elseif a == "--native-names" then opts.native_names = true

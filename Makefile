@@ -211,12 +211,21 @@ $(NATIVE_DIR)/ox_secret.h: $(NATIVE_DIR)/secret.key
 # now the other way round: a plain `make native` compiles without the macro, so a
 # leftover header cannot rename anything, and the build that did write the header
 # says so with -DOX_HAS_NAMES, which makes a missing header a compile error.
+# --native-literals: the masked literal table is keyed by the secret and read out
+# of ox.c, so an existing one is regenerated whenever either moves. A stale table
+# would decode every message -- and every magic compare -- from the wrong mask,
+# which is a module that refuses valid artifacts with no visible reason. The
+# header stays opt-in: with no ox_literals.inc on disk nothing here runs and the
+# module keeps its literals in .rodata exactly as before.
+$(NATIVE_DIR)/ox_literals.inc: $(NATIVE_DIR)/ox.c $(NATIVE_DIR)/secret.key
+	$(LUAJIT) tools/native.lua literals --out $(NATIVE_DIR)/ox_literals.inc --src $(NATIVE_DIR)/ox.c --key $(NATIVE_DIR)/secret.key
+
 $(NATIVE_DIR)/.ox_test_stamp: FORCE
 	@printf '%s\n' "$(OX_TEST)" | cmp -s - $@ || printf '%s\n' "$(OX_TEST)" > $@
 
 FORCE:
 
-$(NATIVE_LIB): $(NATIVE_DIR)/ox.c $(NATIVE_DIR)/.ox_test_stamp $(NATIVE_DIR)/ox_secret.h $(wildcard $(NATIVE_DIR)/ox_rt.inc) $(wildcard $(NATIVE_DIR)/ox_build.inc) $(wildcard $(NATIVE_DIR)/ox_payload.inc) $(wildcard $(NATIVE_DIR)/ox_num.inc)
+$(NATIVE_LIB): $(NATIVE_DIR)/ox.c $(NATIVE_DIR)/.ox_test_stamp $(NATIVE_DIR)/ox_secret.h $(wildcard $(NATIVE_DIR)/ox_rt.inc) $(wildcard $(NATIVE_DIR)/ox_build.inc) $(wildcard $(NATIVE_DIR)/ox_payload.inc) $(wildcard $(NATIVE_DIR)/ox_num.inc) $(wildcard $(NATIVE_DIR)/ox_literals.inc)
 	@# a seal describes exactly one linked file: left behind, it would make the next
 	@# plain build fail its own guard ("bad payload" with no visible reason)
 	-$(OX_RM) $(NATIVE_DIR)/ox_text.h

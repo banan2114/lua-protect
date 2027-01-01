@@ -49,6 +49,35 @@
 --        Lesson: on that host a hidden build is refused outright instead of being
 --        half-guarded -- the honest answer, and the one worth keeping.
 --
+--      live-gmod-2026-12-31   GLua / Garry's Mod   pass
+--        First max run refused with `instrumentation detected`: the loader guard
+--        was tripping on the host's own CompileString adapter (GLua has no
+--        loadstring/load). bind-digest lives on a forked beta3 build and gets the
+--        documented refusal, so the run used --no-bind-digest. After #222 (the
+--        same class of guard hardened again in #223): max with anti-debug on,
+--        --no-bind-digest, on a live GMod host (build 2026.12.11) -- all nine
+--        [LPTEST] lines exact on the server realm and on the client realm, no
+--        errors.
+--        Lesson: the host's own compile adapter is not instrumentation -- a
+--        guard downstream of CompileString has to expect the host's compile path.
+--
+--      live-roblox-potassium-2026-12-31  Luau / Roblox (Potassium executor)  pass
+--        balanced was already 9/9 exact before the fix. max refused with
+--        `instrumentation detected` before #223. The tester's probe found that
+--        Potassium's debug.getinfo is a polyfill without a `what` field for C
+--        functions (debug.info says [C]). After #223: max, anti-debug on,
+--        visible Luau build -- all nine [LPTEST] lines exact.
+--        Lesson: a missing what field is not evidence -- the guard trips only on
+--        a positive non-"C" string.
+--
+--      live-cs2-metamod-2026-12-31  LuaJIT / CS2 Metamod  pass
+--        CS2 with Metamod Lua (LuaJIT 2.1.1797059345): max with --no-bind-digest
+--        and anti-debug on, and balanced -- all nine [LPTEST] lines exact. The
+--        probe found loadstring/load present, string.dump behaving as stock, no
+--        debug library at all (the guard is inert), and no CompileString.
+--        Lesson: with no debug library the hook guard is inert, not armed --
+--        absence of the library is a clean pass, not a gap.
+--
 --    Entries are appended, never rewritten: v1 stays under v2, and the suite fails
 --    if a later entry is dated before an earlier one. The nine [LPTEST] lines are
 --    recorded verbatim in `CANARY_LINES` below ("9/9 exact" means those nine
@@ -761,6 +790,53 @@ local LEDGER = {
         lesson = "Luau has no debug.gethook, so the max guard cannot arm there -- a hidden "
             .. "build is refused outright rather than half-guarded, which is the honest "
             .. "answer on that host",
+    },
+
+    -- v3: three hosts re-run live on 2026-12-31, after the guard fixes landed
+    -- (#222, #223). CS2 joins the ledger as a new surface; the two 2026-12-29
+    -- entries stay where they are. Append-only, dates never backwards.
+    {
+        id = "live-gmod-2026-12-31",
+        surface = "GLua / Garry's Mod",
+        date = "2026-12-31",
+        outcome = "pass",
+        lines = CANARY_LINES,
+        detail = "the first max run refused with 'instrumentation detected': the loader "
+            .. "guard was tripping on the host's own CompileString adapter (GLua has no "
+            .. "loadstring/load); bind-digest lives on a forked beta3 build and gets the "
+            .. "documented refusal, so the run used --no-bind-digest. After #222 (the "
+            .. "same class of guard hardened again in #223): max with anti-debug on, "
+            .. "--no-bind-digest, on a live GMod host, build 2026.12.11 (GLua) -- all "
+            .. "nine lines exact on the server realm and on the client realm, no errors",
+        lesson = "the host's own compile adapter is not instrumentation -- a guard "
+            .. "downstream of CompileString has to expect the host's compile path",
+    },
+    {
+        id = "live-roblox-potassium-2026-12-31",
+        surface = "Luau / Roblox (Potassium executor)",
+        date = "2026-12-31",
+        outcome = "pass",
+        lines = CANARY_LINES,
+        detail = "Roblox via the Potassium executor: balanced passed 9/9 exact before "
+            .. "the fix; max refused with 'instrumentation detected' before #223. The "
+            .. "tester's probe found that Potassium's debug.getinfo is a polyfill "
+            .. "without a `what` field for C functions (debug.info says [C]). After "
+            .. "#223: max, anti-debug on, visible Luau build -- all nine lines exact",
+        lesson = "a missing what field is not evidence -- the guard trips only on a "
+            .. "positive non-'C' string",
+    },
+    {
+        id = "live-cs2-metamod-2026-12-31",
+        surface = "LuaJIT / CS2 Metamod",
+        date = "2026-12-31",
+        outcome = "pass",
+        lines = CANARY_LINES,
+        detail = "CS2 with Metamod Lua (LuaJIT 2.1.1797059345): max with --no-bind-digest "
+            .. "and anti-debug on, and balanced -- all nine lines exact. The probe found "
+            .. "loadstring/load present, string.dump behaving as stock, no debug library "
+            .. "at all (the guard is inert), and no CompileString",
+        lesson = "with no debug library the hook guard is inert, not armed -- absence "
+            .. "of the library is a clean pass, not a gap",
     },
 }
 

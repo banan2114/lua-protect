@@ -36,10 +36,11 @@ host exposes.
 | Lua 5.2 / 5.3 | `load` | yes | yes on a stock interpreter | no | CI differentials (5.2 and 5.3 built from source in CI; set `LUA52_BIN`/`LUA53_BIN` locally or those cases skip with a reason) |
 | Lua 5.4 (`--dialect cfxlua` or plain) | `load` | yes | yes on a stock interpreter | no | CI differentials |
 | Luau CLI (`--dialect luau`) | `load` | yes | yes on the stock CLI | no | CI differentials |
-| Garry's Mod (GLua) | `CompileString` | yes | yes | no | **live ledger**: `balanced` 9/9 both realms; `max` 9/9 plus a guard false positive, since fixed |
-| Roblox | `load` | visible only | **refused** | no | **live ledger**: visible builds 9/9, both presets |
+| Garry's Mod (GLua) | `CompileString` | yes | yes | no | **recorded live 2026-12-31**: `max` (anti-debug on, `--no-bind-digest`) 9/9 exact on the server and client realms, no errors; `balanced` 9/9 both realms since 2026-12-29; the 2026-12-29 guard false positive is fixed (#222, #223) |
+| Roblox | `load` | visible only | **refused** | no | **live ledger**: visible builds 9/9, both presets; Potassium executor recorded live 2026-12-31: `max` (anti-debug on, visible Luau build) 9/9 after #223 (`balanced` 9/9 before it) |
 | FiveM / FXServer (`--dialect cfxlua`) | `load` | expected yes | expected yes | no | **contract only**: the dialect is differential-tested against Lua 5.4, never run on an FXServer |
-| Executors (UNC `request`) | `load` | contract only | contract only | no | **contract only**: nothing has been run on an executor |
+| Executors (UNC `request`) | `load` | Potassium recorded live 2026-12-31 (visible Luau build); every other executor contract only | contract only | no | **Potassium recorded live 2026-12-31** (see the ledger: `max`, anti-debug on, visible Luau build, 9/9 after #223); every other executor remains **contract only** |
+| CS2 + Metamod Lua (LuaJIT 2.1.1797059345) | `loadstring` / `load` | yes | yes | not recorded | **recorded live 2026-12-31**: `max` (anti-debug on, `--no-bind-digest`) and `balanced`, 9/9 exact; probe: no `debug` library (the guard is inert), `string.dump` stock, no `CompileString` |
 
 "Hidden runtime: refused" is a property of the host, not of the build: a hidden
 build resolves every builtin at the call site and needs a route to the standard
@@ -120,9 +121,11 @@ discovers them mid-release:
 - **GMod online builds are unsupported**: `http.Fetch` is asynchronous and the
   transport contract is synchronous. Local (non-online) GMod builds are not
   affected.
-- **Executors are contract only**, and things a plain interpreter does not do are
-  unmeasured there, including whether the hidden runtime can reach a standard
-  library through an executor's global table.
+- **Executors other than Potassium are contract only** (Potassium is recorded
+  live 2026-12-31, `Luau / Roblox (Potassium executor)` in the ledger), and
+  things a plain interpreter does not do are unmeasured there, including
+  whether the hidden runtime can reach a standard library through an
+  executor's global table.
 - **The dialect catalogue**: constructs the builder cannot honour are catalogued
   per surface, with the build outcome, in [`docs/api.md`](api.md) and the suite
   header of [`tests/corpus.lua`](../tests/corpus.lua).

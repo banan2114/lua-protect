@@ -408,7 +408,10 @@ function M.junk_header(opts)
         "#define OX_JUNK_H",
         "",
         string.format("#define OX_JUNK_LEN %du", len),
-        string.format("#define OX_JUNK_SEED 0x%08Xu", seed),
+        -- %08X of a value LuaJIT's bit library returns signed would print
+        -- 0xFFFFFFFFEDA1551E, a 64-bit constant with a u suffix: normalise
+        -- before formatting so the header holds eight hex digits.
+        string.format("#define OX_JUNK_SEED 0x%08Xu", seed % 4294967296),
         "",
         -- __attribute__((used)): clang at -O2 can fold the strided stir loop into
         -- one volatile store, which leaves this array with no references and

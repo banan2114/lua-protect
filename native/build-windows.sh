@@ -67,9 +67,9 @@ fi
 
 # -static-libgcc keeps libgcc out of the imports: the artifact writes this DLL
 # to %TEMP% and loads it there, and Windows looks for dependencies next to the
-# DLL, not next to gcc. -ladvapi32 is RegGetValueA (the machine id), -lbcrypt is
-# ox_os_random (BCryptGenRandom) -- without it the link dies at
-# "undefined symbol: BCryptGenRandom". -fno-ident and the rest drop the build-id note and the
+# DLL, not next to gcc. -ladvapi32 and -lbcrypt are kept for an older ox.c:
+# this one resolves RegGetValueA and BCryptGenRandom by hash at run time, so
+# neither name reaches the import table. -fno-ident and the rest drop the build-id note and the
 # section that names the compiler, so a byte scan of the DLL says nothing
 # about how it was built. Same line as build-windows.bat. -Wl,--dynamicbase,
 # --nxcompat and --high-entropy-va are the PE hardening an MSVC build gets by

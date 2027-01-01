@@ -90,8 +90,11 @@ rem DLL, not next to gcc.
 rem -fno-ident: no "GCC: (Rev...)" string in the image. The rest of the flags
 rem drop the unwind tables, the build-id note and the section that names the
 rem compiler, so a byte scan of the DLL says nothing about how it was built.
-rem -ladvapi32 is RegGetValueA (the machine id), -lbcrypt is ox_os_random
-rem (BCryptGenRandom): without it the link dies at "undefined symbol".
+rem -ladvapi32 and -lbcrypt are kept for an older ox.c: this one resolves
+rem RegGetValueA and BCryptGenRandom by hash at run time, so nothing in it
+rem references an advapi32 or bcrypt symbol and neither name reaches the
+rem import table. A linker that only adds what is referenced simply ignores
+rem the two archives.
 rem -Wl,--dynamicbase,--nxcompat,--high-entropy-va is the PE hardening an
 rem MSVC build gets by default (ASLR with high entropy for 64-bit, DEP).
 rem --high-entropy-va needs binutils 2.31 or newer AND the 64-bit PE target:

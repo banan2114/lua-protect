@@ -173,15 +173,24 @@ static const char *ox_path_status(void);
 #  endif
 #endif
 
-#if defined(OX_LITERALS_INC) && OX_LITERALS_INC
-#  define OX_LIT_BUF(name) char name[OX_LIT_MAX + 1]
-#  define OX_LIT(name, id, lit) ox_lit((uint32_t)(id), (name), sizeof(name))
-static const char *ox_lit(uint32_t id, char *buf, size_t cap);
-#else
 #  ifndef OX_LIT_MAX
 #    define OX_LIT_MAX 64
 #  endif
-#  define OX_LIT_BUF(name) /* no buffer needed: the literal is the string */
+/* The buffer is declared in both builds on purpose. With the header it is where
+ * the decode lands; without it nothing needs it, and it is marked unused rather
+ * than made to disappear -- a macro whose whole body is a comment is not
+ * reliable everywhere (MSVC's traditional preprocessor left the invocation's
+ * arguments behind, and a site that reads the buffer directly then failed to
+ * compile in the plain build only). */
+#if defined(__GNUC__) || defined(__clang__)
+#  define OX_LIT_BUF(name) char name[OX_LIT_MAX + 1] __attribute__((unused))
+#else
+#  define OX_LIT_BUF(name) char name[OX_LIT_MAX + 1]
+#endif
+#if defined(OX_LITERALS_INC) && OX_LITERALS_INC
+#  define OX_LIT(name, id, lit) ox_lit((uint32_t)(id), (name), sizeof(name))
+static const char *ox_lit(uint32_t id, char *buf, size_t cap);
+#else
 #  define OX_LIT(name, id, lit) (lit)
 #endif
 
@@ -2856,8 +2865,6 @@ static int ox_data_seal_check(void)
     const unsigned char *cmds;
     const char *path;
     OX_LIT_BUF(domsg);
-    OX_LIT_BUF(text_seg);
-    OX_LIT_BUF(link_seg);
     FILE *file;
     unsigned char ehdr[32];
     uint64_t slot_off = 0, text_slot_off = 0;
@@ -2933,8 +2940,8 @@ static int ox_data_seal_check(void)
         if (size < 8) break;
         if (seg->cmd == LC_SEGMENT_64 && size >= sizeof(struct segment_command_64) &&
             seg->filesize > 0 &&
-            memcmp(seg->segname, text_seg, 7) != 0 &&
-            memcmp(seg->segname, link_seg, 11) != 0) {
+            memcmp(seg->segname, OX_LIT(text_seg, OX_S_SEG_TEXT, "__TEXT"), 7) != 0 &&
+            memcmp(seg->segname, OX_LIT(link_seg, OX_S_LINKEDIT, "LINKEDIT"), 11) != 0) {
             off = seg->fileoff;
             filesz = seg->filesize;
             ox_wipe(le8, sizeof(le8));

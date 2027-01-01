@@ -1105,9 +1105,25 @@ os.exit(ok and 0 or 1)
         local ffi_ok, ffi = pcall(require, "ffi")
         if ffi_ok then
             pcall(ffi.cdef, [[int ox_abi(void); int ox_guard(void);]])
+            pcall(ffi.cdef, [[int ox_hwid(unsigned char *out);]])
             local a, b = ffi.load(plain), ffi.load(masked)
             assert(a.ox_abi() == b.ox_abi(), "the masked module answers a different ABI")
             assert(b.ox_guard() == 0, "the masked module failed its own guard")
+            -- ox_hwid is the row that notices a table keyed to the wrong
+            -- secret: the machine id is read through the table in the masked
+            -- build, so a mask from another key turns that open() into a miss
+            -- and the answer drops to the fallback material (rc 1, other
+            -- bytes) while ox_abi and ox_guard stay green. Compare the return
+            -- code and all 16 bytes.
+            local hwid_plain = ffi.new("unsigned char[16]")
+            local hwid_masked = ffi.new("unsigned char[16]")
+            local rc_plain = a.ox_hwid(hwid_plain)
+            local rc_masked = b.ox_hwid(hwid_masked)
+            assert(rc_plain == rc_masked, string.format(
+                "ox_hwid answers rc %d from the plain module and %d from the masked one",
+                rc_plain, rc_masked))
+            assert(ffi.string(hwid_plain, 16) == ffi.string(hwid_masked, 16),
+                "the masked module reports a different 16-byte hardware id than the plain one")
         end
 
         -- The table is a function of (secret, ox.c): same secret, same bytes;

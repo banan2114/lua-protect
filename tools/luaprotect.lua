@@ -3593,6 +3593,16 @@ local function protect_impl(source, options)
             end
             file:write(native_mod.literals_header(secret, sites, maxlen))
             file:close()
+        elseif resolved.native_cc then
+            -- Nothing in this build wants the table, and a table left next to
+            -- ox.c is not inert: __has_include picks it up, and one drawn for a
+            -- different secret decodes garbage -- the module loads, ox_abi and
+            -- ox_guard are fine, and ox_hwid quietly reports the wrong bytes.
+            -- Same rule as ox_text.h and ox_payload.inc: a build that is not
+            -- using the header does not leave one lying next to ox.c. Only when
+            -- this build really compiles ox.c, so a plain artifact build cannot
+            -- delete a file it never looked at.
+            os.remove(resolved.native_literals_inc or "native/ox_literals.inc")
         end
         if resolved.native_mut then
             native.mut = true

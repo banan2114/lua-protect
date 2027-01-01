@@ -40,6 +40,14 @@ if not exist secret.key (
     luajit ..\tools\native.lua gen secret.key || goto :error
 )
 luajit ..\tools\native.lua header secret.key ox_secret.h || goto :error
+rem A literal table left next to ox.c is picked up by __has_include whatever
+rem secret drew it, and one drawn for another key decodes garbage: the module
+rem loads, ox_abi and ox_guard are fine, ox_hwid quietly reports the wrong
+rem bytes. Redraw it for this secret.key, or leave it absent -- the module then
+rem keeps its literals in .rodata. Same rule the Makefile applies.
+if exist ox_literals.inc (
+    luajit ..\tools\native.lua literals --out ox_literals.inc --src ox.c --key secret.key || goto :error
+)
 
 rem Visual Studio's cl is only on PATH inside the "x64 Native Tools" prompt.
 where cl >nul 2>nul

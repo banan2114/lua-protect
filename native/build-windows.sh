@@ -57,6 +57,15 @@ fi
 # swapped in from the server can never leave a stale header behind.
 "$LUAJIT" ../tools/native.lua header secret.key ox_secret.h
 
+# A literal table left next to ox.c is picked up by __has_include whatever
+# secret drew it, and one drawn for another key decodes garbage: the module
+# loads, ox_abi and ox_guard are fine, ox_hwid quietly reports the wrong bytes.
+# Redraw it for this secret.key, or leave it absent -- the module then keeps its
+# literals in .rodata. Same rule the Makefile applies.
+if [ -f ox_literals.inc ]; then
+    "$LUAJIT" ../tools/native.lua literals --out ox_literals.inc --src ox.c --key secret.key
+fi
+
 if ! command -v "$CC" >/dev/null 2>&1; then
     echo "error: no cross compiler '$CC' on PATH." >&2
     echo "Debian/Ubuntu: sudo apt install gcc-mingw-w64-x86-64" >&2

@@ -85,8 +85,11 @@ static size_t g_secret_page_len = 0;
  * writable global copy to breakpoint: the mask is derived from the module secret
  * at run time and each call site owns its bytes.
  *
- * Without the header the macro is the literal itself, byte for byte, so a plain
- * `make native` builds exactly what it built before. */
+ * Without the table the same call returns the literal it was handed: a plain
+ * `make native` decodes nothing and reads exactly like the masked one, but it is
+ * not the old binary -- Phase A also changed the export and import surfaces
+ * around it. Same text, same answers, different file; tests/native.lua compares
+ * ox_abi, ox_guard and ox_hwid across the two builds instead of a checksum. */
 #if defined(__has_include)
 #  if __has_include("ox_literals.inc")
 #    include "ox_literals.inc"

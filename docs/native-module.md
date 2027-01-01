@@ -181,7 +181,21 @@ was there before.
   the decoded text: the only copy that ever exists is on the caller's stack.
   That matters for the hot separators (`HKDF` info strings are rebuilt for
   every unwrap) as much as for the cold paths. Without the header every site
-  falls back to its literal, so the build is byte-for-byte the old one.
+  falls back to its literal: the plain build decodes nothing, ships the same
+  text it always did, and answers exactly what the masked one answers -- it is
+  not the same file, though. Phase A also took three names out of the export
+  table and two names out of the Windows import table, so "no header" means the
+  literal path, not the old binary. What is promised is the behaviour and the
+  text, and `tests/native.lua` compares the two builds on `ox_abi`, `ox_guard`
+  and `ox_hwid` rather than on a checksum.
+
+  The table is keyed to the module secret, so a table left next to `ox.c` is
+  only valid for the secret in `ox_secret.h`. Any build that compiles `ox.c`
+  redraws one that is on disk (the `Makefile`, `build-windows.sh`,
+  `build-windows.bat`) instead of trusting its timestamp, and a builder run that
+  does not ask for literals removes it -- a table drawn for another secret
+  produces a module that loads, passes `ox_abi` and `ox_guard`, and then quietly
+  reports the wrong hardware id.
 - **The export table (`--native-names`, and this round's audit).** An export
   list is a table of contents: 36 speaking names told a reader which function
   to open first. The audit walked every name against the runtime templates,

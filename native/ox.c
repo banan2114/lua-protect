@@ -2909,6 +2909,8 @@ static int ox_data_seal_check(void)
     const unsigned char *cmds;
     const char *path;
     OX_LIT_BUF(domsg);
+    OX_LIT_BUF(text_seg);
+    OX_LIT_BUF(link_seg);
     FILE *file;
     unsigned char ehdr[32];
     uint64_t slot_off = 0, text_slot_off = 0;

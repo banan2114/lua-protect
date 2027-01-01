@@ -74,6 +74,81 @@ static int g_secret_state = 0;      /* 0 = not built yet, 1 = live, -1 = wiped *
 static void *g_secret_page = NULL;
 static size_t g_secret_page_len = 0;
 
+/* --native-literals: the module's own strings, out of .rodata.
+ *
+ * Every runtime literal below is written OX_LIT(buf, OX_S_<name>, "text"):
+ * `buf` is a stack buffer belonging to the calling function, and the literal is
+ * the plain build's copy of the text. A module compiled with the builder's
+ * ox_literals.inc (tools/native.lua literals) decodes the text from a masked
+ * table into that buffer instead -- so `strings` on the module shows neither the
+ * error text nor the HKDF separators nor the registry paths, and there is no
+ * writable global copy to breakpoint: the mask is derived from the module secret
+ * at run time and each call site owns its bytes.
+ *
+ * Without the header the macro is the literal itself, byte for byte, so a plain
+ * `make native` builds exactly what it built before. */
+#if defined(__has_include)
+#  if __has_include("ox_literals.inc")
+#    include "ox_literals.inc"
+#  endif
+#endif
+
+#  ifndef OX_LIT_MAX
+#    define OX_LIT_MAX 64
+#  endif
+/* A site asks for a buffer and then asks for the string:
+ *
+ *     OX_LIT_BUF(tag_sep);
+ *     ... OX_LIT(tag_sep, OX_S_LP2_WRAP_TAG, "LP2-WRAP-TAG-v1|") ...
+ *
+ * Both calls are the same in every build, and ox_lit() is a real function in
+ * both -- one decodes into the caller's buffer, the other hands back the
+ * literal it was given. That shape is deliberate: the earlier version defined
+ * OX_LIT_BUF() to nothing when the header was absent and relied on the
+ * compiler not to expand an unused macro argument. MSVC's traditional
+ * preprocessor does expand it, so the plain build failed on the one platform
+ * whose module cannot be built in this sandbox. A function call cannot be
+ * mis-expanded, costs nothing after inlining, and keeps the rule the mechanism
+ * exists for: the only plaintext copy is the caller's own stack frame. */
+#  define OX_LIT_BUF(name) char name[OX_LIT_MAX + 1]
+#  define OX_LIT(name, id, lit) ox_lit((uint32_t)(id), (name), sizeof(name), (lit))
+static const char *ox_lit(uint32_t id, char *buf, size_t cap, const char *plain);
+
+#if !(defined(OX_LITERALS_INC) && OX_LITERALS_INC)
+/* Without the table the ids are never read -- they only have to exist, because
+ * the site macro passes one in every build (a function call cannot be
+ * selectively mis-expanded the way an unused macro argument can). One #define
+ * per site, kept in step with the generator by the plain build itself: a site
+ * whose id is missing here fails to compile on the next plain build, which is
+ * every CI job. */
+#  define OX_S_RB 0
+#  define OX_S_URANDOM 0
+#  define OX_S_REG_PATH 0
+#  define OX_S_REG_MACHINEGUID 0
+#  define OX_S_VOLUME_C 0
+#  define OX_S_MACHINE_ID 0
+#  define OX_S_DBUS_MACHINE_ID 0
+#  define OX_S_SEG_TEXT 0
+#  define OX_S_LINKEDIT 0
+#  define OX_S_DOM_TEXT 0
+#  define OX_S_DOM_DATA 0
+#  define OX_S_DELETED 0
+#  define OX_S_KERNEL32 0
+#  define OX_S_BCRYPT_DLL 0
+#  define OX_S_ADVAPI32_DLL 0
+#  define OX_S_LEASE_MAGIC 0
+#  define OX_S_LP2_WRAP_LABEL 0
+#  define OX_S_LP2_WRAP_TAG 0
+#  define OX_S_LP2_WRAP_STREAM 0
+#  define OX_S_PAYLOAD_MAGIC 0
+#  define OX_S_PKG_LABEL_PAY 0
+#  define OX_S_PAY_REQ_LABEL 0
+#  define OX_S_PKG_LABEL_PKG 0
+#  define OX_S_PKG_TAG_LABEL 0
+#  define OX_S_PKG_STREAM_LABEL 0
+#  define OX_S_PKG_MAGIC 0
+#endif
+
 #if !defined(_WIN32)
 /* --------------------------------------------------------- raw syscalls ---
  * The import table was the last part of this module that described it out
@@ -153,81 +228,6 @@ static LONG ox_win_reg_sz(const char *subkey, const char *value, char *out, DWOR
 static const char *ox_path_auxv(void);
 static const char *ox_path_maps(void);
 static const char *ox_path_status(void);
-
-/* --native-literals: the module's own strings, out of .rodata.
- *
- * Every runtime literal below is written OX_LIT(buf, OX_S_<name>, "text"):
- * `buf` is a stack buffer belonging to the calling function, and the literal is
- * the plain build's copy of the text. A module compiled with the builder's
- * ox_literals.inc (tools/native.lua literals) decodes the text from a masked
- * table into that buffer instead -- so `strings` on the module shows neither the
- * error text nor the HKDF separators nor the registry paths, and there is no
- * writable global copy to breakpoint: the mask is derived from the module secret
- * at run time and each call site owns its bytes.
- *
- * Without the header the macro is the literal itself, byte for byte, so a plain
- * `make native` builds exactly what it built before. */
-#if defined(__has_include)
-#  if __has_include("ox_literals.inc")
-#    include "ox_literals.inc"
-#  endif
-#endif
-
-#  ifndef OX_LIT_MAX
-#    define OX_LIT_MAX 64
-#  endif
-/* A site asks for a buffer and then asks for the string:
- *
- *     OX_LIT_BUF(tag_sep);
- *     ... OX_LIT(tag_sep, OX_S_LP2_WRAP_TAG, "LP2-WRAP-TAG-v1|") ...
- *
- * Both calls are the same in every build, and ox_lit() is a real function in
- * both -- one decodes into the caller's buffer, the other hands back the
- * literal it was given. That shape is deliberate: the earlier version defined
- * OX_LIT_BUF() to nothing when the header was absent and relied on the
- * compiler not to expand an unused macro argument. MSVC's traditional
- * preprocessor does expand it, so the plain build failed on the one platform
- * whose module cannot be built in this sandbox. A function call cannot be
- * mis-expanded, costs nothing after inlining, and keeps the rule the mechanism
- * exists for: the only plaintext copy is the caller's own stack frame. */
-#  define OX_LIT_BUF(name) char name[OX_LIT_MAX + 1]
-#  define OX_LIT(name, id, lit) ox_lit((uint32_t)(id), (name), sizeof(name), (lit))
-static const char *ox_lit(uint32_t id, char *buf, size_t cap, const char *plain);
-
-#if !(defined(OX_LITERALS_INC) && OX_LITERALS_INC)
-/* Without the table the ids are never read -- they only have to exist, because
- * the site macro passes one in every build (a function call cannot be
- * selectively mis-expanded the way an unused macro argument can). One #define
- * per site, kept in step with the generator by the plain build itself: a site
- * whose id is missing here fails to compile on the next plain build, which is
- * every CI job. */
-#  define OX_S_RB 0
-#  define OX_S_URANDOM 0
-#  define OX_S_REG_PATH 0
-#  define OX_S_REG_MACHINEGUID 0
-#  define OX_S_VOLUME_C 0
-#  define OX_S_MACHINE_ID 0
-#  define OX_S_DBUS_MACHINE_ID 0
-#  define OX_S_SEG_TEXT 0
-#  define OX_S_LINKEDIT 0
-#  define OX_S_DOM_TEXT 0
-#  define OX_S_DOM_DATA 0
-#  define OX_S_DELETED 0
-#  define OX_S_KERNEL32 0
-#  define OX_S_BCRYPT_DLL 0
-#  define OX_S_ADVAPI32_DLL 0
-#  define OX_S_LEASE_MAGIC 0
-#  define OX_S_LP2_WRAP_LABEL 0
-#  define OX_S_LP2_WRAP_TAG 0
-#  define OX_S_LP2_WRAP_STREAM 0
-#  define OX_S_PAYLOAD_MAGIC 0
-#  define OX_S_PKG_LABEL_PAY 0
-#  define OX_S_PAY_REQ_LABEL 0
-#  define OX_S_PKG_LABEL_PKG 0
-#  define OX_S_PKG_TAG_LABEL 0
-#  define OX_S_PKG_STREAM_LABEL 0
-#  define OX_S_PKG_MAGIC 0
-#endif
 
 /* ox_fopen_rb(path): the mode itself comes from the literal table when the
  * build carries one, so the two characters are not a marker in .rodata. */

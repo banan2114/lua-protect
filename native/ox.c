@@ -176,24 +176,58 @@ static const char *ox_path_status(void);
 #  ifndef OX_LIT_MAX
 #    define OX_LIT_MAX 64
 #  endif
-/* The buffer is declared in both builds on purpose. With the header it is where
- * the decode lands; without it nothing needs it, and it is marked unused rather
- * than made to disappear -- a macro whose whole body is a comment is not
- * reliable everywhere (MSVC's traditional preprocessor left the invocation's
- * arguments behind, and a site that reads the buffer directly then failed to
- * compile in the plain build only). */
-#if defined(__GNUC__) || defined(__clang__)
-#  define OX_LIT_BUF(name) char name[OX_LIT_MAX + 1] __attribute__((unused))
-#else
+/* A site asks for a buffer and then asks for the string:
+ *
+ *     OX_LIT_BUF(tag_sep);
+ *     ... OX_LIT(tag_sep, OX_S_LP2_WRAP_TAG, "LP2-WRAP-TAG-v1|") ...
+ *
+ * Both calls are the same in every build, and ox_lit() is a real function in
+ * both -- one decodes into the caller's buffer, the other hands back the
+ * literal it was given. That shape is deliberate: the earlier version defined
+ * OX_LIT_BUF() to nothing when the header was absent and relied on the
+ * compiler not to expand an unused macro argument. MSVC's traditional
+ * preprocessor does expand it, so the plain build failed on the one platform
+ * whose module cannot be built in this sandbox. A function call cannot be
+ * mis-expanded, costs nothing after inlining, and keeps the rule the mechanism
+ * exists for: the only plaintext copy is the caller's own stack frame. */
 #  define OX_LIT_BUF(name) char name[OX_LIT_MAX + 1]
-#endif
-#if defined(OX_LITERALS_INC) && OX_LITERALS_INC
-#  define OX_LIT(name, id, lit) ox_lit((uint32_t)(id), (name), sizeof(name))
-static const char *ox_lit(uint32_t id, char *buf, size_t cap);
-#else
-#  define OX_LIT(name, id, lit) (lit)
-#endif
+#  define OX_LIT(name, id, lit) ox_lit((uint32_t)(id), (name), sizeof(name), (lit))
+static const char *ox_lit(uint32_t id, char *buf, size_t cap, const char *plain);
 
+#if !(defined(OX_LITERALS_INC) && OX_LITERALS_INC)
+/* Without the table the ids are never read -- they only have to exist, because
+ * the site macro passes one in every build (a function call cannot be
+ * selectively mis-expanded the way an unused macro argument can). One #define
+ * per site, kept in step with the generator by the plain build itself: a site
+ * whose id is missing here fails to compile on the next plain build, which is
+ * every CI job. */
+#  define OX_S_RB 0
+#  define OX_S_URANDOM 0
+#  define OX_S_REG_PATH 0
+#  define OX_S_REG_MACHINEGUID 0
+#  define OX_S_VOLUME_C 0
+#  define OX_S_MACHINE_ID 0
+#  define OX_S_DBUS_MACHINE_ID 0
+#  define OX_S_SEG_TEXT 0
+#  define OX_S_LINKEDIT 0
+#  define OX_S_DOM_TEXT 0
+#  define OX_S_DOM_DATA 0
+#  define OX_S_DELETED 0
+#  define OX_S_KERNEL32 0
+#  define OX_S_BCRYPT_DLL 0
+#  define OX_S_ADVAPI32_DLL 0
+#  define OX_S_LEASE_MAGIC 0
+#  define OX_S_LP2_WRAP_LABEL 0
+#  define OX_S_LP2_WRAP_TAG 0
+#  define OX_S_LP2_WRAP_STREAM 0
+#  define OX_S_PAYLOAD_MAGIC 0
+#  define OX_S_PKG_LABEL_PAY 0
+#  define OX_S_PAY_REQ_LABEL 0
+#  define OX_S_PKG_LABEL_PKG 0
+#  define OX_S_PKG_TAG_LABEL 0
+#  define OX_S_PKG_STREAM_LABEL 0
+#  define OX_S_PKG_MAGIC 0
+#endif
 
 /* ox_fopen_rb(path): the mode itself comes from the literal table when the
  * build carries one, so the two characters are not a marker in .rodata. */
@@ -527,10 +561,11 @@ static uint32_t ox_lit_seed(uint32_t id)
     return seed ? seed : 0x1b873593u;
 }
 
-static const char *ox_lit(uint32_t id, char *buf, size_t cap)
+static const char *ox_lit(uint32_t id, char *buf, size_t cap, const char *plain)
 {
     uint32_t x, off, i;
     unsigned len;
+    (void)plain;
     if (!buf || cap == 0) return buf;
     if (id >= (uint32_t)OX_LIT_COUNT) { buf[0] = 0; return buf; }
     off = (uint32_t)((unsigned short)(ox_lit_off[id] ^
@@ -544,6 +579,15 @@ static const char *ox_lit(uint32_t id, char *buf, size_t cap)
     }
     buf[len] = 0;
     return buf;
+}
+#else
+/* No table in this build: the literal the site passed is the answer, and the
+ * buffer the site declared stays untouched (it is passed, so no compiler calls
+ * it unused). Inlined to nothing at any optimisation level. */
+static const char *ox_lit(uint32_t id, char *buf, size_t cap, const char *plain)
+{
+    (void)id; (void)buf; (void)cap;
+    return plain;
 }
 #endif
 

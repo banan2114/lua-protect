@@ -234,6 +234,84 @@ was there before.
   guard's scan stride (`48 + seed % 32`). Without the header both macros are
   `((void)0)` and the functions are the plain ones.
 
+- **Its own decisions (`--native-vm`, Phase B).** The checks a reader wants to
+  find are branches, and a branch is easy to read: `for i in 0..31: bad |=
+  a[i]^b[i]`, then `if bad return -1` -- a patcher needs one look, not one
+  afternoon. With `--native-vm` three of those decisions are no longer C. They
+  are programs for a small register machine (`oxvm`) that is part of the module:
+  21 opcodes (load-immediate, move, add/sub/xor/and/multiply, shift/rotate,
+  byte load and store, compare, five branches, decrement-and-branch, halt), eight
+  32-bit registers, and buffers the C wrapper marshals in. `native/ox_vm.inc`
+  carries the programs; the interpreter is in `ox.c` and has no strings, no call
+  graph and nothing that names what it is deciding.
+
+  What is virtualised:
+
+  - **the seal and guard tag compare** -- every `ox_text_seal_check` /
+    `ox_data_seal_check` site, 32 bytes each, in all four places a digest is
+    compared;
+  - **the frame decision of `unpack_core`** -- "did this frame authenticate?",
+    once per frame, on the two numbers the C digest produced;
+  - **the lease decision of `lease2_verify`** -- "is this lease lapsed?", the
+    compare that decides whether an activation runs at all.
+
+  What is not, and why: the **per-byte keystream of `unpack_core`** was written
+  for the machine first and measured at **4.3-5.2x** the C time on the unpack
+  path -- the interpreter spends about 1.5 ns per instruction and that loop is
+  21 of them per byte -- which is over the budget Phase B was given. The block
+  boundary moved instead of the number: the machine runs the *decision* per
+  frame, C runs the arithmetic that feeds it, and the unpack path is back to
+  **0.99-1.04x** (both measurements are in the PR). `ox_secure_unwrap` has no
+  keystream block of its own -- its 32 bytes come from HMAC-SHA256 -- so there
+  was nothing shared to move, and HMAC/SHA stay C.
+
+  Three things make the programs this build's alone. Every opcode *byte* is a
+  permutation of the canonical alphabet drawn from the module secret, so one
+  listing assembles to different bytes in two builds and the module's own
+  disassembly starts with arbitrary mnemonics. The program blob is masked with
+  the numeric table's keystream (FNV-1a over the secret, mixed, one xorshift32
+  word per four bytes), so a copy of the header without the key decodes to
+  noise. And the header carries a **pairing word** -- a 32-bit function of the
+  secret, deliberately not the mask state -- that the module checks before it
+  decodes a single byte: a header drawn for another secret is a fault on every
+  call rather than a coincidence. A fault is never an answer that says "clean":
+  the seal compare reads it as "different", the frame decision as "not
+  authenticated", the lease decision as "lapsed".
+
+  There is no fallback path. The builder passes `-DOX_VM` for every build it was
+  asked to harden, and `ox.c` fails to compile when the macro is set and the
+  header is missing (`#error`, the same rule `--native-names` learned), so a
+  missing header cannot silently ship the C cores. A plain `make native` with no
+  header on disk still builds the ordinary module. The header is keyed by the
+  secret: the builder rewrites it on every run, starts from a build that does not
+  want it by deleting a leftover one, and the `Makefile`, `build-windows.sh` and
+  `build-windows.bat` redraw it before every compile that touches `ox.c`.
+
+  **B4, one more slice per call.** In a sealed build (`--native-sealed`) the
+  guard already re-hashed one 256-byte slice of `.text` every sixteen calls;
+  with Phase B it re-verifies one slice on *every* call, using the same seed,
+  stride and round-robin the cadence check uses, so the whole segment is swept
+  sixteen times sooner. A disagreement is deliberately **not** a new refusal:
+  it folds into `g_tamper` through the existing `ox_tamper_*` sensors, and the
+  punishment is what `g_tamper` already means everywhere -- every key derived
+  after that point is wrong, so the artifact decodes into garbage. A refusal
+  there would be one more branch to find and switch off; a poisoned key is not
+  a branch at all. A clean process reaches none of it: the slice matches,
+  nothing is folded, `ox_guard` answers exactly what it answered before, and
+  the tamper tests under `OX_TEST` are unchanged.
+
+  **The cost.** The machine runs only decisions, so what it costs is a fixed
+  sum per frame -- about a hundred nanoseconds, mostly the pairing check and the
+  decode of the program -- and nothing per byte: 1.00x on a single-frame payload,
+  1.01x with 1 KB frames, 1.04x with 256 B frames, measured on unpacked frames
+  with the harness in the PR (which prints its own noise floor, plain against
+  plain, beside every row). Smaller frames are not something the builder emits
+  (`payload_frame_bytes` is 16 KB by default and 1 KB in the preset), and even at
+  64 B the fixed cost is 1.12x -- a fifth of the phase's 2x budget. The
+  once-per-process seal check pays a few hundred instructions more. In exchange the `.so` no longer contains the
+  compare that says "tampered" or the branch that says "expired": it contains
+  an interpreter and a masked blob, and the blob is different in every build.
+
 **The ceiling.** None of this is encryption of code, and it is not meant to
 be. A local binary is readable by whoever runs it: the decoder is in the file,
 the masked table is in the file, and a debugger holding the process while
@@ -243,8 +321,13 @@ search for, no export named after the interesting function, no import that says
 "randomness" or "registry" -- and that no two builds agree on what they look
 like, so a hash, a YARA rule or an AV signature written for one module does not
 match the next. The price of the analysis goes up; the answer stays reachable.
-Phase B (the VM in front of the sensitive cores) is the next step, and it does
-not change that ceiling either.
+Phase B (the interpreter in front of three of the module's decisions) does not
+change that ceiling, and it is not supposed to: the interpreter is in the file,
+the program blob is in the file, and a debugger holding the process while a
+program runs sees it decide. What it removes is the shape -- the compare and
+the branch a reader used to find by looking for the loop -- and it leaves a
+machine that has to be understood before the loop can be read out of it. A VM
+is a cost, not a boundary.
 
 ## Notes
 

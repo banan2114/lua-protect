@@ -229,12 +229,24 @@ $(NATIVE_DIR)/ox_literals.inc: FORCE $(NATIVE_DIR)/ox.c $(NATIVE_DIR)/secret.key
 	$(LUAJIT) tools/native.lua literals --out $(NATIVE_DIR)/ox_literals.inc --src $(NATIVE_DIR)/ox.c --key $(NATIVE_DIR)/secret.key
 endif
 
+# --native-vm: the oxvm programs (Phase B). Redrawn on every build that compiles
+# ox.c, for the same reason the literal table is: the header is keyed by the
+# secret, and a header drawn for another key decodes to noise -- the module
+# loads, ox_abi and ox_guard answer, and every payload is refused as damaged.
+# mtime cannot tell a correct header from a wrong one; the key can. Opt-in by
+# presence, exactly like ox_literals.inc: with no ox_vm.inc on disk nothing is
+# generated and the module keeps the C cores.
+ifneq ($(wildcard $(NATIVE_DIR)/ox_vm.inc),)
+$(NATIVE_DIR)/ox_vm.inc: FORCE $(NATIVE_DIR)/ox.c $(NATIVE_DIR)/secret.key
+	$(LUAJIT) tools/native.lua vm --out $(NATIVE_DIR)/ox_vm.inc --key $(NATIVE_DIR)/secret.key
+endif
+
 $(NATIVE_DIR)/.ox_test_stamp: FORCE
 	@printf '%s\n' "$(OX_TEST)" | cmp -s - $@ || printf '%s\n' "$(OX_TEST)" > $@
 
 FORCE:
 
-$(NATIVE_LIB): $(NATIVE_DIR)/ox.c $(NATIVE_DIR)/.ox_test_stamp $(NATIVE_DIR)/ox_secret.h $(wildcard $(NATIVE_DIR)/ox_rt.inc) $(wildcard $(NATIVE_DIR)/ox_build.inc) $(wildcard $(NATIVE_DIR)/ox_payload.inc) $(wildcard $(NATIVE_DIR)/ox_num.inc) $(wildcard $(NATIVE_DIR)/ox_literals.inc)
+$(NATIVE_LIB): $(NATIVE_DIR)/ox.c $(NATIVE_DIR)/.ox_test_stamp $(NATIVE_DIR)/ox_secret.h $(wildcard $(NATIVE_DIR)/ox_rt.inc) $(wildcard $(NATIVE_DIR)/ox_build.inc) $(wildcard $(NATIVE_DIR)/ox_payload.inc) $(wildcard $(NATIVE_DIR)/ox_num.inc) $(wildcard $(NATIVE_DIR)/ox_literals.inc) $(wildcard $(NATIVE_DIR)/ox_vm.inc)
 	@# a seal describes exactly one linked file: left behind, it would make the next
 	@# plain build fail its own guard ("bad payload" with no visible reason)
 	-$(OX_RM) $(NATIVE_DIR)/ox_text.h
@@ -250,7 +262,7 @@ $(NATIVE_LIB): $(NATIVE_DIR)/ox.c $(NATIVE_DIR)/.ox_test_stamp $(NATIVE_DIR)/ox_
 # file it never builds as intermediate and delete it on the way out. It is not
 # ours to remove: --native-names drew it for exactly this compile.
 .SECONDARY: $(NATIVE_DIR)/ox_names.h
-native-named: $(wildcard $(NATIVE_DIR)/ox_literals.inc) ## Rebuild the module with the export name map from native/ox_names.h
+native-named: $(wildcard $(NATIVE_DIR)/ox_literals.inc) $(wildcard $(NATIVE_DIR)/ox_vm.inc) ## Rebuild the module with the export name map from native/ox_names.h
 	@test -f $(NATIVE_DIR)/ox_names.h || { \
 		echo "native-named: $(NATIVE_DIR)/ox_names.h is missing -- it is drawn per build by --native-names"; \
 		exit 1; }
@@ -260,7 +272,7 @@ native-named: $(wildcard $(NATIVE_DIR)/ox_literals.inc) ## Rebuild the module wi
 
 native-secret: $(NATIVE_DIR)/secret.key ## Generate the native secret only
 
-native-lua: $(NATIVE_DIR)/secret.key $(wildcard $(NATIVE_DIR)/ox_literals.inc) ## Build native/ox.so with luaopen_ox for Lua 5.2/5.3/5.4 (set LUA_INC)
+native-lua: $(NATIVE_DIR)/secret.key $(NATIVE_DIR)/ox_secret.h $(wildcard $(NATIVE_DIR)/ox_literals.inc) $(wildcard $(NATIVE_DIR)/ox_vm.inc) ## Build native/ox.so with luaopen_ox for Lua 5.2/5.3/5.4 (set LUA_INC)
 	cc -O2 -fPIC -shared -I$(NATIVE_DIR) -I$(or $(LUA_INC),/usr/include/lua5.4) \
 		$(NATIVE_DIR)/ox.c $(NATIVE_DIR)/ox_lua.c -o $(NATIVE_DIR)/ox.so
 
@@ -269,7 +281,7 @@ native-lua: $(NATIVE_DIR)/secret.key $(wildcard $(NATIVE_DIR)/ox_literals.inc) #
 # nothing a signature can match on. ox_abi and luaopen_ox keep their names (the
 # handshake and the loader convention); see docs/native-module.md.
 # The header must exist: `luajit tools/native.lua names native/ox_names.h`.
-native-lua-named: $(NATIVE_DIR)/secret.key $(wildcard $(NATIVE_DIR)/ox_literals.inc) ## Adapter build with the export aliases from native/ox_names.h
+native-lua-named: $(NATIVE_DIR)/secret.key $(NATIVE_DIR)/ox_secret.h $(wildcard $(NATIVE_DIR)/ox_literals.inc) $(wildcard $(NATIVE_DIR)/ox_vm.inc) ## Adapter build with the export aliases from native/ox_names.h
 	@test -f $(NATIVE_DIR)/ox_names.h || { \
 		echo "native-lua-named: $(NATIVE_DIR)/ox_names.h is missing -- draw it with"; \
 		echo "  luajit tools/native.lua names $(NATIVE_DIR)/ox_names.h"; \

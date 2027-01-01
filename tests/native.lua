@@ -92,7 +92,11 @@ local function compile_or_die(command, out_path)
     error("compiler failed for " .. out_path .. ":\n" .. out, 2)
 end
 
-local function build_module(out_path, secret_path, define, inc, payload_inc, names)
+-- vm: build the module around native/ox_vm.inc (Phase B) and compile it with
+-- -DOX_VM, exactly like the builder does. Without it the module must not see a
+-- VM header at all -- a leftover one is removed here, so a test that says
+-- "plain" really is plain.
+local function build_module(out_path, secret_path, define, inc, payload_inc, names, vm)
     -- The headers must sit next to the .c file: both are quoted includes.
     local work = DIR .. "/build"
     local key = read_file(secret_path)
@@ -105,7 +109,14 @@ local function build_module(out_path, secret_path, define, inc, payload_inc, nam
     os.remove(work .. "/ox_rt.inc")
     os.remove(work .. "/ox_payload.inc")
     os.remove(work .. "/ox_names.h")
+    os.remove(work .. "/ox_vm.inc")
     if names then write_file(work .. "/ox_names.h", names) end
+    if vm then
+        -- vm = true draws this secret's header; a string is a header to compile
+        -- against on purpose (the foreign-header pairing test).
+        write_file(work .. "/ox_vm.inc", type(vm) == "string" and vm or native.vm_header(key))
+        define = (define or "") .. " -DOX_VM"
+    end
     if inc then write_file(work .. "/ox_rt.inc", inc) end
     if payload_inc then write_file(work .. "/ox_payload.inc", payload_inc) end
     assert(sh(COMPILER .. " -O2 -fPIC " .. SHARED .. " " .. (define or "") .. " -o '" .. out_path ..
@@ -616,6 +627,283 @@ else
             end
         end
     end)
+
+    -- ------------------------------------------------------------ Phase B ---
+    -- The oxvm build: the seal compare, the frame decision and the lease
+    -- decision run in the bytecode machine (native/ox_vm.inc) instead of C.
+    -- Pinned here: a VM build answers exactly like the plain one; a blob that
+    -- was built for another key is refused instead of decoded; a truncated one
+    -- is refused instead of decoded or crashed on; a module compiled against a
+    -- header from another secret refuses everything (fail-closed); and a VM
+    -- build whose header is missing does not compile at all.
+
+    local VM_ALPHA = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+    local function b64_encode(s, alpha)
+        local out = {}
+        for i = 1, #s, 3 do
+            local v = (s:byte(i) or 0) * 65536 + (s:byte(i + 1) or 0) * 256 +
+                (s:byte(i + 2) or 0)
+            local chunk = {}
+            for k = 4, 1, -1 do
+                local idx = v % 64
+                chunk[k] = alpha:sub(idx + 1, idx + 1)
+                v = math.floor(v / 64)
+            end
+            out[#out + 1] = table.concat(chunk)
+        end
+        return table.concat(out)
+    end
+
+    local function frame_stream(s, key)
+        local bxor, lshift, rshift = bit.bxor, bit.lshift, bit.rshift
+        local out = {}
+        local x = key % 4294967296
+        if x == 0 then x = 1 end
+        for i = 1, #s do
+            x = bxor(x, lshift(x, 13))
+            x = bxor(x, rshift(x, 17))
+            x = bxor(x, lshift(x, 5))
+            out[i] = string.char(bxor(s:byte(i), x % 256))
+        end
+        return table.concat(out)
+    end
+
+    local function frame_digest(s, key)
+        local h = 5381
+        for i = 1, #s do h = (h * 31 + s:byte(i) + (key or 0)) % 2147483647 end
+        return h
+    end
+
+    -- A payload in the shape the builder emits: chained frames, each the text
+    -- behind its "\0"/"\1" tag, keystream per frame, base64 over the lot.
+    local function make_payload(text, slices, key0, digest_key)
+        local sizes, digests, blobs = {}, {}, {}
+        -- The tag is on the payload, not on every frame: unpack_core drops one
+        -- byte at the front, and the frames are slices of the tagged text.
+        local whole = "\0" .. text
+        local part = math.ceil(#whole / slices)
+        local k = key0
+        for i = 1, slices do
+            local framed = whole:sub((i - 1) * part + 1, i * part)
+            if #framed > 0 then
+                local d = frame_digest(framed, digest_key)
+                sizes[#sizes + 1], digests[#digests + 1] = #framed, d
+                blobs[#blobs + 1] = b64_encode(frame_stream(framed, k), VM_ALPHA)
+                k = (k * 131 + d) % 2147483647
+                if k == 0 then k = 1 end
+            end
+        end
+        return table.concat(blobs), sizes, digests
+    end
+
+    local function unpack_with(lib, blob, sizes, digests, key, digest_key)
+        local n = #sizes
+        local size_arr = ffi.new("uint32_t[?]", n)
+        local dig_arr = ffi.new("uint32_t[?]", n)
+        local total = 0
+        for i = 1, n do
+            size_arr[i - 1] = sizes[i]
+            dig_arr[i - 1] = digests[i]
+            total = total + sizes[i]
+        end
+        local cap = total + 4096
+        local buf = ffi.new("uint8_t[?]", cap)
+        local out_len = ffi.new("size_t[1]")
+        local blob_dig = ffi.new("uint32_t[1]")
+        local rc = lib.ox_unpack(blob, #blob, size_arr, n, dig_arr, VM_ALPHA, 64,
+            key, digest_key, buf, cap, out_len, blob_dig)
+        if rc ~= 0 then return rc, nil end
+        return rc, ffi.string(buf, tonumber(out_len[0]))
+    end
+
+    test("the VM header is deterministic per secret and differs across secrets", function()
+        local secret = assert(native.read_secret(SECRET))
+        local other = assert(native.read_secret(OTHER_KEY))
+        assert(native.vm_header(secret) == native.vm_header(secret),
+            "the same secret drew two different headers")
+        local header = native.vm_header(secret)
+        assert(native.vm_header(other) ~= header, "two secrets share a VM header")
+        -- Not just the masked bytes: the alphabet itself is per secret, and it
+        -- is a permutation of the five-bit space (every opcode distinct).
+        local a, b = native.vm_opmap(secret), native.vm_opmap(other)
+        assert(table.concat(a.slots, ",") ~= table.concat(b.slots, ","),
+            "two secrets share an opcode alphabet")
+        local seen = {}
+        for id = 0, native.VM_OP_COUNT - 1 do
+            local byte = a.byte_of[native.VM_ORDER[id + 1]]
+            assert(byte >= 0 and byte <= 31, "opcode outside the five-bit space")
+            assert(not seen[byte], "two opcodes share a byte in this build")
+            seen[byte] = true
+        end
+        -- And the header carries no plaintext opcode order: the blob is masked,
+        -- so the first program's bytes are not the assembler's output.
+        local progs = native.vm_programs(secret)
+        local clear = table.concat(progs[1].code, ",")
+        local masked_start = header:match("ox_vm_blob%[%d+%] = {%s*(0x%x%x)")
+        assert(masked_start, "the header has no blob")
+        assert(tonumber(masked_start, 16) ~= progs[1].code[1],
+            "the blob in the header is the plain program")
+        assert(#clear > 0)
+    end)
+
+    test("the assembled programs do what the C cores do", function()
+        local secret = assert(native.read_secret(SECRET))
+        local opmap = native.vm_opmap(secret)
+        local progs = native.vm_programs(secret)
+        local function run(index, args, bufs)
+            return native.vm_interpret(progs[index].code, progs[index].len, opmap, args, bufs)
+        end
+        -- core 1: seal/guard tag compare, 32 bytes, sum of differences
+        local mac, sealed = {}, {}
+        for i = 1, 32 do mac[i], sealed[i] = (i * 7) % 256, (i * 7) % 256 end
+        local out = { 0 }
+        assert(run(1, nil, { mac, sealed, out }) == 1, "equal tags did not compare equal")
+        assert(out[1] == 1, "the program did not publish its answer")
+        for at = 1, 32 do
+            local copy = {}
+            for i = 1, 32 do copy[i] = sealed[i] end
+            copy[at] = (copy[at] + 1) % 256
+            out[1] = 0
+            assert(run(1, nil, { mac, copy, out }) == 0,
+                "a tag differing in byte " .. at .. " compared equal")
+        end
+        -- core 2: the frame decision
+        assert(run(2, { 7, 7 }) == 1, "equal digests did not authenticate")
+        assert(run(2, { 7, 8 }) == 0, "different digests authenticated")
+        assert(run(2, { 0, 0 }) == 1, "two zero digests did not compare equal")
+        -- core 3: the lease decision (expires, now)
+        local cases = {
+            { 0, 100, 1 }, { 100, 0, 1 }, { 100, 101, 1 }, { 100, 100, 0 },
+            { 100, 99, 0 }, { 4294967295, 4294967294, 0 }, { 1, 4294967295, 1 },
+        }
+        for _, case in ipairs(cases) do
+            assert(run(3, { case[1], case[2] }) == case[3],
+                string.format("lease(%d, %d) answered %s, wanted %d", case[1], case[2],
+                    tostring(run(3, { case[1], case[2] })), case[3]))
+        end
+    end)
+
+    if not COMPILER then
+        skip("a VM build answers like the plain build", "no C compiler")
+        skip("only the build's own payload decodes", "no C compiler")
+        skip("a truncated payload is refused", "no C compiler")
+        skip("a VM header from another secret refuses everything", "no C compiler")
+        skip("a VM build without its header does not compile", "no C compiler")
+    else
+        local PLAIN_LIB = DIR .. "/libox_plain.so"
+        local VM_LIB = DIR .. "/libox_vm.so"
+        local VM_OTHER_LIB = DIR .. "/libox_vm_other.so"
+
+        test("a VM build answers like the plain build", function()
+            build_module(PLAIN_LIB, SECRET)
+            build_module(VM_LIB, SECRET, nil, nil, nil, nil, true)
+            local plain, vm = ffi.load(PLAIN_LIB), ffi.load(VM_LIB)
+            assert(vm.ox_abi() == plain.ox_abi(), "the two builds disagree on the ABI")
+            assert(vm.ox_guard() == 0, "the VM build failed its own guard")
+            assert(plain.ox_guard() == 0, "the plain build failed its own guard")
+            local ha, hb = ffi.new("uint8_t[32]"), ffi.new("uint8_t[32]")
+            assert(plain.ox_hwid(ha) == 0 and vm.ox_hwid(hb) == 0, "ox_hwid failed")
+            assert(ffi.string(ha, 32) == ffi.string(hb, 32),
+                "the two builds report different machine ids")
+            for _, extra in ipairs({ 0, 1, 777, 2147483646 }) do
+                local salt = native.new_salt()
+                local oa, ob = ffi.new("uint32_t[1]"), ffi.new("uint32_t[1]")
+                assert(plain.ox_open(salt, 16, extra, oa) == 0, "plain ox_open failed")
+                assert(vm.ox_open(salt, 16, extra, ob) == 0, "VM ox_open failed")
+                assert(tonumber(oa[0]) == tonumber(ob[0]),
+                    "the VM build derived a different key (" .. extra .. ")")
+            end
+        end)
+
+        test("only the build's own payload decodes", function()
+            local vm = ffi.load(VM_LIB)
+            assert(vm.ox_guard() == 0, "clean process failed the guard")
+            local text = {}
+            for i = 1, 900 do text[i] = ("chunk %d of the payload; "):format(i) end
+            text = table.concat(text)
+            local blob, sizes, digests = make_payload(text, 3, 123456789, 987654321)
+
+            local rc, got = unpack_with(vm, blob, sizes, digests, 123456789, 987654321)
+            assert(rc == 0, "the VM build refused its own payload: " .. tostring(rc))
+            assert(got == text, "the VM build decoded the payload wrong")
+
+            -- Another key is another build's payload: the frame must not
+            -- authenticate, and nothing may be handed back.
+            for _, wrong in ipairs({ 123456788, 123456790, 1 }) do
+                local rc2, got2 = unpack_with(vm, blob, sizes, digests, wrong, 987654321)
+                assert(rc2 == 1, "a foreign payload was accepted (rc " .. tostring(rc2) .. ")")
+                assert(got2 == nil, "a foreign payload produced output")
+            end
+            -- Same, one layer up: the payload's own digest key.
+            local rc3 = unpack_with(vm, blob, sizes, digests, 123456789, 987654322)
+            assert(rc3 == 1, "a payload with the wrong digest key was accepted")
+            -- And the plain build decodes the same blob to the same text: the
+            -- machine and the C core answer identically, not just plausibly.
+            local plain = ffi.load(PLAIN_LIB)
+            assert(plain.ox_guard() == 0, "plain guard failed")
+            local rc4, got4 = unpack_with(plain, blob, sizes, digests, 123456789, 987654321)
+            assert(rc4 == 0 and got4 == text, "the plain build disagrees with the VM build")
+        end)
+
+        test("a truncated payload is refused", function()
+            local vm = ffi.load(VM_LIB)
+            assert(vm.ox_guard() == 0, "clean process failed the guard")
+            local text = ("abcdefghij"):rep(400)
+            local blob, sizes, digests = make_payload(text, 2, 424242, 242424)
+            for _, cut in ipairs({ 1, 2, 3, 4, 5, 17, 100, math.floor(#blob / 2),
+                #blob - 4, #blob - 1 }) do
+                local shorter = blob:sub(1, cut)
+                local rc = unpack_with(vm, shorter, sizes, digests, 424242, 242424)
+                assert(rc ~= 0 and rc ~= 2, "a payload cut at " .. cut .. " was decoded")
+            end
+            -- A truncated *frame table* (sizes longer than the blob can fill)
+            -- must be refused the same way.
+            local sizes2 = { sizes[1], sizes[2] }
+            local digests2 = { digests[1], digests[2] }
+            local rc = unpack_with(vm, blob:sub(1, math.floor(#blob / 3)), sizes2, digests2,
+                424242, 242424)
+            assert(rc == 1, "a truncated frame set was accepted")
+        end)
+
+        test("a VM header from another secret refuses everything", function()
+            -- The pairing failure this phase has to survive: the module is the
+            -- build's own (ox_secret.h matches), only ox_vm.inc was drawn for a
+            -- different key. The programs then decode to noise; the machine
+            -- faults, and a fault has to mean "not equal" / "refused", never a
+            -- clean answer and never a crash.
+            local other = assert(native.read_secret(OTHER_KEY))
+            build_module(VM_OTHER_LIB, SECRET, nil, nil, nil, nil, native.vm_header(other))
+            local lib = ffi.load(VM_OTHER_LIB)
+            assert(lib.ox_guard() == 0, "the guard refused the module outright")
+            local text = ("paired payload "):rep(200)
+            local blob, sizes, digests = make_payload(text, 2, 555, 556)
+            local rc, got = unpack_with(lib, blob, sizes, digests, 555, 556)
+            assert(rc == 1, "a foreign VM header still decoded the payload (rc " ..
+                tostring(rc) .. ")")
+            assert(got == nil, "a foreign VM header produced output")
+        end)
+
+        test("a VM build without its header does not compile", function()
+            -- No fallback path: -DOX_VM and no ox_vm.inc is the #error in
+            -- native/ox.c, not a module that quietly runs the C cores.
+            local work = DIR .. "/novm"
+            sh("mkdir -p '" .. work .. "'")
+            local key = assert(native.read_secret(SECRET))
+            write_file(work .. "/ox_secret.h", native.header(key))
+            write_file(work .. "/ox.c", read_file("native/ox.c"))
+            os.remove(work .. "/ox_vm.inc")
+            local cmd = COMPILER .. " -O2 -fPIC " .. SHARED .. " -DOX_VM -o '" ..
+                work .. "/x.so' '" .. work .. "/ox.c' 2>&1"
+            local pipe = io.popen(cmd .. "; echo __rc=$?")
+            local output = pipe:read("*a")
+            pipe:close()
+            local code = tonumber(output:match("__rc=(%d+)"))
+            assert(code ~= 0, "a VM build compiled without native/ox_vm.inc")
+            assert(output:find("ox_vm.inc", 1, true),
+                "the failure does not name the missing header: " .. output:sub(1, 300))
+        end)
+    end
 
     test("C verifies tokens exactly like the Lua mirror", function()
         local lib = ffi.load(LIB)
@@ -1330,6 +1618,7 @@ os.exit(ok and 0 or 1)
                 native_marks_header = where .. "/ox_marks.h",
                 native_names_header = where .. "/ox_names.h",
                 native_mut_header = where .. "/ox_mut.h",
+                native_vm_inc = where .. "/ox_vm.inc",
                 native_inc = where .. "/ox_rt.inc",
                 native_payload_inc = where .. "/ox_payload.inc",
                 native_cc = COMPILER .. " -DOX_HAS_NAMES -O2 -fPIC " .. SHARED .. " -s" ..
@@ -1348,8 +1637,8 @@ os.exit(ok and 0 or 1)
 
         local artifact, where = build("one")
         for _, header in ipairs({ "ox_text.h", "ox_hard.h", "ox_junk.h",
-                "ox_marks.h", "ox_names.h", "ox_mut.h", "ox_rt.inc", "ox_payload.inc",
-                "secret.key" }) do
+                "ox_marks.h", "ox_names.h", "ox_mut.h", "ox_vm.inc", "ox_rt.inc",
+                "ox_payload.inc", "secret.key" }) do
             assert(read_file(where .. "/" .. header), "bundle wrote no " .. header)
         end
         assert(assert(read_file(where .. "/ox_text.h")):find("#define OX_TEXT_SEAL 1", 1, true),
@@ -3627,6 +3916,191 @@ io.write((blob:match("TOP%-SECRET%p?[A-Z%-]*") or "-") .. "\n")
             skip("a byte patched in the middle of the code is caught by the sweep",
                 "needs /proc/self/maps")
         end
+        -- Where the sweep can be caught out. The guard keeps 128 slice digests
+        -- spread over the executable segment by a stride of ceil(slices/128) and
+        -- re-hashes one slice per call, round-robin, so a byte in a slice that is
+        -- not on that stride is never re-hashed -- however many calls a test
+        -- makes. A fixed offset is therefore a coin flip: "ox_step + 32" landed
+        -- outside the sweep on a 34 993-byte segment (136 slices, stride 2, odd
+        -- slice 133) and 512 calls never noticed the patch. The target is
+        -- computed instead:
+        --   * the segment start and length the way ox_text_bounds() reads them
+        --     (/proc/self/maps: the executable mapping holding the module);
+        --   * the slice size and the 128-slice cap from native/ox.c itself;
+        --   * a function from the module's own symbol table (nm -D -S) with
+        --     room for a byte past its prologue, one this test never calls and
+        --     the guard does not look at (its six prologue slots are excluded).
+        local function defined_number(text, name, fallback)
+            return tonumber(text:match("#define%s+" .. name .. "%s+(%d+)")) or fallback
+        end
+
+        local function exec_segment(addr)
+            local maps = io.open("/proc/self/maps")
+            if not maps then return nil end
+            for line in maps:lines() do
+                local first, last, perms = line:match("^(%x+)%-(%x+)%s+(%S+)")
+                if first and perms:sub(3, 3) == "x" then
+                    first, last = tonumber(first, 16), tonumber(last, 16)
+                    if addr >= first and addr < last then
+                        maps:close()
+                        return first, last - first
+                    end
+                end
+            end
+            maps:close()
+            return nil
+        end
+
+        local function symbols(path)
+            local listed = io.popen("nm -D -S --defined-only '" .. path .. "' 2>/dev/null")
+            if not listed then return nil end
+            local out = {}
+            for line in listed:lines() do
+                local at, size, kind, name = line:match("^(%x+)%s+(%x+)%s+(%a)%s+(%S+)$")
+                if at and kind == "T" and name then
+                    out[#out + 1] = { name = name, at = tonumber(at, 16),
+                                      size = tonumber(size, 16) }
+                end
+            end
+            local ok = listed:close()
+            if not ok and #out == 0 then return nil end
+            return out
+        end
+
+        local function covered_target(module, path, oxc)
+            local slice_bytes = defined_number(oxc, "OX_TEXT_SLICE", 256)
+            local slice_cap = defined_number(oxc, "OX_TEXT_SLICES", 128)
+            local step = tonumber(ffi.cast("uintptr_t", module.ox_step))
+            local base, len = exec_segment(step)
+            if not base then return nil, "no /proc/self/maps to place the text segment" end
+            local listed = symbols(path)
+            if not listed then return nil, "nm is not on PATH, so the exports have no sizes" end
+            local slices = math.floor(len / slice_bytes)
+            if slices == 0 then return nil, "the executable segment is shorter than one slice" end
+            local stride = slices <= slice_cap and 1 or math.ceil(slices / slice_cap)
+            -- nm prints file-relative addresses; one executable mapping means one
+            -- constant shift, and ox_step -- found above through the loader --
+            -- pins it.
+            local anchor
+            for _, entry in ipairs(listed) do
+                if entry.name == "ox_step" then anchor = entry; break end
+            end
+            if not anchor then return nil, "the symbol table has no ox_step to anchor the mapping" end
+            local delta = step - anchor.at
+            local avoid = { ox_abi = true, ox_open = true, ox_check = true, ox_beat = true,
+                            ox_hwid = true, ox_guard = true }
+            local preferred = { ox_step = 1, ox_strkey = 2, ox_vstr = 3, ox_taint = 4,
+                                ox_key_tag = 5, ox_lease_lapsed = 6, ox_secure_keypair = 7 }
+            local order = {}
+            for _, entry in ipairs(listed) do
+                if not avoid[entry.name] then order[#order + 1] = entry end
+            end
+            table.sort(order, function(a, b)
+                local ra, rb = preferred[a.name] or 99, preferred[b.name] or 99
+                if ra ~= rb then return ra < rb end
+                return a.name < b.name
+            end)
+            for _, entry in ipairs(order) do
+                local first, stop = entry.at + delta, entry.at + delta + entry.size
+                if first >= base and stop <= base + len and stop - first > 32 then
+                    local from = math.floor((first - base) / slice_bytes)
+                    for s = from, math.floor((stop - 1 - base) / slice_bytes) do
+                        local lo = math.max(first, base + s * slice_bytes)
+                        local hi = math.min(stop, base + (s + 1) * slice_bytes)
+                        if s < slices and s % stride == 0 and hi - lo > 8 then
+                            return { at = lo + 4, slice = s, stride = stride, slices = slices,
+                                     name = entry.name,
+                                     covered = math.min(math.ceil(slices / stride), slice_cap) }
+                        end
+                    end
+                end
+            end
+            return nil, string.format("no never-called export sits in a covered slice " ..
+                "(%d slices, stride %d)", slices, stride)
+        end
+
+        -- Phase B4: in a sealed build the guard re-verifies one more 256-byte
+        -- slice on *every* call, and a disagreement is folded into the tamper
+        -- accumulator instead of being answered. Two things have to hold, and
+        -- both are checked here: the next call after a patch still answers 0
+        -- (no new refusal turned up for a patcher to find), and the keys that
+        -- come out afterwards are not the clean ones.
+        test("Phase B4: a patched slice poisons the key without a new refusal", function()
+            -- The VM header has to be written next to the copy of ox.c this
+            -- build compiles, like every other per-build header here.
+            local artifact, where = sealed_build("b4", {
+                native_vm = true,
+                native_vm_inc = DIR .. "/sealed/b4/ox_vm.inc",
+            })
+            local code, output = run(artifact)
+            assert(code == 0, "the sealed VM build did not run: " .. output)
+            local module = ffi.load(where .. "/libox.so")
+            local salt = native.new_salt()
+            local out = ffi.new("uint32_t[1]")
+            assert(module.ox_guard() == 0, "the clean sealed module failed its guard")
+            assert(module.ox_open(salt, 16, 0, out) == 0, "the clean module refused to open")
+            local clean = tonumber(out[0])
+            -- Inside a function this test never executes, in a slice the sweep
+            -- really re-hashes (see the note above the sweep test).
+            local target, why = covered_target(module, where .. "/libox.so",
+                assert(read_file("native/ox.c")))
+            if not target then
+                if io.open("/proc/self/maps") then
+                    skip("Phase B4: a patched slice poisons the key without a new refusal", why)
+                    return
+                end
+                -- No /proc at all (macOS): keep the fixed offset, and let the
+                -- mprotect below skip there for the reason it always did.
+                target = { at = tonumber(ffi.cast("uintptr_t", module.ox_step)) + 32 }
+            end
+            local addr = target.at
+            -- The loop below is bounded by 512 calls: one slice per call, and
+            -- the sweep never holds more than the cap's worth of them.
+            assert(not target.covered or target.covered <= 512,
+                "the sweep would need more than 512 calls to reach the patch")
+            local page = 4096
+            local start = addr - addr % page
+            if ffi.C.mprotect(ffi.cast("void *", start), page, 7) ~= 0 then
+                -- Same wall the prologue test hits: a loaded image's code page
+                -- cannot be made writable on Apple silicon (code signing), so
+                -- there is no patched byte to test with.
+                skip("Phase B4: a patched slice poisons the key without a new refusal",
+                    ffi.os == "OSX" and "the code page is immutable (code signing)"
+                        or "mprotect refused the code page")
+                return
+            end
+            local byte = ffi.cast("unsigned char *", addr)
+            byte[0] = (byte[0] + 1) % 256
+            ffi.C.mprotect(ffi.cast("void *", start), page, 5)
+            -- (1) The call right after the patch. The per-call slice either
+            -- reaches the patched 256 bytes here or a few calls later; either
+            -- way the verdict is not a refusal -- the punishment is the key.
+            assert(module.ox_guard() == 0,
+                "the per-call slice check turned into a refusal")
+            -- (2) The module must stop deriving the clean key. Which of the two
+            -- folds gets there first depends on where the round-robin is (the
+            -- per-call slice, or the cadence sweep that still answers -5), so
+            -- the loop accepts either and only insists on the outcome.
+            local poisoned_at, refused_at
+            for i = 1, 512 do
+                local verdict = module.ox_guard()
+                if verdict ~= 0 then
+                    assert(verdict == -5, "the guard answered " .. verdict ..
+                        " for a patched slice")
+                    refused_at = i
+                    break
+                end
+                local opened = module.ox_open(salt, 16, 0, out)
+                if opened ~= 0 or tonumber(out[0]) ~= clean then
+                    poisoned_at = i
+                    break
+                end
+            end
+            assert(poisoned_at or refused_at,
+                "512 guard calls and the patched slice was never noticed")
+            assert(module.ox_open(salt, 16, 0, out) ~= 0 or tonumber(out[0]) ~= clean,
+                "the module came back to the clean key after the patch")
+        end)
     end
 end
 

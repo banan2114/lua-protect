@@ -787,6 +787,516 @@ function M.consts_unmask(header, secret)
     return sigma, sha_k, sha_iv
 end
 
+-- --------------------------------------------------------------- the oxvm --
+-- Phase B: the mini-VM the module runs three of its decisions in
+-- (native/ox_vm.inc, read by the interpreter in ox.c).
+--
+-- Why a machine at all: the seal compare, the frame decision and the lease
+-- decision were three textbook loops or compares sitting in a readable .so --
+-- "for i in 0..31: bad |= a[i]^b[i]" is the whole check, and a patcher only
+-- has to find the branch after it. As bytecode they are not code any more: they
+-- are a program in a table this build alone can decode, executed by an
+-- interpreter that knows nothing about MACs or leases.
+--
+-- The per-byte keystream of unpack_core is the one that stayed C: as bytecode it
+-- cost 4.3-5.2x the unpack time, so the machine decides the frame and C does the
+-- arithmetic that feeds it (see the measurements in the PR and in
+-- docs/native-module.md).
+--
+-- What it is not: a boundary. A local copy of the module can still be read at
+-- run time, by a debugger, in the interpreter (docs/native-module.md says so).
+-- This raises the price of the "open it in IDA and find the compare" route; it
+-- does not close any other.
+--
+-- Determinism is a requirement, not a property: the same secret and the same
+-- listings below produce the same bytes, every time. The draw is the same
+-- xorshift32 word stream the numeric tables use (const_next below), so there is
+-- no math.random and no clock anywhere in here.
+
+-- The instruction set. Canonical numbers on the left are what the listings and
+-- the disassembler speak; the *bytes* in a built module are a permutation of
+-- them drawn from the secret. The interpreter in ox.c switches on the same
+-- canonical numbers, so this table and that switch have to agree.
+M.VM_ORDER = {
+    "HALT", "LDI", "MOV", "ADD", "SUB", "XOR", "AND", "MUL",
+    "SHL", "SHR", "ROL", "ROR", "LDB", "STB", "CMP",
+    "BEQ", "BNE", "BLT", "BGE", "JMP", "DJNZ",
+}
+M.VM_OPS = {}
+for id, name in ipairs(M.VM_ORDER) do M.VM_OPS[name] = id - 1 end
+M.VM_OP_COUNT = #M.VM_ORDER
+M.VM_SLOTS = 32                  -- opcode bytes are five bits wide
+M.VM_REGS = 8
+-- Encoded length per instruction, including the opcode byte.
+M.VM_SIZES = {
+    HALT = 1, LDI = 6,
+    MOV = 3, ADD = 3, SUB = 3, XOR = 3, AND = 3, MUL = 3,
+    SHL = 3, SHR = 3, ROL = 3, ROR = 3,
+    LDB = 4, STB = 4, CMP = 3,
+    BEQ = 3, BNE = 3, BLT = 3, BGE = 3, JMP = 3, DJNZ = 4,
+}
+
+M.VM_SALT_TAG = 0x4f58564d        -- "OXVM": domain of the blob mask
+M.VM_PERM_TAG = 0x4f585650        -- "OXVP": domain of the opcode draw
+M.VM_PAIR_TAG = 0x4f585643        -- "OXVC": domain of the header pairing word
+
+-- The three programs. They are data and they are meant to be read: this is
+-- where the logic lives now, in the repository, reviewable, and the built module
+-- contains only its image.
+--
+-- Register conventions, shared with ox.c: r6/r7 arrive with the caller's two
+-- words -- for FRAME_AUTH the digest the C side computed and the value the build
+-- stored beside the frame, for LEASE the lease's expiry and the caller's clock,
+-- and for SEAL_CMP neither (the two tags are the two buffers, and the program
+-- sets r6 to 32 itself). r0 is the answer at HALT. Buffers are marshalled by the
+-- C wrapper and numbered from 0; the machine can see at most four, and only the
+-- ones the program names.
+M.VM_LISTINGS = {
+    {
+        -- Core 1: are the two 32-byte tags equal? The sum of the per-byte
+        -- differences is zero only when every byte matched (each term is 0..255
+        -- and there are 32 of them, so no wrap), which is the constant-time
+        -- shape without a branch per byte.
+        name = "SEAL_CMP",
+        body = {
+            { "LDI", 0, 0 },          -- i = 0
+            { "LDI", 1, 0 },          -- bad = 0
+            { "LDI", 6, 32 },         -- n = 32
+            { label = "loop" },
+            { "LDB", 2, 0, 0 },       -- r2 = mac[i]
+            { "LDB", 3, 1, 0 },       -- r3 = sealed[i]
+            { "XOR", 2, 3 },          -- r2 ^= r3
+            { "ADD", 1, 2 },          -- bad += r2
+            { "LDI", 4, 1 },
+            { "ADD", 0, 4 },          -- ++i
+            { "CMP", 0, 6 },
+            { "BNE", "loop" },
+            { "LDI", 4, 0 },
+            { "CMP", 1, 4 },          -- bad == 0 ?
+            { "BNE", "differs" },
+            { "LDI", 0, 1 },          -- 1 = equal
+            { "JMP", "store" },
+            { label = "differs" },
+            { "LDI", 0, 0 },          -- 0 = not equal
+            { label = "store" },
+            { "STB", 2, 4, 0 },       -- out[0] = r0
+            { "HALT" },
+        },
+    },
+    {
+        -- Core 2: did this frame authenticate? The digest over the decoded
+        -- frame is C (it is a per-byte loop, see the note above unpack_core),
+        -- the decision that gates the payload is here.
+        name = "FRAME_AUTH",
+        body = {
+            { "CMP", 6, 7 },          -- computed digest vs the one the build carries
+            { "BNE", "differs" },
+            { "LDI", 0, 1 },          -- 1 = this frame is the one it was built for
+            { "HALT" },
+            { label = "differs" },
+            { "LDI", 0, 0 },
+            { "HALT" },
+        },
+    },
+    {
+        -- Core 3: the lease decision. Lapsed when the expiry is zero, when the
+        -- clock is zero, or when the clock is past the expiry -- the same three
+        -- ways the C line could refuse, with the grace the caller applies
+        -- outside. Both operands are 32-bit, which is what the lease stores.
+        name = "LEASE",
+        body = {
+            { "LDI", 0, 0 },
+            { "CMP", 6, 0 },          -- expires == 0 ?
+            { "BEQ", "lapsed" },
+            { "CMP", 7, 0 },          -- now == 0 ?
+            { "BEQ", "lapsed" },
+            { "CMP", 6, 7 },          -- expires < now ?
+            { "BLT", "lapsed" },
+            { "LDI", 0, 0 },          -- 0 = still valid
+            { "HALT" },
+            { label = "lapsed" },
+            { "LDI", 0, 1 },          -- 1 = lapsed
+            { "HALT" },
+        },
+    },
+}
+
+local function fnv1a(bytes)
+    local a = 2166136261
+    for i = 1, #bytes do a = mul32(bit.bxor(a, bytes:byte(i)), 16777619) end
+    return a
+end
+
+-- The per-build salt the header carries. Drawn from the secret, like the
+-- constants table's: two builds of one secret share it (that is what makes a
+-- rebuild reproducible), two secrets never do.
+function M.vm_salt(secret)
+    assert(#secret == M.SECRET_LEN, "secret must be 32 bytes")
+    return mix32(bit.bxor(fnv1a(secret), M.VM_SALT_TAG))
+end
+
+-- The pairing word: a separate 32-bit function of the secret, so a header drawn
+-- for another key is rejected *before* a program runs. Without it a foreign
+-- header would still decode into bytes, and one chance in a few million of them
+-- would be a program that answers "equal" -- a blob from another secret must
+-- never be able to say that. Deliberately not the mask state: that word would
+-- open the blob to anyone holding the header.
+function M.vm_pair(secret)
+    assert(#secret == M.SECRET_LEN, "secret must be 32 bytes")
+    return mix32(bit.bxor(fnv1a(secret), M.VM_PAIR_TAG))
+end
+
+-- The state the blob is masked from. Must stay bit-identical to
+-- ox_vm_mask_state() in ox.c.
+local function vm_mask_state(secret)
+    return mix32(bit.bxor(mix32(bit.bxor(fnv1a(secret), #secret)), M.vm_salt(secret)))
+end
+
+-- The opcode alphabet of this build: a permutation of the 32 possible five-bit
+-- bytes, of which the first M.VM_OP_COUNT are the real opcodes and the rest
+-- decode to "not an instruction" (0xff) in the module.
+function M.vm_opmap(secret)
+    assert(#secret == M.SECRET_LEN, "secret must be 32 bytes")
+    local slots = {}
+    for i = 0, M.VM_SLOTS - 1 do slots[i + 1] = i end
+    local state = mix32(bit.bxor(fnv1a(secret), M.VM_PERM_TAG))
+    for i = M.VM_SLOTS, 2, -1 do
+        state = const_next(state)
+        local j = state % i + 1
+        slots[i], slots[j] = slots[j], slots[i]
+    end
+    local byte_of, op_of = {}, {}
+    for b = 0, M.VM_SLOTS - 1 do op_of[b] = 0xff end   -- not an opcode
+    for id = 0, M.VM_OP_COUNT - 1 do
+        local byte = slots[id + 1]
+        byte_of[M.VM_ORDER[id + 1]] = byte
+        op_of[byte] = id
+    end
+    return { byte_of = byte_of, op_of = op_of, slots = slots }
+end
+
+local function le16(value)
+    value = value % 65536
+    return value % 256, math.floor(value / 256)
+end
+
+local function le32(value)
+    value = value % 4294967296
+    return value % 256, math.floor(value / 256) % 256,
+        math.floor(value / 65536) % 256, math.floor(value / 16777216)
+end
+
+-- Two passes: labels first, then bytes with the branch offsets resolved against
+-- the instruction's own start (the interpreter adds rel to pc).
+local function vm_assemble(body, opmap)
+    local labels, pc = {}, 0
+    for _, item in ipairs(body) do
+        if item.label then
+            assert(labels[item.label] == nil, "duplicate VM label " .. item.label)
+            labels[item.label] = pc
+        else
+            local size = assert(M.VM_SIZES[item[1]], "unknown VM opcode " .. tostring(item[1]))
+            pc = pc + size
+        end
+    end
+    local out, at = {}, 0
+    local function emit(...)
+        for _, byte in ipairs({ ... }) do
+            assert(byte >= 0 and byte <= 255, "byte out of range")
+            out[#out + 1] = byte
+            at = at + 1
+        end
+    end
+    for _, item in ipairs(body) do
+        if not item.label then
+            local op = item[1]
+            local start = at                     -- the branch offsets count from here
+            emit(opmap.byte_of[op])
+            if op == "LDI" then
+                emit(item[2]); emit(le32(item[3]))
+            elseif op == "MOV" or op == "ADD" or op == "SUB" or op == "XOR"
+                or op == "AND" or op == "MUL" or op == "CMP" then
+                emit(item[2], item[3])
+            elseif op == "SHL" or op == "SHR" or op == "ROL" or op == "ROR" then
+                emit(item[2], item[3] % 32)
+            elseif op == "LDB" then
+                emit(item[2], item[3], item[4])
+            elseif op == "STB" then
+                emit(item[2], item[3], item[4])
+            elseif op ~= "HALT" then           -- no operands; what is left is a branch
+                local target = assert(labels[item[2]], "unknown VM label " .. tostring(item[2]))
+                local rel = target - start
+                assert(rel >= -32768 and rel <= 32767, "VM branch out of range")
+                emit(le16(rel))
+            end
+        end
+    end
+    return out
+end
+
+-- Assemble all three programs, pad each to a four-byte boundary (the blob mask
+-- is a word stream), and lay them out back to back.
+function M.vm_programs(secret)
+    local opmap = M.vm_opmap(secret)
+    local progs, blob = {}, {}
+    local off = 0
+    for _, listing in ipairs(M.VM_LISTINGS) do
+        local code = vm_assemble(listing.body, opmap)
+        local len = #code
+        while #code % 4 ~= 0 do code[#code + 1] = 0 end
+        progs[#progs + 1] = { name = listing.name, code = code, len = len, off = off }
+        for i = 1, #code do blob[#blob + 1] = code[i] end
+        off = off + #code
+    end
+    return progs, blob, opmap
+end
+
+-- Mask the blob: one xorshift32 word per four bytes, little endian, the same
+-- stream ox_vm_mask_state()/ox_vm_mask_step() rebuild in the module.
+local function vm_mask_bytes(secret, blob)
+    local state = vm_mask_state(secret)
+    local out = {}
+    for i = 1, #blob, 4 do
+        local w = blob[i] + blob[i + 1] * 256 + blob[i + 2] * 65536 + blob[i + 3] * 16777216
+        w = bit.bxor(w, state) % 4294967296
+        state = const_next(state)
+        local b1, b2, b3, b4 = le32(w)
+        out[i], out[i + 1], out[i + 2], out[i + 3] = b1, b2, b3, b4
+    end
+    return out
+end
+
+-- The header the module is rebuilt around. Presence of this file is the switch
+-- (see ox.c): with it the three cores run in the machine, without it they are
+-- the C loops. It carries no key -- the mask needs the live secret -- only the
+-- mask's salt and this build's alphabet.
+function M.vm_header(secret)
+    assert(#secret == M.SECRET_LEN, "secret must be 32 bytes")
+    local progs, blob, opmap = M.vm_programs(secret)
+    local masked = vm_mask_bytes(secret, blob)
+    local maxlen = 0
+    for _, prog in ipairs(progs) do
+        if #prog.code > maxlen then maxlen = #prog.code end
+    end
+    local parts = {
+        "/* Generated by tools/native.lua vm from native/secret.key -- do not commit.",
+        " *",
+        " * The oxvm programs and this build's opcode alphabet. ox.c reads them",
+        " * only when this file is present (see the interpreter there); the blob is",
+        " * masked with the secret-derived keystream of the numeric tables, so its",
+        " * bytes mean nothing on their own and a table drawn for another secret",
+        " * decodes to noise -- which faults, and a fault is always 'not equal' or",
+        " * 'lapsed', never a clean answer. Recompile the module after regenerating",
+        " * the key. */",
+        "#ifndef OX_VM_INC",
+        "#define OX_VM_INC 1",
+        "",
+        string.format("#define OX_VM_PROGS %d", #progs),
+        string.format("#define OX_VM_MAXLEN %d", maxlen),
+        string.format("#define OX_VM_BLOB_LEN %d", #masked),
+        string.format("#define OX_VM_SALT 0x%08xu", M.vm_salt(secret)),
+        string.format("#define OX_VM_PAIR 0x%08xu", M.vm_pair(secret)),
+        "",
+    }
+    local function array(ctype, name, values, fmt, per_line)
+        parts[#parts + 1] = string.format("static const %s %s[%d] = {", ctype, name, #values)
+        local line = {}
+        for i = 1, #values do
+            line[#line + 1] = string.format(fmt, values[i])
+            if #line == per_line then
+                parts[#parts + 1] = "    " .. table.concat(line, " ")
+                line = {}
+            end
+        end
+        if #line > 0 then parts[#parts + 1] = "    " .. table.concat(line, " ") end
+        parts[#parts + 1] = "};"
+        parts[#parts + 1] = ""
+    end
+    -- The interpreter's table: byte -> canonical opcode, with 0xff for the
+    -- eleven bytes this build does not use (a jump into them faults).
+    local inverse = {}
+    for b = 0, M.VM_SLOTS - 1 do inverse[b + 1] = opmap.op_of[b] end
+    array("unsigned char", "ox_vm_blob", masked, "0x%02x,", 12)
+    array("unsigned char", "ox_vm_opmap", inverse, "0x%02x,", 12)
+    local offs, lens = {}, {}
+    for i, prog in ipairs(progs) do
+        offs[i] = prog.off
+        lens[i] = prog.len
+    end
+    array("unsigned short", "ox_vm_prog_off", offs, "%d,", 8)
+    array("unsigned short", "ox_vm_prog_len", lens, "%d,", 8)
+    for i, prog in ipairs(progs) do
+        parts[#parts + 1] = string.format("#define OX_VM_%s %d", prog.name, i - 1)
+    end
+    parts[#parts + 1] = ""
+    parts[#parts + 1] = "#endif"
+    parts[#parts + 1] = ""
+    return table.concat(parts, "\n")
+end
+
+-- ------------------------------------------------------------- the mirror ---
+-- A second interpreter for the same bytecode, in Lua, used by the tests: it
+-- proves that the bytes the builder emits execute to the answers the C cores
+-- used to give, instead of trusting that the two sides were edited the same
+-- way. It reads the permuted bytes through this build's alphabet, so the
+-- permutation is covered too.
+
+function M.vm_interpret(code, len, opmap, args, bufs)
+    assert(#code >= len, "program shorter than its length")
+    local r = {}
+    for i = 0, M.VM_REGS - 1 do r[i] = 0 end
+    r[6] = (args and args[1] or 0) % 4294967296
+    r[7] = (args and args[2] or 0) % 4294967296
+    local units = args and args[3] or 0
+    local pc, zero, less = 0, false, false
+    local budget = len * 16 + 512 + 48 * units
+    local function byte(at)
+        assert(at < len, "read past the end of the program")
+        return code[at + 1]
+    end
+    local function sld16(at)
+        local v = byte(at) + byte(at + 1) * 256
+        if v >= 32768 then v = v - 65536 end
+        return v
+    end
+    local function ld32(at)
+        return (byte(at) + byte(at + 1) * 256 + byte(at + 2) * 65536
+            + byte(at + 3) * 16777216) % 4294967296
+    end
+    for _ = 1, budget do
+        if pc >= len then return nil, "pc left the program" end
+        local op = opmap.op_of[byte(pc)]
+        if op == 0 then                                        -- HALT
+            return r[0]
+        elseif op == 1 then                                    -- LDI
+            if pc + 6 > len then return nil, "truncated LDI" end
+            r[bit.band(byte(pc + 1), 7)] = ld32(pc + 2)
+            pc = pc + 6
+        elseif op == 2 or op == 3 or op == 4 or op == 5 or op == 6 or op == 7 then
+            if pc + 3 > len then return nil, "truncated register op" end
+            local a, b = bit.band(byte(pc + 1), 7), bit.band(byte(pc + 2), 7)
+            if op == 2 then r[a] = r[b]
+            elseif op == 3 then r[a] = (r[a] + r[b]) % 4294967296
+            elseif op == 4 then r[a] = (r[a] - r[b]) % 4294967296
+            elseif op == 5 then r[a] = bit.bxor(r[a], r[b]) % 4294967296
+            elseif op == 6 then r[a] = bit.band(r[a], r[b]) % 4294967296
+            else r[a] = mul32(r[a], r[b]) end
+            pc = pc + 3
+        elseif op == 8 or op == 9 or op == 10 or op == 11 then  -- SHL/SHR/ROL/ROR
+            if pc + 3 > len then return nil, "truncated shift" end
+            local a, n = bit.band(byte(pc + 1), 7), bit.band(byte(pc + 2), 31)
+            local v = r[a]
+            if n ~= 0 then
+                if op == 8 then v = bit.lshift(v, n)
+                elseif op == 9 then v = bit.rshift(v, n)
+                elseif op == 10 then v = bit.bor(bit.lshift(v, n), bit.rshift(v, 32 - n))
+                else v = bit.bor(bit.rshift(v, n), bit.lshift(v, 32 - n)) end
+            end
+            r[a] = v % 4294967296
+            pc = pc + 3
+        elseif op == 12 then                                   -- LDB
+            if pc + 4 > len then return nil, "truncated load" end
+            local a, b = bit.band(byte(pc + 1), 7), byte(pc + 2)
+            local ix = bit.band(byte(pc + 3), 7)
+            local buf = bufs and bufs[b + 1]
+            if not buf or r[ix] >= #buf then return nil, "load out of bounds" end
+            r[a] = buf[r[ix] + 1]
+            pc = pc + 4
+        elseif op == 13 then                                   -- STB
+            if pc + 4 > len then return nil, "truncated store" end
+            local b = byte(pc + 1)
+            local ix, vx = bit.band(byte(pc + 2), 7), bit.band(byte(pc + 3), 7)
+            local buf = bufs and bufs[b + 1]
+            if not buf or r[ix] >= #buf then return nil, "store out of bounds" end
+            buf[r[ix] + 1] = r[vx] % 256
+            pc = pc + 4
+        elseif op == 14 then                                   -- CMP
+            if pc + 3 > len then return nil, "truncated compare" end
+            local a, b = bit.band(byte(pc + 1), 7), bit.band(byte(pc + 2), 7)
+            zero = (r[a] == r[b])
+            less = (r[a] < r[b])
+            pc = pc + 3
+        elseif op == 15 or op == 16 or op == 17 or op == 18 or op == 19 then
+            if pc + 3 > len then return nil, "truncated branch" end
+            local rel = sld16(pc + 1)
+            local take = (op == 19) or (op == 15 and zero) or (op == 16 and not zero)
+                or (op == 17 and less) or (op == 18 and not less)
+            if take then
+                local target = pc + rel
+                if target < 0 or target >= len then return nil, "branch out of range" end
+                pc = target
+            else
+                pc = pc + 3
+            end
+        elseif op == 20 then                                   -- DJNZ
+            if pc + 4 > len then return nil, "truncated DJNZ" end
+            local a = bit.band(byte(pc + 1), 7)
+            r[a] = (r[a] - 1) % 4294967296
+            if r[a] ~= 0 then
+                local target = pc + sld16(pc + 2)
+                if target < 0 or target >= len then return nil, "branch out of range" end
+                pc = target
+            else
+                pc = pc + 4
+            end
+        else
+            return nil, "not an opcode in this mask"
+        end
+    end
+    return nil, "step budget"
+end
+
+-- A disassembler for the emitted image: the bytes as they sit in a built module
+-- (permuted), next to what they mean. This is what the PR body shows for one
+-- subroutine -- the point is that the byte column is the part that changes per
+-- build and the mnemonic column is the part that does not.
+function M.vm_disasm(secret, index)
+    local progs = M.vm_programs(secret)
+    local prog = assert(progs[index], "no such VM program")
+    local opmap = M.vm_opmap(secret)
+    local code, len = prog.code, prog.len
+    local lines = {}
+    local pc = 0
+    local function b(at) return code[at + 1] end
+    local function reg(x) return "r" .. bit.band(x, 7) end
+    while pc < len do
+        local op = opmap.op_of[b(pc)]
+        local name = op ~= 0xff and M.VM_ORDER[op + 1] or "?"
+        local text, size
+        if name == "HALT" then text, size = "HALT", 1
+        elseif name == "LDI" then
+            text = string.format("LDI   %s, 0x%08x", reg(b(pc + 1)),
+                b(pc + 2) + b(pc + 3) * 256 + b(pc + 4) * 65536 + b(pc + 5) * 16777216)
+            size = 6
+        elseif name == "MOV" or name == "ADD" or name == "SUB" or name == "XOR"
+            or name == "AND" or name == "MUL" or name == "CMP" then
+            text, size = string.format("%-5s %s, %s", name, reg(b(pc + 1)), reg(b(pc + 2))), 3
+        elseif name == "SHL" or name == "SHR" or name == "ROL" or name == "ROR" then
+            text, size = string.format("%-5s %s, %d", name, reg(b(pc + 1)),
+                bit.band(b(pc + 2), 31)), 3
+        elseif name == "LDB" then
+            text = string.format("LDB   %s, buf%d[%s]", reg(b(pc + 1)), b(pc + 2), reg(b(pc + 3)))
+            size = 4
+        elseif name == "STB" then
+            text = string.format("STB   buf%d[%s], %s", b(pc + 1), reg(b(pc + 2)), reg(b(pc + 3)))
+            size = 4
+        elseif name == "DJNZ" then
+            local rel = b(pc + 2) + b(pc + 3) * 256
+            if rel >= 32768 then rel = rel - 65536 end
+            text, size = string.format("DJNZ  %s, %+d", reg(b(pc + 1)), rel), 4
+        else
+            local rel = b(pc + 1) + b(pc + 2) * 256
+            if rel >= 32768 then rel = rel - 65536 end
+            text, size = string.format("%-5s %+d", name, rel), 3
+        end
+        local hex = {}
+        for i = 0, size - 1 do hex[#hex + 1] = string.format("%02x", b(pc + i)) end
+        lines[#lines + 1] = string.format("  %04d  %-14s %s", pc, table.concat(hex, " "), text)
+        pc = pc + size
+    end
+    return table.concat(lines, "\n")
+end
+
 -- The part of an ELF the module's guard hashes: the executable PT_LOAD segment
 -- exactly as the loader maps it (page-aligned, zero-filled past p_filesz). The
 -- numbers come from the program headers, the same ones ld.so follows -- a digest
@@ -1320,7 +1830,7 @@ end
 --   0..2 "LP1" | 3 flags (bit0 = pinned to a machine) | 4..7 expiry (LE)
 --   8..15 build tag | 16..31 machine id | 32..63 HMAC-SHA256(signing key, 0..31)
 
-local function le32(value)
+local function le32_bytes(value)
     value = value % 4294967296
     return string.char(value % 256, math.floor(value / 256) % 256,
         math.floor(value / 65536) % 256, math.floor(value / 16777216) % 256)
@@ -1408,7 +1918,7 @@ function M.issue(secret, options)
     expiry = math.floor(expiry or 0)
     local hwid = options.hwid
     if hwid then assert(#hwid == 16, "hwid must be 16 bytes") end
-    local body = "LP1" .. string.char(hwid and 1 or 0) .. le32(expiry) ..
+    local body = "LP1" .. string.char(hwid and 1 or 0) .. le32_bytes(expiry) ..
         M.tag_for(options.tag) .. (hwid or string.rep("\0", 16))
     assert(#body == 32, "token body must be 32 bytes")
     return body .. sha256.hmac_sha256(signing_key(secret), body)
@@ -1506,7 +2016,7 @@ function M.issue_lease(secret, options)
     assert(type(nonce) == "string" and #nonce == 8, "lease needs an 8-byte nonce")
     local expires = tonumber(options.expires) or 0
     local not_before = tonumber(options.not_before) or 0
-    local body = "LA1" .. "\0" .. le32(expires) .. le32(not_before) .. fp .. hwid .. nonce
+    local body = "LA1" .. "\0" .. le32_bytes(expires) .. le32_bytes(not_before) .. fp .. hwid .. nonce
     assert(#body == 44, "lease body must be 44 bytes")
     local lease = body .. sha256.hmac_sha256(M.activation_key(secret, tag), body)
     if options.signer then
@@ -1932,6 +2442,33 @@ local function main(argv)
         io.stderr:write(string.format("native: wrote %s (%d sites, %d unique literals)\n",
             out_path, #sites, count))
         return
+    elseif command == "vm" then
+        -- --native-vm: the programs the module runs its seal compare, frame
+        -- decision and lease decision in. Same shape as `literals`: the builder
+        -- calls it, and a person can call it to see what a build would contain.
+        local out_path = flag(argv, "--out", "native/ox_vm.inc")
+        local key_path = flag(argv, "--key", "native/secret.key")
+        local secret, err = M.read_secret(key_path)
+        if not secret then io.stderr:write(tostring(err) .. "\n"); os.exit(1) end
+        local show = flag(argv, "--disasm", nil)
+        if show then
+            local index = tonumber(show)
+            if not index then io.stderr:write("native: --disasm wants a program number\n"); os.exit(1) end
+            print(string.format("; program %d, alphabet from %s", index, key_path))
+            print(M.vm_disasm(secret, index))
+            return
+        end
+        local file, write_err = io.open(out_path, "wb")
+        if not file then
+            io.stderr:write("native: cannot write " .. out_path .. ": " .. tostring(write_err) .. "\n")
+            os.exit(1)
+        end
+        file:write(M.vm_header(secret))
+        file:close()
+        local progs, blob = M.vm_programs(secret)
+        io.stderr:write(string.format("native: wrote %s (%d programs, %d bytes, %d masked)\n",
+            out_path, #progs, blob and #blob or 0, #blob))
+        return
     elseif command == "hwid" then
         local lib_path = flag(argv, "--lib", "native/libox.so")
         local ffi = require("ffi")
@@ -1958,6 +2495,11 @@ usage:
   luajit tools/native.lua literals [--out PATH] [--src native/ox.c] [--key PATH]
                                   the masked literal table for native/ox.c
                                   (default native/ox_literals.inc)
+  luajit tools/native.lua vm [--out PATH] [--key PATH] [--disasm N]
+                                  the oxvm programs and this build's opcode
+                                  alphabet for native/ox.c
+                                  (default native/ox_vm.inc); --disasm prints
+                                  one program as the bytes a build carries
   luajit tools/native.lua hwid [--lib PATH]       machine id via the module
 ]])
     os.exit(2)

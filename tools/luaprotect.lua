@@ -116,6 +116,7 @@ for _, key in ipairs({
     "native_cff", "native_cff_header", "native_constants", "native_sealed", "native_sealed_header",
     "native_cc", "native_secret_file", "entropy_keys", "native_bundle",
     "native_mut", "native_mut_header",
+    "native_vm", "native_vm_inc",
     "license",
     "license_tag", "activate_url", "activate_grace", "activate_cache", "activate_offline", "tamper_report",
     "activate_transport", "activate_bind", "activate_inc", "activate_sign_key",
@@ -299,7 +300,7 @@ local function resolve_options(options, source)
             native_runtime = true, native_guard = true,
             native_sealed = true, native_names = true,
             native_marks = true, native_junk = true, native_mut = true,
-            native_literals = true,
+            native_literals = true, native_vm = true,
             native_constants = true, native_cff = true,
             anti_reader = true, anti_emulator = true,
         }
@@ -885,6 +886,24 @@ local function resolve_options(options, source)
         if not resolved.native_mut then
             error("native_mut_header only applies with native_mut: the arithmetic is "
                 .. "generated there", 2)
+        end
+    end
+    require_boolean("native_vm", resolved.native_vm)
+    if resolved.native_vm and resolved.native_lib == nil then
+        error("native_vm needs native_lib: the machine runs inside the module", 2)
+    end
+    if resolved.native_vm and not resolved.native_cc then
+        error("native_vm needs native_cc: the module is recompiled around the " ..
+            "generated programs, and a module built without them keeps the C loops " ..
+            "(--native-vm is not a runtime switch)", 2)
+    end
+    if resolved.native_vm_inc ~= nil then
+        if type(resolved.native_vm_inc) ~= "string" or resolved.native_vm_inc == "" then
+            error("native_vm_inc must be a path", 2)
+        end
+        if not resolved.native_vm then
+            error("native_vm_inc only applies with native_vm: the programs are " ..
+                "generated there", 2)
         end
     end
     require_boolean("native_constants", resolved.native_constants)
@@ -2811,6 +2830,20 @@ local function native_cc_for(resolved)
             "sensor verdicts) in a release module. Drop it from the command; " ..
             "tests/native.lua builds its own module with it", 3)
     end
+    -- --native-vm: the module has to be compiled with the macro, so that a
+    -- missing header is the #error in ox.c instead of a silent plain module.
+    -- `make native` needs no macro: the Makefile redraws the header and the
+    -- module picks it up by presence (the rule above ox_vm.inc in the Makefile).
+    if cc and resolved.native_vm and not cc:find("OX_VM", 1, true)
+        and not cc:find("make", 1, true) then
+        local before_vm = cc
+        cc = cc:gsub("^(%s*cc%s+)", "%1-DOX_VM ", 1)
+        if cc == before_vm then
+            error("native_vm: the rebuild command `" .. tostring(before_vm) .. "` has to " ..
+                "compile with -DOX_VM (or be `make native`, which redraws the header), " ..
+                "otherwise a missing header would ship the plain module without a word", 3)
+        end
+    end
     if not cc or not resolved.native_names then return cc end
     if cc:find("OX_HAS_NAMES", 1, true) then return cc end
     if cc:find("make", 1, true) then
@@ -3475,6 +3508,31 @@ local function protect_impl(source, options)
             resolved.native_names_map = pre_names_map
         end
         local secret = resolve_secret(resolved, warnings)
+        -- --native-vm: the programs three of the module's decisions run in.
+        -- Written here, before anything compiles -- the seal's two links and the
+        -- names rebuild included -- because a module compiled with -DOX_VM and
+        -- no header is a compile error by design, and a module compiled against
+        -- a header from another secret runs a program it cannot decode: every
+        -- seal would "differ" and every frame would decode to garbage (a
+        -- damaged-payload refusal, correct but baffling). The header is keyed by
+        -- the secret and always rewritten for the secret this build resolved.
+        if resolved.native_vm then
+            local path = resolved.native_vm_inc or "native/ox_vm.inc"
+            local vm_file, vm_err = io.open(path, "wb")
+            if not vm_file then
+                error("native_vm: cannot write " .. path .. ": " .. tostring(vm_err) ..
+                    "\n(the header goes next to native/ox.c, so that directory must exist)", 2)
+            end
+            vm_file:write(native_mod.vm_header(secret))
+            vm_file:close()
+        elseif resolved.native_cc then
+            -- The other half of the same rule: a build that was not asked for
+            -- the machine must not leave a header next to ox.c that the next
+            -- compile would pick up through __has_include. Only when this build
+            -- really compiles ox.c, so a plain artifact build cannot delete a
+            -- file it never looked at.
+            os.remove(resolved.native_vm_inc or "native/ox_vm.inc")
+        end
         local salt = native_mod.new_salt()
         native = {
             -- Only the file name goes into the artifact: the loader looks next
@@ -4507,7 +4565,7 @@ function M.protect(source, options)
     return output, info
 end
 
--- A flat list of 140 flags is a wall. `--help` prints the group a first build
+-- A flat list of 142 flags is a wall. `--help` prints the group a first build
 -- needs plus an index, `--help GROUP` prints one group, `--help all` prints
 -- everything. The flags themselves never depend on the grouping.
 local USAGE_HEADER = [[
@@ -4878,6 +4936,16 @@ local USAGE_GROUPS = {
                              customer's module. The clean case is untouched
   --native-mut-header PATH    where --native-mut writes the arithmetic
                              (default: native/ox_mut.h, next to ox.c)
+  --native-vm                 run the seal compare, the frame decision and the
+                             lease decision inside a small bytecode machine
+                             instead of C branches (native/ox_vm.inc, needs
+                             --native-cc): the programs and this build's opcode
+                             alphabet are drawn from the secret and masked with
+                             the numeric-table keystream, so the .so carries no
+                             loop to read and two builds share no opcode bytes.
+                             A VM build has no fallback: no header, no module
+  --native-vm-inc PATH        where --native-vm writes the programs
+                             (default: native/ox_vm.inc, next to ox.c)
   --native-names              draw the module's export names per build and
                              compile them in (needs --native-cc): the .so stops
                              saying ox_open/ox_step, and two builds have nothing
@@ -5520,6 +5588,9 @@ local function cli_main()
         elseif a == "--native-mut" then opts.native_mut = true
         elseif a == "--native-mut-header" then
             opts.native_mut_header = need_value(i, a); i = i + 1
+        elseif a == "--native-vm" then opts.native_vm = true
+        elseif a == "--native-vm-inc" then
+            opts.native_vm_inc = need_value(i, a); i = i + 1
         elseif a == "--native-guard" then opts.native_guard = true
         elseif a == "--anti-reader" then opts.anti_reader = true
         elseif a == "--no-native-strings" then opts.native_strings = false
